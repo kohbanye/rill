@@ -1,0 +1,133 @@
+//! The phases of the tasks, which only these methods change.
+
+use core::marker::Model;
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Phase {
+    Idle,
+    Scheduled,
+    Running,
+    Notified,
+    Done,
+}
+
+impl Model for Phase {
+    ghost Value = { specs.Status };
+    ghost Idle = { specs.idle };
+    ghost Scheduled = { specs.scheduled };
+    ghost Running = { specs.running };
+    ghost Notified = { specs.notified };
+    ghost Done = { specs.done };
+}
+
+fn woken(phase: Phase) -> Phase
+    ensures { result ≡ specs.woken phase }
+{
+    match phase {
+        Phase::Idle => Phase::Scheduled,
+        Phase::Running => Phase::Notified,
+        other => other,
+    }
+}
+
+fn polled(ready: bool, phase: Phase) -> Phase
+    ensures { result ≡ specs.polled ready phase }
+{
+    if ready {
+        Phase::Done
+    } else if phase == Phase::Notified {
+        Phase::Scheduled
+    } else {
+        Phase::Idle
+    }
+}
+
+/// Each task's phase, and the run queue of the scheduled ones.
+#[derive(Drop)]
+pub struct Schedule {
+    phases: Vec<Phase>,
+    queue: VecDeque<usize>,
+    ghost queued: { specs.Queued phases queue },
+}
+
+impl Schedule {
+    pub fn new() -> Schedule
+        ensures { result.phases ≡ [] }
+    {
+        Schedule { phases: Vec::new(), queue: VecDeque::new() }
+    }
+
+    /// Adds a task, scheduled, and returns its number.
+    pub fn add(&mut self) -> usize
+        ensures { result ≡ length self.old.phases }
+        ensures added { self.new.phases ≡ self.old.phases ++ [ specs.scheduled ] }
+    {
+        let task = self.phases.len();
+        self.queue.push_back(task);
+        self.phases.push(Phase::Scheduled);
+        task
+    }
+
+    /// Applies the wakes, in order. A number past the tasks is ignored.
+    pub fn apply(&mut self, woken: Vec<usize>)
+        ensures { self.new.phases ≡ specs.woken_all woken self.old.phases }
+    {
+        for task in woken {
+            self.wake(task);
+        }
+    }
+
+    fn wake(&mut self, task: usize)
+        ensures { self.new.phases ≡ specs.woken_at task self.old.phases }
+    {
+        if task >= self.phases.len() {
+            return;
+        }
+        let phase = self.phases[task];
+        if phase == Phase::Idle {
+            self.queue.push_back(task);
+        }
+        self.phases[task] = woken(phase);
+    }
+
+    /// Takes the first queued task and marks it running. Only a scheduled task starts, so a finished one
+    /// is never polled again.
+    pub fn next(&mut self) -> Option<usize>
+        ensures started {
+            (task : ℕ) → result ≡ Some task
+            → (task < length self.old.phases) × (specs.get_or self.old.phases task specs.done ≡ specs.scheduled)
+            × (self.new.phases ≡ specs.set self.old.phases task specs.running)
+        }
+        ensures idle { result ≡ None → self.new.phases ≡ self.old.phases }
+    {
+        let task = self.queue.pop_front()?;
+        self.phases[task] = Phase::Running;
+        Some(task)
+    }
+
+    /// Ends the poll of a task, and queues it again if it was woken during the poll and is not ready.
+    pub fn finish(&mut self, task: usize, ready: bool)
+        requires { task < length self.old.phases }
+        requires busy { specs.is_busy (specs.get_or self.old.phases task specs.done) ≡ true }
+        ensures {
+            self.new.phases ≡ specs.set self.old.phases task (specs.polled ready (specs.get_or self.old.phases task specs.done))
+        }
+    {
+        let phase = polled(ready, self.phases[task]);
+        if phase == Phase::Scheduled {
+            self.queue.push_back(task);
+        }
+        self.phases[task] = phase;
+    }
+
+    pub fn finished(&self) -> usize {
+        let mut count = 0;
+        for phase in &self.phases {
+            if *phase == Phase::Done {
+                count += 1;
+            }
+        }
+        count
+    }
+}
