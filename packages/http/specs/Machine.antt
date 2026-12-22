@@ -1,0 +1,190 @@
+-- @req REQ-HTTP-002
+-- @req REQ-HTTP-005
+-- A request head parser that reads one byte at a time. The implementation refines it, and a proof shows
+-- that `parse_head` meets `Parses`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, List, [], cond, eqb, false, length, ltb, max, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌||◌
+from native.List use get_or
+from Rattle.rill_spec.specs.Bytes use Bytes, cr, is_digit, is_tchar, is_vchar, is_whitespace, lf, non_empty, sp
+from Rattle.rill_http.specs.Head use Field, Layout, Padding, RequestHead, http_name, is_field_vchar, render
+from Rattle.rill_http.specs.Parsing use
+  HeadError, HeadParse, Limits, complete, field_too_large, head_too_large, incomplete, invalid, malformed,
+  request_line_too_long, too_many_fields
+
+pub record RequestLine : Type 0 where
+  pub empty_lines : ℕ
+  pub method : Bytes
+  pub target : Bytes
+  pub major : ℕ
+  pub minor : ℕ
+
+abbrev pub head_of : RequestLine → List Field → RequestHead
+head_of line fields =
+  record { method = line.method; target = line.target; major = line.major; minor = line.minor; fields = fields }
+
+abbrev pub layout_of : RequestLine → List Padding → Layout
+layout_of line paddings = record { empty_lines_before = line.empty_lines; paddings = paddings }
+
+-- Each state names what it has read. A field's value so far ends in a visible byte, and `after` holds the
+-- whitespace read since.
+pub data State : Type 0 where
+  lead : ℕ → State
+  lead_cr : ℕ → State
+  in_method : ℕ → Bytes → State
+  in_target : ℕ → Bytes → Bytes → State
+  in_protocol : ℕ → Bytes → Bytes → ℕ → State
+  in_major : ℕ → Bytes → Bytes → State
+  in_dot : ℕ → Bytes → Bytes → ℕ → State
+  in_minor : ℕ → Bytes → Bytes → ℕ → State
+  line_cr : ℕ → Bytes → Bytes → ℕ → ℕ → State
+  line_lf : RequestLine → State
+  at_field : RequestLine → List Field → List Padding → State
+  end_lf : RequestLine → List Field → List Padding → State
+  in_name : RequestLine → List Field → List Padding → Bytes → State
+  in_space : RequestLine → List Field → List Padding → Bytes → Bytes → State
+  in_value : RequestLine → List Field → List Padding → Bytes → Bytes → Bytes → Bytes → State
+  field_lf : RequestLine → List Field → List Padding → Bytes → Bytes → Bytes → Bytes → State
+  done : RequestHead → Layout → State
+  broken : State
+
+abbrev pub request_line : ℕ → Bytes → Bytes → ℕ → ℕ → RequestLine
+request_line empty method target major minor =
+  record { empty_lines = empty; method = method; target = target; major = major; minor = minor }
+
+abbrev pub field : Bytes → Bytes → Field
+field name value = record { name = name; value = value }
+
+abbrev pub padding : Bytes → Bytes → Padding
+padding before after = record { before = before; after = after }
+
+abbrev pub step : State → ℕ → State
+step (lead empty) byte =
+  cond (eqb byte cr) (lead_cr empty) (cond (is_tchar byte) (in_method empty [ byte ]) broken)
+step (lead_cr empty) byte = cond (eqb byte lf) (lead (suc empty)) broken
+step (in_method empty name) byte =
+  cond (is_tchar byte) (in_method empty (name ++ [ byte ])) (cond (eqb byte sp) (in_target empty name []) broken)
+step (in_target empty name path) byte =
+  cond (is_vchar byte) (in_target empty name (path ++ [ byte ]))
+    (cond (eqb byte sp && non_empty path) (in_protocol empty name path 0) broken)
+step (in_protocol empty name path seen) byte =
+  cond (eqb byte (get_or http_name seen 0))
+    (cond (eqb seen 4) (in_major empty name path) (in_protocol empty name path (suc seen))) broken
+step (in_major empty name path) byte = cond (is_digit byte) (in_dot empty name path (byte - 48)) broken
+step (in_dot empty name path high) byte = cond (eqb byte 46) (in_minor empty name path high) broken
+step (in_minor empty name path high) byte =
+  cond (is_digit byte) (line_cr empty name path high (byte - 48)) broken
+step (line_cr empty name path high low) byte =
+  cond (eqb byte cr) (line_lf (request_line empty name path high low)) broken
+step (line_lf line) byte = cond (eqb byte lf) (at_field line [] []) broken
+step (at_field line read paddings) byte =
+  cond (eqb byte cr) (end_lf line read paddings) (cond (is_tchar byte) (in_name line read paddings [ byte ]) broken)
+step (end_lf line read paddings) byte =
+  cond (eqb byte lf) (done (head_of line read) (layout_of line paddings)) broken
+step (in_name line read paddings key) byte =
+  cond (is_tchar byte) (in_name line read paddings (key ++ [ byte ]))
+    (cond (eqb byte 58) (in_space line read paddings key []) broken)
+step (in_space line read paddings key space) byte =
+  cond (is_whitespace byte) (in_space line read paddings key (space ++ [ byte ]))
+    (cond (is_field_vchar byte) (in_value line read paddings key space [ byte ] [])
+      (cond (eqb byte cr) (field_lf line read paddings key space [] []) broken))
+step (in_value line read paddings key space text after) byte =
+  cond (is_whitespace byte) (in_value line read paddings key space text (after ++ [ byte ]))
+    (cond (is_field_vchar byte) (in_value line read paddings key space (text ++ after ++ [ byte ]) [])
+      (cond (eqb byte cr) (field_lf line read paddings key space text after) broken))
+step (field_lf line read paddings key space text after) byte =
+  cond (eqb byte lf) (at_field line (read ++ [ field key text ]) (paddings ++ [ padding space after ])) broken
+step (done head layout) _ = done head layout
+step broken _ = broken
+
+abbrev pub run : State → Bytes → State
+run state [] = state
+run state (byte ∷ rest) = run (step state byte) rest
+
+abbrev pub start : State
+start = lead 0
+
+-- What a limit is checked against. `widest` is the largest field's name and value together.
+pub record Measures : Type 0 where
+  pub total : ℕ
+  pub line : ℕ
+  pub widest : ℕ
+  pub count : ℕ
+
+abbrev pub widest : List Field → ℕ
+widest [] = 0
+widest (first ∷ rest) = max (length first.name + length first.value) (widest rest)
+
+abbrev pub line_length : Bytes → Bytes → ℕ
+line_length name path = length name + length path + 12
+
+abbrev pub measures : ℕ → ℕ → ℕ → ℕ → Measures
+measures total line wide count = record { total = total; line = line; widest = wide; count = count }
+
+-- The smallest of each measure over the heads that the bytes read so far can still become. `read` is how
+-- many bytes that is.
+abbrev pub least : ℕ → State → Measures
+least read (lead _) = measures (read + 16) 14 0 0
+least read (lead_cr _) = measures (read + 17) 14 0 0
+least read (in_method _ name) = measures (read + 15) (length name + 13) 0 0
+least read (in_target _ name path) =
+  cond (non_empty path) (measures (read + 13) (line_length name path) 0 0)
+    (measures (read + 14) (line_length name [ 47 ]) 0 0)
+least read (in_protocol _ name path seen) = measures (read + (12 - seen)) (line_length name path) 0 0
+least read (in_major _ name path) = measures (read + 7) (line_length name path) 0 0
+least read (in_dot _ name path _) = measures (read + 6) (line_length name path) 0 0
+least read (in_minor _ name path _) = measures (read + 5) (line_length name path) 0 0
+least read (line_cr _ name path _ _) = measures (read + 4) (line_length name path) 0 0
+least read (line_lf line) = measures (read + 3) (line_length line.method line.target) 0 0
+least read (at_field line read_fields _) =
+  measures (read + 2) (line_length line.method line.target) (widest read_fields) (length read_fields)
+least read (end_lf line read_fields _) =
+  measures (read + 1) (line_length line.method line.target) (widest read_fields) (length read_fields)
+least read (in_name line read_fields _ key) =
+  measures (read + 5) (line_length line.method line.target) (max (widest read_fields) (length key))
+    (suc (length read_fields))
+least read (in_space line read_fields _ key _) =
+  measures (read + 4) (line_length line.method line.target) (max (widest read_fields) (length key))
+    (suc (length read_fields))
+least read (in_value line read_fields _ key _ text _) =
+  measures (read + 4) (line_length line.method line.target)
+    (max (widest read_fields) (length key + length text)) (suc (length read_fields))
+least read (field_lf line read_fields _ key _ text _) =
+  measures (read + 3) (line_length line.method line.target)
+    (max (widest read_fields) (length key + length text)) (suc (length read_fields))
+least read (done head layout) =
+  measures read (line_length head.method head.target) (widest head.fields) (length head.fields)
+least read broken = measures read 0 0 0
+
+abbrev pub exceeded : Limits → Measures → HeadParse → HeadParse
+exceeded limits measured within =
+  cond (ltb limits.max_head_bytes measured.total) (invalid head_too_large)
+    (cond (ltb limits.max_request_line measured.line) (invalid request_line_too_long)
+      (cond (ltb limits.max_field_bytes measured.widest) (invalid field_too_large)
+        (cond (ltb limits.max_fields measured.count) (invalid too_many_fields) within)))
+
+abbrev pub judge : Limits → ℕ → State → HeadParse
+judge limits _ (done head layout) =
+  let read = length (render head layout) in
+  exceeded limits (least read (done head layout)) (complete head read)
+judge _ _ broken = invalid malformed
+judge limits read state = exceeded limits (least read state) incomplete
+
+abbrev pub parse_head : Limits → Bytes → HeadParse
+parse_head limits input = judge limits (length input) (run start input)
+
+-- The counts that a state adds one to.
+abbrev pub counter : State → ℕ
+counter (lead empty) = empty
+counter (lead_cr empty) = empty
+counter (in_protocol _ _ _ seen) = seen
+counter _ = 0
+
+abbrev pub is_done : State → Bool
+is_done (done _ _) = true
+is_done _ = false
+
+-- How many bytes a run that stops at `done` reads.
+abbrev pub consumed : ℕ → State → ℕ
+consumed _ (done head layout) = length (render head layout)
+consumed read _ = read
