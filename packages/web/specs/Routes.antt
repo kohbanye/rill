@@ -1,0 +1,145 @@
+-- @req REQ-WEB-001
+-- @req REQ-WEB-002
+-- Route patterns, which paths they match, and when two routes conflict.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, List, [], cond, eqb, false, length, not, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between, is_alpha, is_digit, is_token, non_empty
+
+-- A path is its segments: `/users/7` is `[ "users", "7" ]`, `/` is `[ "" ]` and `/users/` is `[ "users", "" ]`.
+-- The router compares bytes. Decoding and removing dot segments is the request target's concern.
+abbrev pub Path : Type 0
+Path = List Bytes
+
+-- `literal` is a segment written out, `capture` is `{name}`, and `rest` is `{*name}`.
+pub data Segment : Type 0 where
+  literal : Bytes → Segment
+  capture : Segment
+  rest : Segment
+
+abbrev pub Pattern : Type 0
+Pattern = List Segment
+
+abbrev pub same : Bytes → Bytes → Bool
+same [] [] = true
+same (first ∷ more) (other ∷ others) = eqb first other && same more others
+same _ _ = false
+
+-- A capture takes one segment that is not empty. A rest takes the remaining segments, the first of which is
+-- not empty: `/{*rest}` matches `/a` and `/a/`, but not `/`.
+abbrev pub matches : Pattern → Path → Bool
+matches [] [] = true
+matches [] (_ ∷ _) = false
+matches (_ ∷ _) [] = false
+matches (rest ∷ _) (segment ∷ _) = non_empty segment
+matches (literal text ∷ pattern) (segment ∷ path) = same text segment && matches pattern path
+matches (capture ∷ pattern) (segment ∷ path) = non_empty segment && matches pattern path
+
+-- A literal is written in canonical form: RFC 3986's `pchar` without percent-encoding, and not `.` or `..`.
+abbrev pub is_literal_byte : ℕ → Bool
+is_literal_byte byte =
+  is_alpha byte || is_digit byte || eqb byte 45 || eqb byte 46 || eqb byte 95 || eqb byte 126 || eqb byte 33
+    || eqb byte 36 || between 38 44 byte || eqb byte 58 || eqb byte 59 || eqb byte 61 || eqb byte 64
+
+abbrev pub is_dots : Bytes → Bool
+is_dots (first ∷ []) = eqb first 46
+is_dots (first ∷ second ∷ []) = eqb first 46 && eqb second 46
+is_dots _ = false
+
+abbrev pub is_literal : Bytes → Bool
+is_literal text = all is_literal_byte text && not (is_dots text)
+
+-- A pattern has segments, a rest comes last, and only the last segment may be empty, as in `/` and `/users/`.
+abbrev pub is_pattern : Pattern → Bool
+is_pattern [] = false
+is_pattern (rest ∷ []) = true
+is_pattern (rest ∷ _ ∷ _) = false
+is_pattern (capture ∷ []) = true
+is_pattern (capture ∷ next ∷ more) = is_pattern (next ∷ more)
+is_pattern (literal text ∷ []) = is_literal text
+is_pattern (literal text ∷ next ∷ more) = non_empty text && is_literal text && is_pattern (next ∷ more)
+
+-- Whether some path matches both patterns.
+abbrev pub overlaps : Pattern → Pattern → Bool
+overlaps [] [] = true
+overlaps [] (_ ∷ _) = false
+overlaps (_ ∷ _) [] = false
+overlaps (rest ∷ _) (rest ∷ _) = true
+overlaps (rest ∷ _) (capture ∷ _) = true
+overlaps (rest ∷ _) (literal other ∷ _) = non_empty other
+overlaps (capture ∷ _) (rest ∷ _) = true
+overlaps (literal text ∷ _) (rest ∷ _) = non_empty text
+overlaps (literal text ∷ more) (literal other ∷ others) = same text other && overlaps more others
+overlaps (literal text ∷ more) (capture ∷ others) = non_empty text && overlaps more others
+overlaps (capture ∷ more) (literal other ∷ others) = non_empty other && overlaps more others
+overlaps (capture ∷ more) (capture ∷ others) = overlaps more others
+
+abbrev pub same_segment : Segment → Segment → Bool
+same_segment (literal text) (literal other) = same text other
+same_segment capture capture = true
+same_segment rest rest = true
+same_segment _ _ = false
+
+abbrev pub same_pattern : Pattern → Pattern → Bool
+same_pattern [] [] = true
+same_pattern (first ∷ more) (other ∷ others) = same_segment first other && same_pattern more others
+same_pattern _ _ = false
+
+pub record Route : Type 0 where
+  pub method : Bytes
+  pub pattern : Pattern
+
+abbrev pub is_route : Route → Bool
+is_route route = is_token route.method && is_pattern route.pattern
+
+abbrev pub valid_table : List Route → Bool
+valid_table [] = true
+valid_table (route ∷ others) = is_route route && valid_table others
+
+abbrev pub route_matches : Route → Bytes → Path → Bool
+route_matches route method path = same route.method method && matches route.pattern path
+
+-- A path selects one pattern, and the method then selects a route of it, so that a path whose pattern lacks the
+-- method is answered 405. So two routes conflict if they have one pattern and one method, or if their patterns
+-- differ and one path matches both. This is stricter than Axum, which lets `/users/me` take precedence over
+-- `/users/{id}`.
+abbrev pub conflicts : Route → Route → Bool
+conflicts first second =
+  cond (same_pattern first.pattern second.pattern) (same first.method second.method)
+    (overlaps first.pattern second.pattern)
+
+abbrev pub conflicts_with_any : Route → List Route → Bool
+conflicts_with_any _ [] = false
+conflicts_with_any route (other ∷ others) = conflicts route other || conflicts_with_any route others
+
+abbrev pub no_conflicts : List Route → Bool
+no_conflicts [] = true
+no_conflicts (route ∷ others) = cond (conflicts_with_any route others) false (no_conflicts others)
+
+-- What a table must pass for the build to succeed.
+abbrev pub accepted : List Route → Bool
+accepted table = valid_table table && no_conflicts table
+
+abbrev pub matching : List Route → Bytes → Path → List Route
+matching [] _ _ = []
+matching (route ∷ others) method path =
+  cond (route_matches route method path) (route ∷ matching others method path) (matching others method path)
+
+abbrev pub matching_path : List Route → Path → List Route
+matching_path [] _ = []
+matching_path (route ∷ others) path =
+  cond (matches route.pattern path) (route ∷ matching_path others path) (matching_path others path)
+
+abbrev pub all_like : Route → List Route → Bool
+all_like _ [] = true
+all_like route (other ∷ more) = same_pattern route.pattern other.pattern && all_like route more
+
+abbrev pub one_pattern : List Route → Bool
+one_pattern [] = true
+one_pattern (route ∷ others) = all_like route others && one_pattern others
+
+-- No request matches two routes of the table, and the routes that a path matches share one pattern.
+abbrev pub Unambiguous : List Route → Type 0
+Unambiguous table =
+  ((method : Bytes) (path : Path) → length (matching table method path) ≤ 1)
+  × ((path : Path) → one_pattern (matching_path table path) ≡ true)
