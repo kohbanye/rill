@@ -1,0 +1,145 @@
+//! Runs tasks on one thread, which other threads may wake and hand new tasks to. They record a task's
+//! number, or the new task, in an inbox behind a lock, and then count up an eventfd, which the executor
+//! reads when it has nothing to poll.
+
+#![targets("x86_64-linux")]
+
+mod remote;
+mod tasks;
+
+use std::future::Future;
+use std::os::linux;
+use std::pin::PinBox;
+use std::sync::{Arc, Leveled, Mutex};
+use std::task::{Context, Wake, Waker};
+use tasks::Schedule;
+
+const ONE: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0];
+
+#[derive(Drop)]
+struct Inbox<F> {
+    woken: Mutex<Vec<usize>, Leveled>,
+    spawned: Mutex<Vec<F>, Leveled>,
+    event: u32,
+}
+
+#[partial]
+#[unconfined]
+fn signal(event: u32) {
+    linux::write(event, &ONE);
+}
+
+/// Blocks until the eventfd's count is positive, and resets it.
+#[partial]
+#[unconfined]
+fn wait(event: u32) {
+    let mut count = [0; 8];
+    linux::read(event, &mut count);
+}
+
+#[partial]
+fn take<T: Drop>(inbox: &Mutex<Vec<T>, Leveled>) -> Vec<T> {
+    let mut recorded = inbox.lock();
+    let taken = core::mem::take(&mut *recorded);
+    recorded.unlock();
+    taken
+}
+
+#[derive(Drop)]
+struct Wakeup<F> {
+    task: usize,
+    inbox: Arc<Inbox<F>>,
+}
+
+impl<F: Drop + Send + 'static> Wake for Wakeup<F> {
+    #[partial]
+    #[unconfined]
+    fn wake(self: Arc<Self>) {
+        let mut recorded = self.inbox.woken.lock();
+        recorded.push(self.task);
+        recorded.unlock();
+        signal(self.inbox.event);
+    }
+}
+
+/// Hands tasks to an executor from any thread.
+#[derive(Drop)]
+pub struct Spawner<F> {
+    inbox: Arc<Inbox<F>>,
+}
+
+impl<F: Drop + Send + 'static> Spawner<F> {
+    #[partial]
+    #[unconfined]
+    pub fn spawn(&self, future: F) {
+        let mut recorded = self.inbox.spawned.lock();
+        recorded.push(future);
+        recorded.unlock();
+        signal(self.inbox.event);
+    }
+}
+
+#[derive(Drop)]
+pub struct Executor<F> {
+    inbox: Arc<Inbox<F>>,
+}
+
+#[partial]
+fn poll<F: Future<Output = ()> + Drop>(future: &mut PinBox<F>, waker: &Waker) -> bool {
+    let mut context = Context::from_waker(waker);
+    future.as_mut().poll(&mut context).is_ready()
+}
+
+impl<F: Future<Output = ()> + Drop + Send + 'static> Executor<F> {
+    /// None if no eventfd can be made.
+    #[partial]
+    #[unconfined]
+    pub fn new() -> Option<(Executor<F>, Spawner<F>)> {
+        let event = linux::eventfd2(0, 0);
+        if event < 0 || event > 0xffff_ffff {
+            return None;
+        }
+        let inbox = Arc::new(Inbox {
+            woken: Mutex::with_level(Vec::new()),
+            spawned: Mutex::with_level(Vec::new()),
+            event: event as u32,
+        });
+        Some((Executor { inbox: inbox.clone() }, Spawner { inbox }))
+    }
+
+    /// Runs tasks until `expected` of them have finished, and waits on the eventfd while none is queued.
+    #[partial]
+    #[unconfined]
+    pub fn run(self, expected: usize) -> usize {
+        let mut schedule = Schedule::new();
+        let mut futures = Vec::new();
+        let mut wakers = Vec::new();
+        loop {
+            for future in take(&self.inbox.spawned) {
+                let task = schedule.add();
+                wakers.push(Waker::from(Arc::new(Wakeup { task, inbox: self.inbox.clone() })));
+                futures.push(Some(Box::pin(future)));
+            }
+            schedule.apply(take(&self.inbox.woken));
+            let Some(task) = schedule.next() else {
+                let finished = schedule.finished();
+                if finished >= expected {
+                    return finished;
+                }
+                wait(self.inbox.event);
+                continue;
+            };
+            let ready = match (futures.get_mut(task), wakers.get(task)) {
+                (Some(Some(future)), Some(waker)) => poll(future, waker),
+                _ => true,
+            };
+            if ready {
+                if let Some(slot) = futures.get_mut(task) {
+                    *slot = None;
+                }
+            }
+            schedule.apply(take(&self.inbox.woken));
+            schedule.finish(task, ready);
+        }
+    }
+}
