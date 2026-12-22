@@ -1,0 +1,179 @@
+//! An epoll instance. What it reports is a hint: a reported descriptor may still answer `EAGAIN`.
+
+use core::marker::Model;
+use std::io::Errno;
+use std::os::linux;
+
+use crate::answers::{ended, opened};
+
+pub const READABLE: u32 = 0x2001;
+pub const WRITABLE: u32 = 4;
+
+const POLLER_FLAGS: u32 = 0x8_0000;
+const ADD: u32 = 1;
+const REMOVE: u32 = 2;
+const MODIFY: u32 = 3;
+const CAPACITY: usize = 64;
+const FOREVER: u32 = 0xffff_ffff;
+
+/// @req REQ-IO-002
+pub struct Poller {
+    file: u32,
+}
+
+impl Model for Poller {
+    ghost Value = { ℕ };
+    ghost Poller = { λ file. file };
+}
+
+/// A descriptor's readiness, and the token that it was added with.
+#[derive(Clone, Copy, Drop)]
+pub struct Event {
+    pub interest: u32,
+    pub token: u64,
+}
+
+/// Room for what one wait reports.
+#[derive(Drop)]
+pub struct Events {
+    bytes: [u8; CAPACITY * 12],
+    count: usize,
+}
+
+impl Events {
+    pub fn new() -> Events {
+        Events { bytes: [0; CAPACITY * 12], count: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn get(&self, index: usize) -> Option<Event> {
+        if index >= self.count || index >= CAPACITY {
+            return None;
+        }
+        let at = index * 12;
+        let bytes = &self.bytes;
+        let interest =
+            bytes[at] as u32 | (bytes[at + 1] as u32) << 8 | (bytes[at + 2] as u32) << 16 | (bytes[at + 3] as u32) << 24;
+        let token = bytes[at + 4] as u64
+            | (bytes[at + 5] as u64) << 8
+            | (bytes[at + 6] as u64) << 16
+            | (bytes[at + 7] as u64) << 24
+            | (bytes[at + 8] as u64) << 32
+            | (bytes[at + 9] as u64) << 40
+            | (bytes[at + 10] as u64) << 48
+            | (bytes[at + 11] as u64) << 56;
+        Some(Event { interest, token })
+    }
+}
+
+fn epoll_event(interest: u32, token: u64) -> [u8; 12]
+    ensures { result ≡ specs.epoll_event interest token }
+{
+    [
+        (interest & 0xff) as u8,
+        (interest >> 8 & 0xff) as u8,
+        (interest >> 16 & 0xff) as u8,
+        (interest >> 24) as u8,
+        (token & 0xff) as u8,
+        (token >> 8 & 0xff) as u8,
+        (token >> 16 & 0xff) as u8,
+        (token >> 24 & 0xff) as u8,
+        (token >> 32 & 0xff) as u8,
+        (token >> 40 & 0xff) as u8,
+        (token >> 48 & 0xff) as u8,
+        (token >> 56) as u8,
+    ]
+}
+
+impl Poller {
+    #[partial]
+    pub fn new() -> Result<Poller, Errno>
+        always io { specs.Own (specs.Appends (specs.request "epoll_create1" [ specs.poller_flags ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "epoll_create1" [ specs.poller_flags ] []) io.old io.new)
+            × specs.Opens (λ error. error.field-0) it.call.result result
+        }
+    {
+        let file = opened(linux::epoll_create1(POLLER_FLAGS))?;
+        Ok(Poller { file })
+    }
+
+    /// Reports `file` when it may be ready for `interest`, with `token`.
+    #[partial]
+    pub fn add(&self, file: u32, interest: u32, token: u64) -> Result<(), Errno>
+        always io {
+            specs.Own (specs.Appends (specs.request "epoll_ctl_add" [ self.now, 1, file, 1 ] [ specs.epoll_event interest token ]) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "epoll_ctl_add" [ self.now, 1, file, 1 ] [ specs.epoll_event interest token ]) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        ended(linux::epoll_ctl_add(self.file, ADD, file, Some(&epoll_event(interest, token))))
+    }
+
+    #[partial]
+    pub fn modify(&self, file: u32, interest: u32, token: u64) -> Result<(), Errno>
+        always io {
+            specs.Own (specs.Appends (specs.request "epoll_ctl_mod" [ self.now, 3, file, 1 ] [ specs.epoll_event interest token ]) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "epoll_ctl_mod" [ self.now, 3, file, 1 ] [ specs.epoll_event interest token ]) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        ended(linux::epoll_ctl_mod(self.file, MODIFY, file, Some(&epoll_event(interest, token))))
+    }
+
+    #[partial]
+    pub fn remove(&self, file: u32) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "epoll_ctl_del" [ self.now, 2, file ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "epoll_ctl_del" [ self.now, 2, file ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        ended(linux::epoll_ctl_del(self.file, REMOVE, file))
+    }
+
+    /// Waits until some descriptor may be ready, or for `timeout` milliseconds, and returns how many it reports.
+    /// Linux reads the timeout as a signed number, so a larger one would mean forever.
+    #[partial]
+    pub fn wait(&self, events: &mut Events, timeout: Option<u32>) -> Result<usize, Errno>
+        requires { (milliseconds : ℕ) → timeout ≡ Some milliseconds → milliseconds < 2147483648 }
+        always io {
+            specs.Own (specs.Appends (specs.request "epoll_wait" [ self.now, 64, specs.waiting timeout ] []) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "epoll_wait" [ self.now, 64, specs.waiting timeout ] []) io.old io.new)
+            × (result ≡ specs.decode Ok (λ error. Err (record { field-0 = error })) it.call.result)
+        }
+    {
+        let milliseconds = match timeout {
+            Some(it) => it,
+            None => FOREVER,
+        };
+        let answer = linux::epoll_wait(self.file, &mut events.bytes, CAPACITY as u32, milliseconds);
+        if answer < 0 {
+            events.count = 0;
+            return Err(Errno((-answer) as u16));
+        }
+        events.count = answer as usize;
+        Ok(answer as usize)
+    }
+
+    #[partial]
+    pub fn close(self) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "close" [ self ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "close" [ self ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        let Poller { file } = self;
+        ended(unsafe { linux::close(file) })
+    }
+}
