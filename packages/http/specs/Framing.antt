@@ -1,7 +1,8 @@
 -- @req REQ-HTTP-004
-from RattleGenerated.Prelude use Bool, List, Result, Err, Ok, [], cond, eqb, false, true, ℕ, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ltb, ◌^◌
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌^◌, ◌||◌, ◌∷◌
 from Rattle.rill_spec.specs.Bytes use Bytes, all, decimal, is_digit, lower, non_empty
-from Rattle.rill_http.specs.Head use Field
+from Rattle.rill_spec.specs.ListRule use list_elements
+from Rattle.rill_http.specs.Head use Field, RequestHead
 
 pub data Framing : Type 0 where
   without_body : Framing
@@ -12,6 +13,9 @@ pub data FramingError : Type 0 where
   length_and_encoding : FramingError
   invalid_length : FramingError
   conflicting_lengths : FramingError
+  encoding_in_http10 : FramingError
+  chunked_not_last : FramingError
+  chunked_repeated : FramingError
   unsupported_encoding : FramingError
 
 abbrev pub content_length : Bytes
@@ -34,12 +38,12 @@ values_named _ [] = []
 values_named name (field ∷ rest) =
   cond (bytes_equal (lower field.name) name) (field.value ∷ values_named name rest) (values_named name rest)
 
-abbrev pub max_content_length : ℕ
-max_content_length = 2 ^ 63
+abbrev pub content_length_bound : ℕ
+content_length_bound = 2 ^ 63
 
 abbrev pub length_of : Bytes → Result ℕ FramingError
 length_of value =
-  cond (non_empty value && all is_digit value && ltb (decimal value) max_content_length)
+  cond (non_empty value && all is_digit value && ltb (decimal value) content_length_bound)
     (Ok (decimal value))
     (Err invalid_length)
 
@@ -59,17 +63,44 @@ framing_by_length (value ∷ rest) =
   | Ok first ↦ elim (agreed_length first rest) [ Err error ↦ Err error | Ok n ↦ Ok (with_length n) ]
   ]
 
-abbrev pub framing_by_encoding : List Bytes → Result Framing FramingError
-framing_by_encoding (value ∷ []) = cond (bytes_equal (lower value) chunked_coding) (Ok chunked) (Err unsupported_encoding)
-framing_by_encoding _ = Err unsupported_encoding
+abbrev pub is_chunked : Bytes → Bool
+is_chunked coding = bytes_equal (lower coding) chunked_coding
 
-abbrev pub framing : List Field → Result Framing FramingError
-framing fields =
-  elim (values_named transfer_encoding fields) [
-    [] ↦ framing_by_length (values_named content_length fields)
+abbrev pub any_chunked : List Bytes → Bool
+any_chunked [] = false
+any_chunked (coding ∷ rest) = is_chunked coding || any_chunked rest
+
+abbrev pub last_coding : List Bytes → Bytes
+last_coding [] = []
+last_coding (coding ∷ []) = coding
+last_coding (_ ∷ next ∷ rest) = last_coding (next ∷ rest)
+
+abbrev pub earlier_codings : List Bytes → List Bytes
+earlier_codings [] = []
+earlier_codings (_ ∷ []) = []
+earlier_codings (coding ∷ next ∷ rest) = coding ∷ earlier_codings (next ∷ rest)
+
+abbrev pub framing_by_codings : List Bytes → Result Framing FramingError
+framing_by_codings codings =
+  cond (not (is_chunked (last_coding codings))) (Err chunked_not_last)
+    (cond (any_chunked (earlier_codings codings)) (Err chunked_repeated)
+      (elim (earlier_codings codings) [ [] ↦ Ok chunked | _ ∷ _ ↦ Err unsupported_encoding ]))
+
+abbrev pub codings_of : List Bytes → List Bytes
+codings_of [] = []
+codings_of (value ∷ rest) = list_elements value ++ codings_of rest
+
+abbrev pub is_http10 : RequestHead → Bool
+is_http10 head = eqb head.major 1 && eqb head.minor 0
+
+abbrev pub framing : RequestHead → Result Framing FramingError
+framing head =
+  elim (values_named transfer_encoding head.fields) [
+    [] ↦ framing_by_length (values_named content_length head.fields)
   | encoding ∷ encodings ↦
-      elim (values_named content_length fields) [
-        [] ↦ framing_by_encoding (encoding ∷ encodings)
-      | _ ∷ _ ↦ Err length_and_encoding
-      ]
+      cond (is_http10 head) (Err encoding_in_http10)
+        (elim (values_named content_length head.fields) [
+          [] ↦ framing_by_codings (codings_of (encoding ∷ encodings))
+        | _ ∷ _ ↦ Err length_and_encoding
+        ])
   ]
