@@ -1,0 +1,106 @@
+-- @req REQ-HTTP-004
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, eqb, false, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌^◌, ◌||◌, ◌∷◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, decimal, is_digit, lower, non_empty
+from Rattle.rill_spec.specs.ListRule use list_elements
+from Rattle.rill_http.specs.Head use Field, RequestHead
+
+pub data Framing : Type 0 where
+  without_body : Framing
+  with_length : ℕ → Framing
+  chunked : Framing
+
+pub data FramingError : Type 0 where
+  length_and_encoding : FramingError
+  invalid_length : FramingError
+  conflicting_lengths : FramingError
+  encoding_in_http10 : FramingError
+  chunked_not_last : FramingError
+  chunked_repeated : FramingError
+  unsupported_encoding : FramingError
+
+abbrev pub content_length : Bytes
+content_length = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub transfer_encoding : Bytes
+transfer_encoding = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+abbrev pub chunked_coding : Bytes
+chunked_coding = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+abbrev pub bytes_equal : Bytes → Bytes → Bool
+bytes_equal [] [] = true
+bytes_equal (x ∷ xs) (y ∷ ys) = eqb x y && bytes_equal xs ys
+bytes_equal [] (_ ∷ _) = false
+bytes_equal (_ ∷ _) [] = false
+
+abbrev pub values_named : Bytes → List Field → List Bytes
+values_named _ [] = []
+values_named name (field ∷ rest) =
+  cond (bytes_equal (lower field.name) name) (field.value ∷ values_named name rest) (values_named name rest)
+
+abbrev pub content_length_bound : ℕ
+content_length_bound = 2 ^ 63
+
+abbrev pub length_of : Bytes → Result ℕ FramingError
+length_of value =
+  cond (non_empty value && all is_digit value && ltb (decimal value) content_length_bound)
+    (Ok (decimal value))
+    (Err invalid_length)
+
+abbrev pub agreed_length : ℕ → List Bytes → Result ℕ FramingError
+agreed_length first [] = Ok first
+agreed_length first (value ∷ rest) =
+  elim (length_of value) [
+    Err error ↦ Err error
+  | Ok other ↦ cond (eqb first other) (agreed_length first rest) (Err conflicting_lengths)
+  ]
+
+abbrev pub framing_by_length : List Bytes → Result Framing FramingError
+framing_by_length [] = Ok without_body
+framing_by_length (value ∷ rest) =
+  elim (length_of value) [
+    Err error ↦ Err error
+  | Ok first ↦ elim (agreed_length first rest) [ Err error ↦ Err error | Ok n ↦ Ok (with_length n) ]
+  ]
+
+abbrev pub is_chunked : Bytes → Bool
+is_chunked coding = bytes_equal (lower coding) chunked_coding
+
+abbrev pub any_chunked : List Bytes → Bool
+any_chunked [] = false
+any_chunked (coding ∷ rest) = is_chunked coding || any_chunked rest
+
+abbrev pub last_coding : List Bytes → Bytes
+last_coding [] = []
+last_coding (coding ∷ []) = coding
+last_coding (_ ∷ next ∷ rest) = last_coding (next ∷ rest)
+
+abbrev pub earlier_codings : List Bytes → List Bytes
+earlier_codings [] = []
+earlier_codings (_ ∷ []) = []
+earlier_codings (coding ∷ next ∷ rest) = coding ∷ earlier_codings (next ∷ rest)
+
+abbrev pub framing_by_codings : List Bytes → Result Framing FramingError
+framing_by_codings codings =
+  cond (not (is_chunked (last_coding codings))) (Err chunked_not_last)
+    (cond (any_chunked (earlier_codings codings)) (Err chunked_repeated)
+      (elim (earlier_codings codings) [ [] ↦ Ok chunked | _ ∷ _ ↦ Err unsupported_encoding ]))
+
+abbrev pub codings_of : List Bytes → List Bytes
+codings_of [] = []
+codings_of (value ∷ rest) = list_elements value ++ codings_of rest
+
+abbrev pub is_http10 : RequestHead → Bool
+is_http10 head = eqb head.major 1 && eqb head.minor 0
+
+abbrev pub framing : RequestHead → Result Framing FramingError
+framing head =
+  elim (values_named transfer_encoding head.fields) [
+    [] ↦ framing_by_length (values_named content_length head.fields)
+  | encoding ∷ encodings ↦
+      cond (is_http10 head) (Err encoding_in_http10)
+        (elim (values_named content_length head.fields) [
+          [] ↦ framing_by_codings (codings_of (encoding ∷ encodings))
+        | _ ∷ _ ↦ Err length_and_encoding
+        ])
+  ]

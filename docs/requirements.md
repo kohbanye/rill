@@ -92,9 +92,9 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | ID | Requirement | Method | Target |
 |---|---|---|---|
 | REQ-HTTP-001 | Types for methods, status codes, headers, URIs, requests and responses, each with the value range of RFC 9110 as an invariant. | Proof | v1 |
-| REQ-HTTP-002 | The HTTP/1.1 request parser is sound and complete with respect to the ABNF of RFC 9112. | Proof | v1 |
+| REQ-HTTP-002 | The HTTP/1.1 request head parser is sound and complete with respect to the ABNF of RFC 9112. It checks the request-target only for visible ASCII; REQ-HTTP-017 checks its form. | Proof | v1 |
 | REQ-HTTP-003 | Serialized responses match the ABNF of RFC 9112. | Proof | v1 |
-| REQ-HTTP-004 | Requests with both `Content-Length` and `Transfer-Encoding`, conflicting `Content-Length` values, or `chunked` not last are rejected (no request smuggling). | Proof | v1 |
+| REQ-HTTP-004 | Requests with both `Content-Length` and `Transfer-Encoding`, conflicting `Content-Length` values, `chunked` not last, or `Transfer-Encoding` in HTTP/1.0 are rejected (no request smuggling). | Proof | v1 |
 | REQ-HTTP-005 | Configurable limits, with safe defaults, on the request line, header count and size, and body size. | Proof | v1 |
 | REQ-HTTP-006 | A malformed request gets a defined error response and the connection is closed, without panicking. | Proof | v1 |
 | REQ-HTTP-007 | On every connection, the bytes written are a prefix of the correct responses to the requests read, in order. | Proof | v1 |
@@ -107,6 +107,8 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-HTTP-014 | HTTP/2 (RFC 9113, HPACK RFC 7541). | Proof | later |
 | REQ-HTTP-015 | HTTPS. In v1, TLS is terminated by a reverse proxy in front of Rill. | Operations | v1 |
 | REQ-HTTP-016 | HTTP/3 is out of scope for now. | Review | later |
+| REQ-HTTP-017 | Before routing, the request-target has a form of RFC 9112 §3.2 that its method allows, and the `Host` value is `uri-host [ ":" port ]`. | Proof | v1 |
+| REQ-HTTP-018 | Requests whose HTTP major version is not 1, HTTP/1.1 requests without `Host`, and requests with more than one `Host` are rejected (RFC 9112 §3.2). | Proof | v1 |
 
 ## Web framework (WEB) — `rill-service`, `rill-web`
 
