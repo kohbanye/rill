@@ -1,0 +1,198 @@
+# Requirements
+
+This is the authoritative list of Rill's requirements. Each one has a stable ID, `REQ-<AREA>-<NNN>`. IDs are never renumbered or reused. Specifications, proofs and tests cite a requirement with `@req REQ-AREA-NNN`.
+
+**Method** says how a requirement is met:
+
+| Method | Meaning | Enforced by |
+|---|---|---|
+| Proof | Checked by AnTT as part of a verified build | `bazel build` in CI |
+| Test | Checked by tests, fuzzing or benchmarks, for properties that Rattle cannot state | `bazel test` in CI |
+| Review | Approved by a person: specifications, trust assumptions, configuration | Code owner review |
+| Operations | Met by how Rill is deployed and monitored | Release checklist |
+
+**Target** is `v1` for the first stable release, or `later`.
+
+## What Rill guarantees
+
+Rill proves **safety**: nothing bad happens, and every response it sends is a correct one. It does not prove, and cannot state in Rattle:
+
+- liveness: that a request is eventually answered, or that nothing deadlocks
+- latency, throughput or memory bounds
+- the absence of aborts from stack overflow or heap exhaustion
+- timing side channels
+- the correctness of the kernel, the network, a TLS terminator or a database server, which appear as explicit assumptions of every theorem
+
+These are covered by tests and operations. See [trust-model.md](trust-model.md).
+
+## Process (PROC)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-PROC-001 | Requirements are written here, with IDs, and agreed before any formal specification. | Review | v1 |
+| REQ-PROC-002 | Formal specifications (`specs/` and public contracts) are written before implementations and cite the requirements they meet. | Review | v1 |
+| REQ-PROC-003 | No change to a requirement or a specification is merged without a person's approval, whoever wrote it. | Review | v1 |
+| REQ-PROC-004 | Implementations and proofs may be written by people or by AI; a verified build decides whether they are correct. | Proof | v1 |
+| REQ-PROC-005 | Merging to `main` requires a passing verified build and passing tests in CI. | Test | v1 |
+| REQ-PROC-006 | A change to a specification re-verifies every proof that depends on it. | Test | v1 |
+| REQ-PROC-007 | CI fails if an `@req` tag cites a requirement that does not exist. | Test | v1 |
+| REQ-PROC-008 | CI lists the v1 proof requirements that no specification cites yet; the list must be empty for a release. | Test | v1 |
+
+## Verification policy (VER)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-VER-001 | Every public API has a machine-checked contract. | Proof | v1 |
+| REQ-VER-002 | Specifications (`specs/`), implementations (`src/`) and proofs (`proofs/`) are kept apart. | Review | v1 |
+| REQ-VER-003 | No released crate or dependency skips proofs (`proved = False`, `unproved`). | Test | v1 |
+| REQ-VER-004 | Proofs use only allowlisted axioms; the allowlist starts empty. | Test | v1 |
+| REQ-VER-005 | Assumptions about the environment are theorem premises, never axioms, and are documented. | Review | v1 |
+| REQ-VER-006 | Library crates default to `#![never_panics]` or `#![total]`, so a panicking stub cannot satisfy a postcondition vacuously. | Test | v1 |
+| REQ-VER-007 | Libraries contain no `todo!` or `unimplemented!`. | Test | v1 |
+| REQ-VER-008 | Every precondition of a public function comes with a lemma that some input satisfies it. | Proof | v1 |
+| REQ-VER-009 | Each major specification has deliberately wrong implementations whose verification CI expects to fail. | Test | v1 |
+| REQ-VER-010 | A release is built without caches and produces evidence: each executable's SHA-256, its verdict, its axioms, and the Rattle and Rill commits. | Test | v1 |
+| REQ-VER-011 | A deployed executable can be checked against the release evidence. | Operations | v1 |
+| REQ-VER-012 | No foreign function calls. Any exception changes the verification boundary and needs its own approved requirement. | Review | v1 |
+
+## I/O (IO) — `rill-io`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-IO-001 | Non-blocking TCP listen, accept, read, write, shutdown and close. | Proof | v1 |
+| REQ-IO-002 | Readiness through epoll, treated as a hint: spurious readiness never breaks safety. | Proof | v1 |
+| REQ-IO-003 | File descriptors are owned values; leaking or closing one twice is a type error. | Proof | v1 |
+| REQ-IO-004 | Reads and writes have contracts over the system call log: which descriptor, which bytes. | Proof | v1 |
+| REQ-IO-005 | Another thread can wake an event loop (eventfd). | Proof | v1 |
+| REQ-IO-006 | SIGTERM and SIGINT arrive as events. | Proof | v1 |
+| REQ-IO-007 | UDP send and receive. | Proof | later |
+
+## Runtime (RT) — `rill-runtime`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-RT-001 | Spawning and running asynchronous tasks. | Proof | v1 |
+| REQ-RT-002 | Uses every core; v1 runs one independent event loop per core (thread-per-core). | Test | v1 |
+| REQ-RT-003 | A finished task is never polled, and no task is queued twice. | Proof | v1 |
+| REQ-RT-004 | A woken task that is neither finished nor running is in the run queue. | Proof | v1 |
+| REQ-RT-005 | A task's output reaches its join handle exactly once. | Proof | v1 |
+| REQ-RT-006 | Timers and timeouts; an expired operation is cancelled and its `canceled` clause holds. | Proof | v1 |
+| REQ-RT-007 | Asynchronous semaphore, notify, oneshot and bounded channels. | Proof | v1 |
+| REQ-RT-008 | Every asynchronous primitive states in its contract what cancelling it leaves behind. | Proof | v1 |
+| REQ-RT-009 | A channel delivers a duplicate-free subsequence of what was sent, in order. | Proof | v1 |
+| REQ-RT-010 | A spawned task must be joined, cancelled or explicitly detached; it cannot be dropped silently. | Proof | v1 |
+| REQ-RT-011 | Task scopes; cancelling a scope cancels its tasks. | Proof | v1 |
+| REQ-RT-012 | Bounded queues and semaphores limit accepted work (backpressure). | Proof | v1 |
+| REQ-RT-013 | On shutdown, no new work is accepted and in-flight work is given a deadline to finish. That it finishes in time is tested. | Proof | v1 |
+| REQ-RT-014 | A poll budget keeps one task from monopolising a core. | Test | v1 |
+| REQ-RT-015 | A work-stealing scheduler. | Proof | later |
+
+## HTTP (HTTP) — `rill-http`, `rill-protocol`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-HTTP-001 | Types for methods, status codes, headers, URIs, requests and responses, each with the value range of RFC 9110 as an invariant. | Proof | v1 |
+| REQ-HTTP-002 | The HTTP/1.1 request parser is sound and complete with respect to the ABNF of RFC 9112. | Proof | v1 |
+| REQ-HTTP-003 | Serialized responses match the ABNF of RFC 9112. | Proof | v1 |
+| REQ-HTTP-004 | Requests with both `Content-Length` and `Transfer-Encoding`, conflicting `Content-Length` values, or `chunked` not last are rejected (no request smuggling). | Proof | v1 |
+| REQ-HTTP-005 | Configurable limits, with safe defaults, on the request line, header count and size, and body size. | Proof | v1 |
+| REQ-HTTP-006 | A malformed request gets a defined error response and the connection is closed, without panicking. | Proof | v1 |
+| REQ-HTTP-007 | On every connection, the bytes written are a prefix of the correct responses to the requests read, in order. | Proof | v1 |
+| REQ-HTTP-008 | Each request gets exactly one response, in request order (pipelining). | Proof | v1 |
+| REQ-HTTP-009 | Keep-alive; the connection closes after `Connection: close`, HTTP/1.0 or an error. | Proof | v1 |
+| REQ-HTTP-010 | Streaming request and response bodies, including chunked encoding. | Proof | v1 |
+| REQ-HTTP-011 | Separate timeouts for receiving headers and bodies. | Proof | v1 |
+| REQ-HTTP-012 | The HTTP parser is fuzzed. | Test | v1 |
+| REQ-HTTP-013 | WebSocket (RFC 6455). | Proof | later |
+| REQ-HTTP-014 | HTTP/2 (RFC 9113, HPACK RFC 7541). | Proof | later |
+| REQ-HTTP-015 | HTTPS. In v1, TLS is terminated by a reverse proxy in front of Rill. | Operations | v1 |
+| REQ-HTTP-016 | HTTP/3 is out of scope for now. | Review | later |
+
+## Web framework (WEB) — `rill-service`, `rill-web`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-WEB-001 | A router from method and path to handler, with paths written as `/users/{id}` and `/{*rest}`. | Proof | v1 |
+| REQ-WEB-002 | Conflicting routes fail the build. | Proof | v1 |
+| REQ-WEB-003 | A matching route calls its handler; a matching path with another method gives 405 with `Allow`; anything else gives 404. | Proof | v1 |
+| REQ-WEB-004 | Handlers are plain `async fn`s whose argument types say what to extract: path, query, JSON, state, headers. | Proof | v1 |
+| REQ-WEB-005 | When extraction fails, the handler is not called and a defined 4xx is returned. | Proof | v1 |
+| REQ-WEB-006 | Only the last handler argument may consume the request body. | Proof | v1 |
+| REQ-WEB-007 | Handler results convert to responses type-safely; mapping an error type to a status is a total function. | Proof | v1 |
+| REQ-WEB-008 | Each handler can state preconditions, postconditions, state transitions, effects and its authorization policy as a contract. | Proof | v1 |
+| REQ-WEB-009 | The router's specification, which responses it may give to which requests, is built from its handlers' contracts. | Proof | v1 |
+| REQ-WEB-010 | A value proving authentication can only be created by passing authentication. | Proof | v1 |
+| REQ-WEB-011 | Authorization policy is one AnTT predicate, and protected operations require evidence of permission under it. | Proof | v1 |
+| REQ-WEB-012 | Shared state changes follow a transition specification and are linearizable under concurrency. | Proof | v1 |
+| REQ-WEB-013 | Middleware for logging, timeouts, size limits, CORS and authentication, each with a contract that transforms the inner service's specification. | Proof | v1 |
+| REQ-WEB-014 | By default, responses do not reveal internal error details. | Proof | v1 |
+| REQ-WEB-015 | OpenAPI descriptions are generated from route definitions. | Test | v1 |
+| REQ-WEB-016 | User-facing documentation of guarantees is generated from formal specifications. | Test | later |
+
+## Serialization (CODEC) — `rill-codec`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-CODEC-001 | JSON encoding and decoding. | Proof | v1 |
+| REQ-CODEC-002 | Decoding inverts encoding: `decode (encode v) = v`. | Proof | v1 |
+| REQ-CODEC-003 | Encoded output matches the grammar of RFC 8259. | Proof | v1 |
+| REQ-CODEC-004 | Input size, nesting depth and element counts are bounded; larger input is rejected. | Proof | v1 |
+| REQ-CODEC-005 | Invalid UTF-8 and unpaired surrogates are rejected. | Proof | v1 |
+| REQ-CODEC-006 | Encoders and decoders for structs and enums are derived with `macro_rules!`. | Proof | v1 |
+| REQ-CODEC-007 | `application/x-www-form-urlencoded` and query strings. | Proof | v1 |
+
+## Persistence (DB) — `rill-db`
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-DB-001 | The PostgreSQL wire protocol (v3), implemented in Rattle without foreign code. | Proof | v1 |
+| REQ-DB-002 | Queries always bind their parameters; there is no API that builds SQL by concatenating strings. | Proof | v1 |
+| REQ-DB-003 | The schema is a formal specification, from which typed rows and query functions are generated. | Proof | v1 |
+| REQ-DB-004 | A pool never lends one connection to two borrowers, and every returned connection is outside a transaction. | Proof | v1 |
+| REQ-DB-005 | A transaction must end in commit or rollback. | Proof | v1 |
+| REQ-DB-006 | Assuming the server honours the declared isolation level and constraints, the application's transition specification holds. | Proof | v1 |
+| REQ-DB-007 | Idempotency keys: a repeated request returns the first one's result. | Proof | v1 |
+| REQ-DB-008 | Databases other than PostgreSQL. | Proof | later |
+
+## Applications (APP)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-APP-001 | A Rill server has no undefined behaviour. | Proof | v1 |
+| REQ-APP-002 | A Rill server only reads and writes its accepted connections, its log output and the runtime's own descriptors. It opens no other files and starts no processes. | Proof | v1 |
+| REQ-APP-003 | A Rill server's `main` has a contract stating REQ-HTTP-007 for the application's specification. | Proof | v1 |
+| REQ-APP-004 | A Rill server's `main` never panics. | Proof | v1 |
+
+## Developer experience (DX)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-DX-001 | Routes and handlers read like Axum's: a list of routes and `async fn` handlers. API compatibility is not a goal. | Review | v1 |
+| REQ-DX-002 | Templates and examples let developers specify handlers without learning AnTT's internals. | Review | v1 |
+| REQ-DX-003 | One command-line tool scaffolds, verifies and releases a project. | Test | v1 |
+| REQ-DX-004 | Agent skills guide AI in writing implementations and proofs against a specification. | Review | v1 |
+| REQ-DX-005 | Fast builds without proofs are available during development; merging still requires REQ-PROC-005. | Test | v1 |
+
+## Non-functional (NFR)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-NFR-001 | Throughput and latency targets are set with their benchmark conditions and measured continuously. | Test | v1 |
+| REQ-NFR-002 | Performance scales with the number of cores. | Test | v1 |
+| REQ-NFR-003 | An aborted process is restarted by an external supervisor. | Operations | v1 |
+| REQ-NFR-004 | Structured logs and a `/metrics` endpoint. | Proof | v1 |
+| REQ-NFR-005 | Propagation of distributed trace IDs. | Test | later |
+| REQ-NFR-006 | `/health` and `/ready` endpoints. | Proof | v1 |
+| REQ-NFR-007 | Configuration is read once at startup, from places the contract allows. | Proof | v1 |
+| REQ-NFR-008 | Builds and verification are reproducible: Rattle's commit, the toolchain and all dependencies are pinned. | Test | v1 |
+| REQ-NFR-009 | Public APIs and specifications are versioned separately; a compatible specification change comes with a lemma that the new one implies the old. | Proof | v1 |
+| REQ-NFR-010 | Each library can be used on its own, and depends only on layers below it. | Test | v1 |
+
+## Release (REL)
+
+| ID | Requirement | Method | Target |
+|---|---|---|---|
+| REQ-REL-001 | Every known issue in Rattle's threat model is resolved or has a documented, accepted risk. | Review | v1 |
+| REQ-REL-002 | Rattle is pinned, with a process for taking in its security fixes. | Review | v1 |
+| REQ-REL-003 | Properties outside the proofs (availability, resource exhaustion, latency) are checked by load and soak tests. | Test | v1 |
+| REQ-REL-004 | A security audit. | Review | v1 |
