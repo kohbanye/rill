@@ -1,38 +1,67 @@
 ---
 name: spec-review
-description: Have a fresh subagent review formal specifications (`specs/`, public contracts) against their sources (RFCs, standards, docs/requirements.md) before any implementation or proof is written. Use after writing or changing a spec, when asked to review a spec, or before a spec PR is merged.
+description: Review formal specifications (`specs/*.antt`, public contracts in `.rt`) against what they claim to state — RFCs and other standards, `docs/requirements.md`, or requirements given in prose — by briefing a fresh subagent and checking its findings. Use whenever a spec has just been written or changed and before code or proofs are written against it, when asked to review, audit or sanity-check a spec, to compare a spec with an RFC, or before a spec PR is merged — even if the request only says "check the specs" or "is this spec right".
 ---
 
 # Reviewing a specification against its sources
 
-A proof only shows that code meets its spec. If the spec drifts from the RFC or the requirement it claims to state, the proof still passes. So every spec is reviewed when it is written, before code depends on it, by a reviewer that has not seen how it was written.
+A verified build proves that code meets its spec, and nothing more. If the spec drifts from the RFC or requirement it claims to state, every later proof still passes, and the bug ships with a certificate. So review a spec as soon as it is written, before code depends on it, and have the review done by an agent that did not write it.
 
-## When
+You orchestrate; a fresh subagent reviews. The subagent is fresh so that it reads the spec as a stranger would, not as its author meant it. Your job is to brief it without steering it, and then to check what it says.
 
-- After writing or changing anything under `specs/`, or a public contract in `src/`.
-- Before asking a person to approve a spec PR (REQ-PROC-003): the review informs that approval, it does not replace it.
+## 1. Collect the scope
 
-## Steps
+- The spec files under review, and the earlier specs they import.
+- The requirement IDs they cite (`-- @req REQ-...`), with the requirement text from `docs/requirements.md`, or the prose requirements the user gave.
+- Every source those requirements or the spec name: RFC numbers and sections, other standards, URLs. If a requirement says "the ABNF of RFC 9112", list the sections that hold that ABNF.
+- Which choices are deliberate and recorded (a requirement that says "stricter than the RFC"), so the reviewer can tell a recorded decision from an accident. A recorded choice may still be questioned.
+- Where the files are: a branch, a PR, a commit, or a directory.
 
-1. **Collect the scope.** List the spec files, the requirement IDs they cite (`@req`), and every external source those requirements or the spec name: RFC numbers and sections, other standards, earlier specs that this one builds on.
-2. **Launch one fresh subagent** (`general-purpose`, in the background), never a fork. Fill in [brief.md](brief.md) and send it as the whole prompt. Do not add your own reasoning, the design choices you made, or what you think is wrong: an anchored reviewer confirms what it is told. State only facts it cannot find by itself, such as which choices are deliberate requirements in `docs/requirements.md`.
-3. **Check each finding before you pass it on.** Open the cited RFC section and the spec line. Mark each finding as confirmed, wrong (with why), or a matter of judgement. A reviewer can be confidently wrong.
-4. **Report to the user**, most severe first, grouped as:
-   - errors: the spec contradicts its source or its requirement;
-   - gaps: the source requires something that no spec states;
-   - deviations: deliberate strictness or looseness, with whether it is safe;
-   - weak or unsatisfiable contracts: a trivial implementation would pass, or no implementation could;
-   - nits.
-   For each, propose a fix, and say which fixes change `docs/requirements.md`. Those need the user's decision.
-5. **After fixing**, add an example to `proofs/` for each confirmed finding where one can be stated, so the rule stays pinned. If the fixes were large, run the review again with a fresh subagent.
+## 2. Brief a fresh subagent
 
-## What a good review covers
+Fill in [references/brief.md](references/brief.md) and send it as the whole prompt of one `general-purpose` subagent, in the background. Not a fork: a fork inherits this conversation, which is what you are trying to keep out.
 
-The brief lists these; keep them when you adapt it.
+Keep your own view out of the brief. Do not list the defects you suspect, the design you intended, or the trade-offs you weighed: a reviewer told where to look confirms it and stops looking elsewhere. Give facts it cannot find by itself (paths, sources, recorded decisions) and nothing else.
 
-- **Fidelity**: every ABNF rule, MUST and MUST NOT of the cited source sections is accepted, rejected or deliberately deviated from, with the rule cited. Read the source itself, never recall it.
-- **Coverage**: every cited requirement is fully stated, and every MUST in the sections the spec covers belongs to some requirement.
-- **Strength**: for each contract, try to write the laziest implementation that meets it (always reject, always wait, always pick one error). If it passes, the contract is too weak.
-- **Consistency**: no contract is unsatisfiable; encodings that must be unique are; limits use the same bounds everywhere.
-- **Meaning**: names say what definitions do; byte ranges, off-by-one bounds, partial functions used outside their domain.
-- **Security**: for protocols, any input two conforming parties could read differently (smuggling, desync, canonicalisation).
+- Keep the author's reasoning out of reach, not only out of the brief. A reviewer will open design notes, drafts or PR discussion that sit beside the spec. Name such files in the brief as ones not to read, or give it a folder that holds only the spec.
+- Do not point at areas you doubt. If you list areas to cover, list every part of the spec, so the list carries no hint.
+
+Keep the review read-only, and keep Bazel builds to one at a time across all agents on this machine (threads are limited). The brief says both.
+
+## 3. Check every finding
+
+A reviewer can be confidently wrong, and an RFC quoted from memory is often slightly off. For each finding:
+
+- open the cited source section and the spec line yourself;
+- if it claims an input is accepted or rejected, evaluate the definition on that input (an example proved by `refl` is the surest way);
+- mark it **confirmed**, **refuted** (with the reason), or **judgement** (correct facts, but whether to change is a choice).
+
+Drop refuted findings from the report to the user, or list them briefly as refuted so the user sees they were considered.
+
+## 4. Report
+
+Lead with the verdict in one sentence: whether the spec can be built on as is. Then list confirmed and judgement findings, most severe first:
+
+| Level | Meaning |
+|---|---|
+| P0 | The spec contradicts a MUST of its source or a requirement, or lets two conforming parties read the same input differently (smuggling, desync). |
+| P1 | A contract is too weak (a lazy or wrong implementation proves it) or cannot be met; a requirement is not stated at all. |
+| P2 | A SHOULD is not followed without a recorded reason; a deviation that is safe but undocumented; a missing limit. |
+| P3 | Names, imports, examples, readability. |
+
+For each: what is wrong, the source with a short quote, a concrete input, and a proposed fix. Say which fixes would change `docs/requirements.md`: those are the user's decision, so ask before making them. If nothing survives checking, say "No findings" and what was covered; do not pad the report.
+
+## 5. After fixing
+
+Pin every confirmed finding with an example in `proofs/` that fails on the old spec and passes on the new one, so the rule cannot drift back. Break one on purpose to see the build refuse it. If the fixes were large, review again with a new subagent, which has not seen the first review.
+
+## Why each check exists
+
+The brief asks the reviewer for six things. When you adapt it to an unusual spec, keep the reason in mind rather than the wording:
+
+- **Fidelity**: the spec is a translation of a source. Every ABNF rule and every MUST of the cited sections should be accepted, rejected or deliberately departed from, and the reviewer must read the source itself, because memory of RFCs is unreliable on exactly the details that matter.
+- **Coverage**: a requirement that no spec states is never proved. A MUST that no requirement mentions is a gap in the requirements.
+- **Strength**: the most common failure. A contract that only constrains the happy path lets an implementation that always rejects, always waits, or always reports the same error prove it. Asking "what is the laziest implementation that passes?" finds these.
+- **Consistency**: a contract that cannot be met makes the implementation impossible, and one that is vacuous makes it trivial. Uniqueness of encodings and agreement of bounds are where this hides.
+- **Meaning**: AnTT can read differently than it looks. [references/reading-antt.md](references/reading-antt.md) lists the traps, from Rattle's threat model.
+- **Security**: for protocols, the question is not "does it follow the RFC" but "can two conforming parties disagree".
