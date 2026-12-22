@@ -117,7 +117,7 @@ pub trait Service<Request> {
 }
 ```
 
-Applications declare routes with `router!` and write handlers as `async fn`s with contracts. Rattle cannot yet name an `async fn`'s future, so a contract does not pass through `Service` for such a handler. The `match` that `router!` generates calls each handler by name, and the caller's proof reads the handler's contract from there:
+Applications declare routes with `router!` and write handlers as `async fn`s with contracts. How a handler's contract reaches `main` is open (S9): Rattle cannot name an `async fn`'s future, and a `dyn Future` keeps nothing of its output's contract, so neither `Service` nor a boxed task carries it.
 
 ```rattle
 rill::router! {
