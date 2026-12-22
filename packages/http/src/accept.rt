@@ -1,0 +1,360 @@
+//! Which request heads the server takes, and how their bodies are framed.
+
+use core::marker::Model;
+use crate::machine::{Field, RequestHead, is_digit, is_whitespace};
+
+#[derive(Clone, Copy, Drop)]
+pub enum Framing {
+    WithoutBody,
+    WithLength(u64),
+    Chunked,
+}
+
+impl Model for Framing {
+    ghost Value = { specs.Framing };
+    ghost WithoutBody = { specs.without_body };
+    ghost WithLength = { λ length. specs.with_length length };
+    ghost Chunked = { specs.chunked };
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum FramingError {
+    LengthAndEncoding,
+    InvalidLength,
+    ConflictingLengths,
+    EncodingInHttp10,
+    ChunkedNotLast,
+    ChunkedRepeated,
+    UnsupportedEncoding,
+}
+
+impl Model for FramingError {
+    ghost Value = { specs.FramingError };
+    ghost LengthAndEncoding = { specs.length_and_encoding };
+    ghost InvalidLength = { specs.invalid_length };
+    ghost ConflictingLengths = { specs.conflicting_lengths };
+    ghost EncodingInHttp10 = { specs.encoding_in_http10 };
+    ghost ChunkedNotLast = { specs.chunked_not_last };
+    ghost ChunkedRepeated = { specs.chunked_repeated };
+    ghost UnsupportedEncoding = { specs.unsupported_encoding };
+}
+
+/// Why the server refuses a request head.
+#[derive(Clone, Copy, Drop)]
+pub enum RequestFault {
+    UnsupportedVersion,
+    MissingHost,
+    RepeatedHost,
+    FaultyFraming(FramingError),
+}
+
+impl Model for RequestFault {
+    ghost Value = { specs.RequestFault };
+    ghost UnsupportedVersion = { specs.unsupported_version };
+    ghost MissingHost = { specs.missing_host };
+    ghost RepeatedHost = { specs.repeated_host };
+    ghost FaultyFraming = { λ error. specs.faulty_framing error };
+}
+
+/// The least length that `Content-Length` may not reach.
+const LENGTH_BOUND: u64 = 9223372036854775808;
+
+fn to_lower(byte: u8) -> u8
+    ensures { result ≡ specs.to_lower byte }
+{
+    if 65 <= byte && byte <= 90 {
+        byte + 32
+    } else {
+        byte
+    }
+}
+
+/// Whether `name`, in lower case, is `wanted`.
+fn is_named(name: &[u8], wanted: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_equal (specs.lower name.now) wanted.now }
+{
+    if name.len() != wanted.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < name.len() {
+        if to_lower(name[i]) != wanted[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// How many of `fields` are named `name`.
+fn count_named(fields: &[Field], name: &[u8]) -> usize
+    ensures { result ≡ length (specs.values_named name.now fields.now) }
+{
+    let mut count = 0;
+    for field in fields {
+        if is_named(field.name.as_slice(), name) {
+            count += 1;
+        }
+    }
+    count
+}
+
+/// The length that a `Content-Length` value states.
+fn length_of(value: &[u8]) -> Result<u64, FramingError>
+    ensures { result ≡ specs.length_of value.now }
+{
+    if value.is_empty() {
+        return Err(FramingError::InvalidLength);
+    }
+    let mut total: u64 = 0;
+    for &byte in value {
+        if !is_digit(byte) || LENGTH_BOUND / 10 < total {
+            return Err(FramingError::InvalidLength);
+        }
+        let next = total * 10 + (byte - 48) as u64;
+        if LENGTH_BOUND <= next {
+            return Err(FramingError::InvalidLength);
+        }
+        total = next;
+    }
+    Ok(total)
+}
+
+/// The framing that the `Content-Length` fields give.
+fn framing_by_length(fields: &[Field]) -> Result<Framing, FramingError>
+    ensures { result ≡ specs.framing_by_length (specs.values_named specs.content_length fields.now) }
+{
+    let mut first: Option<u64> = None;
+    for field in fields {
+        if is_named(field.name.as_slice(), b"content-length") {
+            let length = match length_of(field.value.as_slice()) {
+                Ok(length) => length,
+                Err(error) => return Err(error),
+            };
+            match first {
+                None => first = Some(length),
+                Some(known) => {
+                    if known != length {
+                        return Err(FramingError::ConflictingLengths);
+                    }
+                }
+            }
+        }
+    }
+    match first {
+        None => Ok(Framing::WithoutBody),
+        Some(length) => Ok(Framing::WithLength(length)),
+    }
+}
+
+/// `bytes` without the spaces and tabs at either end.
+fn trim(bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.trim_end (specs.trim_start bytes.now) }
+{
+    let mut start = 0;
+    while start < bytes.len() && is_whitespace(bytes[start]) {
+        start += 1;
+    }
+    let rest = &bytes[start..];
+    let mut end = rest.len();
+    while 0 < end && is_whitespace(rest[end - 1]) {
+        end -= 1;
+    }
+    &rest[..end]
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Codings {
+    count: u8,
+    last: bool,
+    repeated: bool,
+}
+
+impl Model for Codings {
+    ghost Value = { specs.Codings };
+    ghost Codings = { λ count last repeated. record { count = count; last = last; repeated = repeated } };
+}
+
+impl Codings {
+    fn new() -> Codings
+        ensures { result ≡ specs.no_codings }
+    {
+        Codings { count: 0, last: false, repeated: false }
+    }
+
+    fn see(&mut self, is_last_chunked: bool)
+        ensures { self.new ≡ specs.see self.old is_last_chunked }
+    {
+        self.repeated = self.repeated || self.last;
+        self.last = is_last_chunked;
+        if self.count < 2 {
+            self.count += 1;
+        }
+    }
+
+    fn see_element(&mut self, element: &[u8])
+        ensures { self.new ≡ specs.see_all self.old (specs.trimmed_non_empty [ element.now ]) }
+    {
+        let coding = trim(element);
+        if !coding.is_empty() {
+            self.see(is_named(coding, b"chunked"));
+        }
+    }
+
+    /// Reads the codings of one `Transfer-Encoding` value, a list split at commas.
+    fn see_list(&mut self, value: &[u8])
+        ensures { self.new ≡ specs.see_all self.old (specs.list_elements value.now) }
+    {
+        let mut start = 0;
+        let mut i = 0;
+        while i < value.len() {
+            if value[i] == 44 {
+                self.see_element(&value[start..i]);
+                start = i + 1;
+            }
+            i += 1;
+        }
+        self.see_element(&value[start..]);
+    }
+
+    fn conclude(&self) -> Result<Framing, FramingError>
+        ensures { result ≡ specs.conclude self.now }
+    {
+        if !self.last {
+            Err(FramingError::ChunkedNotLast)
+        } else if self.repeated {
+            Err(FramingError::ChunkedRepeated)
+        } else if self.count == 1 {
+            Ok(Framing::Chunked)
+        } else {
+            Err(FramingError::UnsupportedEncoding)
+        }
+    }
+}
+
+/// The framing that the `Transfer-Encoding` fields give.
+fn framing_by_codings(fields: &[Field]) -> Result<Framing, FramingError>
+    ensures {
+        result ≡ specs.framing_by_codings (specs.codings_of (specs.values_named specs.transfer_encoding fields.now))
+    }
+{
+    let mut codings = Codings::new();
+    for field in fields {
+        if is_named(field.name.as_slice(), b"transfer-encoding") {
+            codings.see_list(field.value.as_slice());
+        }
+    }
+    codings.conclude()
+}
+
+fn framing(head: &RequestHead) -> Result<Framing, FramingError>
+    ensures { result ≡ specs.framing head.now }
+{
+    let fields = head.fields.as_slice();
+    if count_named(fields, b"transfer-encoding") == 0 {
+        return framing_by_length(fields);
+    }
+    if head.major == 1 && head.minor == 0 {
+        return Err(FramingError::EncodingInHttp10);
+    }
+    if count_named(fields, b"content-length") != 0 {
+        return Err(FramingError::LengthAndEncoding);
+    }
+    framing_by_codings(fields)
+}
+
+/// Whether the server takes a request with this head, and if so how its body is framed: RFC 9112's rules for the
+/// version, `Host`, `Content-Length` and `Transfer-Encoding`.
+/// @req REQ-HTTP-004, REQ-HTTP-018
+pub fn accept(head: &RequestHead) -> Result<Framing, RequestFault>
+    ensures { result ≡ specs.accept head.now }
+{
+    if head.major != 1 {
+        return Err(RequestFault::UnsupportedVersion);
+    }
+    let hosts = count_named(head.fields.as_slice(), b"host");
+    if hosts == 0 && head.minor != 0 {
+        return Err(RequestFault::MissingHost);
+    }
+    if 1 < hosts {
+        return Err(RequestFault::RepeatedHost);
+    }
+    match framing(head) {
+        Ok(framing) => Ok(framing),
+        Err(error) => Err(RequestFault::FaultyFraming(error)),
+    }
+}
+
+#[cfg(test)]
+fn head_of(input: &[u8]) -> RequestHead
+    panics_only_if { ⊤ }
+{
+    let limits = crate::machine::Limits { max_head_bytes: 8192, max_request_line: 8000, max_field_bytes: 8000, max_fields: 100 };
+    match crate::machine::parse_head(&limits, input) {
+        crate::machine::HeadParse::Complete(head, _) => head,
+        _ => panic!(),
+    }
+}
+
+#[test]
+fn frames_bodies_by_length_or_chunks()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(accept(&head_of(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")), Ok(Framing::WithoutBody)));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 42\r\ncontent-length: 42\r\n\r\n")),
+        Ok(Framing::WithLength(42))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: , Chunked ,\r\n\r\n")),
+        Ok(Framing::Chunked)
+    ));
+    assert!(matches!(accept(&head_of(b"GET / HTTP/1.0\r\n\r\n")), Ok(Framing::WithoutBody)));
+}
+
+#[test]
+fn refuses_what_could_be_smuggled()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::LengthAndEncoding))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::ConflictingLengths))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::InvalidLength))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9223372036854775808\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::InvalidLength))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::ChunkedNotLast))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::ChunkedRepeated))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::UnsupportedEncoding))
+    ));
+    assert!(matches!(
+        accept(&head_of(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n")),
+        Err(RequestFault::FaultyFraming(FramingError::EncodingInHttp10))
+    ));
+}
+
+#[test]
+fn checks_the_version_and_host()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(accept(&head_of(b"GET / HTTP/2.0\r\nHost: a\r\n\r\n")), Err(RequestFault::UnsupportedVersion)));
+    assert!(matches!(accept(&head_of(b"GET / HTTP/1.1\r\n\r\n")), Err(RequestFault::MissingHost)));
+    assert!(matches!(accept(&head_of(b"GET / HTTP/1.1\r\nHost: a\r\nHOST: b\r\n\r\n")), Err(RequestFault::RepeatedHost)));
+}
