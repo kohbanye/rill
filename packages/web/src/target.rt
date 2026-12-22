@@ -1,0 +1,249 @@
+use rill_http::is_host_value;
+
+ghost { from Prim.Native.Nat use suc };
+
+fn is_hexdig(byte: u8) -> bool
+    ensures { result ≡ specs.is_hexdig byte }
+{
+    (b'0' <= byte && byte <= b'9') || (b'A' <= byte && byte <= b'F') || (b'a' <= byte && byte <= b'f')
+}
+
+fn is_pchar_byte(byte: u8) -> bool
+    ensures { result ≡ specs.is_pchar_byte byte }
+{
+    let alpha = (b'A' <= byte && byte <= b'Z') || (b'a' <= byte && byte <= b'z');
+    let unreserved = alpha || (b'0' <= byte && byte <= b'9') || byte == b'-' || byte == b'.' || byte == b'_' || byte == b'~';
+    let sub_delim = byte == b'!' || byte == b'$' || (b'&' <= byte && byte <= b',') || byte == b';' || byte == b'=';
+    unreserved || sub_delim || byte == b':' || byte == b'@'
+}
+
+fn hex_pair(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.hex_pair bytes.now }
+{
+    match bytes.split_first() {
+        None => false,
+        Some((first, more)) => match more.split_first() {
+            None => false,
+            Some((second, _)) => is_hexdig(*first) && is_hexdig(*second),
+        },
+    }
+}
+
+fn percents_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.percents_ok bytes.now }
+{
+    match bytes.split_first() {
+        None => true,
+        Some((first, more)) => {
+            let here = if *first == b'%' { hex_pair(more) } else { true };
+            here && percents_ok(more)
+        }
+    }
+}
+
+fn path_bytes(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all (λ byte. specs.is_pchar_byte byte || eqb byte 47 || eqb byte 37) bytes.now }
+{
+    match bytes.split_first() {
+        None => true,
+        Some((first, more)) => (is_pchar_byte(*first) || *first == b'/' || *first == b'%') && path_bytes(more),
+    }
+}
+
+fn query_bytes(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all (λ byte. specs.is_pchar_byte byte || eqb byte 47 || eqb byte 63 || eqb byte 37) bytes.now }
+{
+    match bytes.split_first() {
+        None => true,
+        Some((first, more)) => {
+            (is_pchar_byte(*first) || *first == b'/' || *first == b'?' || *first == b'%') && query_bytes(more)
+        }
+    }
+}
+
+/// How many bytes come before the first `?`.
+fn query_start(bytes: &[u8]) -> usize
+    ensures { result ≡ length (specs.before_query bytes.now) }
+    ensures within { result ≤ length bytes.now }
+{
+    match bytes.split_first() {
+        None => 0,
+        Some((first, more)) => {
+            if *first == b'?' {
+                0
+            } else {
+                query_start(more) + 1
+            }
+        }
+    }
+}
+
+/// What follows the first `?`, or nothing if there is none.
+fn after_query(bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ drop (suc (length (specs.before_query bytes.now))) bytes.now }
+{
+    match bytes.split_first() {
+        None => bytes,
+        Some((first, more)) => {
+            if *first == b'?' {
+                more
+            } else {
+                after_query(more)
+            }
+        }
+    }
+}
+
+/// How many bytes come before the first `/` or `?`.
+fn authority_length(bytes: &[u8]) -> usize
+    ensures { result ≡ length (specs.authority_of bytes.now) }
+    ensures within { result ≤ length bytes.now }
+{
+    match bytes.split_first() {
+        None => 0,
+        Some((first, more)) => {
+            if *first == b'/' || *first == b'?' {
+                0
+            } else {
+                authority_length(more) + 1
+            }
+        }
+    }
+}
+
+fn segments(bytes: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.segments bytes.now }
+{
+    let mut path = Vec::new();
+    let mut current = Vec::new();
+    for &byte in bytes {
+        if byte == b'/' {
+            path.push(current);
+            current = Vec::new();
+        } else {
+            current.push(byte);
+        }
+    }
+    path.push(current);
+    path
+}
+
+fn to_lower(byte: u8) -> u8
+    ensures { result ≡ specs.to_lower byte }
+{
+    if b'A' <= byte && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+fn same_lower(bytes: &[u8], lower: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_equal (specs.lower bytes.now) lower.now }
+{
+    match bytes.split_first() {
+        None => lower.len() == 0,
+        Some((first, more)) => match lower.split_first() {
+            None => false,
+            Some((wanted, others)) => to_lower(*first) == *wanted && same_lower(more, others),
+        },
+    }
+}
+
+fn is_dot_segment(segment: &[u8]) -> bool
+    ensures { result ≡ specs.spelled_as segment.now specs.dot_spellings }
+{
+    same_lower(segment, b".") || same_lower(segment, b"%2e") || same_lower(segment, b"..")
+        || same_lower(segment, b".%2e") || same_lower(segment, b"%2e.") || same_lower(segment, b"%2e%2e")
+}
+
+fn has_dot_segment(path: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.has_dot_segment path.now }
+{
+    match path.split_first() {
+        None => false,
+        Some((first, more)) => is_dot_segment(first.as_slice()) || has_dot_segment(more),
+    }
+}
+
+fn origin_path(target: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.origin_path target.now }
+{
+    let path = target.split_at(query_start(target)).0;
+    let query = after_query(target);
+    match path.split_first() {
+        None => None,
+        Some((first, rest)) => {
+            if *first != b'/' || !path_bytes(rest) || !percents_ok(rest) || !query_bytes(query) || !percents_ok(query) {
+                return None;
+            }
+            let found = segments(rest);
+            if has_dot_segment(found.as_slice()) { None } else { Some(found) }
+        }
+    }
+}
+
+fn after_scheme(target: &[u8]) -> Option<&[u8]>
+    ensures { elim result [ None ↦ specs.after_scheme target.now ≡ None | Some tail ↦ specs.after_scheme target.now ≡ Some tail.now ] }
+{
+    if target.len() >= 7 && same_lower(target.split_at(7).0, b"http://") {
+        return Some(target.split_at(7).1);
+    }
+    if target.len() >= 8 && same_lower(target.split_at(8).0, b"https://") {
+        return Some(target.split_at(8).1);
+    }
+    None
+}
+
+fn path_after_authority(tail: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.path_after_authority tail.now }
+{
+    match tail.split_first() {
+        None => {
+            let mut path = Vec::new();
+            path.push(Vec::new());
+            Some(path)
+        }
+        Some((first, _)) => {
+            if *first == b'?' {
+                let mut rooted = Vec::new();
+                rooted.push(b'/');
+                rooted.extend_from_slice(tail);
+                origin_path(rooted.as_slice())
+            } else {
+                origin_path(tail)
+            }
+        }
+    }
+}
+
+/// The path that a request-target names, if it has the origin-form or the absolute-form.
+/// @req REQ-HTTP-017
+pub fn path_of(target: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.path_of target.now }
+{
+    match target.split_first() {
+        None => None,
+        Some((first, _)) => {
+            if *first == b'/' {
+                return origin_path(target);
+            }
+            match after_scheme(target) {
+                None => None,
+                Some(tail) => {
+                    let (authority, rest) = tail.split_at(authority_length(tail));
+                    if authority.len() == 0 || !is_host_value(authority) { None } else { path_after_authority(rest) }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the target is the absolute-form of a server with an empty path and no query.
+pub fn names_server(target: &[u8]) -> bool
+    ensures { result ≡ specs.names_server target.now }
+{
+    match after_scheme(target) {
+        None => false,
+        Some(tail) => {
+            let length = authority_length(tail);
+            length > 0 && is_host_value(tail.split_at(length).0) && length == tail.len()
+        }
+    }
+}
