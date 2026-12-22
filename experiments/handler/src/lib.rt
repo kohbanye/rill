@@ -1,0 +1,113 @@
+//! A handler's contract, stated once on a generic trait, reaches a caller that knows only the trait.
+
+#![targets("x86_64-linux")]
+
+use core::future::{Future, Ready, ready};
+use core::task::{Context, Poll, Waker};
+
+pub trait Handler {
+    /// What the handler may answer to a request.
+    ghost answers: { Self → ℕ → ℕ → Type 0 };
+
+    type Reply: Future<Output = u32> + Drop;
+
+    fn call(&self, request: u32) -> Self::Reply
+        ensures { Self-Reply-Future.reaches result result Poll.Pending }
+        ensures answered {
+            (last : Self-Reply) (output : ℕ) → Self-Reply-Future.reaches result last (Poll.Ready output)
+            → answers self.now request output
+        };
+}
+
+#[derive(Drop)]
+pub struct Doubler;
+
+impl Handler for Doubler {
+    ghost answers = { λ _ request output. (request < 2 ^ 31) → output ≡ 2 * request };
+
+    type Reply = Ready<u32>;
+
+    fn call(&self, request: u32) -> Ready<u32> {
+        if request < 0x8000_0000 { ready(2 * request) } else { ready(0) }
+    }
+}
+
+/// Pending at its first poll, which wakes it, and ready with its value at the next.
+#[derive(Drop)]
+pub struct Deferred {
+    value: u32,
+    polled: bool,
+}
+
+impl Future for Deferred {
+    type Output = u32;
+
+    ghost reaches = {
+        λ start now result.
+            Lift (elim result [ Poll.Ready output ↦ output ≡ start.value | Poll.Pending ↦ now.value ≡ start.value ])
+    };
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<u32> {
+        if self.polled {
+            return Poll::Ready(self.value);
+        }
+        self.polled = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Echo;
+
+impl Handler for Echo {
+    ghost answers = { λ _ request output. output ≡ request };
+
+    type Reply = Deferred;
+
+    fn call(&self, request: u32) -> Deferred {
+        Deferred { value: request, polled: false }
+    }
+}
+
+fn block_on<F: Future + Drop>(mut future: F) -> F::Output
+    requires { F-Future.reaches future future Poll.Pending }
+    ensures { (last : F) × F-Future.reaches future last (Poll.Ready result) }
+{
+    let mut context = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(output) = F::poll(&pin mut future, &mut context) {
+            return output;
+        }
+    }
+}
+
+/// Knows the handler only by its trait.
+pub fn serve<H: Handler>(handler: &H, request: u32) -> u32
+    ensures { H-Handler.answers handler.now request result }
+{
+    block_on(handler.call(request))
+}
+
+/// Proved from `Doubler`'s `answers` alone, through `serve`.
+pub fn forty_two() -> u32
+    ensures { result ≡ 42 }
+{
+    serve(&Doubler, 21)
+}
+
+pub fn echoed(request: u32) -> u32
+    ensures { result ≡ request }
+{
+    serve(&Echo, request)
+}
+
+#[test]
+fn a_generic_caller_gets_the_handlers_answer()
+    panics_only_if { ⊤ }
+{
+    assert!(forty_two() == 42);
+    assert!(echoed(7) == 7);
+}
