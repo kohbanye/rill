@@ -58,7 +58,8 @@ Dependencies only point down (REQ-NFR-010). An upper layer depends on a lower on
 |---|---|
 | **Pure state machines, thin drivers.** Parsers, serializers, routing and protocol state machines are `#[total]` code with no I/O. Only `rill-io` and the protocol driver make system calls. | Most proofs then need no reasoning about I/O. |
 | **Readiness is a hint.** The reactor is correct whatever `epoll_wait` returns; spurious readiness ends in `EAGAIN`. | Rattle does not model what epoll means, and the theorem should not depend on the kernel being right about readiness. |
-| **epoll, not io_uring.** | With readiness, a system call completes inside `poll`, so cancelling a future loses no data. Rattle also has no io_uring or mmap. |
+| **System calls stay outside futures.** The per-core driver is synchronous code that makes every system call under its `always io` contract. A future never makes one: a handler that needs I/O awaits a future that the driver completes. | Rattle refuses IO clauses on an `async fn` and on a trait's method, such as `Future::poll`, so a future that made system calls would be unconfined and `main` could promise nothing. |
+| **epoll, not io_uring.** | With readiness, each system call completes within one step of the driver, so cancelling a future loses no data. Rattle also has no io_uring or mmap. |
 | **Thread-per-core runtime.** Each core runs its own event loop, run queue and timers, with its own `SO_REUSEPORT` listener. | Task state needs no atomics, so its invariants are sequential proofs. Work stealing is left for later (REQ-RT-015). |
 | **Linear handles.** Sockets, join handles, responders and transactions are linear (no `Drop`). | The compiler rejects a leaked socket, a dropped task, a request answered twice or not at all, and an unfinished transaction. |
 | **Cancellation in contracts.** Every async operation has a `canceled` clause. | Cancellation safety becomes a checked property rather than documentation. |
@@ -87,7 +88,7 @@ impl TcpStream {
 
 ### rill-runtime
 
-Per-core executor with the task states `idle`, `scheduled`, `running`, `running_notified` and `done`. Its invariants are REQ-RT-003 to REQ-RT-005. A cross-core inbox is a mutex-protected queue plus an eventfd, and tasks are woken only after the lock is released, as Rattle's leveled locks require. Timers are a binary heap whose earliest deadline becomes the `epoll_wait` timeout. Shutdown starts from a signalfd, closes listeners, finishes in-flight requests with `Connection: close`, and closes what remains at the deadline.
+A per-core loop that waits on the `Poller`, makes each ready connection's system calls itself, and polls the futures that those calls complete. Its executor has the task states `idle`, `scheduled`, `running`, `running_notified` and `done`. Its invariants are REQ-RT-003 to REQ-RT-005. A cross-core inbox is a mutex-protected queue plus an eventfd, and tasks are woken only after the lock is released, as Rattle's leveled locks require. Timers are a binary heap whose earliest deadline becomes the `epoll_wait` timeout. Shutdown starts from a signalfd, closes listeners, finishes in-flight requests with `Connection: close`, and closes what remains at the deadline.
 
 ### rill-http and rill-protocol
 
@@ -116,7 +117,7 @@ pub trait Service<Request> {
 }
 ```
 
-Applications declare routes with `router!` and write handlers as `async fn`s with contracts:
+Applications declare routes with `router!` and write handlers as `async fn`s with contracts. Rattle cannot yet name an `async fn`'s future, so a contract does not pass through `Service` for such a handler. The `match` that `router!` generates calls each handler by name, and the caller's proof reads the handler's contract from there:
 
 ```rattle
 rill::router! {
