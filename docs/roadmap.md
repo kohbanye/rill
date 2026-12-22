@@ -19,8 +19,8 @@ Each phase delivers specifications, implementations, proofs and tests together, 
 
 - [x] Pin Rattle as a submodule and depend on it from Bazel
 - [x] Requirements with IDs, and CI that traces them
-- [ ] Build the Rattle compiler, publish it as a release asset, and pin its hash for CI
-- [ ] Verify `examples/hello` in CI
+- [x] Build the Rattle compiler, publish it as a release asset, and pin its hash for CI
+- [x] Verify `examples/hello` in CI
 
 ### Experiments
 
@@ -36,6 +36,12 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 | S6 | Can AnTT decide route conflicts for a constant table, and how large can it be? | A 50-route table proves `NoConflict` automatically in acceptable time |
 | S7 | What does a sound and complete HTTP/1.1 head parser cost to prove? | A verified parser, with code and proof sizes recorded |
 | S8 | What is the baseline performance? | Requests per second of a minimal server at O3, next to Axum on the same machine |
+
+### Results
+
+| ID | Result |
+|---|---|
+| S1 | Yes. [`experiments/echo`](../experiments/echo) proves it with 80 lines of code, 60 of specification and 430 of proof. Blocking calls only; S2 adds epoll. |
 
 ### Decisions
 
