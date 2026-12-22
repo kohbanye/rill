@@ -1,0 +1,299 @@
+use core::marker::Model;
+
+use crate::accept::{Framing, is_named, trim};
+use crate::dechunk::{ChunkError, Dechunked, dechunk};
+use crate::accept::accept;
+use crate::machine::{Field, HeadParse, Limits, RequestHead, parse_head};
+use crate::refusal::{Refusal, refusal};
+use crate::response::{ResponseHead, owned, write_response};
+
+/// A request as the application sees it.
+#[derive(Drop)]
+pub struct Request {
+    pub head: RequestHead,
+    pub body: Vec<u8>,
+}
+
+impl Model for Request {
+    ghost Value = { specs.Request };
+    ghost Request = { λ head body. record { head = head; body = body } };
+}
+
+#[derive(Drop)]
+pub struct Reply {
+    pub head: ResponseHead,
+    pub body: Vec<u8>,
+}
+
+impl Model for Reply {
+    ghost Value = { specs.Reply };
+    ghost Reply = { λ head body. record { head = head; body = body } };
+}
+
+/// How the application answers a request: with a reply that the server can frame.
+pub trait Respond {
+    ghost reply: { Self → specs.Request → specs.Reply };
+
+    fn respond(&self, request: &Request) -> Reply
+        ensures { result ≡ Self-Respond.reply self.now request.now }
+        ensures framed {
+            (specs.is_response_head result.head && specs.fits_body result.head result.body) ≡ true
+        };
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct BodyLimits {
+    pub max_body: u64,
+    pub max_chunked: usize,
+}
+
+impl Model for BodyLimits {
+    ghost Value = { specs.BodyLimits };
+    ghost BodyLimits = { λ max_body max_chunked. record { max_body = max_body; max_chunked = max_chunked } };
+}
+
+#[derive(Drop)]
+enum BodyRead {
+    Read(Vec<u8>, usize),
+    Waits,
+    Refused(Refusal),
+}
+
+impl Model for BodyRead {
+    ghost Value = { specs.BodyRead };
+    ghost Read = { λ body used. specs.body_read body used };
+    ghost Waits = { specs.body_waits };
+    ghost Refused = { λ reason. specs.body_refused reason };
+}
+
+fn read_body(limits: &BodyLimits, framing: &Framing, input: &[u8]) -> BodyRead
+    requires { limits.now.max_body < 2 ^ 59 }
+    ensures { result ≡ specs.read_body limits.now framing.now input.now }
+{
+    match framing {
+        Framing::WithoutBody => BodyRead::Read(Vec::new(), 0),
+        Framing::WithLength(size) => {
+            if limits.max_body < *size {
+                BodyRead::Refused(Refusal::OversizedBody)
+            } else if (input.len() as u64) < *size {
+                BodyRead::Waits
+            } else {
+                BodyRead::Read(owned(&input[..*size as usize]), *size as usize)
+            }
+        }
+        Framing::Chunked => match dechunk(limits.max_body, limits.max_chunked, input) {
+            Dechunked::Complete(body, used) => BodyRead::Read(body, used),
+            Dechunked::More => BodyRead::Waits,
+            Dechunked::Invalid(ChunkError::Malformed) => BodyRead::Refused(Refusal::UnreadableBody),
+            Dechunked::Invalid(ChunkError::TooLarge) => BodyRead::Refused(Refusal::OversizedBody),
+        },
+    }
+}
+
+fn closes_after(head: &RequestHead) -> bool
+    ensures { result ≡ specs.closes_after head.now }
+{
+    (head.major == 1 && head.minor == 0) || has_option(head.fields.as_slice(), b"connection", b"close")
+}
+
+fn is_head_request(head: &RequestHead) -> bool
+    ensures { result ≡ specs.is_head_request head.now }
+{
+    head.method.as_slice() == b"HEAD"
+}
+
+fn reads_body(limits: &BodyLimits, framing: &Framing) -> bool
+    ensures { result ≡ specs.reads_body limits.now framing.now }
+{
+    match framing {
+        Framing::WithoutBody => false,
+        Framing::WithLength(size) => *size != 0 && *size <= limits.max_body,
+        Framing::Chunked => true,
+    }
+}
+
+fn expects_continue(head: &RequestHead) -> bool
+    ensures { result ≡ specs.expects_continue head.now }
+{
+    !(head.major == 1 && head.minor == 0) && has_option(head.fields.as_slice(), b"expect", b"100-continue")
+}
+
+fn interim(limits: &BodyLimits, head: &RequestHead, framing: &Framing) -> bool
+    ensures { result ≡ specs.interim_sent limits.now head.now framing.now }
+{
+    expects_continue(head) && reads_body(limits, framing)
+}
+
+fn seek_element(found: bool, wanted: &[u8], element: &[u8]) -> bool
+    ensures { result ≡ specs.seek wanted.now found (specs.trimmed_non_empty [ element.now ]) }
+{
+    let option = trim(element);
+    if option.is_empty() {
+        found
+    } else {
+        found || is_named(option, wanted)
+    }
+}
+
+fn seek_list(found: bool, wanted: &[u8], value: &[u8]) -> bool
+    ensures { result ≡ specs.seek wanted.now found (specs.list_elements value.now) }
+{
+    let mut seen = found;
+    let mut start = 0;
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == 44 {
+            seen = seek_element(seen, wanted, &value[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    seek_element(seen, wanted, &value[start..])
+}
+
+/// Whether a field named `name` lists the option `wanted`, compared without case. `name` is in lower case.
+pub(crate) fn has_option(fields: &[Field], name: &[u8], wanted: &[u8]) -> bool
+    ensures { result ≡ specs.has_option name.now wanted.now fields.now }
+{
+    let mut found = false;
+    for field in fields {
+        if is_named(field.name.as_slice(), name) {
+            found = seek_list(found, wanted, field.value.as_slice());
+        }
+    }
+    found
+}
+
+/// Where a connection stands after the server has answered what it could.
+#[derive(Clone, Copy, Drop)]
+pub enum Progress {
+    /// The server has closed the connection.
+    Closed,
+    /// The bytes before `consumed` are answered; `continued` says that `100 Continue` is sent for the next request.
+    Open { consumed: usize, continued: bool },
+}
+
+impl Model for Progress {
+    ghost Value = { specs.Progress };
+    ghost Closed = { specs.closed };
+    ghost Open = { λ consumed continued. specs.stays_open consumed continued };
+}
+
+fn refuse(reason: &Refusal, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.refuse reason.now }
+{
+    let head = refusal(reason);
+    write_response(&head, b"", true, false, out);
+}
+
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+
+/// Answers each request that `input` holds in full, appending the responses to `out`. `continued` says that
+/// `100 Continue` is already sent for the first request.
+/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009
+pub fn converse<H: Respond>(
+    limits: &Limits,
+    body_limits: &BodyLimits,
+    handler: &H,
+    input: &[u8],
+    continued: bool,
+    out: &mut Vec<u8>,
+) -> Progress
+    requires { body_limits.now.max_body < 2 ^ 59 }
+    requires sent { continued ≡ true → specs.continues_first limits.now body_limits.now input.now ≡ true }
+    ensures {
+        (written : List ℕ) × (out.new ≡ out.old ++ written)
+          × specs.Progresses limits.now body_limits.now (H-Respond.reply handler.now) input.now
+              (specs.sent_before continued ++ written) result
+    }
+{
+    let mut offset: usize = 0;
+    let mut skip = continued;
+    loop {
+        let rest = &input[offset..];
+        let (head, size) = match parse_head(limits, rest) {
+            HeadParse::Incomplete => return Progress::Open { consumed: offset, continued: skip },
+            HeadParse::Invalid(error) => {
+                refuse(&Refusal::Unparsable(error), out);
+                return Progress::Closed;
+            }
+            HeadParse::Complete(head, size) => (head, size),
+        };
+        let framing = match accept(&head) {
+            Ok(framing) => framing,
+            Err(fault) => {
+                refuse(&Refusal::Unacceptable(fault), out);
+                return Progress::Closed;
+            }
+        };
+        let continues = interim(body_limits, &head, &framing);
+        if continues && !skip {
+            out.extend_from_slice(CONTINUE);
+        }
+        match read_body(body_limits, &framing, &rest[size..]) {
+            BodyRead::Waits => return Progress::Open { consumed: offset, continued: continues },
+            BodyRead::Refused(reason) => {
+                refuse(&reason, out);
+                return Progress::Closed;
+            }
+            BodyRead::Read(body, used) => {
+                let closes = closes_after(&head);
+                let omit_body = is_head_request(&head);
+                let request = Request { head, body };
+                let reply = handler.respond(&request);
+                write_response(&reply.head, reply.body.as_slice(), closes, omit_body, out);
+                if closes {
+                    return Progress::Closed;
+                }
+                offset += size + used;
+                skip = false;
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Echo;
+
+impl Respond for Echo {
+    ghost reply = {
+        λ _ request. record { head = record { status = 200; reason = [ 79, 75 ]; fields = [] }; body = request.body }
+    };
+
+    fn respond(&self, request: &Request) -> Reply {
+        Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields: Vec::new() }, body: owned(request.body.as_slice()) }
+    }
+}
+
+#[cfg(test)]
+fn limits() -> Limits {
+    Limits { max_head_bytes: 8192, max_request_line: 4096, max_field_bytes: 4096, max_fields: 100 }
+}
+
+#[test]
+fn answers_pipelined_requests_in_order()
+    panics_only_if { ⊤ }
+{
+    let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
+    let mut out = Vec::new();
+    let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET";
+    assert!(matches!(converse(&limits(), &body_limits, &Echo, input, false, &mut out), Progress::Closed));
+    assert!(out.as_slice() == b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+}
+
+#[test]
+fn continues_before_a_body()
+    panics_only_if { ⊤ }
+{
+    let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
+    let mut out = Vec::new();
+    let head = b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
+    match converse(&limits(), &body_limits, &Echo, head, false, &mut out) {
+        Progress::Open { consumed, continued } => {
+            assert!(consumed == 0);
+            assert!(continued);
+        }
+        Progress::Closed => panic!(),
+    }
+    assert!(out.as_slice() == b"HTTP/1.1 100 Continue\r\n\r\n");
+}
