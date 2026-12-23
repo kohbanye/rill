@@ -1,0 +1,292 @@
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.std.specs.System.Linux use Appends, request
+from RattleDenotation.Platform use SystemRequest
+from Rattle.std.specs.System.Io use Reads, StartsWith, Writes, bytes_read, count_of, decode
+from Rattle.std.specs.Lemmas.Io use take-drop
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ, ◌≤ℤ◌
+from native.Bool use eqb
+from native.List use drop, length, take
+from Prim.Native.Nat use suc, zero, ◌<◌, ◌≤◌
+from std.Logic use inl, inr, ◌⊎◌
+from RattleGuarantees.Calls use is_named
+from Rattle.echo.specs use Echoing, loopback_8080, tcp_stream, Lagging, Lags, opened, is_serving, session, session_from
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, bytes_scattered, input_of, is_vectored, output_of
+from Rattle.std.specs.Lemmas.Io use all_and_one_more, append_assoc, append_nothing, count_is, is_a_read
+from RattleLanguage.Options use all
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub bytes_in_after : (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → bytes_in file (calls ++ [ call ]) ≡ bytes_in file calls ++ input_of file call
+bytes_in_after file [] call = append_nothing (input_of file call)
+bytes_in_after file (first ∷ rest) call =
+    ap (input_of file first ++◌) (bytes_in_after file rest call)
+    ∙ sym (append_assoc (input_of file first) (bytes_in file rest) (input_of file call))
+
+pub bytes_out_after : (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → bytes_out file (calls ++ [ call ]) ≡ bytes_out file calls ++ output_of file call
+bytes_out_after file [] call = append_nothing (output_of file call)
+bytes_out_after file (first ∷ rest) call =
+    ap (output_of file first ++◌) (bytes_out_after file rest call)
+    ∙ sym (append_assoc (output_of file first) (bytes_out file rest) (output_of file call))
+
+pub session_from_after : (current : List Exchange) (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → session_from current file (calls ++ [ call ]) ≡ cond (opened file call) [] (session_from current file calls ++ [ call ])
+session_from_after current file [] call = refl
+session_from_after current file (first ∷ rest) call =
+    session_from_after (cond (opened file first) [] (current ++ [ first ])) file rest call
+
+pub session_after : (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → session file (calls ++ [ call ]) ≡ cond (opened file call) [] (session file calls ++ [ call ])
+session_after = session_from_after []
+
+mod _ (calls : List Exchange) (call : Exchange) where
+  pub session_is_new : (file : ℕ) → opened file call ≡ true → session file (calls ++ [ call ]) ≡ []
+  session_is_new file is = session_after file calls call ∙ ap (λ b. cond b [] (session file calls ++ [ call ])) is
+
+  pub session_goes_on : (file : ℕ) → opened file call ≡ false
+      → session file (calls ++ [ call ]) ≡ session file calls ++ [ call ]
+  session_goes_on file is = session_after file calls call ∙ ap (λ b. cond b [] (session file calls ++ [ call ])) is
+
+  pub lags_from_start : (file : ℕ) → opened file call ≡ true → Lags file (calls ++ [ call ]) []
+  lags_from_start file is =
+      subst (λ it. bytes_out file it ++ [] ≡ bytes_in file it) (sym (session_is_new file is)) refl
+
+  -- A call that writes nothing on `file` adds what it read there to what waits.
+  pub lags_on : (file : ℕ) (waiting : List ℕ)
+      → opened file call ≡ false
+      → output_of file call ≡ []
+      → Lags file calls waiting
+      → Lags file (calls ++ [ call ]) (waiting ++ input_of file call)
+  lags_on file waiting is silent lags =
+      let earlier = session file calls in
+      let same = session_goes_on file is in
+      ap (λ it. bytes_out file it ++ (waiting ++ input_of file call)) same
+      ∙ ap (◌++ (waiting ++ input_of file call)) (bytes_out_after file earlier call ∙ ap (bytes_out file earlier ++◌) silent ∙ append_nothing (bytes_out file earlier))
+      ∙ sym (append_assoc (bytes_out file earlier) waiting (input_of file call))
+      ∙ ap (◌++ input_of file call) lags
+      ∙ sym (bytes_in_after file earlier call)
+      ∙ sym (ap (bytes_in file) same)
+
+  lags_by_acceptance : (file : ℕ) (opens : Bool) → opened file call ≡ opens
+      → output_of file call ≡ []
+      → (waiting : List ℕ) × Lags file calls waiting
+      → (waiting : List ℕ) × Lags file (calls ++ [ call ]) waiting
+  lags_by_acceptance file true is _ _ = ([], lags_from_start file is)
+  lags_by_acceptance file false is silent (waiting, lags) =
+      (waiting ++ input_of file call, lags_on file waiting is silent lags)
+
+  -- A server's call that writes nothing keeps every connection behind its input.
+  pub keeps_echoing : is_serving call ≡ true
+      → ((file : ℕ) → output_of file call ≡ [])
+      → Echoing calls
+      → Echoing (calls ++ [ call ])
+  keeps_echoing serving silent (all_serving, lags) =
+      (all_and_one_more is_serving calls call serving ∙ all_serving,
+        λ file. lags_by_acceptance file (opened file call) refl (silent file) (lags file))
+
+mod _ {name : String} {arguments : List ℕ} {sent : List (List ℕ)} {before after : List Exchange}
+    (it : Appends (request name arguments sent) before after) where
+  pub named : it.call.request.name ≡ name
+  named = ap (λ asked. asked.name) it.is_call.0
+
+  -- A call that is not a write keeps the claim.
+  pub appended_keeps : is_serving it.call ≡ true
+      → is_named "write" name ≡ false
+      → is_named "writev" name ≡ false
+      → Echoing before
+      → Echoing after
+  appended_keeps serving no_write no_writev echoing =
+      subst Echoing it.is_next
+        (keeps_echoing before it.call serving (λ file. rw (named, no_write, no_writev) refl) echoing)
+
+mod _ {file size : ℕ} {before after : List Exchange} (it : Reads file size before after) where
+  pub read_writes_nothing : (other : ℕ) → output_of other it.call ≡ []
+  read_writes_nothing other = rw it.name refl
+
+  pub read_serves : is_serving it.call ≡ true
+  read_serves = rw it.name refl
+
+  pub read_opens_nothing : (other : ℕ) → opened other it.call ≡ false
+  read_opens_nothing other = rw it.name refl
+
+pub lags_step : (file : ℕ) (calls : List Exchange) (call : Exchange) (waiting next : List ℕ)
+    → opened file call ≡ false
+    → output_of file call ++ next ≡ waiting ++ input_of file call
+    → Lags file calls waiting
+    → Lags file (calls ++ [ call ]) next
+lags_step file calls call waiting next is moves lags =
+    let earlier = session file calls in
+    let same = session_goes_on calls call file is in
+    ap (λ it. bytes_out file it ++ next) same
+    ∙ ap (◌++ next) (bytes_out_after file earlier call)
+    ∙ append_assoc (bytes_out file earlier) (output_of file call) next
+    ∙ ap (bytes_out file earlier ++◌) moves
+    ∙ sym (append_assoc (bytes_out file earlier) waiting (input_of file call))
+    ∙ ap (◌++ input_of file call) lags
+    ∙ sym (bytes_in_after file earlier call)
+    ∙ sym (ap (bytes_in file) same)
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) empty = absurd omega
+
+abbrev asking : Exchange → String → List ℕ → List (List ℕ) → Exchange
+asking call name arguments sent =
+    record call { request = record call.request { name = name; arguments = arguments; sent = sent } }
+
+mod _ (connection : ℕ) (bytes : List ℕ) where
+  write_moves_at : (file size : ℕ) (call : Exchange)
+      → 0 < size
+      → call.request.name ≡ "write"
+      → call.request.arguments ≡ [ connection, size ]
+      → call.request.sent ≡ [ bytes ]
+      → (output_of file call ≡ cond (eqb connection file) (take (count_of call) bytes) [])
+        × (input_of file call ≡ []) × (opened file call ≡ false) × (is_serving call ≡ true)
+  write_moves_at _ zero _ positive _ _ _ = absurd (omega only positive)
+  write_moves_at file (suc _) call _ name arguments sent =
+      (λ i. output_of file (asking call (name i) (arguments i) (sent i)),
+        λ i. input_of file (asking call (name i) (arguments i) (sent i)),
+        λ i. opened file (asking call (name i) (arguments i) (sent i)),
+        λ i. is_serving (asking call (name i) (arguments i) (sent i)))
+
+mod _ {connection : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    (it : Writes connection bytes before after) where
+  write_moves : (file : ℕ)
+      → (output_of file it.call ≡ cond (eqb connection file) (take (count_of it.call) bytes) [])
+        × (input_of file it.call ≡ []) × (opened file it.call ≡ false) × (is_serving it.call ≡ true)
+  write_moves file =
+      write_moves_at connection bytes file (length bytes) it.call it.not_empty it.name it.arguments it.sent
+
+  pub written_lags : Lags connection before bytes
+      → Lags connection after (drop (count_of it.call) bytes)
+  written_lags lags =
+      let moves = write_moves connection in
+      let own : eqb connection connection ≡ true = grind in
+      subst (λ calls. Lags connection calls (drop (count_of it.call) bytes)) it.is_next
+        (lags_step connection before it.call bytes (drop (count_of it.call) bytes) moves.2
+          (rw (moves.0, own, moves.1) (take-drop (count_of it.call) bytes ∙ sym (append_nothing bytes)))
+          lags)
+
+
+  written_lags_at : (file : ℕ) (waiting : List ℕ) (to_connection : Bool)
+      → eqb connection file ≡ to_connection
+      → Lags connection before bytes
+      → Lags file before waiting
+      → (next : List ℕ) × Lags file after next
+  written_lags_at file waiting true same lags _ =
+      let is_connection : connection ≡ file = grind in
+      (drop (count_of it.call) bytes,
+        subst (λ f. Lags f after (drop (count_of it.call) bytes)) is_connection (written_lags lags))
+  written_lags_at file waiting false same _ lags =
+      let moves = write_moves file in
+      (waiting, subst (λ calls. Lags file calls waiting) it.is_next
+        (lags_step file before it.call waiting waiting moves.2
+          (rw (moves.0, same, moves.1) (sym (append_nothing waiting))) lags))
+
+  pub written_echoes : Lagging connection before bytes → Echoing after
+  written_echoes (echoing, lags) =
+      (ap (all is_serving) (sym it.is_next)
+          ∙ all_and_one_more is_serving before it.call (write_moves 0).3 ∙ echoing.0,
+        λ file. written_lags_at file (echoing.1 file).0 (eqb connection file) refl lags (echoing.1 file).1)
+
+mod _ {connection size : ℕ} {before after : List Exchange} (it : Reads connection size before after) where
+  pub read_echoes : Echoing before → Echoing after
+  read_echoes echoing =
+      subst Echoing it.is_next
+        (keeps_echoing before it.call (read_serves it) (read_writes_nothing it) echoing)
+
+  pub read_lags : Lags connection before [] → Lags connection after (bytes_read it.call)
+  read_lags lags =
+      let is_input : input_of connection it.call ≡ bytes_read it.call =
+        ap (λ b. cond b (bytes_read it.call) (cond (is_vectored "readv" connection it.call) (bytes_scattered it.call) [])) (is_a_read it) in
+      subst (λ calls. Lags connection calls (bytes_read it.call)) it.is_next
+        (lags_step connection before it.call [] (bytes_read it.call) (read_opens_nothing it connection)
+          (rw (read_writes_nothing it connection, is_input) refl) lags)
+
+pub accept_keeps : {arguments : List ℕ} {sent : List (List ℕ)} {before after : List Exchange}
+    → Appends (request "accept4" arguments sent) before after → Echoing before → Echoing after
+accept_keeps it = appended_keeps it (rw (named it) refl) refl refl
+
+pub close_keeps : {arguments : List ℕ} {sent : List (List ℕ)} {before after : List Exchange}
+    → Appends (request "close" arguments sent) before after → Echoing before → Echoing after
+close_keeps it = appended_keeps it (rw (named it) refl) refl refl
+
+opens : {arguments : List ℕ} {sent : List (List ℕ)} {before after : List Exchange}
+    (it : Appends (request "accept4" arguments sent) before after) (answer : ℤ)
+    → answer ≡ it.call.result
+    → pos 0 ≤ℤ answer
+    → opened (positive_part answer) it.call ≡ true
+opens it (pos count) answered _ =
+    let own : eqb count count ≡ true = grind in
+    rw (named it, ← answered) own
+opens _ (negsuc _) _ nonnegative = absurd (grind only (nonnegative))
+
+pub accepted_lags : {arguments : List ℕ} {sent : List (List ℕ)} {before after : List Exchange}
+    (it : Appends (request "accept4" arguments sent) before after) (answer : ℤ)
+    → answer ≡ it.call.result
+    → pos 0 ≤ℤ answer
+    → Echoing before
+    → Lagging (positive_part answer) after []
+accepted_lags {before} it answer answered nonnegative echoing =
+    (accept_keeps it echoing,
+      subst (λ calls. Lags (positive_part answer) calls []) it.is_next
+        (lags_from_start before it.call (positive_part answer) (opens it answer answered nonnegative)))
+
+abbrev as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+counted : (call : Exchange) (answer : ℤ) (result : Result ℕ io-Errno) (count : ℕ)
+    → call.result ≡ answer
+    → result ≡ decode Ok as_error answer
+    → result ≡ Ok count
+    → count_of call ≡ count
+counted call (pos given) result count answered decoded ok =
+    let same : given ≡ count = cc in
+    count_is call given answered ∙ same
+counted _ (negsuc _) _ _ _ decoded ok = absurd cc
+
+pub ok_count : (call : Exchange) (result : Result ℕ io-Errno) (count : ℕ)
+    → result ≡ decode Ok as_error call.result
+    → result ≡ Ok count
+    → count_of call ≡ count
+ok_count call result count = counted call call.result result count refl
+
+pub drop_shortens : (count : ℕ) (bytes : List ℕ) → length (drop count bytes) ≤ length bytes
+drop_shortens zero _ = omega
+drop_shortens (suc _) [] = omega
+drop_shortens (suc count) (_ ∷ rest) = omega (drop_shortens count rest)
+
+pub take_shortens : (count : ℕ) (bytes : List ℕ) → length (take count bytes) ≤ length bytes
+take_shortens zero _ = omega
+take_shortens (suc _) [] = omega
+take_shortens (suc count) (_ ∷ rest) = omega (take_shortens count rest)
+
+abbrev with_request : Exchange → SystemRequest → Exchange
+with_request call asked = record call { request = asked }
+
+requested : {asked : SystemRequest} {before after : List Exchange} (it : Appends asked before after)
+    → is_serving it.call ≡ is_serving (with_request it.call asked)
+requested it = λ i. is_serving (with_request it.call (it.is_call.0 i))
+
+pub nothing_yet : Echoing []
+nothing_yet = (refl, λ _. ([], refl))
+
+pub socket_keeps : {before after : List Exchange}
+    → Appends (request "socket" tcp_stream []) before after → Echoing before → Echoing after
+socket_keeps it = appended_keeps it (requested it) refl refl
+
+pub bind_keeps : {listener : ℕ} {address : List ℕ} {before after : List Exchange}
+    → address ≡ loopback_8080
+    → Appends (request "bind" [ listener, 1, 16 ] [ address ]) before after → Echoing before → Echoing after
+bind_keeps {listener} {before = before} {after = after} is it =
+    let bound = subst (λ a. Appends (request "bind" [ listener, 1, 16 ] [ a ]) before after) is it in
+    appended_keeps bound (requested bound) refl refl
+
+pub listen_keeps : {arguments : List ℕ} {before after : List Exchange}
+    → Appends (request "listen" arguments []) before after → Echoing before → Echoing after
+listen_keeps it = appended_keeps it (rw (named it) refl) refl refl
