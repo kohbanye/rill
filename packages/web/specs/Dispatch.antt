@@ -1,129 +1,16 @@
--- @req REQ-WEB-001, REQ-WEB-003, REQ-HTTP-017
+-- @req REQ-WEB-001, REQ-WEB-003, REQ-WEB-009
 -- Which reply the router gives to a request, from its table of routes and their handlers.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
   Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, not, take, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.rill_spec.specs.Bytes use Bytes, all, is_token, lower, non_empty
 from Rattle.rill_http.specs.Head use Field
-from Rattle.rill_http.specs.Authority use is_hexdig, is_host_value, is_sub_delim, is_unreserved
+from Rattle.rill_http.specs.Target use is_asterisk, names_server, path_of
 from Rattle.rill_http.specs.BodyFraming use bytes_equal
+from Rattle.rill_http.specs.Requests use connect_method
 from Rattle.rill_http.specs.Connection use Reply, Request
 from Rattle.rill_http.specs.Response use fits_body, is_response_head
 from Rattle.rill_web.specs.Routes use Path, Pattern, Route, capture, literal, matches, rest, same
-
--- RFC 3986 §3.3: pchar = unreserved / pct-encoded / sub-delims / ":" / "@". The `%` of pct-encoded is
--- checked by `percents_ok`.
-abbrev pub is_pchar_byte : ℕ → Bool
-is_pchar_byte byte = is_unreserved byte || is_sub_delim byte || eqb byte 58 || eqb byte 64
-
-abbrev pub hex_pair : Bytes → Bool
-hex_pair (first ∷ second ∷ _) = is_hexdig first && is_hexdig second
-hex_pair _ = false
-
--- Each `%` starts a pct-encoded triplet.
-abbrev pub percents_ok : Bytes → Bool
-percents_ok [] = true
-percents_ok (byte ∷ more) = cond (eqb byte 37) (hex_pair more) true && percents_ok more
-
--- The bytes after the first `/` of an absolute-path: segments of pchar, separated by `/`.
-abbrev pub is_path_rest : Bytes → Bool
-is_path_rest bytes = all (λ byte. is_pchar_byte byte || eqb byte 47 || eqb byte 37) bytes && percents_ok bytes
-
--- RFC 3986 §3.4: query = *( pchar / "/" / "?" ).
-abbrev pub is_query : Bytes → Bool
-is_query bytes = all (λ byte. is_pchar_byte byte || eqb byte 47 || eqb byte 63 || eqb byte 37) bytes && percents_ok bytes
-
-abbrev pub before_query : Bytes → Bytes
-before_query [] = []
-before_query (byte ∷ more) = cond (eqb byte 63) [] (byte ∷ before_query more)
-
-abbrev pub split_from : Bytes → Bytes → List Bytes
-split_from current [] = [ current ]
-split_from current (byte ∷ more) = cond (eqb byte 47) (current ∷ split_from [] more) (split_from (current ++ [ byte ]) more)
-
--- The segments of what follows the first `/`: `users/7` is `[ "users", "7" ]`, and nothing is `[ "" ]`.
-abbrev pub segments : Bytes → Path
-segments = split_from []
-
--- `.` and `..`, also written with `%2e` or `%2E`. A proxy may remove them before it checks a path and forward the
--- path as it was, so a server that routed them could select another handler than the proxy allowed.
-abbrev pub dot_spellings : List Bytes
-dot_spellings =
-  [ [ 46 ], [ 37, 50, 101 ], [ 46, 46 ], [ 46, 37, 50, 101 ], [ 37, 50, 101, 46 ], [ 37, 50, 101, 37, 50, 101 ] ]
-
-abbrev pub spelled_as : Bytes → List Bytes → Bool
-spelled_as _ [] = false
-spelled_as segment (spelling ∷ more) = bytes_equal (lower segment) spelling || spelled_as segment more
-
-abbrev pub has_dot_segment : Path → Bool
-has_dot_segment [] = false
-has_dot_segment (segment ∷ more) = spelled_as segment dot_spellings || has_dot_segment more
-
--- RFC 9112 §3.2.1: origin-form = absolute-path [ "?" query ]. A path with a dot segment is refused: RFC 3986 §3.3
--- removes them only when a reference is resolved.
-abbrev pub origin_path : Bytes → Option Path
-origin_path target =
-  elim (before_query target) [
-    [] ↦ None
-  | first ∷ path ↦
-      cond (eqb first 47 && is_path_rest path && is_query (drop (suc (suc (length path))) target)
-          && not (has_dot_segment (segments path)))
-        (Some (segments path)) None
-  ]
-
-abbrev pub http_scheme : Bytes
-http_scheme = [ 104, 116, 116, 112, 58, 47, 47 ]
-
-abbrev pub https_scheme : Bytes
-https_scheme = [ 104, 116, 116, 112, 115, 58, 47, 47 ]
-
--- What follows `http://` or `https://`, whose scheme is compared without case (RFC 3986 §3.1).
-abbrev pub after_scheme : Bytes → Option Bytes
-after_scheme target =
-  cond (bytes_equal (lower (take 7 target)) http_scheme) (Some (drop 7 target))
-    (cond (bytes_equal (lower (take 8 target)) https_scheme) (Some (drop 8 target)) None)
-
-abbrev pub authority_of : Bytes → Bytes
-authority_of [] = []
-authority_of (byte ∷ more) = cond (eqb byte 47 || eqb byte 63) [] (byte ∷ authority_of more)
-
--- path-abempty [ "?" query ] after the authority. An empty path is `/`.
-abbrev pub path_after_authority : Bytes → Option Path
-path_after_authority [] = Some [ [] ]
-path_after_authority (byte ∷ more) = cond (eqb byte 63) (origin_path (47 ∷ byte ∷ more)) (origin_path (byte ∷ more))
-
--- RFC 9110 §4.2.1: the host of an `http` URI is not empty, and a recipient MUST reject one whose host is.
-abbrev pub is_uri_authority : Bytes → Bool
-is_uri_authority authority = non_empty authority && is_host_value authority
-
--- RFC 9112 §3.2.2: absolute-form = absolute-URI, here with the scheme `http` or `https`, an authority that is a
--- Host value, and no userinfo. A server MUST accept it; it ignores the authority for routing.
-abbrev pub absolute_path : Bytes → Option Path
-absolute_path target =
-  elim (after_scheme target) [
-    None ↦ None
-  | Some tail ↦
-      cond (is_uri_authority (authority_of tail)) (path_after_authority (drop (length (authority_of tail)) tail)) None
-  ]
-
--- An absolute-form with an empty path and no query. RFC 9110 §4.2.3: as the target of OPTIONS, it names the server,
--- as `*` does (RFC 9112 §3.2.4).
-abbrev pub names_server : Bytes → Bool
-names_server target =
-  elim (after_scheme target) [
-    None ↦ false
-  | Some tail ↦ is_uri_authority (authority_of tail) && elim (drop (length (authority_of tail)) tail) [ [] ↦ true | _ ∷ _ ↦ false ]
-  ]
-
--- The path that a request-target names, or nothing if it has neither the origin-form nor the absolute-form.
-abbrev pub path_of : Bytes → Option Path
-path_of [] = None
-path_of (byte ∷ more) = cond (eqb byte 47) (origin_path (byte ∷ more)) (absolute_path (byte ∷ more))
-
--- RFC 9112 §3.2.4: the asterisk-form, only for OPTIONS.
-abbrev pub is_asterisk : Bytes → Bool
-is_asterisk (byte ∷ []) = eqb byte 42
-is_asterisk _ = false
 
 abbrev pub get : Bytes
 get = [ 71, 69, 84 ]
@@ -140,6 +27,11 @@ Handler = List Bytes → Request → Reply
 
 abbrev pub Table : Type 0
 Table = List (Route × Handler)
+
+-- Each segment after a `/`.
+abbrev pub slashed : Path → Bytes
+slashed [] = []
+slashed (segment ∷ more) = [ 47 ] ++ segment ++ slashed more
 
 abbrev pub joined_from : Bytes → Path → Bytes
 joined_from first [] = first
@@ -181,6 +73,11 @@ allowed table path =
   let methods = methods_for table path in
   cond (has_method get methods && not (has_method head methods)) (methods ++ [ head ]) methods
 
+-- Each method after `, `.
+abbrev pub separated : List Bytes → Bytes
+separated [] = []
+separated (method ∷ more) = [ 44, 32 ] ++ method ++ separated more
+
 abbrev pub listed_from : Bytes → List Bytes → Bytes
 listed_from first [] = first
 listed_from first (next ∷ more) = first ++ [ 44, 32 ] ++ listed_from next more
@@ -220,15 +117,16 @@ dispatch_path table request path =
   ]
 
 -- A route that the method and path match calls its handler; a path that some route matches, under another method,
--- gets 405 with Allow; any other path gets 404; a request-target of no form that its method allows gets 400.
+-- gets 405 with Allow; any other path gets 404; a request-target of no form that its method allows gets 400, and so
+-- does CONNECT, whose authority-form names no path.
 -- A method that no route has also gets 404 or 405, as REQ-WEB-003 says, where RFC 9110 §9.1 suggests 501.
 -- A handler gets the request as it came. For the absolute-form, RFC 9112 §3.2.2 makes the target's authority, not
 -- the Host field, the one that counts; handlers do not read either yet.
 abbrev pub dispatch : Table → Request → Reply
 dispatch table request =
-  cond (is_asterisk request.head.target) (cond (same request.head.method options) no_content bad_request)
+  cond (same request.head.method connect_method) bad_request (cond (is_asterisk request.head.target) (cond (same request.head.method options) no_content bad_request)
     (cond (same request.head.method options && names_server request.head.target) no_content
-      (elim (path_of request.head.target) [ None ↦ bad_request | Some path ↦ dispatch_path table request path ]))
+      (elim (path_of request.head.target) [ None ↦ bad_request | Some path ↦ dispatch_path table request path ])))
 
 -- The reply of the first route that the method and path match, if one does.
 abbrev pub found : Table → Bytes → Path → Request → Option Reply
@@ -243,9 +141,21 @@ routes_of (entry ∷ more) = entry.0 ∷ routes_of more
 abbrev pub frames : Reply → Bool
 frames reply = is_response_head reply.head && fits_body reply.head reply.body
 
+-- What a handler may answer: a reply that the server can frame, with no Allow field, and no 405. Allow lists the
+-- target's methods (RFC 9110 §10.2.1), and a 405 needs it (§15.5.6); only the router knows them, from its table.
+abbrev pub names_allow : Field → Bool
+names_allow field = bytes_equal (lower field.name) [ 97, 108, 108, 111, 119 ]
+
+abbrev pub has_allow : List Field → Bool
+has_allow [] = false
+has_allow (field ∷ more) = names_allow field || has_allow more
+
+abbrev pub answers : Reply → Bool
+answers reply = frames reply && not (eqb reply.head.status 405) && not (has_allow reply.head.fields)
+
 abbrev pub frames_found : Option Reply → Bool
 frames_found None = true
-frames_found (Some reply) = frames reply
+frames_found (Some reply) = answers reply
 
 abbrev pub are_tokens : List Bytes → Bool
 are_tokens [] = true
