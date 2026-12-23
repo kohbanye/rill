@@ -39,12 +39,6 @@ same_parts [] [] = true
 same_parts (x ∷ xs) (y ∷ ys) = same x y && same_parts xs ys
 same_parts _ _ = false
 
--- The calls that make a listener: open a socket, set its options, bind it and listen on it.
-abbrev pub sets_up : Exchange → Bool
-sets_up call =
-  is_named "socket" call.request.name || is_named "setsockopt_reuseaddr" call.request.name
-    || is_named "bind" call.request.name || is_named "listen" call.request.name
-
 -- A `sockaddr_in` for IPv4 127.0.0.1 and `port`.
 abbrev pub loopback : ℕ → Bytes
 loopback port = [ 2, 0, port / 256, port % 256, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 ]
@@ -57,94 +51,6 @@ abbrev pub gave : ℤ → ℕ → Bool
 gave (pos it) expected = eqb it expected
 gave (negsuc _) _ = false
 
--- `previous` is the call named `name`, it succeeded, and `call` uses what it set up.
-abbrev pub follows : String → Option Exchange → Exchange → Bool
-follows name previous call =
-  elim previous [
-    None ↦ false
-  | Some it ↦
-      is_named name it.request.name
-        && cond (is_named "socket" name) (gave it.result (first call.request.arguments))
-             (eqb (first it.request.arguments) (first call.request.arguments) && gave it.result 0)
-  ]
-
--- Each call that makes the listener follows the one before it, on the same socket: a TCP socket, which may reuse its
--- address, is bound to `address` and then listened on.
-abbrev pub sets_up_at : Bytes → Option Exchange → Exchange → Bool
-sets_up_at address previous call =
-  cond (is_named "socket" call.request.name) (same call.request.arguments [ 2, 524289, 0 ])
-    (cond (is_named "setsockopt_reuseaddr" call.request.name)
-      (follows "socket" previous call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
-        && same_parts call.request.sent [ [ 1, 0, 0, 0 ] ])
-      (cond (is_named "bind" call.request.name)
-        (follows "setsockopt_reuseaddr" previous call && same (drop 1 call.request.arguments) [ 1, 16 ]
-          && same_parts call.request.sent [ address ])
-        (cond (is_named "listen" call.request.name) (follows "bind" previous call) true)))
-
-abbrev pub holds : Option ℕ → ℕ → Bool
-holds (Some it) file = eqb it file
-holds None _ = false
-
-abbrev pub closes : Option ℕ → Exchange → Bool
-closes held call = is_named "close" call.request.name && holds held (first call.request.arguments)
-
-abbrev pub listened : Option ℕ → Exchange → Option ℕ
-listened held call =
-  cond (is_named "listen" call.request.name && gave call.result 0) (Some (first call.request.arguments))
-    (cond (closes held call) None held)
-
-abbrev pub listening_from : Option ℕ → List Exchange → Option ℕ
-listening_from held [] = held
-listening_from held (call ∷ rest) = listening_from (listened held call) rest
-
--- The descriptor that the latest `listen` that succeeded made a listener, unless it has been closed since.
-abbrev pub listening : List Exchange → Option ℕ
-listening = listening_from None
-
-abbrev pub accepted : Option ℕ → Exchange → Option ℕ
-accepted held call =
-  cond (is_named "accept4" call.request.name)
-    (elim call.result [ pos it ↦ cond (ltb it 2147483648) (Some it) held | negsuc _ ↦ held ])
-    (cond (closes held call) None held)
-
-abbrev pub connected_from : Option ℕ → List Exchange → Option ℕ
-connected_from held [] = held
-connected_from held (call ∷ rest) = connected_from (accepted held call) rest
-
--- The connection that the latest `accept4` that succeeded gave, unless it has been closed since.
-abbrev pub connected : List Exchange → Option ℕ
-connected = connected_from None
-
--- A server accepts on its listener only, and reads and writes only the connection it accepted last, while it is open.
-abbrev pub serves_on : List Exchange → Exchange → Bool
-serves_on before call =
-  cond (is_named "accept4" call.request.name) (holds (listening before) (first call.request.arguments))
-    (cond (is_named "read" call.request.name || is_named "write" call.request.name)
-      (holds (connected before) (first call.request.arguments))
-      true)
-
-abbrev pub newest_of : List Exchange → Option Exchange
-newest_of [] = None
-newest_of (call ∷ []) = Some call
-newest_of (_ ∷ next ∷ rest) = newest_of (next ∷ rest)
-
--- A server that makes its listener as `sets_up_at` says, and then serves on it.
-abbrev pub listens_at : Bytes → List Exchange → Exchange → Bool
-listens_at address before call = sets_up_at address (newest_of before) call && serves_on before call
-
-abbrev pub serves_only : List Exchange → Exchange → Bool
-serves_only before call = not (sets_up call) && serves_on before call
-
-abbrev pub passes_from : (List Exchange → Exchange → Bool) → List Exchange → List Exchange → Bool
-passes_from _ _ [] = true
-passes_from check before (call ∷ []) = check before call
-passes_from check before (call ∷ next ∷ rest) = passes_from check (before ++ [ call ]) (next ∷ rest)
-
--- The newest call passes `check`, which also sees the calls before it. Claimed after every call, it says that each
--- call passes.
-abbrev pub Newest : (List Exchange → Exchange → Bool) → List Exchange → Type 0
-Newest check calls = passes_from check [] calls ≡ true
-
 -- The errors after which `accept4` may be called again (accept(2), "Error handling").
 abbrev pub transient : ℤ → Bool
 transient (pos errno) =
@@ -152,55 +58,74 @@ transient (pos errno) =
     || eqb errno 103 || eqb errno 112 || eqb errno 113
 transient (negsuc _) = false
 
-abbrev pub gives_descriptor : Exchange → Bool
-gives_descriptor call = is_named "socket" call.request.name || is_named "accept4" call.request.name
+-- The call is named `name` and acts on descriptor `file`.
+abbrev pub on : String → ℕ → Exchange → Bool
+on name file call = is_named name call.request.name && eqb (first call.request.arguments) file
 
--- A call that makes a listener or accepts on it failed: it gave an error, a number that is not a descriptor, or for a
--- call that gives none, a number other than 0.
-abbrev pub failed : Exchange → Bool
-failed call =
-  (sets_up call || is_named "accept4" call.request.name)
-    && elim call.result [
-         pos it ↦ cond (gives_descriptor call) (not (ltb it 2147483648)) (not (eqb it 0))
-       | negsuc _ ↦ true
-       ]
+abbrev pub talks_on : ℕ → Exchange → Bool
+talks_on connection call = on "read" connection call || on "write" connection call
 
-abbrev pub passes : Exchange → Bool
-passes call = elim call.result [ pos _ ↦ false | negsuc errno ↦ transient (pos (suc errno)) ]
+-- @req REQ-APP-002
+-- Where a server stands in making its listener at an address, and serving its connections one at a time.
+pub data Phase : Type 0 where
+  opening : Bytes → Phase
+  created : Bytes → ℕ → Phase
+  reusing : Bytes → ℕ → Phase
+  bound : ℕ → Phase
+  listening : ℕ → Phase
+  talking : ℕ → ℕ → Phase
+  closing : ℕ → Phase
+  done : Phase
 
--- `accept4` on `listener` failed, and not with an error that passes.
-abbrev pub gave_up : ℕ → Exchange → Bool
-gave_up listener call =
-  is_named "accept4" call.request.name && eqb (first call.request.arguments) listener && failed call && not (passes call)
+-- Where a call takes a server, if the server may make it: a TCP socket, which may reuse its address, is bound to the
+-- address and listened on; the listener accepts a connection, which is read, written and closed before the next is
+-- accepted; once a call that makes or uses the listener fails for good, the server closes the listener and stops.
+-- `accept4` may also give the listener's own number, which no kernel does, and the server then accepts again.
+abbrev pub next : Phase → Exchange → Option Phase
+next (opening address) call =
+  cond (is_named "socket" call.request.name && same call.request.arguments [ 2, 524289, 0 ])
+    (Some (elim call.result [ pos it ↦ cond (ltb it 2147483648) (created address it) done | negsuc _ ↦ done ]))
+    None
+next (created address listener) call =
+  cond (on "setsockopt_reuseaddr" listener call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
+      && same_parts call.request.sent [ [ 1, 0, 0, 0 ] ])
+    (Some (cond (gave call.result 0) (reusing address listener) (closing listener)))
+    None
+next (reusing address listener) call =
+  cond (on "bind" listener call && same (drop 1 call.request.arguments) [ 1, 16 ]
+      && same_parts call.request.sent [ address ])
+    (Some (cond (gave call.result 0) (bound listener) (closing listener)))
+    None
+next (bound listener) call =
+  cond (on "listen" listener call) (Some (cond (gave call.result 0) (listening listener) (closing listener))) None
+next (listening listener) call =
+  cond (on "accept4" listener call)
+    (Some (elim call.result [
+       pos it ↦ cond (ltb it 2147483648) (cond (eqb it listener) (listening listener) (talking listener it)) (closing listener)
+     | negsuc errno ↦ cond (transient (pos (suc errno))) (listening listener) (closing listener)
+     ]))
+    None
+next (talking listener connection) call =
+  cond (talks_on connection call) (Some (talking listener connection))
+    (cond (on "close" connection call) (Some (listening listener)) None)
+next (closing listener) call = cond (on "close" listener call) (Some done) None
+next done _ = None
 
-abbrev pub Extends : List Exchange → List Exchange → Type 0
-Extends before after = (rest : List Exchange) × (before ++ rest ≡ after)
+abbrev pub walk : Option Phase → List Exchange → Option Phase
+walk phase [] = phase
+walk None (_ ∷ _) = None
+walk (Some phase) (call ∷ rest) = walk (next phase call) rest
 
--- The calls since `before` end with `accept4` on `listener`, which gave up.
-abbrev pub GaveUp : ℕ → List Exchange → List Exchange → Type 0
-GaveUp listener before after =
-  (earlier : List Exchange) × (call : Exchange) × Extends before earlier × (earlier ++ [ call ] ≡ after)
-    × (gave_up listener call ≡ true)
+-- The calls since `before` take a server from `start` to `phase`, each as `next` allows.
+abbrev pub Reaches : Phase → Phase → List Exchange → List Exchange → Type 0
+Reaches start phase before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (walk (Some start) ours ≡ Some phase)
 
--- A server ends with a `socket` call that failed, or with closing the descriptor of a call that failed.
-abbrev pub ends : Option Exchange → Exchange → Bool
-ends previous call =
-  (is_named "socket" call.request.name && failed call)
-    || (is_named "close" call.request.name
-      && elim previous [
-           None ↦ false
-         | Some it ↦ failed it && eqb (first it.request.arguments) (first call.request.arguments)
-         ])
+abbrev pub Follows : Phase → List Exchange → List Exchange → Type 0
+Follows start before calls = (phase : Phase) × Reaches start phase before calls
 
--- The calls since `before` end as `ends` says.
-abbrev pub Stopped : List Exchange → List Exchange → Type 0
-Stopped before after =
-  (earlier : List Exchange) × (call : Exchange) × Extends before earlier × (earlier ++ [ call ] ≡ after)
-    × (ends (newest_of earlier) call ≡ true)
-
--- The calls since `before` left the listener and the connection as they were.
-abbrev pub Keeps : List Exchange → List Exchange → Type 0
-Keeps before after = (listening after ≡ listening before) × (connected after ≡ connected before) × Extends before after
+-- The calls since `before` only read and write `connection`.
+abbrev pub Talks : ℕ → List Exchange → List Exchange → Type 0
+Talks connection before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (all (talks_on connection) ours ≡ true)
 
 -- The call handed out the number `file`.
 abbrev pub opened : ℕ → Exchange → Bool
@@ -238,13 +163,13 @@ Owes respond file calls pending = Speaks respond (received file calls) (sent fil
 abbrev pub Serving : (Request → Reply) → List Exchange → Type 0
 Serving respond calls = (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes respond file calls pending)
 
--- A server that serves the connections of a listener it was given, and makes none itself.
-abbrev pub Serves : (Request → Reply) → List Exchange → Type 0
-Serves respond calls = Serving respond calls × Newest serves_only calls
+-- A server that, since `before`, has served the connections of `listener`.
+abbrev pub Serves : (Request → Reply) → ℕ → List Exchange → List Exchange → Type 0
+Serves respond listener before calls = Serving respond calls × Follows (listening listener) before calls
 
--- A server that makes its own listener, at `address`, and serves its connections.
-abbrev pub Starts : (Request → Reply) → Bytes → List Exchange → Type 0
-Starts respond address calls = Serving respond calls × Newest (listens_at address) calls
+-- A server that, since `before`, has made its own listener at `address` and served its connections.
+abbrev pub Starts : (Request → Reply) → Bytes → List Exchange → List Exchange → Type 0
+Starts respond address before calls = Serving respond calls × Follows (opening address) before calls
 
 -- The server has answered the requests before byte `consumed` of what it read on `connection`, still holds the rest
 -- in `buffer`, and has sent `100 Continue` for the next request if `continued`.
