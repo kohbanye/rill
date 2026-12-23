@@ -16,7 +16,7 @@ while IFS= read -r verdict; do
     : > "$output/verdicts/$name.axioms"
   fi
   executables=$((executables + 1))
-done < <(find "$bazel_bin" -name '*.verdict' -type f -not -path '*/external/*')
+done < <(find "$bazel_bin" -name '*.verdict' -type f -size +0 -not -path '*/external/*')
 
 cp "$build_log" "$output/verdicts/build.log"
 
