@@ -1,0 +1,104 @@
+-- @req REQ-WEB-010
+-- The challenge of a 401 (RFC 9110 §11.3, §11.6.1).
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, not, true, ℕ, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌
+from Rattle.rill_spec.specs.Bytes use Bytes, between, is_alpha, is_digit, is_tchar, is_token, lower, non_empty
+from Rattle.rill_http.specs.Head use Field, is_field_value
+from Rattle.rill_http.specs.BodyFraming use bytes_equal
+
+-- RFC 9110 §11.2: token68 = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"=".
+abbrev pub is_token68_char : ℕ → Bool
+is_token68_char byte =
+  is_alpha byte || is_digit byte || eqb byte 45 || eqb byte 46 || eqb byte 95 || eqb byte 126 || eqb byte 43
+    || eqb byte 47
+
+abbrev pub only_equals : Bytes → Bool
+only_equals [] = true
+only_equals (byte ∷ rest) = eqb byte 61 && only_equals rest
+
+abbrev pub token68_rest : Bytes → Bool
+token68_rest [] = true
+token68_rest (byte ∷ rest) = cond (is_token68_char byte) (token68_rest rest) (eqb byte 61 && only_equals rest)
+
+abbrev pub is_token68 : Bytes → Bool
+is_token68 [] = false
+is_token68 (byte ∷ rest) = is_token68_char byte && token68_rest rest
+
+-- §5.6.4: qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text, and a quoted-pair escapes HTAB, SP, VCHAR or
+-- obs-text.
+abbrev pub is_qdtext : ℕ → Bool
+is_qdtext byte =
+  eqb byte 9 || eqb byte 32 || eqb byte 33 || between 35 91 byte || between 93 126 byte || between 128 255 byte
+
+abbrev pub is_escapable : ℕ → Bool
+is_escapable byte = eqb byte 9 || between 32 126 byte || between 128 255 byte
+
+abbrev pub among : Bytes → List Bytes → Bool
+among _ [] = false
+among name (other ∷ others) = bytes_equal name other || among name others
+
+abbrev pub realm : Bytes
+realm = [ 114, 101, 97, 108, 109 ]
+
+pub data Scan : Type 0 where
+  in_name : Scan
+  value_start : Scan
+  in_token : Scan
+  in_quoted : Scan
+  in_escape : Scan
+  after_quote : Scan
+  after_comma : Scan
+
+-- §11.2: auth-param = token BWS "=" BWS ( token / quoted-string ), in a list (§5.6.1). Taken here as a sender
+-- writes it: no whitespace around "=", and ", " between parameters, so no empty element. A name occurs once, matched
+-- without case (§11.2), and a realm is a quoted-string (§11.5). `seen` holds the lower names before, and `name`
+-- the name of the parameter at hand.
+abbrev pub params : List Bytes → Bytes → Scan → Bytes → Bool
+params _ _ in_name [] = false
+params seen name in_name (byte ∷ rest) =
+  cond (eqb byte 61)
+    (non_empty name && not (among (lower name) seen) && params (lower name ∷ seen) name value_start rest)
+    (is_tchar byte && params seen (name ++ [ byte ]) in_name rest)
+params _ _ value_start [] = false
+params seen name value_start (byte ∷ rest) =
+  cond (eqb byte 34) (params seen name in_quoted rest)
+    (not (bytes_equal (lower name) realm) && is_tchar byte && params seen name in_token rest)
+params _ _ in_token [] = true
+params seen name in_token (byte ∷ rest) =
+  cond (eqb byte 44) (params seen [] after_comma rest) (is_tchar byte && params seen name in_token rest)
+params _ _ in_quoted [] = false
+params seen name in_quoted (byte ∷ rest) =
+  cond (eqb byte 34) (params seen name after_quote rest)
+    (cond (eqb byte 92) (params seen name in_escape rest) (is_qdtext byte && params seen name in_quoted rest))
+params _ _ in_escape [] = false
+params seen name in_escape (byte ∷ rest) = is_escapable byte && params seen name in_quoted rest
+params _ _ after_quote [] = true
+params seen _ after_quote (byte ∷ rest) = eqb byte 44 && params seen [] after_comma rest
+params _ _ after_comma [] = false
+params seen _ after_comma (byte ∷ rest) = eqb byte 32 && params seen [] in_name rest
+
+-- What follows the auth-scheme and its first space: more spaces, then a token68 or parameters.
+abbrev pub credentials_part : Bytes → Bool
+credentials_part [] = false
+credentials_part (byte ∷ rest) =
+  cond (eqb byte 32) (credentials_part rest) (is_token68 (byte ∷ rest) || params [] [] in_name (byte ∷ rest))
+
+abbrev pub scheme_then : Bytes → Bytes → Bool
+scheme_then scheme [] = is_token scheme
+scheme_then scheme (byte ∷ rest) =
+  cond (eqb byte 32) (is_token scheme && credentials_part rest) (scheme_then (scheme ++ [ byte ]) rest)
+
+-- RFC 9110 §11.3: challenge = auth-scheme [ 1*SP ( token68 / #auth-param ) ], and auth-scheme = token. One
+-- challenge, though a field may hold a list of them (§11.6.1). Whether the scheme is one that `authenticate` takes
+-- is the application's to know.
+abbrev pub is_challenge : Bytes → Bool
+is_challenge value = is_field_value value && scheme_then [] value
+
+abbrev pub www_authenticate_name : Bytes
+www_authenticate_name = [ 87, 87, 87, 45, 65, 117, 116, 104, 101, 110, 116, 105, 99, 97, 116, 101 ]
+
+-- Whether `fields` hold a WWW-Authenticate field with a challenge, which a 401 MUST (RFC 9110 §15.5.2).
+abbrev pub has_challenge : List Field → Bool
+has_challenge [] = false
+has_challenge (field ∷ more) =
+  (bytes_equal (lower field.name) (lower www_authenticate_name) && is_challenge field.value) || has_challenge more

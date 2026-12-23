@@ -4,21 +4,28 @@ use rill_http::{Field, Reply, Request, RequestHead, ResponseHead};
 use crate::reply::{IntoReply, Status};
 use crate::router::{owned, split_captures, Handle};
 
-/// An application's access control: who a request comes from, the one predicate that says what each principal may
-/// do with a request and the captures its handler reads, and the challenge that a 401 offers.
+/// An application's access control: who a request comes from, the one predicate that says whether a principal may do
+/// an operation on the request and the captures its handler reads, and the challenge that a 401 offers.
 /// @req REQ-WEB-010, REQ-WEB-011
 pub trait Access: Drop {
     type Principal: Drop;
+    type Operation: Drop;
 
     ghost authenticated: { Self → specs.RequestHead → Option Self-Principal };
-    ghost permits: { Self → Self-Principal → List (List ℕ) → specs.Request → Bool };
+    ghost permits: { Self → Self-Principal → Self-Operation → List (List ℕ) → specs.Request → Bool };
     ghost challenge: { Self → List ℕ };
 
     fn authenticate(&self, head: &RequestHead) -> Option<Self::Principal>
         ensures { result ≡ Self-Access.authenticated self.now head.now };
 
-    fn permits(&self, who: &Self::Principal, captures: &[Vec<u8>], request: &Request) -> bool
-        ensures { result ≡ Self-Access.permits self.now who.now captures.now request.now };
+    fn permits(
+        &self,
+        who: &Self::Principal,
+        operation: &Self::Operation,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> bool
+        ensures { result ≡ Self-Access.permits self.now who.now operation.now captures.now request.now };
 
     fn challenge(&self) -> Vec<u8>
         ensures { result ≡ Self-Access.challenge self.now }
@@ -26,24 +33,34 @@ pub trait Access: Drop {
 }
 
 /// A handler that may be called only for a principal that its own access control authenticated from the request and
-/// permits: each caller has to show both. Its replies are kept from caches.
+/// permits its operation: each caller has to show both, of the access value itself. Its replies are kept from caches.
 /// @req REQ-WEB-010, REQ-WEB-011
 pub trait Protected: Drop {
     type Access: Access;
 
     ghost access: { Self → Self-Access };
+    ghost operation: { Self → Self-Access-Operation };
     ghost reads: { ℕ };
     ghost reply: { Self → Self-Access-Principal → List (List ℕ) → specs.Request → specs.Reply };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Protected.reads };
 
-    fn handle(&self, who: &<Self::Access as Access>::Principal, captures: &[Vec<u8>], request: &Request) -> Reply
-        requires authenticated {
-            Self-Access-Access.authenticated (Self-Protected.access self.now) request.now.head ≡ Some who.now
-        }
+    fn operation(&self) -> <Self::Access as Access>::Operation
+        ensures { result ≡ Self-Protected.operation self.now };
+
+    fn handle(
+        &self,
+        control: &Self::Access,
+        who: &<Self::Access as Access>::Principal,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> Reply
+        requires own_access { control.now ≡ Self-Protected.access self.now }
+        requires authenticated { Self-Access-Access.authenticated control.now request.now.head ≡ Some who.now }
         requires permitted {
-            Self-Access-Access.permits (Self-Protected.access self.now) who.now captures.now request.now ≡ true
+            Self-Access-Access.permits control.now who.now (Self-Protected.operation self.now) captures.now request.now
+              ≡ true
         }
         requires captures { length captures.now ≡ Self-Protected.reads }
         ensures { result ≡ Self-Protected.reply self.now who.now captures.now request.now }
@@ -80,7 +97,8 @@ impl<H: Protected> Handle for Guard<H> {
     ghost reply = {
         λ guard captures request.
           specs.guarded (H-Access-Access.authenticated guard.0 request.head)
-            (λ who. H-Access-Access.permits guard.0 who captures request) (H-Access-Access.challenge guard.0)
+            (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures request)
+            (H-Access-Access.challenge guard.0)
             (λ who. H-Protected.reply guard.1 who captures request)
     };
 
@@ -92,8 +110,8 @@ impl<H: Protected> Handle for Guard<H> {
         match self.access.authenticate(&request.head) {
             None => unauthorized(self.access.challenge()),
             Some(who) => {
-                if self.access.permits(&who, captures, request) {
-                    self.handler.handle(&who, captures, request)
+                if self.access.permits(&who, &self.handler.operation(), captures, request) {
+                    self.handler.handle(&self.access, &who, captures, request)
                 } else {
                     Status::forbidden().into_reply()
                 }
