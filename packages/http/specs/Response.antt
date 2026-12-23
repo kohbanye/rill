@@ -1,7 +1,8 @@
 -- @req REQ-HTTP-001, REQ-HTTP-003
-from RattleGenerated.Prelude use Bool, List, [], false, length, not, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌, ◌≡◌, ◌||◌
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, length, not, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.rill_spec.specs.Bytes use Bytes, all, between, crlf, is_digit, is_token, is_whitespace, lower, sp
 from Rattle.rill_http.specs.Head use Field, Padding, are_fields, http_name, is_field_value, is_field_vchar, render_fields
+from Rattle.core.specs.Numbers.Decimal use of_natural
 from Rattle.rill_http.specs.BodyFraming use bytes_equal, content_length, transfer_encoding, values_named
 
 pub record ResponseHead : Type 0 where
@@ -26,9 +27,16 @@ is_reason_byte byte = is_whitespace byte || is_field_vchar byte
 abbrev pub set_cookie : Bytes
 set_cookie = [ 115, 101, 116, 45, 99, 111, 111, 107, 105, 101 ]
 
--- The server frames the body itself, so a head given to it carries no framing fields.
-abbrev pub is_framing_name : Bytes → Bool
-is_framing_name name = bytes_equal (lower name) content_length || bytes_equal (lower name) transfer_encoding
+-- "connection"
+abbrev pub connection : Bytes
+connection = [ 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+
+-- The server frames the body and decides whether the connection stays open, so a head given to it carries none
+-- of these fields.
+abbrev pub is_server_name : Bytes → Bool
+is_server_name name =
+  bytes_equal (lower name) content_length || bytes_equal (lower name) transfer_encoding
+    || bytes_equal (lower name) connection
 
 abbrev pub is_unnamed : Bytes → List Field → Bool
 is_unnamed name fields = elim (values_named name fields) [ [] ↦ true | _ ∷ _ ↦ false ]
@@ -40,14 +48,14 @@ names_apart [] = true
 names_apart (field ∷ rest) =
   (bytes_equal (lower field.name) set_cookie || is_unnamed (lower field.name) rest) && names_apart rest
 
-abbrev pub no_framing : List Field → Bool
-no_framing [] = true
-no_framing (field ∷ rest) = not (is_framing_name field.name) && no_framing rest
+abbrev pub no_server_fields : List Field → Bool
+no_server_fields [] = true
+no_server_fields (field ∷ rest) = not (is_server_name field.name) && no_server_fields rest
 
 abbrev pub is_response_head : ResponseHead → Bool
 is_response_head head =
   is_final_status head.status && all is_reason_byte head.reason && are_fields head.fields && names_apart head.fields
-    && no_framing head.fields
+    && no_server_fields head.fields
 
 abbrev pub status_code : ℕ → Bytes
 status_code code = [ 48 + code / 100, 48 + code / 10 % 10, 48 + code % 10 ]
@@ -61,10 +69,43 @@ single_spaces [] = []
 single_spaces (_ ∷ rest) = record { before = [ sp ]; after = [] } ∷ single_spaces rest
 
 -- What the server writes: one space after each colon, and no space after a value.
-abbrev pub render_response_head : ResponseHead → Bytes
-render_response_head head =
+abbrev pub head_lines : ResponseHead → Bytes
+head_lines head =
   http11 ++ [ sp ] ++ status_code head.status ++ [ sp ] ++ head.reason ++ crlf
-    ++ render_fields head.fields (single_spaces head.fields) ++ crlf
+    ++ render_fields head.fields (single_spaces head.fields)
+
+abbrev pub render_response_head : ResponseHead → Bytes
+render_response_head head = head_lines head ++ crlf
+
+-- "Connection: close" (RFC 9112 §9.6: a server that closes says so).
+abbrev pub closing : Field
+closing = record { name = [ 67, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]; value = [ 99, 108, 111, 115, 101 ] }
+
+abbrev pub length_field : Bytes → Field
+length_field body = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ]; value = of_natural (length body) }
+
+-- RFC 9110 §8.6: no Content-Length in a 204, and a 304's would state the length of another response.
+abbrev pub is_bodiless : ℕ → Bool
+is_bodiless status = eqb status 204 || eqb status 304
+
+-- RFC 9110 §15.3.6: no content in a 205 either, though its length is stated.
+abbrev pub fits_body : ResponseHead → Bytes → Bool
+fits_body head body = not (is_bodiless head.status || eqb head.status 205) || eqb (length body) 0
+
+-- A response to HEAD states no length, which RFC 9110 §9.3.2 allows, so it never states a wrong one; it ends at its
+-- empty line (RFC 9112 §6.3).
+abbrev pub server_fields : (is_closing omit_body : Bool) → ResponseHead → Bytes → List Field
+server_fields is_closing omit_body head body =
+  cond (is_bodiless head.status || omit_body) [] [ length_field body ] ++ cond is_closing [ closing ] []
+
+-- A whole response, framed by its length. The connection spec must pass `omit_body` exactly for a request whose
+-- method is HEAD, and `is_closing` exactly when the connection closes after this response (RFC 9112 §9.6). With no
+-- clock in this layer, no Date field is written (RFC 9110 §6.6.1 asks it only of a server with a clock).
+abbrev pub render_response : (is_closing omit_body : Bool) → ResponseHead → Bytes → Bytes
+render_response is_closing omit_body head body =
+  head_lines head
+    ++ render_fields (server_fields is_closing omit_body head body) (single_spaces (server_fields is_closing omit_body head body))
+    ++ crlf ++ cond omit_body [] body
 
 -- RFC 9112 §4 and §5, read as a grammar and apart from the rendering above:
 --   status-line  = HTTP-version SP status-code SP [ reason-phrase ] CRLF
