@@ -40,6 +40,9 @@ among name (other ∷ others) = bytes_equal name other || among name others
 abbrev pub realm : Bytes
 realm = [ 114, 101, 97, 108, 109 ]
 
+abbrev pub is_ows : ℕ → Bool
+is_ows byte = eqb byte 32 || eqb byte 9
+
 pub data Scan : Type 0 where
   scheme : Scan
   gap : Scan
@@ -51,14 +54,17 @@ pub data Scan : Type 0 where
   in_quoted : Scan
   in_escape : Scan
   after_quote : Scan
+  before_comma : Scan
   comma : Scan
-  next : Scan
   element : Scan
+
+abbrev pub separator : ℕ → Scan
+separator byte = cond (eqb byte 44) comma before_comma
 
 -- RFC 9110 §11.6.1: a field value of challenges, `#challenge`, where challenge = auth-scheme [ 1*SP ( token68 /
 -- #auth-param ) ] (§11.3) and auth-param = token BWS "=" BWS ( token / quoted-string ) (§11.2). Taken as a sender
--- writes it: no whitespace around "=", and ", " between elements, so no empty one (§5.6.1). After ", ", a token
--- followed by "=" is a parameter of the challenge at hand, and any other is the next challenge's scheme. In one
+-- writes it: no whitespace around "=", and OWS "," OWS between elements, with no empty one (§5.6.1.1). After ",", a
+-- token followed by "=" is a parameter of the challenge at hand, and any other is the next challenge's scheme. In one
 -- challenge a parameter name occurs once, matched without case (§11.2), and a realm is a quoted-string (§11.5).
 -- `seen` holds the lowered names of the challenge at hand, `text` the word being read or the parameter's name, and
 -- `params` whether the challenge at hand has parameters, which another may then follow.
@@ -67,32 +73,36 @@ scan _ text _ scheme [] = is_token text
 scan seen text _ scheme (byte ∷ rest) =
   cond (eqb byte 32) (is_token text && scan [] [] false gap rest)
     (cond (eqb byte 44) (is_token text && scan [] [] false comma rest)
-      (is_tchar byte && scan seen (text ++ [ byte ]) false scheme rest))
+      (cond (eqb byte 9) (is_token text && scan [] [] false before_comma rest)
+        (is_tchar byte && scan seen (text ++ [ byte ]) false scheme rest)))
 scan _ _ _ gap [] = false
 scan seen _ _ gap (byte ∷ rest) =
   cond (eqb byte 32) (scan seen [] false gap rest)
-    ((is_tchar byte || is_token68_char byte) && scan [] [ byte ] false word rest)
+    (cond (eqb byte 44) (scan [] [] false comma rest)
+      ((is_tchar byte || is_token68_char byte) && scan [] [ byte ] false word rest))
 scan _ text _ word [] = is_token68 text
 scan seen text _ word (byte ∷ rest) =
   cond (eqb byte 61) (scan seen text false equals rest)
-    (cond (eqb byte 44) (is_token68 text && scan [] [] false comma rest)
+    (cond (is_ows byte || eqb byte 44) (is_token68 text && scan [] [] false (separator byte) rest)
       ((is_tchar byte || is_token68_char byte) && scan seen (text ++ [ byte ]) false word rest))
 scan _ text _ equals [] = is_token68 text
 scan seen text _ equals (byte ∷ rest) =
   cond (eqb byte 61) (is_token68 text && scan [] [] false padding rest)
-    (cond (eqb byte 44) (is_token68 text && scan [] [] false comma rest)
+    (cond (is_ows byte || eqb byte 44) (is_token68 text && scan [] [] false (separator byte) rest)
       (is_token text && cond (eqb byte 34) (scan (lower text ∷ seen) text true in_quoted rest)
         (not (bytes_equal (lower text) realm) && is_tchar byte && scan (lower text ∷ seen) text true in_token rest)))
 scan _ _ _ padding [] = true
 scan _ _ _ padding (byte ∷ rest) =
-  cond (eqb byte 61) (scan [] [] false padding rest) (eqb byte 44 && scan [] [] false comma rest)
+  cond (eqb byte 61) (scan [] [] false padding rest)
+    (cond (eqb byte 44) (scan [] [] false comma rest) (is_ows byte && scan [] [] false before_comma rest))
 scan _ _ _ value_start [] = false
 scan seen text _ value_start (byte ∷ rest) =
   cond (eqb byte 34) (scan seen text true in_quoted rest)
     (not (bytes_equal (lower text) realm) && is_tchar byte && scan seen text true in_token rest)
 scan _ _ _ in_token [] = true
 scan seen text _ in_token (byte ∷ rest) =
-  cond (eqb byte 44) (scan seen [] true comma rest) (is_tchar byte && scan seen text true in_token rest)
+  cond (eqb byte 44) (scan seen [] true comma rest)
+    (cond (is_ows byte) (scan seen [] true before_comma rest) (is_tchar byte && scan seen text true in_token rest))
 scan _ _ _ in_quoted [] = false
 scan seen text _ in_quoted (byte ∷ rest) =
   cond (eqb byte 34) (scan seen text true after_quote rest)
@@ -100,18 +110,22 @@ scan seen text _ in_quoted (byte ∷ rest) =
 scan _ _ _ in_escape [] = false
 scan seen text _ in_escape (byte ∷ rest) = is_escapable byte && scan seen text true in_quoted rest
 scan _ _ _ after_quote [] = true
-scan seen _ _ after_quote (byte ∷ rest) = eqb byte 44 && scan seen [] true comma rest
+scan seen _ _ after_quote (byte ∷ rest) =
+  cond (eqb byte 44) (scan seen [] true comma rest) (is_ows byte && scan seen [] true before_comma rest)
+scan _ _ _ before_comma [] = false
+scan seen _ params before_comma (byte ∷ rest) =
+  cond (eqb byte 44) (scan seen [] params comma rest) (is_ows byte && scan seen [] params before_comma rest)
 scan _ _ _ comma [] = false
-scan seen _ params comma (byte ∷ rest) = eqb byte 32 && scan seen [] params next rest
-scan _ _ _ next [] = false
-scan seen _ params next (byte ∷ rest) = is_tchar byte && scan seen [ byte ] params element rest
+scan seen _ params comma (byte ∷ rest) =
+  cond (is_ows byte) (scan seen [] params comma rest) (is_tchar byte && scan seen [ byte ] params element rest)
 scan _ text _ element [] = is_token text
 scan seen text params element (byte ∷ rest) =
   cond (eqb byte 61)
     (params && not (among (lower text) seen) && scan (lower text ∷ seen) text true value_start rest)
     (cond (eqb byte 32) (scan [] [] false gap rest)
       (cond (eqb byte 44) (scan [] [] false comma rest)
-        (is_tchar byte && scan seen (text ++ [ byte ]) params element rest)))
+        (cond (eqb byte 9) (scan [] [] false before_comma rest)
+          (is_tchar byte && scan seen (text ++ [ byte ]) params element rest))))
 
 -- A WWW-Authenticate value: one or more challenges.
 abbrev pub are_challenges : Bytes → Bool
