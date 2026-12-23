@@ -1,0 +1,137 @@
+-- @req REQ-HTTP-005, REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009
+-- @req REQ-HTTP-010 for bodies that are read whole; streaming them is not stated here.
+from RattleGenerated.Prelude use Bool, Err, List, Ok, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, lower
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Parsing use Limits, Parses, complete, incomplete, invalid
+from Rattle.rill_http.specs.BodyFraming use Framing, bytes_equal, chunked, codings_of, is_http10, values_named, with_length, without_body
+from Rattle.rill_http.specs.Request use accept
+from Rattle.rill_http.specs.Dechunking use bad_chunks, chunks_too_large, dechunk, dechunked, malformed_chunks, more_chunks
+from Rattle.rill_http.specs.Response use ResponseHead, connection, fits_body, is_response_head, render_response
+from Rattle.rill_http.specs.Refusing use Refusal, oversized_body, refusal, unacceptable, unparsable, unreadable_body
+
+pub record Request : Type 0 where
+  pub head : RequestHead
+  pub body : Bytes
+
+pub record Reply : Type 0 where
+  pub head : ResponseHead
+  pub body : Bytes
+
+-- `max_body` bounds a body's content, and `max_chunked` the bytes a chunked body takes, with its sizes, extensions and
+-- trailers.
+pub record BodyLimits : Type 0 where
+  pub max_body : ℕ
+  pub max_chunked : ℕ
+
+abbrev pub default_limits : Limits
+default_limits = record { max_head_bytes = 16384; max_request_line = 8192; max_field_bytes = 8192; max_fields = 100 }
+
+abbrev pub default_body_limits : BodyLimits
+default_body_limits = record { max_body = 2097152; max_chunked = 2 * 2097152 + 65536 }
+
+pub data BodyRead : Type 0 where
+  body_read : (body : Bytes) → (used : ℕ) → BodyRead
+  body_waits : BodyRead
+  body_refused : Refusal → BodyRead
+
+-- The body that `framing` gives the bytes after a head.
+abbrev pub read_body : BodyLimits → Framing → Bytes → BodyRead
+read_body _ without_body _ = body_read [] 0
+read_body limits (with_length size) input =
+  cond (leb size limits.max_body) (cond (leb size (length input)) (body_read (take size input) size) body_waits)
+    (body_refused oversized_body)
+read_body limits chunked input =
+  elim (dechunk limits.max_body limits.max_chunked input) [
+    dechunked body used ↦ body_read body used
+  | more_chunks ↦ body_waits
+  | bad_chunks malformed_chunks ↦ body_refused unreadable_body
+  | bad_chunks chunks_too_large ↦ body_refused oversized_body
+  ]
+
+abbrev pub close_option : Bytes
+close_option = [ 99, 108, 111, 115, 101 ]
+
+abbrev pub head_method : Bytes
+head_method = [ 72, 69, 65, 68 ]
+
+abbrev pub any_close : List Bytes → Bool
+any_close [] = false
+any_close (option ∷ rest) = bytes_equal (lower option) close_option || any_close rest
+
+-- RFC 9112 §9.3 and §9.6. A server may close any connection, and this one keeps no HTTP/1.0 connection open.
+abbrev pub closes_after : RequestHead → Bool
+closes_after head = is_http10 head || any_close (codings_of (values_named connection head.fields))
+
+-- RFC 9110 §9.1: the method is case-sensitive.
+abbrev pub is_head_request : RequestHead → Bool
+is_head_request head = bytes_equal head.method head_method
+
+abbrev pub expect : Bytes
+expect = [ 101, 120, 112, 101, 99, 116 ]
+
+abbrev pub continue_expectation : Bytes
+continue_expectation = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
+
+abbrev pub any_continue : List Bytes → Bool
+any_continue [] = false
+any_continue (expectation ∷ rest) = bytes_equal (lower expectation) continue_expectation || any_continue rest
+
+-- RFC 9110 §10.1.1: a server ignores `100-continue` from HTTP/1.0, and other expectations.
+abbrev pub expects_continue : RequestHead → Bool
+expects_continue head = not (is_http10 head) && any_continue (codings_of (values_named expect head.fields))
+
+-- Whether the server will read a body that the framing announces, rather than refuse it from the head alone.
+abbrev pub reads_body : BodyLimits → Framing → Bool
+reads_body _ without_body = false
+reads_body limits (with_length size) = not (eqb size 0) && leb size limits.max_body
+reads_body _ chunked = true
+
+-- "HTTP/1.1 100 Continue\r\n\r\n", sent as soon as the head is read, before the body.
+abbrev pub continue_response : Bytes
+continue_response = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10 ]
+
+abbrev pub interim : BodyLimits → RequestHead → Framing → Bytes
+interim limits head framing = cond (expects_continue head && reads_body limits framing) continue_response []
+
+-- What the server asks of an application: replies that it can frame. Its contract requires this of `respond`.
+abbrev pub FramedReplies : (Request → Reply) → Type 0
+FramedReplies respond =
+  (request : Request) → (is_response_head (respond request).head && fits_body (respond request).head (respond request).body) ≡ true
+
+abbrev pub answer : (Request → Reply) → (is_closing : Bool) → Request → Bytes
+answer respond is_closing request =
+  render_response is_closing (is_head_request request.head) (respond request).head (respond request).body
+
+abbrev pub refuse : Refusal → Bytes
+refuse reason = render_response true false (refusal reason) []
+
+-- `Converses limits body_limits respond input output closes`: when a client has sent `input` and nothing more yet,
+-- the server, answering each request with `respond`, has written `output`, and has closed the connection if `closes`.
+-- Every refusal closes the connection.
+pub data Converses (limits : Limits) (body_limits : BodyLimits) (respond : Request → Reply) : Bytes → Bytes → Bool → Type 0 where
+  waits_for_head : (input : Bytes) → Parses limits input incomplete → Converses limits body_limits respond input [] false
+  refuses_head : (input : Bytes) (error : _) → Parses limits input (invalid error)
+    → Converses limits body_limits respond input (refuse (unparsable error)) true
+  refuses_request : (input : Bytes) (head : RequestHead) (size : ℕ) (fault : _) → Parses limits input (complete head size)
+    → accept head ≡ Err fault → Converses limits body_limits respond input (refuse (unacceptable fault)) true
+  waits_for_body : (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing)
+    → Parses limits input (complete head size) → accept head ≡ Ok framing
+    → read_body body_limits framing (drop size input) ≡ body_waits
+    → Converses limits body_limits respond input (interim body_limits head framing) false
+  refuses_body : (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (reason : Refusal)
+    → Parses limits input (complete head size) → accept head ≡ Ok framing
+    → read_body body_limits framing (drop size input) ≡ body_refused reason
+    → Converses limits body_limits respond input (interim body_limits head framing ++ refuse reason) true
+  answers_last : (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
+    → Parses limits input (complete head size) → accept head ≡ Ok framing
+    → read_body body_limits framing (drop size input) ≡ body_read body used → closes_after head ≡ true
+    → Converses limits body_limits respond input
+        (interim body_limits head framing ++ answer respond true (record { head = head; body = body })) true
+  answers_and_goes_on : (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
+    (rest : Bytes) (closes : Bool)
+    → Parses limits input (complete head size) → accept head ≡ Ok framing
+    → read_body body_limits framing (drop size input) ≡ body_read body used → closes_after head ≡ false
+    → Converses limits body_limits respond (drop (size + used) input) rest closes
+    → Converses limits body_limits respond input
+        (interim body_limits head framing ++ answer respond false (record { head = head; body = body }) ++ rest) closes

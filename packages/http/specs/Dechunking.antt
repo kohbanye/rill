@@ -1,0 +1,146 @@
+-- @req REQ-HTTP-010, REQ-HTTP-005
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, between, is_digit, is_obs_text, is_tchar, is_vchar, is_whitespace
+from Rattle.rill_http.specs.Authority use is_hexdig
+from Rattle.rill_http.specs.Head use is_field_vchar
+
+-- RFC 9112 §7.1, read one byte at a time:
+--   chunked-body = *chunk last-chunk trailer-section CRLF
+--   chunk        = chunk-size [ chunk-ext ] CRLF chunk-data CRLF
+--   last-chunk   = 1*("0") [ chunk-ext ] CRLF
+--   chunk-ext    = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+-- Extensions and trailer fields are checked against their grammar and then dropped (RFC 9112 §7.1.1, §7.1.2).
+-- `limit` bounds the content, and `wire_limit` the bytes the whole chunked body takes, with its sizes, extensions and
+-- trailers.
+pub data ChunkState : Type 0 where
+  size_start : ChunkState
+  size : ℕ → ChunkState
+  extension_space : ℕ → ChunkState
+  extension_start : ℕ → ChunkState
+  extension_name : ℕ → ChunkState
+  name_space : ℕ → ChunkState
+  value_start : ℕ → ChunkState
+  extension_token : ℕ → ChunkState
+  after_quote : ℕ → ChunkState
+  quoted : ℕ → ChunkState
+  escaped : ℕ → ChunkState
+  size_lf : ℕ → ChunkState
+  chunk_data : ℕ → ChunkState
+  data_cr : ChunkState
+  data_lf : ChunkState
+  trailer_start : ChunkState
+  trailer_name : ChunkState
+  trailer_value : ChunkState
+  trailer_lf : ChunkState
+  final_lf : ChunkState
+
+pub data ChunkError : Type 0 where
+  malformed_chunks : ChunkError
+  chunks_too_large : ChunkError
+
+pub data ChunkStep : Type 0 where
+  move : ChunkState → ChunkStep
+  keep : ChunkState → ChunkStep
+  finish : ChunkStep
+  fail : ChunkError → ChunkStep
+
+abbrev pub hex_value : ℕ → ℕ
+hex_value byte = cond (is_digit byte) (byte - 48) (cond (between 65 70 byte) (byte - 55) (byte - 87))
+
+-- RFC 9110 §5.6.4: qdtext = HTAB / SP / %x21 / %x23-5B / %x5D-7E / obs-text
+abbrev pub is_qdtext : ℕ → Bool
+is_qdtext byte = is_whitespace byte || eqb byte 33 || between 35 91 byte || between 93 126 byte || is_obs_text byte
+
+-- What may follow a size, an extension's name or its value: the end of the line, or BWS and the next extension.
+abbrev pub after_extension : ℕ → ℕ → ChunkStep
+after_extension value byte =
+  cond (eqb byte 13) (move (size_lf value))
+    (cond (eqb byte 59) (move (extension_start value))
+      (cond (is_whitespace byte) (move (extension_space value)) (fail malformed_chunks)))
+
+-- A chunk's size may not take the body past `limit` bytes, the most the server reads (REQ-HTTP-005).
+abbrev pub grown : (limit read value byte : ℕ) → ChunkStep
+grown limit read value byte =
+  cond (leb (read + (value * 16 + hex_value byte)) limit) (move (size (value * 16 + hex_value byte))) (fail chunks_too_large)
+
+abbrev pub chunk_step : (limit read : ℕ) → ChunkState → ℕ → ChunkStep
+chunk_step limit read size_start byte = cond (is_hexdig byte) (grown limit read 0 byte) (fail malformed_chunks)
+chunk_step limit read (size value) byte = cond (is_hexdig byte) (grown limit read value byte) (after_extension value byte)
+chunk_step _ _ (extension_space value) byte =
+  cond (eqb byte 59) (move (extension_start value))
+    (cond (is_whitespace byte) (move (extension_space value)) (fail malformed_chunks))
+chunk_step _ _ (extension_start value) byte =
+  cond (is_tchar byte) (move (extension_name value))
+    (cond (is_whitespace byte) (move (extension_start value)) (fail malformed_chunks))
+chunk_step _ _ (extension_name value) byte =
+  cond (is_tchar byte) (move (extension_name value))
+    (cond (eqb byte 61) (move (value_start value))
+      (cond (is_whitespace byte) (move (name_space value)) (after_extension value byte)))
+chunk_step _ _ (name_space value) byte =
+  cond (eqb byte 61) (move (value_start value))
+    (cond (eqb byte 59) (move (extension_start value))
+      (cond (is_whitespace byte) (move (name_space value)) (fail malformed_chunks)))
+chunk_step _ _ (value_start value) byte =
+  cond (is_tchar byte) (move (extension_token value))
+    (cond (eqb byte 34) (move (quoted value))
+      (cond (is_whitespace byte) (move (value_start value)) (fail malformed_chunks)))
+chunk_step _ _ (extension_token value) byte =
+  cond (is_tchar byte) (move (extension_token value)) (after_extension value byte)
+chunk_step _ _ (after_quote value) byte = after_extension value byte
+chunk_step _ _ (quoted value) byte =
+  cond (eqb byte 34) (move (after_quote value))
+    (cond (eqb byte 92) (move (escaped value)) (cond (is_qdtext byte) (move (quoted value)) (fail malformed_chunks)))
+chunk_step _ _ (escaped value) byte =
+  cond (is_whitespace byte || is_field_vchar byte) (move (quoted value)) (fail malformed_chunks)
+chunk_step _ _ (size_lf value) byte =
+  cond (eqb byte 10) (cond (eqb value 0) (move trailer_start) (move (chunk_data value))) (fail malformed_chunks)
+chunk_step _ _ (chunk_data left) _ = cond (eqb left 1) (keep data_cr) (keep (chunk_data (left - 1)))
+chunk_step _ _ data_cr byte = cond (eqb byte 13) (move data_lf) (fail malformed_chunks)
+chunk_step _ _ data_lf byte = cond (eqb byte 10) (move size_start) (fail malformed_chunks)
+chunk_step _ _ trailer_start byte =
+  cond (eqb byte 13) (move final_lf) (cond (is_tchar byte) (move trailer_name) (fail malformed_chunks))
+chunk_step _ _ trailer_name byte =
+  cond (eqb byte 58) (move trailer_value) (cond (is_tchar byte) (move trailer_name) (fail malformed_chunks))
+chunk_step _ _ trailer_value byte =
+  cond (eqb byte 13) (move trailer_lf)
+    (cond (is_whitespace byte || is_field_vchar byte) (move trailer_value) (fail malformed_chunks))
+chunk_step _ _ trailer_lf byte = cond (eqb byte 10) (move trailer_start) (fail malformed_chunks)
+chunk_step _ _ final_lf byte = cond (eqb byte 10) finish (fail malformed_chunks)
+
+pub data Dechunked : Type 0 where
+  dechunked : (body : Bytes) → (used : ℕ) → Dechunked
+  more_chunks : Dechunked
+  bad_chunks : ChunkError → Dechunked
+
+abbrev pub dechunk_from : (limit wire_limit : ℕ) → ChunkState → (body : Bytes) → (used : ℕ) → Bytes → Dechunked
+dechunk_from _ _ _ _ _ [] = more_chunks
+dechunk_from limit wire_limit state body used (byte ∷ rest) =
+  cond (leb wire_limit used) (bad_chunks chunks_too_large)
+    (elim (chunk_step limit (length body) state byte) [
+      move next ↦ dechunk_from limit wire_limit next body (suc used) rest
+    | keep next ↦ dechunk_from limit wire_limit next (body ++ [ byte ]) (suc used) rest
+    | finish ↦ dechunked body (suc used)
+    | fail error ↦ bad_chunks error
+    ])
+
+-- The body that a chunked message starting at `input` carries, and how many bytes it takes; or that more bytes are
+-- needed; or why it is refused.
+abbrev pub dechunk : (limit wire_limit : ℕ) → Bytes → Dechunked
+dechunk limit wire_limit = dechunk_from limit wire_limit size_start [] 0
+
+-- What a state allows the body to reach: never more than `limit` bytes.
+abbrev pub chunk_fits : (limit read : ℕ) → ChunkState → Bool
+chunk_fits limit read (size value) = leb (read + value) limit
+chunk_fits limit read (extension_space value) = leb (read + value) limit
+chunk_fits limit read (extension_start value) = leb (read + value) limit
+chunk_fits limit read (extension_name value) = leb (read + value) limit
+chunk_fits limit read (name_space value) = leb (read + value) limit
+chunk_fits limit read (value_start value) = leb (read + value) limit
+chunk_fits limit read (extension_token value) = leb (read + value) limit
+chunk_fits limit read (after_quote value) = leb (read + value) limit
+chunk_fits limit read (quoted value) = leb (read + value) limit
+chunk_fits limit read (escaped value) = leb (read + value) limit
+chunk_fits limit read (size_lf value) = leb (read + value) limit
+chunk_fits limit read (chunk_data left) = not (eqb left 0) && leb (read + left) limit
+chunk_fits limit read _ = leb read limit

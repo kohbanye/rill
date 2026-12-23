@@ -1,0 +1,366 @@
+use core::marker::Model;
+
+use crate::authority::is_hexdig;
+use crate::machine::{is_digit, is_tchar, is_whitespace};
+
+#[derive(Clone, Copy, Drop)]
+enum ChunkState {
+    SizeStart,
+    Size(u64),
+    ExtensionSpace(u64),
+    ExtensionStart(u64),
+    ExtensionName(u64),
+    NameSpace(u64),
+    ValueStart(u64),
+    ExtensionToken(u64),
+    AfterQuote(u64),
+    Quoted(u64),
+    Escaped(u64),
+    SizeLf(u64),
+    ChunkData(u64),
+    DataCr,
+    DataLf,
+    TrailerStart,
+    TrailerName,
+    TrailerValue,
+    TrailerLf,
+    FinalLf,
+}
+
+impl Model for ChunkState {
+    ghost Value = { specs.ChunkState };
+    ghost SizeStart = { specs.size_start };
+    ghost Size = { λ value. specs.size value };
+    ghost ExtensionSpace = { λ value. specs.extension_space value };
+    ghost ExtensionStart = { λ value. specs.extension_start value };
+    ghost ExtensionName = { λ value. specs.extension_name value };
+    ghost NameSpace = { λ value. specs.name_space value };
+    ghost ValueStart = { λ value. specs.value_start value };
+    ghost ExtensionToken = { λ value. specs.extension_token value };
+    ghost AfterQuote = { λ value. specs.after_quote value };
+    ghost Quoted = { λ value. specs.quoted value };
+    ghost Escaped = { λ value. specs.escaped value };
+    ghost SizeLf = { λ value. specs.size_lf value };
+    ghost ChunkData = { λ left. specs.chunk_data left };
+    ghost DataCr = { specs.data_cr };
+    ghost DataLf = { specs.data_lf };
+    ghost TrailerStart = { specs.trailer_start };
+    ghost TrailerName = { specs.trailer_name };
+    ghost TrailerValue = { specs.trailer_value };
+    ghost TrailerLf = { specs.trailer_lf };
+    ghost FinalLf = { specs.final_lf };
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum ChunkError {
+    Malformed,
+    TooLarge,
+}
+
+impl Model for ChunkError {
+    ghost Value = { specs.ChunkError };
+    ghost Malformed = { specs.malformed_chunks };
+    ghost TooLarge = { specs.chunks_too_large };
+}
+
+#[derive(Drop)]
+enum ChunkStep {
+    Move(ChunkState),
+    Keep(ChunkState),
+    Finish,
+    Fail(ChunkError),
+}
+
+impl Model for ChunkStep {
+    ghost Value = { specs.ChunkStep };
+    ghost Move = { λ next. specs.move next };
+    ghost Keep = { λ next. specs.keep next };
+    ghost Finish = { specs.finish };
+    ghost Fail = { λ error. specs.fail error };
+}
+
+/// What a chunked body decodes to, how many bytes it took, or why it is refused.
+#[derive(Drop)]
+pub enum Dechunked {
+    Complete(Vec<u8>, usize),
+    More,
+    Invalid(ChunkError),
+}
+
+impl Model for Dechunked {
+    ghost Value = { specs.Dechunked };
+    ghost Complete = { λ body used. specs.dechunked body used };
+    ghost More = { specs.more_chunks };
+    ghost Invalid = { λ error. specs.bad_chunks error };
+}
+
+/// The largest body limit whose sizes fit in a `u64` while they are read.
+pub const CHUNK_LIMIT_BOUND: u64 = 576460752303423488;
+
+fn hex_value(byte: u8) -> u64
+    requires { specs.is_hexdig byte ≡ true }
+    ensures { result ≡ specs.hex_value byte }
+{
+    if is_digit(byte) {
+        (byte - b'0') as u64
+    } else if b'A' <= byte && byte <= b'F' {
+        (byte - 55) as u64
+    } else {
+        (byte - 87) as u64
+    }
+}
+
+fn grown(limit: u64, read: u64, value: u64, byte: u8) -> ChunkStep
+    requires small { limit < 2 ^ 59 }
+    requires hex { specs.is_hexdig byte ≡ true }
+    requires within { read ≤ limit }
+    ensures { result ≡ specs.grown limit read value byte }
+{
+    if limit / 16 < value {
+        return ChunkStep::Fail(ChunkError::TooLarge);
+    }
+    let next = value * 16 + hex_value(byte);
+    if read + next <= limit {
+        ChunkStep::Move(ChunkState::Size(next))
+    } else {
+        ChunkStep::Fail(ChunkError::TooLarge)
+    }
+}
+
+fn after_extension(value: u64, byte: u8) -> ChunkStep
+    ensures { result ≡ specs.after_extension value byte }
+{
+    if byte == b'\r' {
+        ChunkStep::Move(ChunkState::SizeLf(value))
+    } else if byte == b';' {
+        ChunkStep::Move(ChunkState::ExtensionStart(value))
+    } else if is_whitespace(byte) {
+        ChunkStep::Move(ChunkState::ExtensionSpace(value))
+    } else {
+        ChunkStep::Fail(ChunkError::Malformed)
+    }
+}
+
+fn is_text(byte: u8) -> bool
+    ensures { result ≡ (specs.is_whitespace byte || specs.is_field_vchar byte) }
+{
+    is_whitespace(byte) || (33 <= byte && byte <= 126) || 128 <= byte
+}
+
+fn is_qdtext(byte: u8) -> bool
+    ensures { result ≡ specs.is_qdtext byte }
+{
+    is_whitespace(byte) || byte == 33 || (35 <= byte && byte <= 91) || (93 <= byte && byte <= 126) || 128 <= byte
+}
+
+fn expect(byte: u8, wanted: u8, next: ChunkState) -> ChunkStep
+    ensures { result ≡ cond (eqb byte wanted) (specs.move next) (specs.fail specs.malformed_chunks) }
+{
+    if byte == wanted {
+        ChunkStep::Move(next)
+    } else {
+        ChunkStep::Fail(ChunkError::Malformed)
+    }
+}
+
+fn step(limit: u64, read: u64, state: ChunkState, byte: u8) -> ChunkStep
+    requires small { limit < 2 ^ 59 }
+    requires within { read ≤ limit }
+    ensures { result ≡ specs.chunk_step limit read state byte }
+{
+    match state {
+        ChunkState::SizeStart => {
+            if is_hexdig(byte) {
+                grown(limit, read, 0, byte)
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::Size(value) => {
+            if is_hexdig(byte) {
+                grown(limit, read, value, byte)
+            } else {
+                after_extension(value, byte)
+            }
+        }
+        ChunkState::ExtensionSpace(value) => {
+            if byte == b';' {
+                ChunkStep::Move(ChunkState::ExtensionStart(value))
+            } else if is_whitespace(byte) {
+                ChunkStep::Move(ChunkState::ExtensionSpace(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::ExtensionStart(value) => {
+            if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::ExtensionName(value))
+            } else if is_whitespace(byte) {
+                ChunkStep::Move(ChunkState::ExtensionStart(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::ExtensionName(value) => {
+            if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::ExtensionName(value))
+            } else if byte == b'=' {
+                ChunkStep::Move(ChunkState::ValueStart(value))
+            } else if is_whitespace(byte) {
+                ChunkStep::Move(ChunkState::NameSpace(value))
+            } else {
+                after_extension(value, byte)
+            }
+        }
+        ChunkState::NameSpace(value) => {
+            if byte == b'=' {
+                ChunkStep::Move(ChunkState::ValueStart(value))
+            } else if byte == b';' {
+                ChunkStep::Move(ChunkState::ExtensionStart(value))
+            } else if is_whitespace(byte) {
+                ChunkStep::Move(ChunkState::NameSpace(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::ValueStart(value) => {
+            if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::ExtensionToken(value))
+            } else if byte == b'"' {
+                ChunkStep::Move(ChunkState::Quoted(value))
+            } else if is_whitespace(byte) {
+                ChunkStep::Move(ChunkState::ValueStart(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::ExtensionToken(value) => {
+            if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::ExtensionToken(value))
+            } else {
+                after_extension(value, byte)
+            }
+        }
+        ChunkState::AfterQuote(value) => after_extension(value, byte),
+        ChunkState::Quoted(value) => {
+            if byte == b'"' {
+                ChunkStep::Move(ChunkState::AfterQuote(value))
+            } else if byte == b'\\' {
+                ChunkStep::Move(ChunkState::Escaped(value))
+            } else if is_qdtext(byte) {
+                ChunkStep::Move(ChunkState::Quoted(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::Escaped(value) => {
+            if is_text(byte) {
+                ChunkStep::Move(ChunkState::Quoted(value))
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::SizeLf(value) => {
+            if byte != b'\n' {
+                ChunkStep::Fail(ChunkError::Malformed)
+            } else if value == 0 {
+                ChunkStep::Move(ChunkState::TrailerStart)
+            } else {
+                ChunkStep::Move(ChunkState::ChunkData(value))
+            }
+        }
+        ChunkState::ChunkData(left) => {
+            if left == 1 {
+                ChunkStep::Keep(ChunkState::DataCr)
+            } else if left == 0 {
+                ChunkStep::Keep(ChunkState::ChunkData(0))
+            } else {
+                ChunkStep::Keep(ChunkState::ChunkData(left - 1))
+            }
+        }
+        ChunkState::DataCr => expect(byte, b'\r', ChunkState::DataLf),
+        ChunkState::DataLf => expect(byte, b'\n', ChunkState::SizeStart),
+        ChunkState::TrailerStart => {
+            if byte == b'\r' {
+                ChunkStep::Move(ChunkState::FinalLf)
+            } else if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::TrailerName)
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::TrailerName => {
+            if byte == b':' {
+                ChunkStep::Move(ChunkState::TrailerValue)
+            } else if is_tchar(byte) {
+                ChunkStep::Move(ChunkState::TrailerName)
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::TrailerValue => {
+            if byte == b'\r' {
+                ChunkStep::Move(ChunkState::TrailerLf)
+            } else if is_text(byte) {
+                ChunkStep::Move(ChunkState::TrailerValue)
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+        ChunkState::TrailerLf => expect(byte, b'\n', ChunkState::TrailerStart),
+        ChunkState::FinalLf => {
+            if byte == b'\n' {
+                ChunkStep::Finish
+            } else {
+                ChunkStep::Fail(ChunkError::Malformed)
+            }
+        }
+    }
+}
+
+/// Decodes the chunked body at the start of `input`, with at most `limit` bytes of content in at most `wire_limit`
+/// bytes.
+/// @req REQ-HTTP-010, REQ-HTTP-005
+pub fn dechunk(limit: u64, wire_limit: usize, input: &[u8]) -> Dechunked
+    requires { limit < 2 ^ 59 }
+    ensures { result ≡ specs.dechunk limit wire_limit input.now }
+{
+    let mut state = ChunkState::SizeStart;
+    let mut body = Vec::new();
+    let mut used: usize = 0;
+    for &byte in input {
+        if wire_limit <= used {
+            return Dechunked::Invalid(ChunkError::TooLarge);
+        }
+        match step(limit, body.len() as u64, state, byte) {
+            ChunkStep::Move(next) => state = next,
+            ChunkStep::Keep(next) => {
+                body.push(byte);
+                state = next;
+            }
+            ChunkStep::Finish => return Dechunked::Complete(body, used + 1),
+            ChunkStep::Fail(error) => return Dechunked::Invalid(error),
+        }
+        used += 1;
+    }
+    Dechunked::More
+}
+
+#[test]
+fn decodes_chunks()
+    panics_only_if { ⊤ }
+{
+    match dechunk(100, 1000, b"4\r\nWiki\r\n5;a=\"b\\\"c\"\r\npedia\r\n0\r\nT: v\r\n\r\nNEXT") {
+        Dechunked::Complete(body, used) => {
+            assert!(body.as_slice() == b"Wikipedia");
+            assert!(used == 39);
+        }
+        _ => panic!(),
+    }
+    assert!(matches!(dechunk(100, 1000, b"1\r\nx\r\n0\r\n"), Dechunked::More));
+    assert!(matches!(dechunk(100, 1000, b"1\nx\r\n0\r\n\r\n"), Dechunked::Invalid(ChunkError::Malformed)));
+    assert!(matches!(dechunk(100, 1000, b"0x10\r\n"), Dechunked::Invalid(ChunkError::Malformed)));
+    assert!(matches!(dechunk(10, 1000, b"6\r\nabcdef\r\n6\r\n"), Dechunked::Invalid(ChunkError::TooLarge)));
+    assert!(matches!(dechunk(10, 1000, b"fffffffffffffffffffff\r\n"), Dechunked::Invalid(ChunkError::TooLarge)));
+    assert!(matches!(dechunk(10, 8, b"000000000000"), Dechunked::Invalid(ChunkError::TooLarge)));
+}
