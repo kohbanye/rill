@@ -1,0 +1,97 @@
+-- What the server has read stays read when more bytes arrive.
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use Bool, List, [], drop, false, inl, inr, leb, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append_assoc
+from std.Logic use ◌⊎◌
+from native.List use drop-append_of_le, lengths, take-append-drop, take-append_of_le
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_http.specs.Head use RequestHead, render
+from Rattle.rill_http.specs.Parsing use Limits, Parses, complete
+from Rattle.rill_http.specs.BodyFraming use Framing, chunked, with_length, without_body
+from Rattle.rill_http.specs.Dechunking use
+  ChunkState, ChunkStep, bad_chunks, chunk_step, chunks_too_large, dechunk, dechunk_from, dechunked, fail, finish, keep,
+  malformed_chunks, more_chunks, move, size_start
+from Rattle.rill_http.specs.Connection use BodyLimits, body_read, read_body
+from Rattle.rill_http.specs.Lemmas.Parses use prefix_done
+
+pub parses-extends : (limits : Limits) (input more : Bytes) (head : RequestHead) (size : ℕ)
+    → Parses limits input (complete head size) → Parses limits (input ++ more) (complete head size)
+parses-extends limits input more head size parses =
+    let sound = parses.0 in
+    let kept : take size (input ++ more) ≡ take size input = take-append_of_le size input more sound.0 in
+    ( ( grind (sound.0, lengths),
+        rw kept sound.1,
+        rw kept sound.2 ),
+      λ other bytes rest encodes within is.
+        let split : input ++ more ≡ take size input ++ (drop size input ++ more) =
+            ap (λ x. x ++ more) (sym (take-append-drop size input)) ∙ append_assoc (take size input) (drop size input) more in
+        let mine = prefix_done (input ++ more) (take size input) (drop size input ++ more) head sound.1 split in
+        let theirs = prefix_done (input ++ more) bytes rest other encodes is in
+        let same = sym mine.1 ∙ theirs.1 in
+        let heads : head ≡ other = cc same in
+        let layouts : mine.0 ≡ theirs.0 = cc same in
+        let sizes : size ≡ length bytes =
+            grind (sound.0, lengths, ap length mine.2, ap length theirs.2, heads, layouts) in
+        rw (heads, sizes) refl )
+
+bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+extends-step : (limit wire_limit : ℕ) (state : ChunkState) (body : Bytes) (used byte : ℕ) (rest more decoded : Bytes) (taken : ℕ)
+    → ((next : ChunkState) (kept : Bytes) (counted : ℕ)
+        → dechunk_from limit wire_limit next kept counted rest ≡ dechunked decoded taken
+        → dechunk_from limit wire_limit next kept counted (rest ++ more) ≡ dechunked decoded taken)
+    → (step : ChunkStep) → chunk_step limit (length body) state byte ≡ step → leb wire_limit used ≡ false
+    → dechunk_from limit wire_limit state body used (byte ∷ rest) ≡ dechunked decoded taken
+    → dechunk_from limit wire_limit state body used (byte ∷ rest ++ more) ≡ dechunked decoded taken
+extends-step limit wire_limit state body used byte rest more decoded taken later (move next) stepped fresh found =
+    rw (fresh, stepped) (later next body (suc used) (rw (fresh, stepped) at found))
+extends-step limit wire_limit state body used byte rest more decoded taken later (keep next) stepped fresh found =
+    rw (fresh, stepped) (later next (body ++ [ byte ]) (suc used) (rw (fresh, stepped) at found))
+extends-step limit wire_limit state body used byte rest more decoded taken later finish stepped fresh found =
+    rw (fresh, stepped) (rw (fresh, stepped) at found)
+extends-step limit wire_limit state body used byte rest more decoded taken later (fail error) stepped fresh found =
+    absurd (cc (rw (fresh, stepped) at found))
+
+pub dechunk-extends : (limit wire_limit : ℕ) (state : ChunkState) (body : Bytes) (used : ℕ) (input more decoded : Bytes)
+    (taken : ℕ) → dechunk_from limit wire_limit state body used input ≡ dechunked decoded taken
+    → dechunk_from limit wire_limit state body used (input ++ more) ≡ dechunked decoded taken
+dechunk-extends _ _ _ _ _ [] _ _ _ found = absurd (cc found)
+dechunk-extends limit wire_limit state body used (byte ∷ rest) more decoded taken found =
+    elim (bool-cases (leb wire_limit used)) [
+      | inl over ↦ absurd (cc (rw over at found))
+      | inr fresh ↦
+          extends-step limit wire_limit state body used byte rest more decoded taken
+            (λ next kept counted f. dechunk-extends limit wire_limit next kept counted rest more decoded taken f)
+            (chunk_step limit (length body) state byte) refl fresh found
+    ]
+
+pub body-extends : (body_limits : BodyLimits) (framing : Framing) (bytes more body : Bytes) (used : ℕ)
+    → read_body body_limits framing bytes ≡ body_read body used → read_body body_limits framing (bytes ++ more) ≡ body_read body used
+body-extends body_limits without_body bytes more body used found = found
+body-extends body_limits (with_length size) bytes more body used found =
+    elim (bool-cases (leb size body_limits.max_body)) [
+      | inl small ↦
+          elim (bool-cases (leb size (length bytes))) [
+            | inl enough ↦
+                let taken : take size (bytes ++ more) ≡ take size bytes = take-append_of_le size bytes more (grind enough) in
+                let longer : leb size (length (bytes ++ more)) ≡ true = grind (enough, lengths) in
+                rw (small, longer, taken) (rw (small, enough) at found)
+            | inr short ↦ absurd (cc (rw (small, short) at found))
+          ]
+      | inr large ↦ absurd (cc (rw large at found))
+    ]
+body-extends body_limits chunked bytes more body used found =
+    elim (dechunk body_limits.max_body body_limits.max_chunked bytes)
+        as (λ d. dechunk body_limits.max_body body_limits.max_chunked bytes ≡ d
+          → read_body body_limits chunked (bytes ++ more) ≡ body_read body used) [
+      | dechunked decoded taken ↦ λ decodes.
+          let same : body_read decoded taken ≡ body_read body used = rw decodes at found in
+          let longer = dechunk-extends body_limits.max_body body_limits.max_chunked size_start [] 0 bytes more decoded taken decodes in
+          rw longer same
+      | more_chunks ↦ λ decodes. absurd (cc (rw decodes at found))
+      | bad_chunks malformed_chunks ↦ λ decodes. absurd (cc (rw decodes at found))
+      | bad_chunks chunks_too_large ↦ λ decodes. absurd (cc (rw decodes at found))
+    ] refl

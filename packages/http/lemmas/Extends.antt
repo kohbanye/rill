@@ -1,0 +1,97 @@
+-- Answers stay right when more bytes arrive, and chain one after another.
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use
+  Bool, Err, List, Ok, [], drop, false, inl, inr, length, refl, take, true, ℕ, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use drop-append_of_le, drop-drop, lengths, take-append-drop
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Parsing use HeadParse, Limits, Parses, complete, incomplete, invalid
+from Rattle.rill_http.specs.Machine use parse_head
+from Rattle.rill_http.specs.Requests use accept
+from Rattle.rill_http.specs.Connection use
+  Answered, BodyLimits, Reply, Request, answer, answered_next, answered_none, body_read, continues_first, interim, read_body
+from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
+from Rattle.rill_http.specs.Lemmas.Stable use body-extends, parses-extends
+from Rattle.rill_http.specs.Lemmas.Conversing use body-within
+
+pub parse-head-extends : (limits : Limits) (input more : Bytes) (head : RequestHead) (size : ℕ)
+    → parse_head limits input ≡ complete head size → parse_head limits (input ++ more) ≡ complete head size
+parse-head-extends limits input more head size parsed =
+    let sound = (subst (λ p. Parses limits input p) parsed (parse_head_parses limits input)).0 in
+    let split : input ++ more ≡ take size input ++ (drop size input ++ more) =
+        ap (λ x. x ++ more) (sym (take-append-drop size input)) ∙ append_assoc (take size input) (drop size input) more in
+    let found = (parse_head_parses limits (input ++ more)).1 head (take size input) (drop size input ++ more) sound.1 sound.2 split in
+    let sized : length (take size input) ≡ size = grind (sound.0, lengths) in
+    rw (← sized) found
+
+continues-from : (limits : Limits) (body_limits : BodyLimits) (input more : Bytes) (parse : HeadParse)
+    → parse_head limits input ≡ parse → continues_first limits body_limits input ≡ true
+    → continues_first limits body_limits (input ++ more) ≡ true
+continues-from limits body_limits input more (complete head size) parsed sent =
+    rw (parse-head-extends limits input more head size parsed) (rw parsed at sent)
+continues-from limits body_limits input more incomplete parsed sent = absurd (cc (rw parsed at sent))
+continues-from limits body_limits input more (invalid error) parsed sent = absurd (cc (rw parsed at sent))
+
+pub continues-extends : (limits : Limits) (body_limits : BodyLimits) (input more : Bytes)
+    → continues_first limits body_limits input ≡ true → continues_first limits body_limits (input ++ more) ≡ true
+continues-extends limits body_limits input more sent =
+    continues-from limits body_limits input more (parse_head limits input) refl sent
+
+mod _ (limits : Limits) (body_limits : BodyLimits) (respond : Request → Reply) where
+
+  pub answered-within : (input : Bytes) (consumed : ℕ) (written : Bytes)
+      → Answered limits body_limits respond input consumed written → consumed ≤ length input
+  answered-within _ _ _ (answered_none _) = omega
+  answered-within input _ _ (answered_next _ consumed written head size framing body used earlier parsed accepted read stays) =
+      let before = answered-within input consumed written earlier in
+      let body_fits = body-within body_limits framing (drop size (drop consumed input)) body used read in
+      grind (before, parsed.0.0, body_fits, lengths)
+
+  pub answered-extends : (input more : Bytes) (consumed : ℕ) (written : Bytes)
+      → Answered limits body_limits respond input consumed written
+      → Answered limits body_limits respond (input ++ more) consumed written
+  answered-extends input more _ _ (answered_none _) = answered_none (input ++ more)
+  answered-extends input more _ _ (answered_next _ consumed written head size framing body used earlier parsed accepted read stays) =
+      let before = answered-within input consumed written earlier in
+      let rest_is : drop consumed (input ++ more) ≡ drop consumed input ++ more = drop-append_of_le consumed input more before in
+      let body_is : drop size (drop consumed input ++ more) ≡ drop size (drop consumed input) ++ more =
+          drop-append_of_le size (drop consumed input) more parsed.0.0 in
+      answered_next (input ++ more) consumed written head size framing body used
+        (answered-extends input more consumed written earlier)
+        (rw rest_is (parses-extends limits (drop consumed input) more head size parsed))
+        accepted
+        (rw (rest_is, body_is) (body-extends body_limits framing (drop size (drop consumed input)) more body used read))
+        stays
+
+  answered-after : (input : Bytes) (consumed : ℕ) (written : Bytes)
+      → Answered limits body_limits respond input consumed written
+      → (rest : Bytes) → rest ≡ drop consumed input
+      → (later : ℕ) (more : Bytes) → Answered limits body_limits respond rest later more
+      → Answered limits body_limits respond input (consumed + later) (written ++ more)
+  answered-after input consumed written first _ _ _ _ (answered_none _) =
+      let zero : consumed ≡ consumed + 0 = omega in
+      subst (λ c. Answered limits body_limits respond input c (written ++ [])) zero
+        (subst (λ w. Answered limits body_limits respond input consumed w) (sym (append-nil written)) first)
+  answered-after input consumed written first _ rest_is _ _
+      (answered_next rest later more head size framing body used earlier parsed accepted read stays) =
+      let step = interim body_limits head framing ++ answer respond false (record { head = head; body = body }) in
+      let joined = answered-after input consumed written first rest rest_is later more earlier in
+      let moved : drop later rest ≡ drop (consumed + later) input = ap (drop later) rest_is ∙ drop-drop later consumed input in
+      let next : Answered limits body_limits respond input ((consumed + later) + (size + used)) ((written ++ more) ++ step) =
+          answered_next input (consumed + later) (written ++ more) head size framing body used joined
+            (subst (λ b. Parses limits b (complete head size)) moved parsed) accepted
+            (subst (λ b. read_body body_limits framing (drop size b) ≡ body_read body used) moved read) stays in
+      let sums : (consumed + later) + (size + used) ≡ consumed + (later + (size + used)) = omega in
+      subst (λ c. Answered limits body_limits respond input c (written ++ (more ++ step))) sums
+        (subst (λ w. Answered limits body_limits respond input ((consumed + later) + (size + used)) w)
+          (append_assoc written more step) next)
+
+  pub answered-then : (input : Bytes) (consumed : ℕ) (written : Bytes)
+      → Answered limits body_limits respond input consumed written
+      → (later : ℕ) (more : Bytes) → Answered limits body_limits respond (drop consumed input) later more
+      → Answered limits body_limits respond input (consumed + later) (written ++ more)
+  answered-then input consumed written first later more next =
+      answered-after input consumed written first (drop consumed input) refl later more next
