@@ -1,0 +1,100 @@
+-- @req REQ-WEB-004, REQ-WEB-005, REQ-CODEC-007
+-- What a handler's arguments read from a request, and the reply when one of them can't be read.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, ltb, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌,
+  ◌++◌, ◌∷◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, decimal, is_digit, non_empty, to_lower
+from Rattle.rill_http.specs.Authority use is_hexdig
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_web.specs.Dispatch use bad_request, empty_reply
+
+abbrev pub hex_value : ℕ → ℕ
+hex_value byte = cond (is_digit byte) (byte - 48) (to_lower byte - 87)
+
+-- How far a `%` triplet has been read.
+pub data Decoding : Type 0 where
+  plain : Decoding
+  percent : Decoding
+  high : ℕ → Decoding
+
+-- WHATWG URL §1.3, percent-decode: `%` and two hex digits stand for one byte; any other `%` stays as it is.
+abbrev pub decode_from : Decoding → Bytes → Bytes
+decode_from plain [] = []
+decode_from percent [] = [ 37 ]
+decode_from (high digit) [] = [ 37, digit ]
+decode_from plain (byte ∷ rest) = cond (eqb byte 37) (decode_from percent rest) (byte ∷ decode_from plain rest)
+decode_from percent (byte ∷ rest) =
+  cond (is_hexdig byte) (decode_from (high byte) rest)
+    (cond (eqb byte 37) (37 ∷ decode_from percent rest) (37 ∷ byte ∷ decode_from plain rest))
+decode_from (high digit) (byte ∷ rest) =
+  cond (is_hexdig byte) ((hex_value digit * 16 + hex_value byte) ∷ decode_from plain rest)
+    (cond (eqb byte 37) (37 ∷ digit ∷ decode_from percent rest) (37 ∷ digit ∷ byte ∷ decode_from plain rest))
+
+abbrev pub percent_decoded : Bytes → Bytes
+percent_decoded = decode_from plain
+
+-- Path arguments. A captured segment is read after percent-decoding it, so `/files/a%20b` captures `a b`.
+-- A number is decimal digits below 2^64; leading zeros are allowed, signs are not.
+abbrev pub number_bound : ℕ
+number_bound = 2 ^ 64
+
+abbrev pub number_of : Bytes → Option ℕ
+number_of text = cond (non_empty text && all is_digit text && ltb (decimal text) number_bound) (Some (decimal text)) None
+
+-- A handler that reads more captures than its route has is a mistake of the application, not of the request.
+abbrev pub internal_error : Reply
+internal_error =
+  empty_reply 500
+    [ 73, 110, 116, 101, 114, 110, 97, 108, 32, 83, 101, 114, 118, 101, 114, 32, 69, 114, 114, 111, 114 ] []
+
+abbrev pub text_at : List Bytes → Result Bytes Reply
+text_at [] = Err internal_error
+text_at (segment ∷ _) = Ok (percent_decoded segment)
+
+abbrev pub number_at : List Bytes → Result ℕ Reply
+number_at [] = Err internal_error
+number_at (segment ∷ _) = elim (number_of (percent_decoded segment)) [ None ↦ Err bad_request | Some n ↦ Ok n ]
+
+abbrev pub rest_of : List Bytes → List Bytes
+rest_of [] = []
+rest_of (_ ∷ more) = more
+
+-- Query arguments: WHATWG URL §5.1, application/x-www-form-urlencoded parsing. The pairs are split on `&`, empty
+-- ones are dropped, each is split at its first `=`, `+` becomes a space, and both sides are percent-decoded. The
+-- bytes are kept as they are, without decoding UTF-8.
+abbrev pub query_of : Bytes → Bytes
+query_of [] = []
+query_of (byte ∷ rest) = cond (eqb byte 63) rest (query_of rest)
+
+abbrev pub pieces_from : Bytes → Bytes → List Bytes
+pieces_from current [] = [ current ]
+pieces_from current (byte ∷ rest) = cond (eqb byte 38) (current ∷ pieces_from [] rest) (pieces_from (current ++ [ byte ]) rest)
+
+abbrev pub plus_as_space : Bytes → Bytes
+plus_as_space [] = []
+plus_as_space (byte ∷ rest) = cond (eqb byte 43) 32 byte ∷ plus_as_space rest
+
+abbrev pub form_value : Bytes → Bytes
+form_value text = percent_decoded (plus_as_space text)
+
+abbrev pub name_from : Bytes → Bytes → Bytes × Bytes
+name_from name [] = (form_value name, [])
+name_from name (byte ∷ rest) = cond (eqb byte 61) (form_value name, form_value rest) (name_from (name ++ [ byte ]) rest)
+
+abbrev pub form_pairs : List Bytes → List (Bytes × Bytes)
+form_pairs [] = []
+form_pairs (piece ∷ more) = cond (non_empty piece) (name_from [] piece ∷ form_pairs more) (form_pairs more)
+
+abbrev pub query_pairs : Request → List (Bytes × Bytes)
+query_pairs request = form_pairs (pieces_from [] (query_of request.head.target))
+
+-- Arguments read in order: the first that can't be read gives the reply, and the handler is not called.
+abbrev pub both : {A B : Type 0} → Result A Reply → Result B Reply → Result (A × B) Reply
+both (Err rejection) _ = Err rejection
+both (Ok _) (Err rejection) = Err rejection
+both (Ok first) (Ok second) = Ok (first, second)
+
+abbrev pub answered : {A : Type 0} → Result A Reply → (A → Reply) → Reply
+answered (Err rejection) _ = rejection
+answered (Ok value) answer = answer value
