@@ -3,12 +3,18 @@ use rill_http::{Field, Reply, Request, ResponseHead};
 
 use rill_http::{is_asterisk, names_server, path_of};
 
-/// What a handler answers, from the segments that its pattern captured and the request.
-/// @req REQ-WEB-003, REQ-WEB-009
+/// What a handler answers, from the segments that its pattern captured and the request. It is given exactly `reads`
+/// captures, the first that its route captured.
+/// @req REQ-WEB-003, REQ-WEB-005, REQ-WEB-009
 pub trait Handle: Drop {
     ghost reply: { Self → List (List ℕ) → specs.Request → specs.Reply };
+    ghost reads: { ℕ };
+
+    fn reads() -> usize
+        ensures { result ≡ specs.taken_count Self-Handle.reads };
 
     fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply
+        requires captures { length captures.now ≡ Self-Handle.reads }
         ensures { result ≡ Self-Handle.reply self.now captures.now request.now }
         ensures framed { specs.answers result ≡ true };
 }
@@ -67,20 +73,25 @@ impl Routes for End {
 }
 
 #[derive(Drop)]
-pub struct Route<H, Next> {
+#[keyed_by(Handle)]
+pub struct Route<H: Handle, Next> {
     method: Vec<u8>,
     pattern: Vec<Segment>,
     handler: H,
     next: Next,
+    ghost captures: { H-Handle.reads ≤ specs.captures_in pattern },
 }
 
-impl<H, Next> Model for Route<H, Next> {
+impl<H: Handle, Next> Model for Route<H, Next> {
     ghost Value = { List ℕ × specs.Pattern × H × Next };
     ghost Route = { λ method pattern handler next. (method, pattern, handler, next) };
 }
 
 impl<H: Handle, Next: Routes> Route<H, Next> {
+    /// A route gives its handler at least as many captures as it reads.
+    /// @req REQ-WEB-001, REQ-WEB-005
     pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Route<H, Next>
+        requires captures { H-Handle.reads ≤ specs.captures_in pattern }
         ensures { result ≡ (method, pattern, handler, next) }
     {
         Route { method, pattern, handler, next }
@@ -89,14 +100,18 @@ impl<H: Handle, Next: Routes> Route<H, Next> {
 
 impl<H: Handle, Next: Routes> Routes for Route<H, Next> {
     ghost table = {
-        λ route. (record { method = route.0; pattern = route.1 }, H-Handle.reply route.2) ∷ Next-Routes.table route.3
+        λ route.
+          (record { method = route.0; pattern = route.1 },
+            λ captures request. H-Handle.reply route.2 (take (specs.taken_count H-Handle.reads) captures) request)
+            ∷ Next-Routes.table route.3
     };
 
     fn call(&self, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
         if same(self.method.as_slice(), method) && matches(self.pattern.as_slice(), path) {
             let mut captures = Vec::new();
             capture_into(self.pattern.as_slice(), path, &mut captures);
-            return Some(self.handler.handle(captures.as_slice(), request));
+            let (read, _) = split_captures(captures.as_slice(), H::reads());
+            return Some(self.handler.handle(read, request));
         }
         self.next.call(method, path, request)
     }
@@ -351,4 +366,11 @@ fn allow_reply(methods: &[Vec<u8>]) -> Reply
     let mut fields = Vec::new();
     fields.push(Field { name: owned(b"Allow"), value });
     empty_reply(405, b"Method Not Allowed", fields)
+}
+
+pub(crate) fn split_captures(captures: &[Vec<u8>], count: usize) -> (&[Vec<u8>], &[Vec<u8>])
+    ensures { result.0.now ≡ take count captures.now }
+    ensures rest { result.1.now ≡ drop count captures.now }
+{
+    if count <= captures.len() { captures.split_at(count) } else { captures.split_at(captures.len()) }
 }
