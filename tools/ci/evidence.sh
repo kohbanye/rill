@@ -1,16 +1,29 @@
 #!/bin/bash
 set -euo pipefail
-output=$(realpath -m "${1:?usage: evidence.sh OUTPUT_DIRECTORY}")
+output=$(realpath -m "${1:?usage: evidence.sh OUTPUT_DIRECTORY BUILD_LOG}")
+build_log=$(realpath "${2:?usage: evidence.sh OUTPUT_DIRECTORY BUILD_LOG}")
 cd "$(dirname "$0")/../.."
 mkdir -p "$output/bin" "$output/verdicts"
 
 bazel_bin=$(bazel info bazel-bin)
-while IFS= read -r axioms; do
-  executable=${axioms%.verdict.axioms}
-  name=$(echo "${executable#"$bazel_bin"/}" | tr / _)
-  [ -f "$executable" ] && cp "$executable" "$output/bin/$name"
-  cp "$axioms" "$output/verdicts/$name.verdict.axioms"
-done < <(find "$bazel_bin" -name '*.verdict.axioms' -not -path '*/external/*')
+executables=0
+while IFS= read -r verdict; do
+  name=$(echo "${verdict#"$bazel_bin"/}" | sed 's/\.verdict$//' | tr / _)
+  cp "$verdict" "$output/bin/$name"
+  if [ -f "$verdict.axioms" ]; then
+    cp "$verdict.axioms" "$output/verdicts/$name.axioms"
+  else
+    : > "$output/verdicts/$name.axioms"
+  fi
+  executables=$((executables + 1))
+done < <(find "$bazel_bin" -name '*.verdict' -type f -size +0 -not -path '*/external/*')
+
+cp "$build_log" "$output/verdicts/build.log"
+
+if [ "$executables" -eq 0 ]; then
+  echo "::error::no verified executable was found" >&2
+  exit 1
+fi
 
 {
   echo "rill_commit=$(git rev-parse HEAD)"

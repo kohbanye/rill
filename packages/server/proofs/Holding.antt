@@ -1,0 +1,245 @@
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Prim.Native.String use String
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_spec.specs.Bytes use Bytes
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ, neg_ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from RattleLanguage.Options use all
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from RattleGuarantees.Calls use is_named
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.List use drop
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.std.specs.System.Io use decode
+from Rattle.std.types use io-Errno
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.rill_server.crate.proofs.Steps use as_error
+from Rattle.rill_server.specs use
+  Follows, Leaves, Phase, Steps, Talks, begun, broke, read_end, stepped, first, gave, next, on, same, talks_on, transient, closing, created, done, listening, opening,
+  reusing, bound, talking
+
+pub eqb-self : (n : ℕ) → eqb n n ≡ true
+eqb-self n = (eqb-eq-true_iff n n).1 refl
+
+-- A call that `next` allows takes the server one phase on.
+pub reaches_step : {respond : Request → Reply} {start phase later : Phase} {before calls after : List Exchange}
+    (call : Exchange) → Steps respond start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
+    → Leaves respond phase later calls → Steps respond start before after later
+reaches_step {phase = phase} {later = later} {calls = calls} {after = after} call reached is_next allowed leaves =
+    stepped calls after phase later call reached is_next allowed leaves
+
+pub reaches_then : {respond : Request → Reply} {start : Phase} {before calls : List Exchange} {middle : Phase}
+    {after : List Exchange} {phase : Phase} → Steps respond start before calls middle → Steps respond middle calls after phase → Steps respond start before after phase
+reaches_then earlier begun = earlier
+reaches_then earlier (stepped calls after phase later call rest is_next allowed leaves) =
+    stepped calls after phase later call (reaches_then earlier rest) is_next allowed leaves
+
+pub reaches_itself : {respond : Request → Reply} (phase : Phase) (calls : List Exchange) → Steps respond phase calls calls phase
+reaches_itself _ _ = begun
+
+pub follows_step : {respond : Request → Reply} {start phase later : Phase} {before calls after : List Exchange}
+    (call : Exchange) → Steps respond start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
+    → Leaves respond phase later calls → Follows respond start before after
+follows_step {later = later} call reached is_next allowed leaves = (later, reaches_step call reached is_next allowed leaves)
+
+-- Some phase follows, whichever it is.
+pub some_phase : (option : Option Phase) → elim option [ None ↦ false | Some _ ↦ true ] ≡ true
+    → (phase : Phase) × (option ≡ Some phase)
+some_phase None refused = absurd (cc refused)
+some_phase (Some phase) _ = (phase, refl)
+
+both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true true _ = (refl, refl)
+both false _ refused = absurd (cc refused)
+both true false refused = absurd (cc refused)
+
+talks-steps : {respond : Request → Reply} {start : Phase} {before : List Exchange} (listener connection : ℕ)
+    (base ours : List Exchange) → Steps respond start before base (talking listener connection)
+    → all (talks_on connection) ours ≡ true → Steps respond start before (base ++ ours) (talking listener connection)
+talks-steps {respond} {start} {before} listener connection base [] reached _ =
+    subst (λ calls. Steps respond start before calls (talking listener connection)) (sym (append-nil base)) reached
+talks-steps {respond} {start} {before} listener connection base (call ∷ rest) reached talks =
+    let parts = both (talks_on connection call) (all (talks_on connection) rest) talks in
+    let stays : next (talking listener connection) call ≡ Some (talking listener connection) = rw parts.0 refl in
+    let once = stepped base (base ++ [ call ]) (talking listener connection) (talking listener connection) call reached refl stays tt in
+    subst (λ calls. Steps respond start before calls (talking listener connection)) (append_assoc base [ call ] rest)
+      (talks-steps listener connection (base ++ [ call ]) rest once parts.1)
+
+-- Reading and writing the connection keeps the server talking on it.
+pub talks_reach : {respond : Request → Reply} {start : Phase} {before base calls : List Exchange} {listener connection : ℕ}
+    → Steps respond start before base (talking listener connection) → Talks connection base calls
+    → Steps respond start before calls (talking listener connection)
+talks_reach {respond} {start} {before} {base} {calls} {listener} {connection} reached talks =
+    subst (λ after. Steps respond start before after (talking listener connection)) talks.1
+      (talks-steps listener connection base talks.0 reached talks.2)
+
+all-append : (check : Exchange → Bool) (calls more : List Exchange)
+    → all check calls ≡ true → all check more ≡ true → all check (calls ++ more) ≡ true
+all-append _ [] _ _ rest = rest
+all-append check (call ∷ calls) more here rest =
+    let parts = both (check call) (all check calls) here in
+    rw parts.0 (all-append check calls more parts.1 rest)
+
+pub talks_then : {connection : ℕ} {before calls after : List Exchange}
+    → Talks connection before calls → Talks connection calls after → Talks connection before after
+talks_then {connection} {before} earlier later =
+    ( earlier.0 ++ later.0,
+      sym (append_assoc before earlier.0 later.0) ∙ ap (◌++ later.0) earlier.1 ∙ later.1,
+      all-append (talks_on connection) earlier.0 later.0 earlier.2 later.2 )
+
+pub talks_step : {connection : ℕ} {before calls after : List Exchange} (call : Exchange)
+    → Talks connection before calls → calls ++ [ call ] ≡ after → talks_on connection call ≡ true
+    → Talks connection before after
+talks_step {connection} {before} {calls} {after} call talks is_next allowed =
+    talks_then talks ([ call ], is_next, rw allowed refl)
+
+pub talks_itself : (connection : ℕ) (calls : List Exchange) → Talks connection calls calls
+talks_itself _ calls = ([], append-nil calls, refl)
+
+pub on_file : (name : String) (file : ℕ) (call : Exchange) → call.request.name ≡ name
+    → first call.request.arguments ≡ file → is_named name call.request.name ≡ true → on name file call ≡ true
+on_file name file call _ at named = rw (named, at, eqb-self file) refl
+
+pub gave_itself : (result : ℤ) → pos 0 ≤ℤ result → gave result (positive_part result) ≡ true
+gave_itself (pos it) _ = grind
+gave_itself (negsuc _) nonnegative = absurd (grind only (nonnegative))
+
+pub same-self : (bytes : List ℕ) → same bytes bytes ≡ true
+same-self [] = refl
+same-self (x ∷ rest) = grind (same-self rest)
+
+pub talks_read : (connection : ℕ) (call : Exchange) → call.request.name ≡ "read"
+    → (size : ℕ) → call.request.arguments ≡ [ connection, size ] → talks_on connection call ≡ true
+talks_read connection call named _ given = rw (named, given, eqb-self connection) refl
+
+pub talks_write : (connection : ℕ) (call : Exchange) → call.request.name ≡ "write"
+    → (size : ℕ) → call.request.arguments ≡ [ connection, size ] → talks_on connection call ≡ true
+talks_write connection call named _ given = rw (named, given, eqb-self connection) refl
+
+-- `accept4` on the listener, with the flags the server passes.
+abbrev pub accepts : ℕ → Exchange → Bool
+accepts listener call = on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 524288 ]
+
+-- `accept4` on the listener failed with an error that passes: the server accepts again.
+pub accept_passes : (listener : ℕ) (call : Exchange) → accepts listener call ≡ true
+    → (result : ℤ) → call.result ≡ result → result <ℤ pos 0 → transient (neg_ℤ result) ≡ true
+    → next (listening listener) call ≡ Some (listening listener)
+accept_passes _ _ _ (pos _) _ below _ = absurd (grind only (below))
+accept_passes _ _ accepting (negsuc _) answered _ passes = rw (accepting, answered, passes) refl
+
+-- `accept4` gave a descriptor: a new connection, or the listener's own number, which the server skips.
+pub accept_gives : (listener : ℕ) (call : Exchange) → accepts listener call ≡ true
+    → (result : ℤ) → call.result ≡ result → pos 0 ≤ℤ result → result ≤ℤ pos 2147483647
+    → next (listening listener) call
+      ≡ Some (cond (eqb (positive_part result) listener) (listening listener) (talking listener (positive_part result)))
+accept_gives _ _ accepting (pos it) answered _ below =
+    let small : ltb it 2147483648 ≡ true = grind only (below) in
+    rw (accepting, answered, small) refl
+accept_gives _ _ _ (negsuc _) _ nonnegative _ = absurd (grind only (nonnegative))
+
+pub accept_gives_up : (listener : ℕ) (call : Exchange) → accepts listener call ≡ true
+    → (result : ℤ) → call.result ≡ result
+    → ((result <ℤ pos 0) × (transient (neg_ℤ result) ≡ false)) ⊎ (pos 2147483647 <ℤ result)
+    → next (listening listener) call ≡ Some (closing listener)
+accept_gives_up _ _ accepting (pos it) answered outside =
+    let large : ltb it 2147483648 ≡ false =
+        elim outside [ inl below ↦ absurd (grind only (below.0)) | inr above ↦ grind only (above) ] in
+    rw (accepting, answered, large) refl
+accept_gives_up _ _ accepting (negsuc errno) answered outside =
+    let stays : transient (neg_ℤ (negsuc errno)) ≡ false =
+        elim outside [ inl below ↦ below.1 | inr above ↦ absurd (grind only (above)) ] in
+    rw (accepting, answered, stays) refl
+
+-- Closing the connection: the server accepts the next.
+pub talk_closes : (listener connection : ℕ) (call : Exchange) → call.request.name ≡ "close"
+    → first call.request.arguments ≡ connection → next (talking listener connection) call ≡ Some (listening listener)
+talk_closes _ connection call named at = rw (named, at, eqb-self connection) refl
+
+pub closing_closes : (listener : ℕ) (call : Exchange) → call.request.name ≡ "close"
+    → first call.request.arguments ≡ listener → next (closing listener) call ≡ Some done
+closing_closes listener call named at = rw (named, at, eqb-self listener) refl
+
+-- A setup call gave 0, or did not.
+pub succeeded : (result : ℤ) → result ≡ pos 0 → gave result 0 ≡ true
+succeeded _ is_zero = rw is_zero refl
+
+pub failed : (result : ℤ) → result ≢ pos 0 → gave result 0 ≡ false
+failed (pos zero) nonzero = absurd (nonzero refl)
+failed (pos (suc _)) _ = grind
+failed (negsuc _) _ = refl
+
+-- `socket` gave a descriptor, or did not.
+pub socket_gives : (address : Bytes) (call : Exchange)
+    → is_named "socket" call.request.name && same call.request.arguments [ 2, 524289, 0 ] ≡ true
+    → (result : ℤ) → call.result ≡ result → pos 0 ≤ℤ result → result ≤ℤ pos 2147483647
+    → next (opening address) call ≡ Some (created address (positive_part result))
+socket_gives _ _ allowed (pos it) answered _ below =
+    let small : ltb it 2147483648 ≡ true = grind only (below) in
+    rw (allowed, answered, small) refl
+socket_gives _ _ _ (negsuc _) _ nonnegative _ = absurd (grind only (nonnegative))
+
+pub socket_fails : (address : Bytes) (call : Exchange)
+    → is_named "socket" call.request.name && same call.request.arguments [ 2, 524289, 0 ] ≡ true
+    → (result : ℤ) → call.result ≡ result → (result <ℤ pos 0) ⊎ (pos 2147483647 <ℤ result)
+    → next (opening address) call ≡ Some done
+socket_fails _ _ allowed (pos it) answered outside =
+    let large : ltb it 2147483648 ≡ false =
+        elim outside [ inl below ↦ absurd (grind only (below)) | inr above ↦ grind only (above) ] in
+    rw (allowed, answered, large) refl
+socket_fails _ _ allowed (negsuc _) answered _ = rw (allowed, answered) refl
+
+pub accept_connects : (listener : ℕ) (call : Exchange) → accepts listener call ≡ true
+    → (result : ℤ) → call.result ≡ result → pos 0 ≤ℤ result → result ≤ℤ pos 2147483647
+    → (connection : ℕ) → connection ≡ positive_part result → connection ≢ listener
+    → next (listening listener) call ≡ Some (talking listener connection)
+accept_connects listener call accepting result answered low high connection is other =
+    let differ : eqb (positive_part result) listener ≡ false =
+        (eqb-eq-false_iff (positive_part result) listener).1 (λ same. other (is ∙ same)) in
+    let picked : Some (cond (eqb (positive_part result) listener) (listening listener) (talking listener (positive_part result)))
+        ≡ Some (talking listener connection) = rw (differ, ← is) refl in
+    accept_gives listener call accepting result answered low high ∙ picked
+
+pub accept_skips : (listener : ℕ) (call : Exchange) → accepts listener call ≡ true
+    → (result : ℤ) → call.result ≡ result → pos 0 ≤ℤ result → result ≤ℤ pos 2147483647
+    → positive_part result ≡ listener → next (listening listener) call ≡ Some (listening listener)
+accept_skips listener call accepting result answered low high same =
+    let picked : Some (cond (eqb (positive_part result) listener) (listening listener) (talking listener (positive_part result)))
+        ≡ Some (listening listener) = rw (same, eqb-self listener) refl in
+    accept_gives listener call accepting result answered low high ∙ picked
+
+-- A read or write gave an error other than `EINTR`.
+pub error_broke : (counted : ℕ → Bool) (answer : ℤ) (result : Result ℕ io-Errno) (error : io-Errno)
+    → result ≡ decode Ok as_error answer → result ≡ Err error → error.field-0 ≢ 4
+    → elim answer [ pos it ↦ counted it | negsuc errno ↦ not (eqb errno 3) ] ≡ true
+error_broke _ (pos _) _ _ decoded failed _ = absurd (cc (decoded, failed))
+error_broke _ (negsuc errno) result error decoded failed other =
+    let errored : Err error ≡ Err (record { field-0 = suc errno }) = sym failed ∙ decoded in
+    let same : error ≡ record { field-0 = suc errno } = cc errored in
+    let number : error.field-0 ≡ suc errno = ap (λ e. e.field-0) same in
+    let differ : errno ≢ 3 = λ three. other (number ∙ ap suc three) in
+    rw ((eqb-eq-false_iff errno 3).1 differ) refl
+
+pub nothing_broke : (failing : ℕ → Bool) (answer : ℤ) (result : Result ℕ io-Errno) → result ≡ decode Ok as_error answer
+    → result ≡ Ok 0 → elim answer [ pos it ↦ eqb it 0 | negsuc errno ↦ failing errno ] ≡ true
+nothing_broke _ (pos it) _ decoded took =
+    let none : it ≡ 0 = cc (decoded, took) in
+    rw none refl
+nothing_broke _ (negsuc _) _ decoded took = absurd (cc (decoded, took))
+
+pub read_ended : (connection : ℕ) (call : Exchange) (size : ℕ) → call.request.name ≡ "read"
+    → call.request.arguments ≡ [ connection, size ]
+    → elim call.result [ pos it ↦ eqb it 0 | negsuc _ ↦ false ] ≡ true → read_end connection call ≡ true
+read_ended connection call _ named given empty = rw (named, given, eqb-self connection, empty) refl
+
+pub read_broke : (connection : ℕ) (call : Exchange) (size : ℕ) → call.request.name ≡ "read"
+    → call.request.arguments ≡ [ connection, size ]
+    → elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3) ] ≡ true → broke connection call ≡ true
+read_broke connection call _ named given failing = rw (named, given, eqb-self connection, failing) refl
+
+pub write_broke : (connection : ℕ) (call : Exchange) (size : ℕ) → call.request.name ≡ "write"
+    → call.request.arguments ≡ [ connection, size ]
+    → elim call.result [ pos it ↦ eqb it 0 | negsuc errno ↦ not (eqb errno 3) ] ≡ true → broke connection call ≡ true
+write_broke connection call _ named given failing = rw (named, given, eqb-self connection, failing) refl

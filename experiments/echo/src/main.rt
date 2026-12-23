@@ -1,0 +1,80 @@
+//! Serves one connection at a time on 127.0.0.1:8080, writing back what it reads.
+
+#![never_panics]
+
+use std::io::{self, Errno};
+use std::os::linux;
+
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const SOCK_CLOEXEC: u32 = 0x80000;
+const BACKLOG: u32 = 128;
+
+fn loopback_8080() -> [u8; 16]
+    ensures { result ≡ specs.loopback_8080 }
+{
+    [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// A write may take only some of the bytes.
+fn write_all(connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
+    requires io { specs.Lagging connection io.old bytes.now × (length bytes.now ≤ 4096) }
+    always io { specs.Own specs.Echoing io.log }
+    ensures io { elim result [ Ok _ ↦ specs.Lagging connection io.new [] | Err _ ↦ specs.Echoing io.new ] }
+{
+    while bytes.len() > 0 {
+        let written = io::write(connection, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+fn echo(connection: u32) -> Result<(), Errno>
+    requires io { specs.Lagging connection io.old [] }
+    always io { specs.Own specs.Echoing io.log }
+    ensures io { specs.Echoing io.new }
+{
+    let mut buffer = [0; 4096];
+    loop {
+        let count = io::read(connection, &mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        write_all(connection, buffer.split_at(count).0)?;
+    }
+}
+
+fn serve(listener: u32) -> u8
+    requires io { specs.Echoing io.old }
+    always io { specs.Own specs.Echoing io.log }
+{
+    loop {
+        let mut address = [0; 128];
+        let mut size = [128, 0, 0, 0];
+        let answer = linux::accept4(listener, &mut address, &mut size, SOCK_CLOEXEC);
+        if answer < 0 || answer > 0x7fff_ffff {
+            return 1;
+        }
+        let connection = answer as u32;
+        let _ = echo(connection);
+        unsafe { linux::close(connection) };
+    }
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Echoing io.log }
+{
+    let answer = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if answer < 0 || answer > 0x7fff_ffff {
+        return 1;
+    }
+    let listener = answer as u32;
+    if linux::bind(listener, Some(&loopback_8080()), 16) != 0 {
+        return 1;
+    }
+    if linux::listen(listener, BACKLOG) != 0 {
+        return 1;
+    }
+    serve(listener)
+}
