@@ -129,13 +129,13 @@ rill::router! {
 pub async fn get_user(
     State(state): State<AppState>,
     Path(id): Path<UserId>,
-    session: Authenticated<Session>,
+    session: &Session,
 ) -> Result<Json<User>, AppError>
-    ensures { specs.users.GetUser state.model session.principal id result }
+    ensures { specs.users.GetUser state.model session id result }
 ```
 
-- **Authentication**: `Authenticated<P>` has private fields and a ghost proof that credentials were verified, so only `rill-web::auth` can create one.
-- **Authorization**: the application states its policy as one AnTT relation, `Allowed principal action resource`. Protected operations require a `Permit` that carries that evidence.
+- **Authentication**: an application's `Access` authenticates a principal from the request head. A `Protected` handler names its access, and `handle` requires a proof that this access value authenticated the principal from the request.
+- **Authorization**: the same `Access` states the policy as one predicate over the principal, the handler's operation, its captures and the request. `handle` also requires a proof that the policy permits them. `Guard` checks both and otherwise answers 401 with a challenge or 403.
 - **Shared state**: updates run under a leveled mutex, where only total code is allowed. Transitions are specified as `Step state command state' output`, and a ghost log proves that concurrent updates linearize.
 
 ### rill-codec

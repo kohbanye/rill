@@ -1,0 +1,171 @@
+use core::marker::Model;
+use rill_http::{Field, Reply, Request, RequestHead, ResponseHead};
+
+use crate::reply::{IntoReply, Status};
+use crate::router::{owned, split_captures, Handle};
+
+/// An application's access control: who a request comes from, the one predicate that says whether a principal may do
+/// an operation on the request and the captures its handler reads, and the challenges that a 401 offers for a request.
+/// @req REQ-WEB-010, REQ-WEB-011
+pub trait Access: Drop {
+    type Principal: Drop;
+    type Operation: Drop;
+
+    ghost authenticated: { Self → specs.RequestHead → Option Self-Principal };
+    ghost permits: { Self → Self-Principal → Self-Operation → List (List ℕ) → specs.Request → Bool };
+    ghost challenge: { Self → specs.RequestHead → List ℕ };
+    ghost denial: { Self → Self-Principal → specs.Request → Option (List ℕ) };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<Self::Principal>
+        ensures { result ≡ Self-Access.authenticated self.now head.now };
+
+    fn permits(
+        &self,
+        who: &Self::Principal,
+        operation: &Self::Operation,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> bool
+        ensures { result ≡ Self-Access.permits self.now who.now operation.now captures.now request.now };
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8>
+        ensures { result ≡ Self-Access.challenge self.now head.now }
+        ensures valid { specs.are_challenges result ≡ true };
+
+    fn denial(&self, who: &Self::Principal, request: &Request) -> Option<Vec<u8>>
+        ensures { result ≡ Self-Access.denial self.now who.now request.now }
+        ensures valid { (challenges : List ℕ) → result ≡ Some challenges → specs.are_challenges challenges ≡ true };
+}
+
+/// A handler that may be called only for a principal that its own access control authenticated from the request and
+/// permits its operation: each caller has to show both, of the access value itself. Its replies are kept from caches.
+/// @req REQ-WEB-010, REQ-WEB-011
+pub trait Protected: Drop {
+    type Access: Access;
+
+    ghost access: { Self → Self-Access };
+    ghost operation: { Self → Self-Access-Operation };
+    ghost reads: { ℕ };
+    ghost reply: { Self → Self-Access-Principal → List (List ℕ) → specs.Request → specs.Reply };
+
+    fn reads() -> usize
+        ensures { result ≡ specs.taken_count Self-Protected.reads };
+
+    fn operation(&self) -> <Self::Access as Access>::Operation
+        ensures { result ≡ Self-Protected.operation self.now };
+
+    fn handle(
+        &self,
+        control: &Self::Access,
+        who: &<Self::Access as Access>::Principal,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> Reply
+        requires own_access { control.now ≡ Self-Protected.access self.now }
+        requires authenticated { Self-Access-Access.authenticated control.now request.now.head ≡ Some who.now }
+        requires permitted {
+            Self-Access-Access.permits control.now who.now (Self-Protected.operation self.now) captures.now request.now
+              ≡ true
+        }
+        requires captures { length captures.now ≡ Self-Protected.reads }
+        ensures { result ≡ Self-Protected.reply self.now who.now captures.now request.now }
+        ensures framed { specs.answers result ≡ true }
+        ensures uncached { specs.uncached result.head.fields ≡ true };
+}
+
+/// A protected handler behind its access control: 401 with the challenge if no principal is authenticated, 403 if
+/// the policy does not permit the request, and otherwise the handler's reply.
+/// @req REQ-WEB-010, REQ-WEB-011
+#[derive(Drop)]
+#[keyed_by(Protected)]
+pub struct Guard<H: Protected> {
+    access: H::Access,
+    handler: H,
+    ghost pinned: { access ≡ H-Protected.access handler },
+}
+
+impl<H: Protected> Guard<H> {
+    /// @req REQ-WEB-010, REQ-WEB-011
+    pub fn new(access: H::Access, handler: H) -> Guard<H>
+        requires { access ≡ H-Protected.access handler }
+        ensures { result ≡ (access, handler) }
+    {
+        Guard { access, handler }
+    }
+}
+
+impl<H: Protected> Model for Guard<H> {
+    ghost Value = { H-Access × H };
+    ghost Guard = { λ access handler. (access, handler) };
+}
+
+impl<H: Protected> Handle for Guard<H> {
+    ghost reads = { H-Protected.reads };
+    ghost reply = {
+        λ guard captures request.
+          specs.guarded (H-Access-Access.authenticated guard.0 request.head)
+            (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures request)
+            (H-Access-Access.challenge guard.0 request.head) (λ who. H-Access-Access.denial guard.0 who request)
+            (λ who. H-Protected.reply guard.1 who captures request)
+    };
+
+    fn reads() -> usize {
+        H::reads()
+    }
+
+    fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply {
+        match self.access.authenticate(&request.head) {
+            None => unauthorized(self.access.challenge(&request.head)),
+            Some(who) => {
+                if self.access.permits(&who, &self.handler.operation(), captures, request) {
+                    self.handler.handle(&self.access, &who, captures, request)
+                } else {
+                    forbidden(self.access.denial(&who, request))
+                }
+            }
+        }
+    }
+}
+
+fn unauthorized(challenge: Vec<u8>) -> Reply
+    requires { specs.are_challenges challenge ≡ true }
+    ensures { result ≡ specs.unauthorized challenge }
+    ensures framed { specs.answers result ≡ true }
+{
+    let mut fields = Vec::new();
+    fields.push(Field {
+        name: owned(&[b'W', b'W', b'W', b'-', b'A', b'u', b't', b'h', b'e', b'n', b't', b'i', b'c', b'a', b't', b'e']),
+        value: challenge,
+    });
+    fields.push(Field {
+        name: owned(&[b'C', b'a', b'c', b'h', b'e', b'-', b'C', b'o', b'n', b't', b'r', b'o', b'l']),
+        value: owned(&[b'n', b'o', b'-', b's', b't', b'o', b'r', b'e']),
+    });
+    let reason = owned(&[b'U', b'n', b'a', b'u', b't', b'h', b'o', b'r', b'i', b'z', b'e', b'd']);
+    Reply { head: ResponseHead { status: 401, reason, fields }, body: Vec::new() }
+}
+
+fn forbidden(challenges: Option<Vec<u8>>) -> Reply
+    requires { (given : List ℕ) → challenges ≡ Some given → specs.are_challenges given ≡ true }
+    ensures { result ≡ specs.forbidden challenges }
+    ensures framed { specs.answers result ≡ true }
+{
+    match challenges {
+        None => Status::forbidden().into_reply(),
+        Some(challenges) => {
+            let mut fields = Vec::new();
+            fields.push(Field {
+                name: owned(&[
+                    b'W', b'W', b'W', b'-', b'A', b'u', b't', b'h', b'e', b'n', b't', b'i', b'c', b'a', b't', b'e',
+                ]),
+                value: challenges,
+            });
+            fields.push(Field {
+                name: owned(&[b'C', b'a', b'c', b'h', b'e', b'-', b'C', b'o', b'n', b't', b'r', b'o', b'l']),
+                value: owned(&[b'n', b'o', b'-', b's', b't', b'o', b'r', b'e']),
+            });
+            let reason = owned(&[b'F', b'o', b'r', b'b', b'i', b'd', b'd', b'e', b'n']);
+            Reply { head: ResponseHead { status: 403, reason, fields }, body: Vec::new() }
+        }
+    }
+}
