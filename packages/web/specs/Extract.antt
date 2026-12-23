@@ -1,0 +1,137 @@
+-- @req REQ-WEB-004, REQ-WEB-005, REQ-CODEC-007
+-- What a handler's arguments read from a request, and the reply when one of them can't be read.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, ltb, min, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌,
+  ◌++◌, ◌∷◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, decimal, is_digit, non_empty, to_lower
+from Rattle.rill_http.specs.Authority use is_hexdig
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_web.specs.Dispatch use answers, bad_request, empty_reply
+
+abbrev pub hex_value : ℕ → ℕ
+hex_value byte = cond (is_digit byte) (byte - 48) (to_lower byte - 87)
+
+-- How far a `%` triplet has been read.
+pub data Decoding : Type 0 where
+  plain : Decoding
+  percent : Decoding
+  high : ℕ → Decoding
+
+-- WHATWG URL §1.3, percent-decode: `%` and two hex digits stand for one byte; any other `%` stays as it is.
+abbrev pub decode_from : Decoding → Bytes → Bytes
+decode_from plain [] = []
+decode_from percent [] = [ 37 ]
+decode_from (high digit) [] = [ 37, digit ]
+decode_from plain (byte ∷ rest) = cond (eqb byte 37) (decode_from percent rest) (byte ∷ decode_from plain rest)
+decode_from percent (byte ∷ rest) =
+  cond (is_hexdig byte) (decode_from (high byte) rest)
+    (cond (eqb byte 37) (37 ∷ decode_from percent rest) (37 ∷ byte ∷ decode_from plain rest))
+decode_from (high digit) (byte ∷ rest) =
+  cond (is_hexdig byte) ((hex_value digit * 16 + hex_value byte) ∷ decode_from plain rest)
+    (cond (eqb byte 37) (37 ∷ digit ∷ decode_from percent rest) (37 ∷ digit ∷ byte ∷ decode_from plain rest))
+
+abbrev pub percent_decoded : Bytes → Bytes
+percent_decoded = decode_from plain
+
+-- Path arguments. A captured segment is read after percent-decoding it, so `/files/a%20b` captures `a b`. A capture
+-- that encodes `/` as `%2F` is refused with 400, as Apache httpd does by default: decoded, `..%2Fsecret` would be
+-- `../secret`, a path that neither the router nor a proxy before it saw. Other bytes, NUL and bytes that are not
+-- UTF-8 included, are kept as they decode.
+abbrev pub has_encoded_slash : Bytes → Bool
+has_encoded_slash [] = false
+has_encoded_slash (byte ∷ rest) =
+  (eqb byte 37 && elim rest [ [] ↦ false | two ∷ after ↦ eqb two 50 && elim after [ [] ↦ false | f ∷ _ ↦ eqb (to_lower f) 102 ] ])
+    || has_encoded_slash rest
+
+abbrev pub capture_text : Bytes → Result Bytes Reply
+capture_text segment = cond (has_encoded_slash segment) (Err bad_request) (Ok (percent_decoded segment))
+
+-- A number is decimal digits below 2^64; leading zeros are allowed, signs are not.
+abbrev pub number_bound : ℕ
+number_bound = 2 ^ 64
+
+abbrev pub number_of : Bytes → Option ℕ
+number_of text = cond (non_empty text && all is_digit text && ltb (decimal text) number_bound) (Some (decimal text)) None
+
+-- A handler that reads more captures than its route has is a mistake of the application, not of the request, so
+-- it gets 500 and not the 4xx of REQ-WEB-005, which is for requests that can't be read.
+abbrev pub internal_error : Reply
+internal_error =
+  empty_reply 500
+    [ 73, 110, 116, 101, 114, 110, 97, 108, 32, 83, 101, 114, 118, 101, 114, 32, 69, 114, 114, 111, 114 ] []
+
+abbrev pub text_at : List Bytes → Result Bytes Reply
+text_at [] = Err internal_error
+text_at (segment ∷ _) = capture_text segment
+
+abbrev pub number_at : List Bytes → Result ℕ Reply
+number_at [] = Err internal_error
+number_at (segment ∷ _) =
+  elim (number_of (percent_decoded segment)) [ None ↦ Err bad_request | Some n ↦ Ok n ]
+
+-- How many captures two arguments take, at most the largest `usize`: no route has that many.
+abbrev pub taken_by_both : ℕ → ℕ → ℕ
+taken_by_both first second = first + second
+
+-- How many captures an argument takes, as a `usize`; more than there can be is as good as `usize::MAX`.
+abbrev pub taken_count : ℕ → ℕ
+taken_count taken = min taken (2 ^ 64 - 1)
+
+-- Query arguments: WHATWG URL §5.1, application/x-www-form-urlencoded parsing. The pairs are split on `&`, empty
+-- ones are dropped, each is split at its first `=`, `+` becomes a space, and both sides are percent-decoded. The
+-- bytes are kept as they are, without decoding UTF-8. Reading the pairs never fails; typed query parameters, which
+-- can, come with the decoders of REQ-CODEC.
+abbrev pub query_of : Bytes → Bytes
+query_of [] = []
+query_of (byte ∷ rest) = cond (eqb byte 63) rest (query_of rest)
+
+abbrev pub pieces_from : Bytes → Bytes → List Bytes
+pieces_from current [] = [ current ]
+pieces_from current (byte ∷ rest) = cond (eqb byte 38) (current ∷ pieces_from [] rest) (pieces_from (current ++ [ byte ]) rest)
+
+abbrev pub plus_as_space : Bytes → Bytes
+plus_as_space [] = []
+plus_as_space (byte ∷ rest) = cond (eqb byte 43) 32 byte ∷ plus_as_space rest
+
+abbrev pub form_value : Bytes → Bytes
+form_value text = percent_decoded (plus_as_space text)
+
+abbrev pub before_equals : Bytes → Bytes
+before_equals [] = []
+before_equals (byte ∷ rest) = cond (eqb byte 61) [] (byte ∷ before_equals rest)
+
+abbrev pub after_equals : Bytes → Bytes
+after_equals [] = []
+after_equals (byte ∷ rest) = cond (eqb byte 61) rest (after_equals rest)
+
+abbrev pub form_pair : Bytes → Bytes × Bytes
+form_pair piece = (form_value (before_equals piece), form_value (after_equals piece))
+
+abbrev pub form_pairs : List Bytes → List (Bytes × Bytes)
+form_pairs [] = []
+form_pairs (piece ∷ more) = cond (non_empty piece) (form_pair piece ∷ form_pairs more) (form_pairs more)
+
+abbrev pub query_pairs : Request → List (Bytes × Bytes)
+query_pairs request = form_pairs (pieces_from [] (query_of request.head.target))
+
+-- Arguments read in order: the first that can't be read gives the reply, and the handler is not called.
+abbrev pub both : {A B : Type 0} → Result A Reply → Result B Reply → Result (A × B) Reply
+both (Err rejection) _ = Err rejection
+both (Ok _) (Err rejection) = Err rejection
+both (Ok first) (Ok second) = Ok (first, second)
+
+abbrev pub answered : {A : Type 0} → Result A Reply → (A → Reply) → Reply
+answered (Err rejection) _ = rejection
+answered (Ok value) answer = answer value
+
+-- A 4xx that a handler may give.
+abbrev pub client_error : Reply → Bool
+client_error reply = answers reply && leb 400 reply.head.status && ltb reply.head.status 500
+
+-- How an argument that takes `taken` captures, of `available`, may end. It succeeds only if the captures are there.
+-- It is refused with a 4xx (REQ-WEB-005), or, only if they are not there, with a 500 such as `internal_error`.
+abbrev pub settles : {A : Type 0} → ℕ → ℕ → Result A Reply → Bool
+settles taken available (Ok _) = leb taken available
+settles taken available (Err rejection) =
+  client_error rejection || (answers rejection && ltb available taken && eqb rejection.head.status 500)

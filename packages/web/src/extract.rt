@@ -1,0 +1,431 @@
+use core::marker::Model;
+use rill_http::{Reply, Request};
+
+use crate::router::{bad_request, empty_reply, owned, Handle};
+
+ghost { from Prim.Native.Nat use suc };
+
+fn is_hexdig(byte: u8) -> bool
+    ensures { result ≡ specs.is_hexdig byte }
+{
+    (b'0' <= byte && byte <= b'9') || (b'A' <= byte && byte <= b'F') || (b'a' <= byte && byte <= b'f')
+}
+
+fn to_lower(byte: u8) -> u8
+    ensures { result ≡ specs.to_lower byte }
+{
+    if b'A' <= byte && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+/// What a handler's argument reads from the captures of its route and from the request. An argument is given only
+/// the first `taken` captures, and the next argument the ones after them. It succeeds only if those captures are
+/// there, and is refused with a 4xx, or with the 500 of `internal_error` only if they are not.
+/// @req REQ-WEB-004, REQ-WEB-005
+pub trait Extract: Drop {
+    ghost taken: { ℕ };
+    ghost extracted: { List (List ℕ) → specs.Request → Result Self specs.Reply };
+
+    fn taken() -> usize
+        ensures { result ≡ specs.taken_count Self-Extract.taken };
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Self, Reply>
+        ensures { result ≡ Self-Extract.extracted captures.now request.now }
+        ensures framed { specs.settles Self-Extract.taken (length captures.now) result ≡ true };
+}
+
+/// A captured segment, percent-decoded.
+#[derive(Drop)]
+pub struct Text(pub Vec<u8>);
+
+impl Model for Text {
+    ghost Value = { List ℕ };
+    ghost Text = { λ bytes. bytes };
+}
+
+impl Extract for Text {
+    ghost taken = { 1 };
+    ghost extracted = { λ captures _. specs.text_at captures };
+
+    fn taken() -> usize {
+        1
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Text, Reply> {
+        match captures.split_first() {
+            None => Err(internal_error()),
+            Some((first, _)) => {
+                if has_encoded_slash(first.as_slice()) {
+                    Err(bad_request())
+                } else {
+                    Ok(Text(percent_decoded(first.as_slice())))
+                }
+            }
+        }
+    }
+}
+
+/// A captured segment read as a decimal number.
+#[derive(Clone, Copy, Drop)]
+pub struct Number(pub u64);
+
+impl Model for Number {
+    ghost Value = { ℕ };
+    ghost Number = { λ n. n };
+}
+
+impl Extract for Number {
+    ghost taken = { 1 };
+    ghost extracted = { λ captures _. specs.number_at captures };
+
+    fn taken() -> usize {
+        1
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Number, Reply> {
+        match captures.split_first() {
+            None => Err(internal_error()),
+            Some((first, _)) => match number_of(percent_decoded(first.as_slice()).as_slice()) {
+                None => Err(bad_request()),
+                Some(n) => Ok(Number(n)),
+            },
+        }
+    }
+}
+
+/// The name and value pairs of the query.
+#[derive(Drop)]
+pub struct Query(pub Vec<(Vec<u8>, Vec<u8>)>);
+
+impl Model for Query {
+    ghost Value = { List (List ℕ × List ℕ) };
+    ghost Query = { λ pairs. pairs };
+}
+
+impl Extract for Query {
+    ghost taken = { 0 };
+    ghost extracted = { λ _ request. Ok (specs.query_pairs request) };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Query, Reply> {
+        Ok(Query(form_pairs(query_of(request.head.target.as_slice()))))
+    }
+}
+
+/// The body of the request.
+#[derive(Drop)]
+pub struct Body(pub Vec<u8>);
+
+impl Model for Body {
+    ghost Value = { List ℕ };
+    ghost Body = { λ bytes. bytes };
+}
+
+impl Extract for Body {
+    ghost taken = { 0 };
+    ghost extracted = { λ _ request. Ok request.body };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Body, Reply> {
+        Ok(Body(owned(request.body.as_slice())))
+    }
+}
+
+impl<A: Extract, B: Extract> Extract for (A, B) {
+    ghost taken = { specs.taken_by_both A-Extract.taken B-Extract.taken };
+    ghost extracted = {
+        λ captures request.
+          specs.both (A-Extract.extracted (take (specs.taken_count A-Extract.taken) captures) request)
+            (B-Extract.extracted (take (specs.taken_count B-Extract.taken) (drop (specs.taken_count A-Extract.taken) captures)) request)
+    };
+
+    fn taken() -> usize {
+        let first = A::taken();
+        let second = B::taken();
+        if usize::MAX - first < second { usize::MAX } else { first + second }
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<(A, B), Reply> {
+        let (own, rest) = split_captures(captures, A::taken());
+        let first = match A::extract(own, request) {
+            Err(rejection) => return Err(rejection),
+            Ok(first) => first,
+        };
+        let (next, _) = split_captures(rest, B::taken());
+        match B::extract(next, request) {
+            Err(rejection) => Err(rejection),
+            Ok(second) => Ok((first, second)),
+        }
+    }
+}
+
+fn split_captures(captures: &[Vec<u8>], count: usize) -> (&[Vec<u8>], &[Vec<u8>])
+    ensures { result.0.now ≡ take count captures.now }
+    ensures rest { result.1.now ≡ drop count captures.now }
+{
+    if count <= captures.len() { captures.split_at(count) } else { captures.split_at(captures.len()) }
+}
+
+/// A handler that is called with what its input extracts, and only if all of it could be read.
+/// @req REQ-WEB-004, REQ-WEB-005
+pub trait Answer: Drop {
+    type Input: Extract;
+
+    ghost reply: { Self → Self-Input → specs.Request → specs.Reply };
+
+    fn answer(&self, input: Self::Input, request: &Request) -> Reply
+        ensures { result ≡ Self-Answer.reply self.now input request.now }
+        ensures framed { specs.answers result ≡ true };
+}
+
+#[derive(Drop)]
+pub struct With<H>(pub H);
+
+impl<H> Model for With<H> {
+    ghost Value = { H };
+    ghost With = { λ handler. handler };
+}
+
+impl<H: Answer> Handle for With<H> {
+    ghost reply = {
+        λ handler captures request.
+          cond (ltb (length captures) (specs.taken_count H-Input-Extract.taken)) specs.internal_error
+            (specs.answered (H-Input-Extract.extracted (take (specs.taken_count H-Input-Extract.taken) captures) request)
+              (λ input. H-Answer.reply handler input request))
+    };
+
+    fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply {
+        let taken = H::Input::taken();
+        if captures.len() < taken {
+            return internal_error();
+        }
+        let (own, _) = split_captures(captures, taken);
+        match H::Input::extract(own, request) {
+            Err(rejection) => rejection,
+            Ok(input) => self.0.answer(input, request),
+        }
+    }
+}
+
+fn internal_error() -> Reply
+    ensures { result ≡ specs.internal_error }
+    ensures framed { specs.answers result ≡ true }
+{
+    empty_reply(500, b"Internal Server Error", Vec::new())
+}
+
+fn has_encoded_slash(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.has_encoded_slash bytes.now }
+{
+    let mut left = bytes;
+    'scan: loop {
+        match left.split_first() {
+            None => return false,
+            Some((first, rest)) => {
+                if *first == b'%' && slash_code(rest) {
+                    return true;
+                }
+                left = rest;
+            }
+        }
+    }
+}
+
+fn slash_code(bytes: &[u8]) -> bool
+    ensures { result ≡ elim bytes.now [ [] ↦ false | two ∷ after ↦ eqb two 50 && elim after [ [] ↦ false | f ∷ _ ↦ eqb (specs.to_lower f) 102 ] ] }
+{
+    match bytes.split_first() {
+        None => false,
+        Some((two, after)) => {
+            *two == b'2'
+                && match after.split_first() {
+                    None => false,
+                    Some((f, _)) => to_lower(*f) == b'f',
+                }
+        }
+    }
+}
+
+fn hex_value(byte: u8) -> u8
+    requires { specs.is_hexdig byte ≡ true }
+    ensures { result ≡ specs.hex_value byte }
+    ensures small { result < 16 }
+{
+    if b'0' <= byte && byte <= b'9' { byte - b'0' } else { to_lower(byte) - 87 }
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Decoding {
+    Plain,
+    Percent,
+    High(u8),
+}
+
+impl Model for Decoding {
+    ghost Value = { specs.Decoding };
+    ghost Plain = { specs.plain };
+    ghost Percent = { specs.percent };
+    ghost High = { λ digit. specs.high digit };
+}
+
+fn percent_decoded(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.percent_decoded bytes.now }
+{
+    let mut out = Vec::new();
+    let mut state = Decoding::Plain;
+    for &byte in bytes {
+        state = match state {
+            Decoding::Plain => {
+                if byte == b'%' {
+                    Decoding::Percent
+                } else {
+                    out.push(byte);
+                    Decoding::Plain
+                }
+            }
+            Decoding::Percent => {
+                if is_hexdig(byte) {
+                    Decoding::High(byte)
+                } else if byte == b'%' {
+                    out.push(b'%');
+                    Decoding::Percent
+                } else {
+                    out.push(b'%');
+                    out.push(byte);
+                    Decoding::Plain
+                }
+            }
+            Decoding::High(digit) => {
+                if is_hexdig(byte) {
+                    out.push(hex_value(digit) * 16 + hex_value(byte));
+                    Decoding::Plain
+                } else if byte == b'%' {
+                    out.push(b'%');
+                    out.push(digit);
+                    Decoding::Percent
+                } else {
+                    out.push(b'%');
+                    out.push(digit);
+                    out.push(byte);
+                    Decoding::Plain
+                }
+            }
+        };
+    }
+    match state {
+        Decoding::Plain => {}
+        Decoding::Percent => out.push(b'%'),
+        Decoding::High(digit) => {
+            out.push(b'%');
+            out.push(digit);
+        }
+    }
+    out
+}
+
+const LAST_TENTH: u64 = 1844674407370955161;
+
+fn number_of(text: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.number_of text.now }
+{
+    if text.is_empty() {
+        return None;
+    }
+    let mut total: u64 = 0;
+    for &byte in text {
+        if byte < b'0' || b'9' < byte {
+            return None;
+        }
+        let digit = (byte - b'0') as u64;
+        if LAST_TENTH < total || (total == LAST_TENTH && 5 < digit) {
+            return None;
+        }
+        total = total * 10 + digit;
+    }
+    Some(total)
+}
+
+fn query_of(target: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.query_of target.now }
+{
+    let mut left = target;
+    'scan: loop {
+        match left.split_first() {
+            None => return left,
+            Some((first, rest)) => {
+                if *first == b'?' {
+                    return rest;
+                }
+                left = rest;
+            }
+        }
+    }
+}
+
+fn plus_as_space(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.plus_as_space text.now }
+{
+    let mut out = Vec::new();
+    for &byte in text {
+        out.push(if byte == b'+' { b' ' } else { byte });
+    }
+    out
+}
+
+fn form_value(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.form_value text.now }
+{
+    percent_decoded(plus_as_space(text).as_slice())
+}
+
+fn equals_at(piece: &[u8]) -> usize
+    ensures { result ≡ length (specs.before_equals piece.now) }
+    ensures within { result ≤ length piece.now }
+{
+    let mut count = 0;
+    for &byte in piece {
+        if byte == b'=' {
+            return count;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn form_pair(piece: &[u8]) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ specs.form_pair piece.now }
+{
+    let at = equals_at(piece);
+    let name = piece.split_at(at).0;
+    if at < piece.len() {
+        (form_value(name), form_value(piece.split_at(at + 1).1))
+    } else {
+        (form_value(name), Vec::new())
+    }
+}
+
+fn form_pairs(query: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.form_pairs (specs.pieces_from [] query.now) }
+{
+    let mut pairs = Vec::new();
+    let mut piece = Vec::new();
+    for &byte in query {
+        if byte == b'&' {
+            if !piece.is_empty() {
+                pairs.push(form_pair(piece.as_slice()));
+            }
+            piece = Vec::new();
+        } else {
+            piece.push(byte);
+        }
+    }
+    if !piece.is_empty() {
+        pairs.push(form_pair(piece.as_slice()));
+    }
+    pairs
+}
