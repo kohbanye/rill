@@ -1,0 +1,162 @@
+-- @req REQ-WEB-001, REQ-WEB-003, REQ-WEB-009
+-- Which reply the router gives to a request, from its table of routes and their handlers.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, List, None, Option, Some, [], cond, drop, eqb, false, length, not, take, true, ℕ, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, is_token, lower, non_empty
+from Rattle.rill_http.specs.Head use Field
+from Rattle.rill_http.specs.Target use is_asterisk, names_server, path_of
+from Rattle.rill_http.specs.BodyFraming use bytes_equal
+from Rattle.rill_http.specs.Requests use connect_method
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Response use fits_body, is_response_head
+from Rattle.rill_web.specs.Routes use Path, Pattern, Route, capture, literal, matches, rest, same
+
+abbrev pub get : Bytes
+get = [ 71, 69, 84 ]
+
+abbrev pub head : Bytes
+head = [ 72, 69, 65, 68 ]
+
+abbrev pub options : Bytes
+options = [ 79, 80, 84, 73, 79, 78, 83 ]
+
+-- A handler's reply, given what the pattern's `{name}` and `{*name}` segments captured, in order.
+abbrev pub Handler : Type 0
+Handler = List Bytes → Request → Reply
+
+abbrev pub Table : Type 0
+Table = List (Route × Handler)
+
+-- Each segment after a `/`.
+abbrev pub slashed : Path → Bytes
+slashed [] = []
+slashed (segment ∷ more) = [ 47 ] ++ segment ++ slashed more
+
+abbrev pub joined_from : Bytes → Path → Bytes
+joined_from first [] = first
+joined_from first (next ∷ more) = first ++ [ 47 ] ++ joined_from next more
+
+-- A `{*name}` captures the rest of the path, its segments joined by `/`.
+abbrev pub captured : Pattern → Path → List Bytes
+captured [] _ = []
+captured _ [] = []
+captured (rest ∷ _) (first ∷ more) = [ joined_from first more ]
+captured (literal _ ∷ pattern) (_ ∷ path) = captured pattern path
+captured (capture ∷ pattern) (segment ∷ path) = segment ∷ captured pattern path
+
+abbrev pub find_exact : Table → Bytes → Path → Option (Route × Handler)
+find_exact [] _ _ = None
+find_exact (entry ∷ more) method path =
+  cond (same entry.0.method method && matches entry.0.pattern path) (Some entry) (find_exact more method path)
+
+-- RFC 9110 §9.1: a server that supports GET MUST support HEAD. A HEAD request without a HEAD route takes the GET
+-- route, and the server leaves out the body.
+abbrev pub find_route : Table → Bytes → Path → Option (Route × Handler)
+find_route table method path =
+  elim (find_exact table method path) [
+    Some entry ↦ Some entry
+  | None ↦ cond (same method head) (find_exact table get path) None
+  ]
+
+abbrev pub methods_for : Table → Path → List Bytes
+methods_for [] _ = []
+methods_for (entry ∷ more) path = cond (matches entry.0.pattern path) (entry.0.method ∷ methods_for more path) (methods_for more path)
+
+abbrev pub has_method : Bytes → List Bytes → Bool
+has_method _ [] = false
+has_method method (other ∷ more) = same method other || has_method method more
+
+-- The methods a path allows, in table order, with HEAD after them where GET is there and HEAD is not.
+abbrev pub allowed : Table → Path → List Bytes
+allowed table path =
+  let methods = methods_for table path in
+  cond (has_method get methods && not (has_method head methods)) (methods ++ [ head ]) methods
+
+-- Each method after `, `.
+abbrev pub separated : List Bytes → Bytes
+separated [] = []
+separated (method ∷ more) = [ 44, 32 ] ++ method ++ separated more
+
+abbrev pub listed_from : Bytes → List Bytes → Bytes
+listed_from first [] = first
+listed_from first (next ∷ more) = first ++ [ 44, 32 ] ++ listed_from next more
+
+-- RFC 9110 §10.2.1: Allow = #method, written with ", " between methods.
+abbrev pub allow_value : List Bytes → Bytes
+allow_value [] = []
+allow_value (first ∷ more) = listed_from first more
+
+abbrev pub allow_name : Bytes
+allow_name = [ 65, 108, 108, 111, 119 ]
+
+abbrev pub empty_reply : ℕ → Bytes → List Field → Reply
+empty_reply status reason fields = record { head = record { status = status; reason = reason; fields = fields }; body = [] }
+
+abbrev pub bad_request : Reply
+bad_request = empty_reply 400 [ 66, 97, 100, 32, 82, 101, 113, 117, 101, 115, 116 ] []
+
+abbrev pub not_found : Reply
+not_found = empty_reply 404 [ 78, 111, 116, 32, 70, 111, 117, 110, 100 ] []
+
+-- RFC 9110 §15.5.6: a 405 MUST have an Allow field listing the target's methods.
+abbrev pub method_not_allowed : List Bytes → Reply
+method_not_allowed methods =
+  empty_reply 405 [ 77, 101, 116, 104, 111, 100, 32, 78, 111, 116, 32, 65, 108, 108, 111, 119, 101, 100 ]
+    [ record { name = allow_name; value = allow_value methods } ]
+
+-- RFC 9110 §9.3.7: OPTIONS * asks about the server as a whole; it has nothing to add.
+abbrev pub no_content : Reply
+no_content = empty_reply 204 [ 78, 111, 32, 67, 111, 110, 116, 101, 110, 116 ] []
+
+abbrev pub dispatch_path : Table → Request → Path → Reply
+dispatch_path table request path =
+  elim (find_route table request.head.method path) [
+    Some entry ↦ entry.1 (captured entry.0.pattern path) request
+  | None ↦ elim (allowed table path) [ [] ↦ not_found | first ∷ more ↦ method_not_allowed (first ∷ more) ]
+  ]
+
+-- A route that the method and path match calls its handler; a path that some route matches, under another method,
+-- gets 405 with Allow; any other path gets 404; a request-target of no form that its method allows gets 400, and so
+-- does CONNECT, whose authority-form names no path.
+-- A method that no route has also gets 404 or 405, as REQ-WEB-003 says, where RFC 9110 §9.1 suggests 501.
+-- A handler gets the request as it came. For the absolute-form, RFC 9112 §3.2.2 makes the target's authority, not
+-- the Host field, the one that counts; handlers do not read either yet.
+abbrev pub dispatch : Table → Request → Reply
+dispatch table request =
+  cond (same request.head.method connect_method) bad_request (cond (is_asterisk request.head.target) (cond (same request.head.method options) no_content bad_request)
+    (cond (same request.head.method options && names_server request.head.target) no_content
+      (elim (path_of request.head.target) [ None ↦ bad_request | Some path ↦ dispatch_path table request path ])))
+
+-- The reply of the first route that the method and path match, if one does.
+abbrev pub found : Table → Bytes → Path → Request → Option Reply
+found table method path request =
+  elim (find_exact table method path) [ None ↦ None | Some entry ↦ Some (entry.1 (captured entry.0.pattern path) request) ]
+
+abbrev pub routes_of : Table → List Route
+routes_of [] = []
+routes_of (entry ∷ more) = entry.0 ∷ routes_of more
+
+-- A reply that the server can frame, as `Respond` requires.
+abbrev pub frames : Reply → Bool
+frames reply = is_response_head reply.head && fits_body reply.head reply.body
+
+-- What a handler may answer: a reply that the server can frame, with no Allow field, and no 405. Allow lists the
+-- target's methods (RFC 9110 §10.2.1), and a 405 needs it (§15.5.6); only the router knows them, from its table.
+abbrev pub names_allow : Field → Bool
+names_allow field = bytes_equal (lower field.name) [ 97, 108, 108, 111, 119 ]
+
+abbrev pub has_allow : List Field → Bool
+has_allow [] = false
+has_allow (field ∷ more) = names_allow field || has_allow more
+
+abbrev pub answers : Reply → Bool
+answers reply = frames reply && not (eqb reply.head.status 405) && not (has_allow reply.head.fields)
+
+abbrev pub frames_found : Option Reply → Bool
+frames_found None = true
+frames_found (Some reply) = answers reply
+
+abbrev pub are_tokens : List Bytes → Bool
+are_tokens [] = true
+are_tokens (first ∷ more) = is_token first && are_tokens more
