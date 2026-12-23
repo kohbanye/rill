@@ -10,7 +10,8 @@ from native.List use drop
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
-from RattleGenerated.Prelude use None, Option, Some
+from std.Logic use ◌⊎◌
+from RattleGenerated.Prelude use None, Option, Some, ⊤
 from Rattle.rill_spec.specs.Bytes use Bytes
 pub from Rattle.rill_http.specs.Connection use default_body_limits, default_limits
 from Rattle.rill_http.specs.Connection use Answered, Progress, Progresses, Reply, Request, continues_first, sent_before
@@ -111,18 +112,6 @@ next (talking listener connection) call =
 next (closing listener) call = cond (on "close" listener call) (Some done) None
 next done _ = None
 
-abbrev pub walk : Option Phase → List Exchange → Option Phase
-walk phase [] = phase
-walk None (_ ∷ _) = None
-walk (Some phase) (call ∷ rest) = walk (next phase call) rest
-
--- The calls since `before` take a server from `start` to `phase`, each as `next` allows.
-abbrev pub Reaches : Phase → Phase → List Exchange → List Exchange → Type 0
-Reaches start phase before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (walk (Some start) ours ≡ Some phase)
-
-abbrev pub Follows : Phase → List Exchange → List Exchange → Type 0
-Follows start before calls = (phase : Phase) × Reaches start phase before calls
-
 -- The calls since `before` only read and write `connection`.
 abbrev pub Talks : ℕ → List Exchange → List Exchange → Type 0
 Talks connection before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (all (talks_on connection) ours ≡ true)
@@ -163,13 +152,43 @@ Owes respond file calls pending = Speaks respond (received file calls) (sent fil
 abbrev pub Serving : (Request → Reply) → List Exchange → Type 0
 Serving respond calls = (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes respond file calls pending)
 
+-- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing.
+abbrev pub broke : ℕ → Exchange → Bool
+broke connection call =
+  (on "read" connection call && elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3) ])
+    || (on "write" connection call && elim call.result [ pos it ↦ eqb it 0 | negsuc errno ↦ not (eqb errno 3) ])
+
+abbrev pub Broke : ℕ → List Exchange → Type 0
+Broke connection calls = (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (broke connection call ≡ true)
+
+-- @req REQ-HTTP-008
+-- The server has written all it owes on `connection`, or its last call there broke.
+abbrev pub Finished : (Request → Reply) → ℕ → List Exchange → Type 0
+Finished respond connection calls = Owes respond connection calls [] ⊎ Broke connection calls
+
+-- What moving from one phase to the next needs besides the call: a connection is left only once it is finished.
+abbrev pub Leaves : (Request → Reply) → Phase → Phase → List Exchange → Type 0
+Leaves respond (talking _ connection) (listening _) calls = Finished respond connection calls
+Leaves _ _ _ _ = ⊤
+
+-- The calls from `before` to the last of `calls` take a server from `start` to `phase`, one at a time as `next`
+-- and `Leaves` allow.
+pub data Steps (respond : Request → Reply) (start : Phase) (before : List Exchange) : List Exchange → Phase → Type 0 where
+  begun : Steps respond start before before start
+  stepped : (calls after : List Exchange) (phase later : Phase) (call : Exchange)
+    → Steps respond start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
+    → Leaves respond phase later calls → Steps respond start before after later
+
+abbrev pub Follows : (Request → Reply) → Phase → List Exchange → List Exchange → Type 0
+Follows respond start before calls = (phase : Phase) × Steps respond start before calls phase
+
 -- A server that, since `before`, has served the connections of `listener`.
 abbrev pub Serves : (Request → Reply) → ℕ → List Exchange → List Exchange → Type 0
-Serves respond listener before calls = Serving respond calls × Follows (listening listener) before calls
+Serves respond listener before calls = Serving respond calls × Follows respond (listening listener) before calls
 
 -- A server that, since `before`, has made its own listener at `address` and served its connections.
 abbrev pub Starts : (Request → Reply) → Bytes → List Exchange → List Exchange → Type 0
-Starts respond address before calls = Serving respond calls × Follows (opening address) before calls
+Starts respond address before calls = Serving respond calls × Follows respond (opening address) before calls
 
 -- The server has answered the requests before byte `consumed` of what it read on `connection`, still holds the rest
 -- in `buffer`, and has sent `100 Continue` for the next request if `continued`.
