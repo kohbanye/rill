@@ -20,7 +20,10 @@ fn body_limits() -> BodyLimits
     BodyLimits { max_body: 2097152, max_chunked: 2 * 2097152 + 65536 }
 }
 
-/// A write may take only some of the bytes.
+const EINTR: u16 = 4;
+const EIO: u16 = 5;
+
+/// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
 fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
     requires io { specs.Serving (H-Respond.reply handler.now) io.old × specs.Owes (H-Respond.reply handler.now) connection io.old bytes.now }
     always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
@@ -32,7 +35,18 @@ fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Resu
     }
 {
     while bytes.len() > 0 {
-        let written = io::write(connection, bytes)?;
+        let written = match io::write(connection, bytes) {
+            Ok(written) => written,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        if written == 0 {
+            return Err(Errno(EIO));
+        }
         bytes = bytes.split_at(written).1;
     }
     Ok(())
@@ -50,7 +64,15 @@ fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
     let mut continued = false;
     let mut chunk = [0; READ_SIZE];
     'reading: loop {
-        let count = io::read(connection, &mut chunk)?;
+        let count = match io::read(connection, &mut chunk) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue 'reading;
+                }
+                return Err(error);
+            }
+        };
         if count == 0 {
             return Ok(());
         }
@@ -61,7 +83,9 @@ fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
         match progress {
             Progress::Closed => return Ok(()),
             Progress::Open { consumed, continued: next } => {
-                buffer = buffer.split_off(consumed);
+                if consumed > 0 {
+                    buffer = buffer.split_off(consumed);
+                }
                 continued = next;
             }
         }
