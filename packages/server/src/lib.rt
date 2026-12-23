@@ -6,7 +6,12 @@ use std::io::{self, Errno};
 use std::os::linux;
 
 const READ_SIZE: usize = 4096;
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
 const SOCK_CLOEXEC: u32 = 0x80000;
+const SOL_SOCKET: u32 = 1;
+const SO_REUSEADDR: u32 = 2;
+const BACKLOG: u32 = 128;
 
 fn limits() -> Limits
     ensures { result ≡ specs.default_limits }
@@ -25,13 +30,16 @@ const EIO: u16 = 5;
 
 /// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
 fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
-    requires io { specs.Serving (H-Respond.reply handler.now) io.old × specs.Owes (H-Respond.reply handler.now) connection io.old bytes.now }
-    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
+    requires io {
+        specs.Serving (H-Respond.reply handler.now) io.old × specs.Owes (H-Respond.reply handler.now) connection io.old bytes.now
+    }
+    always io { specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls × specs.Talks connection io.old calls) io.log }
     ensures io {
         specs.Serving (H-Respond.reply handler.now) io.new
           × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
             × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
             × (specs.received connection io.new ≡ specs.received connection io.old))
+          × specs.Talks connection io.old io.new × ((result ≡ Ok tt) ⊎ specs.Broke connection io.new)
     }
 {
     while bytes.len() > 0 {
@@ -54,9 +62,14 @@ fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Resu
 
 /// Answers the requests on `connection` until it ends, is refused, or asks to close.
 fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
-    requires io { specs.Serving (H-Respond.reply handler.now) io.old × specs.Answering (H-Respond.reply handler.now) connection io.old 0 false [] }
-    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
-    ensures io { specs.Serving (H-Respond.reply handler.now) io.new }
+    requires io {
+        specs.Serving (H-Respond.reply handler.now) io.old × specs.Answering (H-Respond.reply handler.now) connection io.old 0 false []
+    }
+    always io { specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls × specs.Talks connection io.old calls) io.log }
+    ensures io {
+        specs.Serving (H-Respond.reply handler.now) io.new × specs.Talks connection io.old io.new
+          × specs.Ended (H-Respond.reply handler.now) connection io.new
+    }
 {
     let limits = limits();
     let body_limits = body_limits();
@@ -95,7 +108,9 @@ fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
 /// Whether `accept4` failed for the connection it was taking, and the listener can go on: accept(2) passes on
 /// network errors of the new connection, and a signal may interrupt it. Running out of descriptors or memory is not
 /// among them, since retrying at once would only spin.
-fn is_transient(errno: isize) -> bool {
+fn is_transient(errno: isize) -> bool
+    ensures { result ≡ specs.transient errno }
+{
     errno == 4
         || errno == 64
         || errno == 71
@@ -109,11 +124,17 @@ fn is_transient(errno: isize) -> bool {
 }
 
 /// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`. `listener` is a
-/// blocking socket: `accept4` waits for the next connection.
+/// blocking socket: `accept4` waits for the next connection. Returns 1 when `accept4` fails for good, leaving
+/// `listener` for the caller to close.
 /// @req REQ-HTTP-007, REQ-IO-004
 pub fn serve<H: Respond>(handler: &H, listener: u32) -> u8
     requires io { specs.Serving (H-Respond.reply handler.now) io.old }
-    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
+    ensures { result ≡ 1 }
+    ensures io {
+        specs.Serving (H-Respond.reply handler.now) io.new
+          × specs.Steps (H-Respond.reply handler.now) (specs.listening listener) io.old io.new (specs.closing listener)
+    }
+    always io { specs.Own (specs.Serves (H-Respond.reply handler.now) listener io.old) io.log }
 {
     'accepting: loop {
         let mut address = [0; 128];
@@ -126,9 +147,67 @@ pub fn serve<H: Respond>(handler: &H, listener: u32) -> u8
             return 1;
         }
         let connection = accepted as u32;
+        if connection == listener {
+            continue 'accepting;
+        }
         let _ = answer(handler, connection);
         unsafe { linux::close(connection) };
     }
+}
+
+fn loopback(port: u16) -> [u8; 16]
+    ensures { result ≡ specs.loopback port }
+{
+    [2, 0, (port / 256) as u8, (port % 256) as u8, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Sets `listener` up to listen on 127.0.0.1:`port`, and serves its connections with `handler`. Returns 1 if it cannot,
+/// or when `serve` does, leaving `listener` for the caller to close.
+fn listen_on<H: Respond>(handler: &H, listener: u32, port: u16) -> u8
+    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+    ensures { result ≡ 1 }
+    ensures io {
+        specs.Serving (H-Respond.reply handler.now) io.new
+          × specs.Steps (H-Respond.reply handler.now) (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener)
+    }
+    always io {
+        specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls
+          × specs.Follows (H-Respond.reply handler.now) (specs.created (specs.loopback port) listener) io.old calls) io.log
+    }
+{
+    let reuse = [1, 0, 0, 0];
+    if linux::setsockopt_reuseaddr(listener, SOL_SOCKET, SO_REUSEADDR, Some(&reuse), 4) != 0 {
+        return 1;
+    }
+    if linux::bind(listener, Some(&loopback(port)), 16) != 0 {
+        return 1;
+    }
+    if linux::listen(listener, BACKLOG) != 0 {
+        return 1;
+    }
+    serve(handler, listener)
+}
+
+/// Listens on 127.0.0.1:`port` and serves each connection with `handler`. Returns 1 if it cannot listen, or when
+/// `serve` does, after closing the listener.
+/// @req REQ-HTTP-007, REQ-IO-004
+pub fn run<H: Respond>(handler: &H, port: u16) -> u8
+    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+    ensures { result ≡ 1 }
+    ensures io {
+        specs.Serving (H-Respond.reply handler.now) io.new
+          × specs.Steps (H-Respond.reply handler.now) (specs.opening (specs.loopback port)) io.old io.new specs.done
+    }
+    always io { specs.Own (specs.Starts (H-Respond.reply handler.now) (specs.loopback port) io.old) io.log }
+{
+    let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if opened < 0 || opened > 0x7fff_ffff {
+        return 1;
+    }
+    let listener = opened as u32;
+    let status = listen_on(handler, listener, port);
+    unsafe { linux::close(listener) };
+    status
 }
 
 #[test]

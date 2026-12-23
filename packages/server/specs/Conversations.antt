@@ -1,0 +1,212 @@
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌/◌
+from Prim.Native.String use String
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from RattleGuarantees.Calls use is_named
+from native.Bool use eqb, ltb
+from native.List use drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from Rattle.rill_spec.specs.Bytes use Bytes
+pub from Rattle.rill_http.specs.Connection use default_body_limits, default_limits
+from Rattle.rill_http.specs.Connection use Answered, Converses, Progress, Progresses, Reply, Request, continues_first, sent_before
+
+-- @req REQ-HTTP-007, REQ-IO-004
+-- A `read` or `write` of some bytes on one number: the only kind that `bytes_in` and `bytes_out` count.
+abbrev pub transfers : String → Exchange → Bool
+transfers name call =
+  is_named name call.request.name && elim call.request.arguments as (λ _. Bool) [ [ _, suc _ ] ↦ true | _ ↦ false ]
+
+-- The calls a server makes: it opens and listens on sockets, accepts connections, reads, writes and closes them.
+abbrev pub is_serving : Exchange → Bool
+is_serving call =
+  is_named "socket" call.request.name || is_named "setsockopt_reuseaddr" call.request.name
+    || is_named "bind" call.request.name || is_named "listen" call.request.name
+    || is_named "accept4" call.request.name || transfers "read" call || transfers "write" call
+    || is_named "close" call.request.name
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+same _ _ = false
+
+abbrev pub same_parts : List (List ℕ) → List (List ℕ) → Bool
+same_parts [] [] = true
+same_parts (x ∷ xs) (y ∷ ys) = same x y && same_parts xs ys
+same_parts _ _ = false
+
+-- A `sockaddr_in` for IPv4 127.0.0.1 and `port`.
+abbrev pub loopback : ℕ → Bytes
+loopback port = [ 2, 0, port / 256, port % 256, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub first : List ℕ → ℕ
+first [] = 0
+first (it ∷ _) = it
+
+abbrev pub gave : ℤ → ℕ → Bool
+gave (pos it) expected = eqb it expected
+gave (negsuc _) _ = false
+
+-- The errors after which `accept4` may be called again (accept(2), "Error handling").
+abbrev pub transient : ℤ → Bool
+transient (pos errno) =
+  eqb errno 4 || eqb errno 64 || eqb errno 71 || eqb errno 92 || eqb errno 95 || eqb errno 100 || eqb errno 101
+    || eqb errno 103 || eqb errno 112 || eqb errno 113
+transient (negsuc _) = false
+
+-- The call is named `name` and acts on descriptor `file`.
+abbrev pub on : String → ℕ → Exchange → Bool
+on name file call = is_named name call.request.name && eqb (first call.request.arguments) file
+
+abbrev pub talks_on : ℕ → Exchange → Bool
+talks_on connection call = on "read" connection call || on "write" connection call
+
+-- @req REQ-APP-002
+-- Where a server stands in making its listener at an address, and serving its connections one at a time.
+pub data Phase : Type 0 where
+  opening : Bytes → Phase
+  created : Bytes → ℕ → Phase
+  reusing : Bytes → ℕ → Phase
+  bound : ℕ → Phase
+  listening : ℕ → Phase
+  talking : ℕ → ℕ → Phase
+  closing : ℕ → Phase
+  done : Phase
+
+-- Where a call takes a server, if the server may make it: a TCP socket, which may reuse its address, is bound to the
+-- address and listened on; the listener accepts a connection, which is read, written and closed before the next is
+-- accepted; once a call that makes or uses the listener fails for good, the server closes the listener and stops.
+-- `accept4` may also give the listener's own number, which no kernel does, and the server then accepts again.
+abbrev pub next : Phase → Exchange → Option Phase
+next (opening address) call =
+  cond (is_named "socket" call.request.name && same call.request.arguments [ 2, 524289, 0 ])
+    (Some (elim call.result [ pos it ↦ cond (ltb it 2147483648) (created address it) done | negsuc _ ↦ done ]))
+    None
+next (created address listener) call =
+  cond (on "setsockopt_reuseaddr" listener call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
+      && same_parts call.request.sent [ [ 1, 0, 0, 0 ] ])
+    (Some (cond (gave call.result 0) (reusing address listener) (closing listener)))
+    None
+next (reusing address listener) call =
+  cond (on "bind" listener call && same (drop 1 call.request.arguments) [ 1, 16 ]
+      && same_parts call.request.sent [ address ])
+    (Some (cond (gave call.result 0) (bound listener) (closing listener)))
+    None
+next (bound listener) call =
+  cond (on "listen" listener call) (Some (cond (gave call.result 0) (listening listener) (closing listener))) None
+next (listening listener) call =
+  cond (on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 524288 ])
+    (Some (elim call.result [
+       pos it ↦ cond (ltb it 2147483648) (cond (eqb it listener) (listening listener) (talking listener it)) (closing listener)
+     | negsuc errno ↦ cond (transient (pos (suc errno))) (listening listener) (closing listener)
+     ]))
+    None
+next (talking listener connection) call =
+  cond (talks_on connection call) (Some (talking listener connection))
+    (cond (on "close" connection call) (Some (listening listener)) None)
+next (closing listener) call = cond (on "close" listener call) (Some done) None
+next done _ = None
+
+-- The calls since `before` only read and write `connection`.
+abbrev pub Talks : ℕ → List Exchange → List Exchange → Type 0
+Talks connection before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (all (talks_on connection) ours ≡ true)
+
+-- The call handed out the number `file`.
+abbrev pub opened : ℕ → Exchange → Bool
+opened file call =
+  (is_named "accept4" call.request.name || is_named "socket" call.request.name)
+    && elim call.result [ pos it ↦ eqb it file | negsuc _ ↦ false ]
+
+-- The calls since `file` was last handed out, or all of them if it never was.
+abbrev pub session_from : List Exchange → ℕ → List Exchange → List Exchange
+session_from current _ [] = current
+session_from current file (call ∷ rest) = session_from (cond (opened file call) [] (current ++ [ call ])) file rest
+
+abbrev pub session : ℕ → List Exchange → List Exchange
+session = session_from []
+
+-- The bytes read on `file` since it was last handed out.
+abbrev pub received : ℕ → List Exchange → Bytes
+received file calls = bytes_in file (session file calls)
+
+-- The bytes written on `file` since it was last handed out.
+abbrev pub sent : ℕ → List Exchange → Bytes
+sent file calls = bytes_out file (session file calls)
+
+-- `written` is all that a server standing somewhere in a conversation over `input` has sent.
+abbrev pub Speaks : (Request → Reply) → Bytes → Bytes → Type 0
+Speaks respond input written = (progress : Progress) × Progresses default_limits default_body_limits respond input written progress
+
+-- What the server has written on `file`, followed by `pending`, is what a server that answers with `respond` would
+-- have sent for what it has read there.
+abbrev pub Owes : (Request → Reply) → ℕ → List Exchange → Bytes → Type 0
+Owes respond file calls pending = Speaks respond (received file calls) (sent file calls ++ pending)
+
+-- It makes only the calls of a server, and on every connection it has written only the start of a right
+-- conversation over what it has read there. So no connection gets bytes meant for another.
+abbrev pub Serving : (Request → Reply) → List Exchange → Type 0
+Serving respond calls = (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes respond file calls pending)
+
+-- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing.
+abbrev pub broke : ℕ → Exchange → Bool
+broke connection call =
+  (on "read" connection call && elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3) ])
+    || (on "write" connection call && elim call.result [ pos it ↦ eqb it 0 | negsuc errno ↦ not (eqb errno 3) ])
+
+abbrev pub Broke : ℕ → List Exchange → Type 0
+Broke connection calls = (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (broke connection call ≡ true)
+
+-- The client ended its input: a read on `connection` gave 0.
+abbrev pub read_end : ℕ → Exchange → Bool
+read_end connection call = on "read" connection call && elim call.result [ pos it ↦ eqb it 0 | negsuc _ ↦ false ]
+
+abbrev pub EndOfInput : ℕ → List Exchange → Type 0
+EndOfInput connection calls =
+  (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (read_end connection call ≡ true)
+
+-- The conversation on `connection` is over: the client ended its input and is owed nothing, the server has closed the
+-- conversation, or the last read or write there broke.
+abbrev pub Ended : (Request → Reply) → ℕ → List Exchange → Type 0
+Ended respond connection calls =
+  (Owes respond connection calls [] × EndOfInput connection calls)
+    ⊎ (Converses default_limits default_body_limits respond (received connection calls) (sent connection calls) true
+      ⊎ Broke connection calls)
+
+-- What moving from one phase to the next needs besides the call: a connection is left only once it has ended.
+abbrev pub Leaves : (Request → Reply) → Phase → Phase → List Exchange → Type 0
+Leaves respond (talking _ connection) (listening _) calls = Ended respond connection calls
+Leaves _ _ _ _ = ⊤
+
+-- The calls from `before` to the last of `calls` take a server from `start` to `phase`, one at a time as `next`
+-- and `Leaves` allow.
+pub data Steps (respond : Request → Reply) (start : Phase) (before : List Exchange) : List Exchange → Phase → Type 0 where
+  begun : Steps respond start before before start
+  stepped : (calls after : List Exchange) (phase later : Phase) (call : Exchange)
+    → Steps respond start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
+    → Leaves respond phase later calls → Steps respond start before after later
+
+abbrev pub Follows : (Request → Reply) → Phase → List Exchange → List Exchange → Type 0
+Follows respond start before calls = (phase : Phase) × Steps respond start before calls phase
+
+-- A server that, since `before`, has served the connections of `listener`.
+abbrev pub Serves : (Request → Reply) → ℕ → List Exchange → List Exchange → Type 0
+Serves respond listener before calls = Serving respond calls × Follows respond (listening listener) before calls
+
+-- A server that, since `before`, has made its own listener at `address` and served its connections.
+abbrev pub Starts : (Request → Reply) → Bytes → List Exchange → List Exchange → Type 0
+Starts respond address before calls = Serving respond calls × Follows respond (opening address) before calls
+
+-- The server has answered the requests before byte `consumed` of what it read on `connection`, still holds the rest
+-- in `buffer`, and has sent `100 Continue` for the next request if `continued`.
+abbrev pub Answering : (Request → Reply) → ℕ → List Exchange → ℕ → Bool → Bytes → Type 0
+Answering respond connection calls consumed continued buffer =
+  (answered : Bytes)
+    × Answered default_limits default_body_limits respond (received connection calls) consumed answered
+    × (sent connection calls ≡ answered ++ sent_before continued)
+    × (continued ≡ true → continues_first default_limits default_body_limits (drop consumed (received connection calls)) ≡ true)
+    × (buffer ≡ drop consumed (received connection calls))
