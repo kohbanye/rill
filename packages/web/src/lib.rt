@@ -3,10 +3,12 @@
 
 mod access;
 mod extract;
+mod middleware;
 mod reply;
 mod router;
 
 pub use access::{Access, Guard, Protected};
+pub use middleware::{Cors, CorsPolicy, Limited};
 pub use extract::{Answer, Body, Extract, FromHead, Number, Query, Text, With};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{End, Handle, Route, Router, Routes, Segment};
@@ -144,6 +146,28 @@ impl Protected for Whoami {
     fn handle(&self, control: &Keys, who: &u8, captures: &[Vec<u8>], request: &Request) -> Reply {
         Status::no_content().into_reply()
     }
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Plain;
+
+#[cfg(test)]
+impl Respond for Plain {
+    ghost reply = { λ _ _. specs.status_reply 204 };
+
+    fn respond(&self, request: &Request) -> Reply {
+        Status::no_content().into_reply()
+    }
+}
+
+#[cfg(test)]
+fn named(name: &[u8], value: &[u8]) -> Field {
+    let mut owned_name = Vec::new();
+    owned_name.extend_from_slice(name);
+    let mut owned_value = Vec::new();
+    owned_value.extend_from_slice(value);
+    Field { name: owned_name, value: owned_value }
 }
 
 #[cfg(test)]
@@ -331,4 +355,57 @@ fn guards_answer_401_403_or_the_handler()
     let denied = guard.handle(&[], &asked);
     assert!(denied.head.status == 403 && denied.head.fields.len() == 2);
     assert!(denied.head.fields[0].value.as_slice() == b"Bearer error=\"insufficient_scope\"");
+}
+
+/// @req REQ-WEB-013
+#[test]
+fn limits_refuse_long_bodies()
+    panics_only_if { ⊤ }
+{
+    let limited = Limited { inner: Plain, max: 3 };
+    let mut long = request(b"POST", b"/");
+    long.body.extend_from_slice(b"four");
+    let refused = limited.respond(&long);
+    assert!(refused.head.status == 413 && refused.head.reason.as_slice() == b"Content Too Large");
+    long.body.pop();
+    assert!(limited.respond(&long).head.status == 204);
+}
+
+/// @req REQ-WEB-013
+#[test]
+fn cors_answers_preflights_and_marks_replies()
+    panics_only_if { ⊤ }
+{
+    let mut origins = Vec::new();
+    origins.push(router::owned(b"https://rill.test"));
+    let policy = CorsPolicy {
+        origins,
+        methods: router::owned(b"GET, PUT"),
+        headers: router::owned(b"Content-Type"),
+        exposed: Vec::new(),
+        credentials: true,
+        max_age: router::owned(b"600"),
+    };
+    let cors = Cors::new(policy, Plain);
+    let mut preflight = request(b"OPTIONS", b"/");
+    preflight.head.fields.push(named(b"Origin", b"https://rill.test"));
+    preflight.head.fields.push(named(b"Access-Control-Request-Method", b"PUT"));
+    let answered = cors.respond(&preflight);
+    assert!(answered.head.status == 204 && answered.head.fields.len() == 6);
+    assert!(answered.head.fields[1].value.as_slice() == b"https://rill.test");
+    assert!(answered.head.fields[3].value.as_slice() == b"GET, PUT");
+    let mut simple = request(b"GET", b"/");
+    simple.head.fields.push(named(b"Origin", b"https://rill.test"));
+    let marked = cors.respond(&simple);
+    assert!(marked.head.status == 204 && marked.head.fields.len() == 4);
+    assert!(marked.head.fields[0].value.as_slice() == b"Origin");
+    let mut listed = request(b"OPTIONS", b"/");
+    listed.head.fields.push(named(b"Origin", b"https://rill.test"));
+    listed.head.fields.push(named(b"Access-Control-Request-Method", b"GET, PUT"));
+    assert!(cors.respond(&listed).head.fields.len() == 4);
+    let mut stranger = request(b"OPTIONS", b"/");
+    stranger.head.fields.push(named(b"Origin", b"https://other.test"));
+    stranger.head.fields.push(named(b"Access-Control-Request-Method", b"PUT"));
+    let passed = cors.respond(&stranger);
+    assert!(passed.head.fields.len() == 2 && passed.head.fields[0].name.as_slice() == b"Vary");
 }

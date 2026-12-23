@@ -1,0 +1,272 @@
+use core::marker::Model;
+use rill_http::{Field, Reply, Request, Respond, ResponseHead, count_named, is_named, is_tchar};
+
+use crate::reply::{IntoReply, Status};
+use crate::router::{owned, same};
+
+/// A service that refuses a request whose content is longer than `max` with a 413, and otherwise answers as `inner`.
+/// @req REQ-WEB-013
+#[derive(Drop)]
+pub struct Limited<S: Respond + Drop> {
+    pub inner: S,
+    pub max: usize,
+}
+
+impl<S: Respond + Drop> Model for Limited<S> {
+    ghost Value = { S × ℕ };
+    ghost Limited = { λ inner max. (inner, max) };
+}
+
+impl<S: Respond + Drop> Respond for Limited<S> {
+    ghost reply = { λ limited request. specs.limited limited.1 (S-Respond.reply limited.0) request };
+
+    fn respond(&self, request: &Request) -> Reply {
+        if request.body.len() <= self.max {
+            self.inner.respond(request)
+        } else {
+            Status::content_too_large().into_reply()
+        }
+    }
+}
+
+/// What a CORS service allows: see `specs.CorsPolicy`.
+/// @req REQ-WEB-013
+#[derive(Drop)]
+pub struct CorsPolicy {
+    pub origins: Vec<Vec<u8>>,
+    pub methods: Vec<u8>,
+    pub headers: Vec<u8>,
+    pub exposed: Vec<u8>,
+    pub credentials: bool,
+    pub max_age: Vec<u8>,
+}
+
+impl Model for CorsPolicy {
+    ghost Value = { specs.CorsPolicy };
+    ghost CorsPolicy = {
+        λ origins methods headers exposed credentials max_age.
+          record {
+            origins = origins; methods = methods; headers = headers; exposed = exposed; credentials = credentials;
+            max_age = max_age
+          }
+    };
+}
+
+/// A service that answers CORS preflights from allowed origins, and adds the CORS fields to `inner`'s replies.
+/// @req REQ-WEB-013
+#[derive(Drop)]
+pub struct Cors<S: Respond + Drop> {
+    policy: CorsPolicy,
+    inner: S,
+    ghost valid: { specs.is_cors_policy policy ≡ true },
+}
+
+impl<S: Respond + Drop> Cors<S> {
+    /// @req REQ-WEB-013
+    pub fn new(policy: CorsPolicy, inner: S) -> Cors<S>
+        requires { specs.is_cors_policy policy ≡ true }
+        ensures { result ≡ (policy, inner) }
+    {
+        Cors { policy, inner }
+    }
+}
+
+impl<S: Respond + Drop> Model for Cors<S> {
+    ghost Value = { specs.CorsPolicy × S };
+    ghost Cors = { λ policy inner. (policy, inner) };
+}
+
+impl<S: Respond + Drop> Respond for Cors<S> {
+    ghost reply = { λ cors request. specs.cors cors.0 (S-Respond.reply cors.1) request };
+
+    fn respond(&self, request: &Request) -> Reply {
+        match allowed_origin(&self.policy, request) {
+            None => decorated(&self.policy, None, self.inner.respond(request)),
+            Some(origin) => {
+                if is_preflight(request) {
+                    preflight_reply(&self.policy, origin)
+                } else {
+                    decorated(&self.policy, Some(origin), self.inner.respond(request))
+                }
+            }
+        }
+    }
+}
+
+fn first_named(fields: &[Field], name: &[u8]) -> Option<Vec<u8>>
+    requires { specs.lower name.now ≡ name.now }
+    ensures { result ≡ specs.first_of (specs.values_named name.now fields.now) }
+{
+    for field in fields {
+        if is_named(field.name.as_slice(), name) {
+            return Some(owned(field.value.as_slice()));
+        }
+    }
+    None
+}
+
+fn one_of(value: &[u8], options: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.one_of value.now options.now }
+{
+    for option in options {
+        if same(value, option.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn allowed_origin(policy: &CorsPolicy, request: &Request) -> Option<Vec<u8>>
+    ensures { result ≡ specs.allowed_origin policy.now request.now }
+{
+    if count_named(request.head.fields.as_slice(), b"origin") != 1 {
+        return None;
+    }
+    match first_named(request.head.fields.as_slice(), b"origin") {
+        None => None,
+        Some(origin) => {
+            if one_of(origin.as_slice(), policy.origins.as_slice()) {
+                Some(origin)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_preflight(request: &Request) -> bool
+    ensures { result ≡ specs.is_preflight request.now }
+{
+    same(request.head.method.as_slice(), b"OPTIONS")
+        && count_named(request.head.fields.as_slice(), b"access-control-request-method") == 1
+        && match first_named(request.head.fields.as_slice(), b"access-control-request-method") {
+            None => false,
+            Some(method) => is_token(method.as_slice()),
+        }
+}
+
+fn is_token(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_token bytes.now }
+{
+    if bytes.is_empty() {
+        return false;
+    }
+    for &byte in bytes {
+        if !is_tchar(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_cors_owned(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_cors_owned name.now }
+{
+    is_named(name, b"vary") || (name.len() >= 15 && is_named(&name[..15], b"access-control-"))
+}
+
+fn push_kept(fields: Vec<Field>, out: &mut Vec<Field>)
+    ensures { out.new ≡ out.old ++ specs.kept fields }
+{
+    for field in fields {
+        if !is_cors_owned(field.name.as_slice()) {
+            out.push(field);
+        }
+    }
+}
+
+fn is_list(value: &[u8]) -> bool
+    ensures { result ≡ specs.list_after false false value.now }
+{
+    let mut item = false;
+    let mut spaced = false;
+    for &byte in value {
+        if item && byte == 44 {
+            item = false;
+            spaced = false;
+        } else if byte == 32 || byte == 9 {
+            spaced = item;
+        } else if is_tchar(byte) && !spaced {
+            item = true;
+        } else {
+            return false;
+        }
+    }
+    item
+}
+
+fn varies(fields: &[Field]) -> Vec<u8>
+    ensures { result ≡ specs.varies fields.now }
+{
+    match first_named(fields, b"vary") {
+        None => owned(b"Origin"),
+        Some(value) => {
+            if value.len() == 0 {
+                owned(b"Origin")
+            } else if same(value.as_slice(), b"*") {
+                value
+            } else if is_list(value.as_slice()) {
+                let mut merged = value;
+                merged.extend_from_slice(b", Origin");
+                merged
+            } else {
+                owned(b"*")
+            }
+        }
+    }
+}
+
+fn field(name: &[u8], value: Vec<u8>) -> Field
+    ensures { result ≡ specs.field name.now value }
+{
+    Field { name: owned(name), value }
+}
+
+fn push_allow_credentials(policy: &CorsPolicy, out: &mut Vec<Field>)
+    ensures { out.new ≡ out.old ++ specs.allow_credentials policy.now }
+{
+    if policy.credentials {
+        out.push(field(b"Access-Control-Allow-Credentials", owned(b"true")));
+    }
+}
+
+fn push_cors_fields(policy: &CorsPolicy, origin: Option<Vec<u8>>, out: &mut Vec<Field>)
+    ensures { out.new ≡ out.old ++ specs.cors_fields policy.now origin }
+{
+    if let Some(origin) = origin {
+        out.push(field(b"Access-Control-Allow-Origin", origin));
+        push_allow_credentials(policy, out);
+        if policy.exposed.len() != 0 {
+            out.push(field(b"Access-Control-Expose-Headers", owned(policy.exposed.as_slice())));
+        }
+    }
+}
+
+fn decorated(policy: &CorsPolicy, origin: Option<Vec<u8>>, reply: Reply) -> Reply
+    ensures { result ≡ specs.decorated policy.now origin reply }
+{
+    let mut fields = Vec::new();
+    fields.push(field(b"Vary", varies(reply.head.fields.as_slice())));
+    push_cors_fields(policy, origin, &mut fields);
+    let Reply { head, body } = reply;
+    let ResponseHead { status, reason, fields: inner } = head;
+    push_kept(inner, &mut fields);
+    Reply { head: ResponseHead { status, reason, fields }, body }
+}
+
+fn preflight_reply(policy: &CorsPolicy, origin: Vec<u8>) -> Reply
+    ensures { result ≡ specs.preflight_reply policy.now origin }
+{
+    let mut fields = Vec::new();
+    fields.push(field(b"Vary", owned(b"Origin")));
+    fields.push(field(b"Access-Control-Allow-Origin", origin));
+    push_allow_credentials(policy, &mut fields);
+    fields.push(field(b"Access-Control-Allow-Methods", owned(policy.methods.as_slice())));
+    if policy.headers.len() != 0 {
+        fields.push(field(b"Access-Control-Allow-Headers", owned(policy.headers.as_slice())));
+    }
+    if policy.max_age.len() != 0 {
+        fields.push(field(b"Access-Control-Max-Age", owned(policy.max_age.as_slice())));
+    }
+    Reply { head: ResponseHead { status: 204, reason: owned(b"No Content"), fields }, body: Vec::new() }
+}

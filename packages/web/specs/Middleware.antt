@@ -1,0 +1,337 @@
+-- @req REQ-WEB-013
+-- Middleware: services that wrap another, each with a reply that is the inner service's, transformed.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌++◌, ◌-◌,
+    ◌||◌, ◌∷◌
+from Rattle.rill_spec.specs.Bytes use
+    Bytes, all, between, decimal_from, is_digit, is_tchar, is_token, is_whitespace, lower, non_empty
+from Rattle.rill_http.specs.Head use Field, is_field_value
+from Rattle.rill_http.specs.Authority use is_hexdig
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_web.specs.Dispatch use empty_reply, no_content
+from Rattle.rill_web.specs.Replies use status_reply
+
+-- A service that refuses a request whose content is longer than `max` with a 413 (RFC 9110 §15.5.14), and otherwise
+-- answers as `inner` does.
+abbrev pub limited : ℕ → (Request → Reply) → Request → Reply
+limited max inner request = cond (leb (length request.body) max) (inner request) (status_reply 413)
+
+-- A list of tokens as a sender writes it, "a, b": RFC 9110 §5.6.1 with one space after each comma. `token` is the
+-- token being read, `spaced` says that a comma was just read, so a space comes next, and `star` whether a member may
+-- be "*".
+abbrev pub tokens_after : Bool → Bytes → Bool → Bytes → Bool
+tokens_after star token false [] = is_token token && (star || not (bytes_equal token [ 42 ]))
+tokens_after _ _ true [] = false
+tokens_after star token false (byte ∷ rest) =
+  cond (eqb byte 44) (is_token token && (star || not (bytes_equal token [ 42 ])) && tokens_after star [] true rest)
+    (tokens_after star (token ++ [ byte ]) false rest)
+tokens_after star _ true (byte ∷ rest) = eqb byte 32 && tokens_after star [] false rest
+
+abbrev pub is_token_list : Bool → Bytes → Bool
+is_token_list star value = tokens_after star [] false value
+
+abbrev pub is_lower_alpha : ℕ → Bool
+is_lower_alpha byte = between 97 122 byte
+
+-- The parts of `bytes` between the bytes `separator`; `piece` is the part read so far.
+abbrev pub pieces_by : ℕ → Bytes → Bytes → List Bytes
+pieces_by _ piece [] = [ piece ]
+pieces_by separator piece (byte ∷ rest) =
+  cond (eqb byte separator) (piece ∷ pieces_by separator [] rest) (pieces_by separator (piece ++ [ byte ]) rest)
+
+abbrev pub last_byte_is : ℕ → Bytes → Bool
+last_byte_is _ [] = false
+last_byte_is wanted (byte ∷ []) = eqb byte wanted
+last_byte_is wanted (_ ∷ next ∷ rest) = last_byte_is wanted (next ∷ rest)
+
+abbrev pub is_ldh : ℕ → Bool
+is_ldh byte = is_lower_alpha byte || is_digit byte || eqb byte 45
+
+-- A domain label in lower case: letters, digits and hyphens, neither first nor last a hyphen (RFC 1034 §3.5). An
+-- A-label ("xn--", RFC 5890 §2.3.2.1) is left out, since only IDNA can tell one that a browser sends.
+abbrev pub is_label : Bytes → Bool
+is_label [] = false
+is_label (first ∷ rest) =
+  not (eqb first 45) && all is_ldh (first ∷ rest) && not (last_byte_is 45 (first ∷ rest))
+    && not (bytes_equal (take 4 (first ∷ rest)) [ 120, 110, 45, 45 ])
+
+-- A decimal number from 0 to `max`, without leading zeros.
+abbrev pub is_number_upto : ℕ → Bytes → Bool
+is_number_upto _ [] = false
+is_number_upto max (first ∷ rest) =
+  all is_digit (first ∷ rest) && (not (eqb first 48) || eqb (length rest) 0) && leb (length rest) 5
+    && leb (decimal_from 0 (first ∷ rest)) max
+
+abbrev pub all_labels : List Bytes → Bool
+all_labels [] = true
+all_labels (label ∷ rest) = is_label label && all_labels rest
+
+abbrev pub all_octets : List Bytes → Bool
+all_octets [] = true
+all_octets (octet ∷ rest) = is_number_upto 255 octet && all_octets rest
+
+abbrev pub last_piece : List Bytes → Bytes
+last_piece [] = []
+last_piece (piece ∷ []) = piece
+last_piece (_ ∷ next ∷ rest) = last_piece (next ∷ rest)
+
+-- URL §3.5: a host whose last label is a number, in decimal or in hexadecimal after "0x", is an IPv4 address, which a
+-- browser writes as four decimal octets.
+abbrev pub is_numeric_label : Bytes → Bool
+is_numeric_label label =
+  (non_empty label && all is_digit label) || (bytes_equal (take 2 label) [ 48, 120 ] && all is_hexdig (drop 2 label))
+
+-- A domain may end in the root's dot, which a browser keeps; an IPv4 address it writes without one.
+abbrev pub is_host : Bytes → Bool
+is_host host =
+  cond (last_byte_is 46 host)
+    (not (is_numeric_label (last_piece (pieces_by 46 [] (take (length host - 1) host))))
+      && all_labels (pieces_by 46 [] (take (length host - 1) host)))
+    (cond (is_numeric_label (last_piece (pieces_by 46 [] host)))
+      (eqb (length (pieces_by 46 [] host)) 4 && all_octets (pieces_by 46 [] host))
+      (all_labels (pieces_by 46 [] host)))
+
+-- A port as a browser writes it (URL §4.4): at most 65535, without leading zeros, and left out when it is the
+-- scheme's default.
+abbrev pub is_port : ℕ → Bytes → Bool
+is_port default port = is_number_upto 65535 port && not (eqb (decimal_from 0 port) default)
+
+abbrev pub is_authority : ℕ → List Bytes → Bool
+is_authority _ [] = false
+is_authority _ (host ∷ []) = is_host host
+is_authority default (host ∷ port ∷ []) = is_host host && is_port default port
+is_authority _ (_ ∷ _ ∷ _ ∷ _) = false
+
+-- "http://"
+abbrev pub http_scheme : Bytes
+http_scheme = [ 104, 116, 116, 112, 58, 47, 47 ]
+
+-- "https://"
+abbrev pub https_scheme : Bytes
+https_scheme = [ 104, 116, 116, 112, 115, 58, 47, 47 ]
+
+-- Fetch §3.2: a serialized origin, as a browser sends it in a CORS request, is "http://" or "https://", a host and
+-- maybe a port, in lower case and with no path (§3.3.5). Hosts here are domain names and IPv4 addresses. Other schemes
+-- have no CORS protocol (Fetch §4.1), and "null", which documents without an origin send (RFC 6454 §7.3), is no
+-- origin a policy may allow.
+abbrev pub is_serialized_origin : Bytes → Bool
+is_serialized_origin value =
+  cond (bytes_equal (take 7 value) http_scheme) (is_authority 80 (pieces_by 58 [] (drop 7 value)))
+    (bytes_equal (take 8 value) https_scheme && is_authority 443 (pieces_by 58 [] (drop 8 value)))
+
+abbrev pub all_digits : Bytes → Bool
+all_digits [] = true
+all_digits (byte ∷ rest) = is_digit byte && all_digits rest
+
+-- What a CORS service allows (Fetch §3.3): the origins whose requests may read a reply, as serialized origins
+-- compared byte for byte; the methods and request headers a preflight allows besides the CORS-safelisted ones
+-- (Fetch §2.2.1, §4.8), as token lists; the response
+-- headers a reply exposes, as a token list or empty; whether credentials are allowed; and for how many seconds a
+-- client may keep a preflight's answer, as digits, or empty for the client's default (§3.3.3).
+pub record CorsPolicy : Type 0 where
+  pub origins : List Bytes
+  pub methods : Bytes
+  pub headers : Bytes
+  pub exposed : Bytes
+  pub credentials : Bool
+  pub max_age : Bytes
+
+abbrev pub one_of : Bytes → List Bytes → Bool
+one_of _ [] = false
+one_of value (other ∷ others) = bytes_equal value other || one_of value others
+
+abbrev pub all_origins : List Bytes → Bool
+all_origins [] = true
+all_origins (value ∷ rest) = is_serialized_origin value && is_field_value value && all_origins rest
+
+-- A policy whose fields the replies can carry. "*" is a wildcard only without credentials (§3.3.4), so with them it
+-- may not stand in a list.
+abbrev pub is_cors_policy : CorsPolicy → Bool
+is_cors_policy policy =
+  all_origins policy.origins && listed policy.methods
+    && (not (non_empty policy.headers) || listed policy.headers)
+    && (not (non_empty policy.exposed) || listed policy.exposed)
+    && all_digits policy.max_age && is_field_value policy.max_age
+  where
+    listed : Bytes → Bool
+    listed value = is_token_list (not policy.credentials) value && is_field_value value
+
+-- "OPTIONS"
+abbrev pub options_method : Bytes
+options_method = [ 79, 80, 84, 73, 79, 78, 83 ]
+
+-- "access-control-"
+abbrev pub cors_prefix : Bytes
+cors_prefix = [ 97, 99, 99, 101, 115, 115, 45, 99, 111, 110, 116, 114, 111, 108, 45 ]
+
+-- "Access-Control-"
+abbrev pub capital_prefix : Bytes
+capital_prefix = [ 65, 99, 99, 101, 115, 115, 45, 67, 111, 110, 116, 114, 111, 108, 45 ]
+
+-- "access-control-request-method"
+abbrev pub request_method_name : Bytes
+request_method_name = cors_prefix ++ [ 114, 101, 113, 117, 101, 115, 116, 45, 109, 101, 116, 104, 111, 100 ]
+
+-- "Origin"
+abbrev pub origin_value : Bytes
+origin_value = [ 79, 114, 105, 103, 105, 110 ]
+
+-- ", Origin"
+abbrev pub and_origin : Bytes
+and_origin = [ 44, 32, 79, 114, 105, 103, 105, 110 ]
+
+-- "Vary"
+abbrev pub vary : Bytes
+vary = [ 86, 97, 114, 121 ]
+
+-- "Access-Control-Allow-Origin"
+abbrev pub allow_origin_name : Bytes
+allow_origin_name = capital_prefix ++ [ 65, 108, 108, 111, 119, 45, 79, 114, 105, 103, 105, 110 ]
+
+-- "Access-Control-Allow-Credentials"
+abbrev pub allow_credentials_name : Bytes
+allow_credentials_name =
+  capital_prefix ++ [ 65, 108, 108, 111, 119, 45, 67, 114, 101, 100, 101, 110, 116, 105, 97, 108, 115 ]
+
+-- "true"
+abbrev pub true_value : Bytes
+true_value = [ 116, 114, 117, 101 ]
+
+-- "Access-Control-Expose-Headers"
+abbrev pub expose_headers_name : Bytes
+expose_headers_name = capital_prefix ++ [ 69, 120, 112, 111, 115, 101, 45, 72, 101, 97, 100, 101, 114, 115 ]
+
+-- "Access-Control-Allow-Methods"
+abbrev pub allow_methods_name : Bytes
+allow_methods_name = capital_prefix ++ [ 65, 108, 108, 111, 119, 45, 77, 101, 116, 104, 111, 100, 115 ]
+
+-- "Access-Control-Allow-Headers"
+abbrev pub allow_headers_name : Bytes
+allow_headers_name = capital_prefix ++ [ 65, 108, 108, 111, 119, 45, 72, 101, 97, 100, 101, 114, 115 ]
+
+-- "Access-Control-Max-Age"
+abbrev pub max_age_name : Bytes
+max_age_name = capital_prefix ++ [ 77, 97, 120, 45, 65, 103, 101 ]
+
+abbrev pub origin_name : Bytes
+origin_name = [ 111, 114, 105, 103, 105, 110 ]
+
+abbrev pub vary_name : Bytes
+vary_name = [ 118, 97, 114, 121 ]
+
+abbrev pub first_of : List Bytes → Option Bytes
+first_of [] = None
+first_of (value ∷ _) = Some value
+
+-- The request's origin, if it has exactly one Origin field and the policy allows its value.
+abbrev pub allowed_origin : CorsPolicy → Request → Option Bytes
+allowed_origin policy request =
+  cond (eqb (length (values_named origin_name request.head.fields)) 1)
+    (elim (first_of (values_named origin_name request.head.fields)) [
+      None ↦ None
+    | Some origin ↦ cond (one_of origin policy.origins) (Some origin) None
+    ])
+    None
+
+-- A CORS preflight (Fetch §3.3.2): OPTIONS with one Access-Control-Request-Method, whose value is a method (§3.3.4).
+abbrev pub is_preflight : Request → Bool
+is_preflight request =
+  bytes_equal request.head.method options_method
+    && eqb (length (values_named request_method_name request.head.fields)) 1
+    && elim (first_of (values_named request_method_name request.head.fields)) [
+         None ↦ false
+       | Some method ↦ is_token method
+       ]
+
+-- Fields the CORS service owns: Vary, which it merges, and those named Access-Control-*, which it alone writes.
+abbrev pub owned_lower : Bytes → Bool
+owned_lower name =
+  bytes_equal name vary_name || bytes_equal (take 15 name) cors_prefix
+
+abbrev pub is_cors_owned : Bytes → Bool
+is_cors_owned name = owned_lower (lower name)
+
+abbrev pub kept : List Field → List Field
+kept [] = []
+kept (field ∷ rest) = cond (is_cors_owned field.name) (kept rest) (field ∷ kept rest)
+
+-- RFC 9110 §5.6.1: a list of tokens, with optional whitespace around each comma and no empty element. `item` says
+-- that a token has begun since the last comma, and `spaced` that whitespace has followed it.
+abbrev pub list_after : Bool → Bool → Bytes → Bool
+list_after item _ [] = item
+list_after false _ (byte ∷ rest) =
+  cond (is_whitespace byte) (list_after false false rest) (is_tchar byte && list_after true false rest)
+list_after true spaced (byte ∷ rest) =
+  cond (eqb byte 44) (list_after false false rest)
+    (cond (is_whitespace byte) (list_after true true rest) (not spaced && is_tchar byte && list_after true false rest))
+
+-- The reply varies with Origin (Fetch §3.3.6, RFC 9110 §12.5.5), besides what it already varied with, unless it
+-- already varies with everything. An empty inner Vary lists nothing (RFC 9110 §5.6.1.1), and one that is no list
+-- becomes "*", which no cache can match.
+abbrev pub varies : List Field → Bytes
+varies fields =
+  elim (first_of (values_named vary_name fields)) [
+    None ↦ origin_value
+  | Some value ↦
+      cond (non_empty value)
+        (cond (bytes_equal value [ 42 ]) value (cond (list_after false false value) (value ++ and_origin) [ 42 ]))
+        origin_value
+  ]
+
+abbrev pub field : Bytes → Bytes → Field
+field name value = record { name = name; value = value }
+
+abbrev pub when : Bool → List Field → List Field
+when true fields = fields
+when false _ = []
+
+abbrev pub allow_origin : Bytes → Field
+allow_origin origin = field allow_origin_name origin
+
+abbrev pub allow_credentials : CorsPolicy → List Field
+allow_credentials policy = when policy.credentials [ field allow_credentials_name true_value ]
+
+-- What a reply to a request from `origin` carries: the origin echoed, credentials if allowed, the exposed headers if
+-- any.
+abbrev pub cors_fields : CorsPolicy → Option Bytes → List Field
+cors_fields _ None = []
+cors_fields policy (Some origin) =
+  allow_origin origin ∷ allow_credentials policy
+    ++ when (non_empty policy.exposed) [ field expose_headers_name policy.exposed ]
+
+-- The inner reply, with the fields that the CORS service owns written by it, first: the order of fields with
+-- different names carries no meaning (RFC 9110 §5.3).
+abbrev pub decorated : CorsPolicy → Option Bytes → Reply → Reply
+decorated policy origin reply =
+  record {
+    head = record {
+      status = reply.head.status;
+      reason = reply.head.reason;
+      fields = (field vary (varies reply.head.fields) ∷ cors_fields policy origin)
+        ++ kept reply.head.fields
+    };
+    body = reply.body
+  }
+
+-- A 204 to a preflight from an allowed origin: the methods and headers allowed, which the client checks its request
+-- against, and the seconds it may keep that answer (Fetch §3.3.3).
+abbrev pub preflight_reply : CorsPolicy → Bytes → Reply
+preflight_reply policy origin =
+  empty_reply 204 no_content.head.reason
+    (field vary origin_value ∷ allow_origin origin ∷ allow_credentials policy
+      ++ (field allow_methods_name policy.methods
+        ∷ when (non_empty policy.headers) [ field allow_headers_name policy.headers ]
+        ++ when (non_empty policy.max_age) [ field max_age_name policy.max_age ]))
+
+-- A CORS service: a preflight from an allowed origin is answered here, and any other request as `inner` answers it,
+-- decorated. CORS decides which replies a browser lets a page read, not which requests reach `inner` (Fetch §3.3.1):
+-- requests with safelisted methods and headers need no preflight, so `inner` checks what it serves itself. The
+-- replies are framed when `inner`'s are and the policy `is_cors_policy`.
+abbrev pub cors : CorsPolicy → (Request → Reply) → Request → Reply
+cors policy inner request =
+  elim (allowed_origin policy request) [
+    None ↦ decorated policy None (inner request)
+  | Some origin ↦
+      cond (is_preflight request) (preflight_reply policy origin) (decorated policy (Some origin) (inner request))
+  ]
