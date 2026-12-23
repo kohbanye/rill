@@ -1,6 +1,8 @@
 -- @req REQ-HTTP-017
-from RattleGenerated.Prelude use Bool, [], cond, eqb, false, true, ℕ, ◌&&◌, ◌∷◌, ◌||◌
-from Rattle.rill_spec.specs.Bytes use Bytes, between, is_alpha, is_digit
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, min, take, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌∷◌, ◌||◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between, is_alpha, is_digit, non_empty, to_lower
 
 -- RFC 3986 §2.1
 abbrev pub is_hexdig : ℕ → Bool
@@ -14,47 +16,160 @@ is_unreserved byte = is_alpha byte || is_digit byte || eqb byte 45 || eqb byte 4
 abbrev pub is_sub_delim : ℕ → Bool
 is_sub_delim byte = eqb byte 33 || eqb byte 36 || between 38 44 byte || eqb byte 59 || eqb byte 61
 
--- Inside "[" and "]": the characters of an IPv6 address. The address's own grammar is not checked, so whatever
--- reads a literal must not take it for an address.
-abbrev pub is_literal_byte : ℕ → Bool
-is_literal_byte byte = is_hexdig byte || eqb byte 58 || eqb byte 46
+-- The bytes before the first `separator`, and the pieces between separators.
+abbrev pub until : ℕ → Bytes → Bytes
+until _ [] = []
+until separator (byte ∷ rest) = cond (eqb byte separator) [] (byte ∷ until separator rest)
 
+abbrev pub pieces_from : ℕ → Bytes → Bytes → List Bytes
+pieces_from _ current [] = [ current ]
+pieces_from separator current (byte ∷ rest) =
+  cond (eqb byte separator) (current ∷ pieces_from separator [] rest) (pieces_from separator (current ++ [ byte ]) rest)
+
+abbrev pub pieces : ℕ → Bytes → List Bytes
+pieces separator bytes = pieces_from separator [] bytes
+
+-- RFC 3986 §3.2.2: dec-octet = DIGIT / %x31-39 DIGIT / "1" 2DIGIT / "2" %x30-34 DIGIT / "25" %x30-35.
+abbrev pub is_dec_octet : Bytes → Bool
+is_dec_octet (a ∷ []) = is_digit a
+is_dec_octet (a ∷ b ∷ []) = between 49 57 a && is_digit b
+is_dec_octet (a ∷ b ∷ c ∷ []) =
+  (eqb a 49 && is_digit b && is_digit c) || (eqb a 50 && between 48 52 b && is_digit c)
+    || (eqb a 50 && eqb b 53 && between 48 53 c)
+is_dec_octet _ = false
+
+-- IPv4address = dec-octet "." dec-octet "." dec-octet "." dec-octet
+abbrev pub is_ipv4_octets : List Bytes → Bool
+is_ipv4_octets (a ∷ b ∷ c ∷ d ∷ []) = is_dec_octet a && is_dec_octet b && is_dec_octet c && is_dec_octet d
+is_ipv4_octets _ = false
+
+abbrev pub is_ipv4 : Bytes → Bool
+is_ipv4 bytes = is_ipv4_octets (pieces 46 bytes)
+
+-- h16 = 1*4HEXDIG
+abbrev pub is_h16 : Bytes → Bool
+is_h16 group = non_empty group && leb (length group) 4 && all is_hexdig group
+
+abbrev pub all_h16 : List Bytes → Bool
+all_h16 [] = true
+all_h16 (group ∷ more) = is_h16 group && all_h16 more
+
+abbrev pub plus_one : Option ℕ → Option ℕ
+plus_one None = None
+plus_one (Some count) = Some (suc count)
+
+-- One more piece. Counts stop at nine, which is already too many for an address.
+abbrev pub one_more : Option ℕ → Option ℕ
+one_more None = None
+one_more (Some count) = Some (min (suc count) 9)
+
+-- How many 16-bit pieces some groups stand for, where only the last may be an IPv4 address (`ls32`), which stands
+-- for two.
+abbrev pub tail_pieces : List Bytes → Option ℕ
+tail_pieces [] = None
+tail_pieces (group ∷ []) = cond (is_h16 group) (Some 1) (cond (is_ipv4 group) (Some 2) None)
+tail_pieces (group ∷ next ∷ more) = cond (is_h16 group) (one_more (tail_pieces (next ∷ more))) None
+
+abbrev pub starts_with_colon : Bytes → Bool
+starts_with_colon [] = false
+starts_with_colon (byte ∷ _) = eqb byte 58
+
+-- Where the first "::" starts.
+abbrev pub double_colon_at : Bytes → Option ℕ
+double_colon_at [] = None
+double_colon_at (byte ∷ rest) = cond (eqb byte 58 && starts_with_colon rest) (Some 0) (plus_one (double_colon_at rest))
+
+abbrev pub left_pieces : Bytes → Option ℕ
+left_pieces [] = Some 0
+left_pieces (byte ∷ rest) = cond (all_h16 (pieces 58 (byte ∷ rest))) (Some (length (pieces 58 (byte ∷ rest)))) None
+
+abbrev pub right_pieces : Bytes → Option ℕ
+right_pieces [] = Some 0
+right_pieces (byte ∷ rest) = tail_pieces (pieces 58 (byte ∷ rest))
+
+abbrev pub fits_compressed : Option ℕ → Option ℕ → Bool
+fits_compressed (Some left) (Some right) = leb (left + right) 7
+fits_compressed _ _ = false
+
+abbrev pub is_full : Option ℕ → Bool
+is_full (Some count) = eqb count 8
+is_full None = false
+
+abbrev pub is_ipv6_pieces : Bytes → Bool
+is_ipv6_pieces literal =
+  elim (double_colon_at literal) [
+    None ↦ is_full (tail_pieces (pieces 58 literal))
+  | Some at ↦ fits_compressed (left_pieces (take at literal)) (right_pieces (drop (suc (suc at)) literal))
+  ]
+
+-- RFC 3986 §3.2.2, IPv6address: eight 16-bit pieces, the last two possibly an IPv4 address, or fewer with one "::"
+-- standing for at least one zero piece. None is longer than 45 bytes, six pieces of four digits and an IPv4 address,
+-- so a longer literal is refused before it is split.
+abbrev pub is_ipv6 : Bytes → Bool
+is_ipv6 literal = leb (length literal) 45 && is_ipv6_pieces literal
+
+-- IPvFuture = "v" 1*HEXDIG "." 1*( unreserved / sub-delims / ":" ), with "v" in either case (RFC 3986 §3.1).
+abbrev pub is_future_byte : ℕ → Bool
+is_future_byte byte = is_unreserved byte || is_sub_delim byte || eqb byte 58
+
+abbrev pub is_ipvfuture : Bytes → Bool
+is_ipvfuture [] = false
+is_ipvfuture (v ∷ rest) =
+  eqb (to_lower v) 118 && non_empty (until 46 rest) && all is_hexdig (until 46 rest)
+    && elim (drop (length (until 46 rest)) rest) [
+         [] ↦ false
+       | _ ∷ tail ↦ non_empty tail && all is_future_byte tail
+       ]
+
+-- IP-literal = "[" ( IPv6address / IPvFuture ) "]"
+abbrev pub is_ip_literal : Bytes → Bool
+is_ip_literal literal = is_ipv6 literal || is_ipvfuture literal
+
+abbrev pub is_port_part : Bytes → Bool
+is_port_part [] = true
+is_port_part (byte ∷ digits) = eqb byte 58 && all is_digit digits
+
+-- After "[": the literal, "]", and an optional port.
+abbrev pub is_bracketed : Bytes → Bool
+is_bracketed rest =
+  elim (drop (length (until 93 rest)) rest) [
+    [] ↦ false
+  | _ ∷ after ↦ is_ip_literal (until 93 rest) && is_port_part after
+  ]
+
+-- A reg-name, its pct-encoded triplets, and the port after it.
 pub data HostPart : Type 0 where
   host_start : HostPart
   reg_name : HostPart
-  literal_start : HostPart
-  literal : HostPart
-  literal_end : HostPart
+  percent : HostPart
+  percent_digit : HostPart
   port : HostPart
 
 abbrev pub host_ends : HostPart → Bool
 host_ends host_start = true
 host_ends reg_name = true
-host_ends literal_end = true
 host_ends port = true
 host_ends _ = false
-
-abbrev pub name_next : ℕ → HostPart
-name_next byte = cond (eqb byte 58) port reg_name
 
 abbrev pub is_name_byte : ℕ → Bool
 is_name_byte byte = is_unreserved byte || is_sub_delim byte
 
--- Whether a byte may follow in this part, and the part it leads to.
+-- Whether a byte may follow in this part.
 abbrev pub host_allows : HostPart → ℕ → Bool
-host_allows host_start byte = eqb byte 91 || is_name_byte byte
-host_allows reg_name byte = eqb byte 58 || is_name_byte byte
-host_allows literal_start byte = is_literal_byte byte
-host_allows literal byte = is_literal_byte byte || eqb byte 93
-host_allows literal_end byte = eqb byte 58
+host_allows host_start byte = eqb byte 37 || is_name_byte byte
+host_allows reg_name byte = eqb byte 58 || eqb byte 37 || is_name_byte byte
+host_allows percent byte = is_hexdig byte
+host_allows percent_digit byte = is_hexdig byte
 host_allows port byte = is_digit byte
 
+abbrev pub name_next : ℕ → HostPart
+name_next byte = cond (eqb byte 58) port (cond (eqb byte 37) percent reg_name)
+
 abbrev pub host_next : HostPart → ℕ → HostPart
-host_next host_start byte = cond (eqb byte 91) literal_start (name_next byte)
+host_next host_start byte = cond (eqb byte 37) percent reg_name
 host_next reg_name byte = name_next byte
-host_next literal_start _ = literal
-host_next literal byte = cond (eqb byte 93) literal_end literal
-host_next literal_end _ = port
+host_next percent _ = percent_digit
+host_next percent_digit _ = reg_name
 host_next port _ = port
 
 abbrev pub host_from : HostPart → Bytes → Bool
@@ -62,9 +177,10 @@ host_from part [] = host_ends part
 host_from part (byte ∷ rest) = host_allows part byte && host_from (host_next part byte) rest
 
 -- RFC 9110 §7.2: Host = uri-host [ ":" port ], with uri-host = IP-literal / IPv4address / reg-name (RFC 3986 §3.2.2).
--- An IPv4 address is a reg-name. Stricter than RFC 3986, and never sent by clients: percent-encoding is refused, so a
--- decoded name holds no byte that the raw one may not; an empty host before a port is refused (RFC 9110 §4.2.1);
--- IPvFuture is refused. The host's case and the port's digits are not normalised: what routes on them compares
--- them as RFC 9110 §4.2.3 says.
+-- An IPv4 address is a reg-name. An empty value is accepted: RFC 9112 §3.2 has a client send it when the target
+-- URI has no authority. An empty host before a port is refused (RFC 9110 §4.2.1). The host's case, its
+-- percent-encoding and the port's digits are not normalised: what routes on them compares them as RFC 9110 §4.2.3
+-- says.
 abbrev pub is_host_value : Bytes → Bool
-is_host_value = host_from host_start
+is_host_value [] = true
+is_host_value (byte ∷ rest) = cond (eqb byte 91) (is_bracketed rest) (host_from host_start (byte ∷ rest))
