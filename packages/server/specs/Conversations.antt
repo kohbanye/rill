@@ -5,7 +5,7 @@ from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Options use all
 from RattleGuarantees.Calls use is_named
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use drop
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -70,8 +70,8 @@ follows name previous call =
 
 -- Each call that makes the listener follows the one before it, on the same socket: a TCP socket, which may reuse its
 -- address, is bound to `address` and then listened on.
-abbrev pub listens_at : Bytes → Option Exchange → Exchange → Bool
-listens_at address previous call =
+abbrev pub sets_up_at : Bytes → Option Exchange → Exchange → Bool
+sets_up_at address previous call =
   cond (is_named "socket" call.request.name) (same call.request.arguments [ 2, 524289, 0 ])
     (cond (is_named "setsockopt_reuseaddr" call.request.name)
       (follows "socket" previous call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
@@ -81,19 +81,97 @@ listens_at address previous call =
           && same_parts call.request.sent [ address ])
         (cond (is_named "listen" call.request.name) (follows "bind" previous call) true)))
 
-abbrev pub serves_only : Option Exchange → Exchange → Bool
-serves_only _ call = not (sets_up call)
+abbrev pub holds : Option ℕ → ℕ → Bool
+holds (Some it) file = eqb it file
+holds None _ = false
 
-abbrev pub newest_passes : (Option Exchange → Exchange → Bool) → List Exchange → Bool
-newest_passes _ [] = true
-newest_passes check (call ∷ []) = check None call
-newest_passes check (previous ∷ call ∷ []) = check (Some previous) call
-newest_passes check (_ ∷ next ∷ call ∷ rest) = newest_passes check (next ∷ call ∷ rest)
+abbrev pub closes : Option ℕ → Exchange → Bool
+closes held call = is_named "close" call.request.name && holds held (first call.request.arguments)
 
--- The newest call passes `check`, which also sees the call before it. Claimed after every call, it says that each call
--- passes.
-abbrev pub Newest : (Option Exchange → Exchange → Bool) → List Exchange → Type 0
-Newest check calls = newest_passes check calls ≡ true
+abbrev pub listened : Option ℕ → Exchange → Option ℕ
+listened held call =
+  cond (is_named "listen" call.request.name && gave call.result 0) (Some (first call.request.arguments))
+    (cond (closes held call) None held)
+
+abbrev pub listening_from : Option ℕ → List Exchange → Option ℕ
+listening_from held [] = held
+listening_from held (call ∷ rest) = listening_from (listened held call) rest
+
+-- The descriptor that the latest `listen` that succeeded made a listener, unless it has been closed since.
+abbrev pub listening : List Exchange → Option ℕ
+listening = listening_from None
+
+abbrev pub accepted : Option ℕ → Exchange → Option ℕ
+accepted held call =
+  cond (is_named "accept4" call.request.name)
+    (elim call.result [ pos it ↦ cond (ltb it 2147483648) (Some it) held | negsuc _ ↦ held ])
+    (cond (closes held call) None held)
+
+abbrev pub connected_from : Option ℕ → List Exchange → Option ℕ
+connected_from held [] = held
+connected_from held (call ∷ rest) = connected_from (accepted held call) rest
+
+-- The connection that the latest `accept4` that succeeded gave, unless it has been closed since.
+abbrev pub connected : List Exchange → Option ℕ
+connected = connected_from None
+
+-- A server accepts on its listener only, and reads and writes only the connection it accepted last, while it is open.
+abbrev pub serves_on : List Exchange → Exchange → Bool
+serves_on before call =
+  cond (is_named "accept4" call.request.name) (holds (listening before) (first call.request.arguments))
+    (cond (is_named "read" call.request.name || is_named "write" call.request.name)
+      (holds (connected before) (first call.request.arguments))
+      true)
+
+abbrev pub newest_of : List Exchange → Option Exchange
+newest_of [] = None
+newest_of (call ∷ []) = Some call
+newest_of (_ ∷ next ∷ rest) = newest_of (next ∷ rest)
+
+-- A server that makes its listener as `sets_up_at` says, and then serves on it.
+abbrev pub listens_at : Bytes → List Exchange → Exchange → Bool
+listens_at address before call = sets_up_at address (newest_of before) call && serves_on before call
+
+abbrev pub serves_only : List Exchange → Exchange → Bool
+serves_only before call = not (sets_up call) && serves_on before call
+
+abbrev pub passes_from : (List Exchange → Exchange → Bool) → List Exchange → List Exchange → Bool
+passes_from _ _ [] = true
+passes_from check before (call ∷ []) = check before call
+passes_from check before (call ∷ next ∷ rest) = passes_from check (before ++ [ call ]) (next ∷ rest)
+
+-- The newest call passes `check`, which also sees the calls before it. Claimed after every call, it says that each
+-- call passes.
+abbrev pub Newest : (List Exchange → Exchange → Bool) → List Exchange → Type 0
+Newest check calls = passes_from check [] calls ≡ true
+
+-- The call gave an error, or a descriptor that a server cannot use.
+abbrev pub failed : Exchange → Bool
+failed call =
+  elim call.result [
+    pos it ↦
+      cond (is_named "socket" call.request.name || is_named "accept4" call.request.name) (not (ltb it 2147483648))
+        (not (eqb it 0))
+  | negsuc _ ↦ true
+  ]
+
+-- The newest call failed.
+abbrev pub Failed : List Exchange → Type 0
+Failed calls = elim (newest_of calls) [ None ↦ false | Some it ↦ failed it ] ≡ true
+
+abbrev pub stopped : List Exchange → Bool
+stopped [] = false
+stopped (call ∷ []) = failed call
+stopped (previous ∷ call ∷ []) = failed call || (is_named "close" call.request.name && failed previous)
+stopped (_ ∷ next ∷ call ∷ rest) = stopped (next ∷ call ∷ rest)
+
+-- The calls since `before` left the listener and the connection as they were.
+abbrev pub Keeps : List Exchange → List Exchange → Type 0
+Keeps before after = (listening after ≡ listening before) × (connected after ≡ connected before)
+
+-- The server stopped because its newest call failed, or the call before it did and it then closed its listener.
+abbrev pub Stopped : List Exchange → Type 0
+Stopped calls = stopped calls ≡ true
 
 -- The call handed out the number `file`.
 abbrev pub opened : ℕ → Exchange → Bool
