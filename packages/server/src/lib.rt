@@ -1,0 +1,143 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rill_http::{BodyLimits, Limits, Progress, Respond, converse};
+use std::io::{self, Errno};
+use std::os::linux;
+
+const READ_SIZE: usize = 4096;
+const SOCK_CLOEXEC: u32 = 0x80000;
+
+fn limits() -> Limits
+    ensures { result ≡ specs.default_limits }
+{
+    Limits { max_head_bytes: 16384, max_request_line: 8192, max_field_bytes: 8192, max_fields: 100 }
+}
+
+fn body_limits() -> BodyLimits
+    ensures { result ≡ specs.default_body_limits }
+{
+    BodyLimits { max_body: 2097152, max_chunked: 2 * 2097152 + 65536 }
+}
+
+const EINTR: u16 = 4;
+const EIO: u16 = 5;
+
+/// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
+fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
+    requires io { specs.Serving (H-Respond.reply handler.now) io.old × specs.Owes (H-Respond.reply handler.now) connection io.old bytes.now }
+    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
+    ensures io {
+        specs.Serving (H-Respond.reply handler.now) io.new
+          × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
+            × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
+            × (specs.received connection io.new ≡ specs.received connection io.old))
+    }
+{
+    while bytes.len() > 0 {
+        let written = match io::write(connection, bytes) {
+            Ok(written) => written,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        if written == 0 {
+            return Err(Errno(EIO));
+        }
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// Answers the requests on `connection` until it ends, is refused, or asks to close.
+fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
+    requires io { specs.Serving (H-Respond.reply handler.now) io.old × specs.Answering (H-Respond.reply handler.now) connection io.old 0 false [] }
+    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
+    ensures io { specs.Serving (H-Respond.reply handler.now) io.new }
+{
+    let limits = limits();
+    let body_limits = body_limits();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut continued = false;
+    let mut chunk = [0; READ_SIZE];
+    'reading: loop {
+        let count = match io::read(connection, &mut chunk) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue 'reading;
+                }
+                return Err(error);
+            }
+        };
+        if count == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(chunk.split_at(count).0);
+        let mut out = Vec::new();
+        let progress = converse(&limits, &body_limits, handler, buffer.as_slice(), continued, &mut out);
+        write_all(handler, connection, out.as_slice())?;
+        match progress {
+            Progress::Closed => return Ok(()),
+            Progress::Open { consumed, continued: next } => {
+                if consumed > 0 {
+                    buffer = buffer.split_off(consumed);
+                }
+                continued = next;
+            }
+        }
+    }
+}
+
+/// Whether `accept4` failed for the connection it was taking, and the listener can go on: accept(2) passes on
+/// network errors of the new connection, and a signal may interrupt it. Running out of descriptors or memory is not
+/// among them, since retrying at once would only spin.
+fn is_transient(errno: isize) -> bool {
+    errno == 4
+        || errno == 64
+        || errno == 71
+        || errno == 92
+        || errno == 95
+        || errno == 100
+        || errno == 101
+        || errno == 103
+        || errno == 112
+        || errno == 113
+}
+
+/// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`. `listener` is a
+/// blocking socket: `accept4` waits for the next connection.
+/// @req REQ-HTTP-007, REQ-IO-004
+pub fn serve<H: Respond>(handler: &H, listener: u32) -> u8
+    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+    always io { specs.Own (specs.Serving (H-Respond.reply handler.now)) io.log }
+{
+    'accepting: loop {
+        let mut address = [0; 128];
+        let mut size = [128, 0, 0, 0];
+        let accepted = linux::accept4(listener, &mut address, &mut size, SOCK_CLOEXEC);
+        if accepted < 0 && is_transient(-accepted) {
+            continue 'accepting;
+        }
+        if accepted < 0 || accepted > 0x7fff_ffff {
+            return 1;
+        }
+        let connection = accepted as u32;
+        let _ = answer(handler, connection);
+        unsafe { linux::close(connection) };
+    }
+}
+
+#[test]
+fn reads_with_the_default_limits()
+    panics_only_if { ⊤ }
+{
+    let limits = limits();
+    assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
+    assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
+    let body_limits = body_limits();
+    assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
+}
