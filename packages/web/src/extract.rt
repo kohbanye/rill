@@ -1,5 +1,5 @@
 use core::marker::Model;
-use rill_http::{Reply, Request};
+use rill_http::{Reply, Request, RequestHead};
 
 use crate::router::{bad_request, empty_reply, owned, Handle};
 
@@ -17,10 +17,26 @@ fn to_lower(byte: u8) -> u8
     if b'A' <= byte && byte <= b'Z' { byte + 32 } else { byte }
 }
 
+/// An argument that reads only the captures of its route and the request head, and so may come before others.
+/// It is given captures as `Extract` says.
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-006
+pub trait FromHead: Drop {
+    ghost taken: { ℕ };
+    ghost read: { List (List ℕ) → specs.RequestHead → Result Self specs.Reply };
+
+    fn taken() -> usize
+        ensures { result ≡ specs.taken_count Self-FromHead.taken };
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Self, Reply>
+        ensures { result ≡ Self-FromHead.read captures.now head.now }
+        ensures framed { specs.settles Self-FromHead.taken (length captures.now) result ≡ true };
+}
+
 /// What a handler's argument reads from the captures of its route and from the request. An argument is given only
 /// the first `taken` captures, and the next argument the ones after them. It succeeds only if those captures are
-/// there, and is refused with a 4xx, or with the 500 of `internal_error` only if they are not.
-/// @req REQ-WEB-004, REQ-WEB-005
+/// there, and is refused with a 4xx, or with the 500 of `internal_error` only if they are not. Only the last argument
+/// of a handler reads the body: the others are `FromHead`.
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-006
 pub trait Extract: Drop {
     ghost taken: { ℕ };
     ghost extracted: { List (List ℕ) → specs.Request → Result Self specs.Reply };
@@ -42,15 +58,15 @@ impl Model for Text {
     ghost Text = { λ bytes. bytes };
 }
 
-impl Extract for Text {
+impl FromHead for Text {
     ghost taken = { 1 };
-    ghost extracted = { λ captures _. specs.text_at captures };
+    ghost read = { λ captures _. specs.text_at captures };
 
     fn taken() -> usize {
         1
     }
 
-    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Text, Reply> {
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Text, Reply> {
         match captures.split_first() {
             None => Err(internal_error()),
             Some((first, _)) => {
@@ -64,6 +80,19 @@ impl Extract for Text {
     }
 }
 
+impl Extract for Text {
+    ghost taken = { 1 };
+    ghost extracted = { λ captures _. specs.text_at captures };
+
+    fn taken() -> usize {
+        1
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Text, Reply> {
+        Text::from_head(captures, &request.head)
+    }
+}
+
 /// A captured segment read as a decimal number.
 #[derive(Clone, Copy, Drop)]
 pub struct Number(pub u64);
@@ -71,6 +100,25 @@ pub struct Number(pub u64);
 impl Model for Number {
     ghost Value = { ℕ };
     ghost Number = { λ n. n };
+}
+
+impl FromHead for Number {
+    ghost taken = { 1 };
+    ghost read = { λ captures _. specs.number_at captures };
+
+    fn taken() -> usize {
+        1
+    }
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Number, Reply> {
+        match captures.split_first() {
+            None => Err(internal_error()),
+            Some((first, _)) => match number_of(percent_decoded(first.as_slice()).as_slice()) {
+                None => Err(bad_request()),
+                Some(n) => Ok(Number(n)),
+            },
+        }
+    }
 }
 
 impl Extract for Number {
@@ -82,13 +130,7 @@ impl Extract for Number {
     }
 
     fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Number, Reply> {
-        match captures.split_first() {
-            None => Err(internal_error()),
-            Some((first, _)) => match number_of(percent_decoded(first.as_slice()).as_slice()) {
-                None => Err(bad_request()),
-                Some(n) => Ok(Number(n)),
-            },
-        }
+        Number::from_head(captures, &request.head)
     }
 }
 
@@ -101,16 +143,29 @@ impl Model for Query {
     ghost Query = { λ pairs. pairs };
 }
 
+impl FromHead for Query {
+    ghost taken = { 0 };
+    ghost read = { λ _ head. Ok (specs.query_pairs head) };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Query, Reply> {
+        Ok(Query(form_pairs(query_of(head.target.as_slice()))))
+    }
+}
+
 impl Extract for Query {
     ghost taken = { 0 };
-    ghost extracted = { λ _ request. Ok (specs.query_pairs request) };
+    ghost extracted = { λ _ request. Ok (specs.query_pairs request.head) };
 
     fn taken() -> usize {
         0
     }
 
     fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Query, Reply> {
-        Ok(Query(form_pairs(query_of(request.head.target.as_slice()))))
+        Query::from_head(captures, &request.head)
     }
 }
 
@@ -136,12 +191,40 @@ impl Extract for Body {
     }
 }
 
-impl<A: Extract, B: Extract> Extract for (A, B) {
-    ghost taken = { specs.taken_by_both A-Extract.taken B-Extract.taken };
+impl<A: FromHead, B: FromHead> FromHead for (A, B) {
+    ghost taken = { specs.taken_by_both A-FromHead.taken B-FromHead.taken };
+    ghost read = {
+        λ captures head.
+          specs.both (A-FromHead.read (take (specs.taken_count A-FromHead.taken) captures) head)
+            (B-FromHead.read (take (specs.taken_count B-FromHead.taken) (drop (specs.taken_count A-FromHead.taken) captures)) head)
+    };
+
+    fn taken() -> usize {
+        let first = A::taken();
+        let second = B::taken();
+        if usize::MAX - first < second { usize::MAX } else { first + second }
+    }
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<(A, B), Reply> {
+        let (own, rest) = split_captures(captures, A::taken());
+        let first = match A::from_head(own, head) {
+            Err(rejection) => return Err(rejection),
+            Ok(first) => first,
+        };
+        let (next, _) = split_captures(rest, B::taken());
+        match B::from_head(next, head) {
+            Err(rejection) => Err(rejection),
+            Ok(second) => Ok((first, second)),
+        }
+    }
+}
+
+impl<A: FromHead, B: Extract> Extract for (A, B) {
+    ghost taken = { specs.taken_by_both A-FromHead.taken B-Extract.taken };
     ghost extracted = {
         λ captures request.
-          specs.both (A-Extract.extracted (take (specs.taken_count A-Extract.taken) captures) request)
-            (B-Extract.extracted (take (specs.taken_count B-Extract.taken) (drop (specs.taken_count A-Extract.taken) captures)) request)
+          specs.both (A-FromHead.read (take (specs.taken_count A-FromHead.taken) captures) request.head)
+            (B-Extract.extracted (take (specs.taken_count B-Extract.taken) (drop (specs.taken_count A-FromHead.taken) captures)) request)
     };
 
     fn taken() -> usize {
@@ -152,7 +235,7 @@ impl<A: Extract, B: Extract> Extract for (A, B) {
 
     fn extract(captures: &[Vec<u8>], request: &Request) -> Result<(A, B), Reply> {
         let (own, rest) = split_captures(captures, A::taken());
-        let first = match A::extract(own, request) {
+        let first = match A::from_head(own, &request.head) {
             Err(rejection) => return Err(rejection),
             Ok(first) => first,
         };
@@ -192,6 +275,7 @@ impl<H> Model for With<H> {
 }
 
 impl<H: Answer> Handle for With<H> {
+    ghost reads = { H-Input-Extract.taken };
     ghost reply = {
         λ handler captures request.
           cond (ltb (length captures) (specs.taken_count H-Input-Extract.taken)) specs.internal_error
