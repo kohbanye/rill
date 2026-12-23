@@ -2,10 +2,11 @@
 -- @req REQ-HTTP-010 for bodies that are read whole; streaming them is not stated here.
 from RattleGenerated.Prelude use Bool, Err, List, Ok, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.rill_spec.specs.Bytes use Bytes, lower
-from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Head use Field, RequestHead
 from Rattle.rill_http.specs.Parsing use Limits, Parses, complete, incomplete, invalid
+from Rattle.rill_http.specs.Machine use parse_head
 from Rattle.rill_http.specs.BodyFraming use Framing, bytes_equal, chunked, codings_of, is_http10, values_named, with_length, without_body
-from Rattle.rill_http.specs.Request use accept
+from Rattle.rill_http.specs.Requests use accept
 from Rattle.rill_http.specs.Dechunking use bad_chunks, chunks_too_large, dechunk, dechunked, malformed_chunks, more_chunks
 from Rattle.rill_http.specs.Response use ResponseHead, connection, fits_body, is_response_head, render_response
 from Rattle.rill_http.specs.Refusing use Refusal, oversized_body, refusal, unacceptable, unparsable, unreadable_body
@@ -55,13 +56,17 @@ close_option = [ 99, 108, 111, 115, 101 ]
 abbrev pub head_method : Bytes
 head_method = [ 72, 69, 65, 68 ]
 
-abbrev pub any_close : List Bytes → Bool
-any_close [] = false
-any_close (option ∷ rest) = bytes_equal (lower option) close_option || any_close rest
+-- Whether `wanted` is among the options, compared without case, read one at a time after `found`.
+abbrev pub seek : Bytes → Bool → List Bytes → Bool
+seek _ found [] = found
+seek wanted found (option ∷ rest) = seek wanted (found || bytes_equal (lower option) wanted) rest
+
+abbrev pub has_option : (name wanted : Bytes) → List Field → Bool
+has_option name wanted fields = seek wanted false (codings_of (values_named name fields))
 
 -- RFC 9112 §9.3 and §9.6. A server may close any connection, and this one keeps no HTTP/1.0 connection open.
 abbrev pub closes_after : RequestHead → Bool
-closes_after head = is_http10 head || any_close (codings_of (values_named connection head.fields))
+closes_after head = is_http10 head || has_option connection close_option head.fields
 
 -- RFC 9110 §9.1: the method is case-sensitive.
 abbrev pub is_head_request : RequestHead → Bool
@@ -73,13 +78,9 @@ expect = [ 101, 120, 112, 101, 99, 116 ]
 abbrev pub continue_expectation : Bytes
 continue_expectation = [ 49, 48, 48, 45, 99, 111, 110, 116, 105, 110, 117, 101 ]
 
-abbrev pub any_continue : List Bytes → Bool
-any_continue [] = false
-any_continue (expectation ∷ rest) = bytes_equal (lower expectation) continue_expectation || any_continue rest
-
 -- RFC 9110 §10.1.1: a server ignores `100-continue` from HTTP/1.0, and other expectations.
 abbrev pub expects_continue : RequestHead → Bool
-expects_continue head = not (is_http10 head) && any_continue (codings_of (values_named expect head.fields))
+expects_continue head = not (is_http10 head) && has_option expect continue_expectation head.fields
 
 -- Whether the server will read a body that the framing announces, rather than refuse it from the head alone.
 abbrev pub reads_body : BodyLimits → Framing → Bool
@@ -91,8 +92,11 @@ reads_body _ chunked = true
 abbrev pub continue_response : Bytes
 continue_response = [ 72, 84, 84, 80, 47, 49, 46, 49, 32, 49, 48, 48, 32, 67, 111, 110, 116, 105, 110, 117, 101, 13, 10, 13, 10 ]
 
+abbrev pub interim_sent : BodyLimits → RequestHead → Framing → Bool
+interim_sent limits head framing = expects_continue head && reads_body limits framing
+
 abbrev pub interim : BodyLimits → RequestHead → Framing → Bytes
-interim limits head framing = cond (expects_continue head && reads_body limits framing) continue_response []
+interim limits head framing = cond (interim_sent limits head framing) continue_response []
 
 -- What the server asks of an application: replies that it can frame. Its contract requires this of `respond`.
 abbrev pub FramedReplies : (Request → Reply) → Type 0
@@ -135,3 +139,40 @@ pub data Converses (limits : Limits) (body_limits : BodyLimits) (respond : Reque
     → Converses limits body_limits respond (drop (size + used) input) rest closes
     → Converses limits body_limits respond input
         (interim body_limits head framing ++ answer respond false (record { head = head; body = body }) ++ rest) closes
+
+-- The requests in the first `consumed` bytes of `input` are each answered, and keep the connection open: `written`
+-- is what the server wrote for them.
+pub data Answered (limits : Limits) (body_limits : BodyLimits) (respond : Request → Reply) : Bytes → ℕ → Bytes → Type 0 where
+  answered_none : (input : Bytes) → Answered limits body_limits respond input 0 []
+  answered_next : (input : Bytes) (consumed : ℕ) (written : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing)
+    (body : Bytes) (used : ℕ)
+    → Answered limits body_limits respond input consumed written
+    → Parses limits (drop consumed input) (complete head size) → accept head ≡ Ok framing
+    → read_body body_limits framing (drop size (drop consumed input)) ≡ body_read body used → closes_after head ≡ false
+    → Answered limits body_limits respond input (consumed + (size + used))
+        (written ++ (interim body_limits head framing ++ answer respond false (record { head = head; body = body })))
+
+-- Whether the server sends `100 Continue` for the first request of `input`.
+abbrev pub continues_first : Limits → BodyLimits → Bytes → Bool
+continues_first limits body_limits input =
+  elim (parse_head limits input) [
+    complete head _ ↦ elim (accept head) [ Ok framing ↦ interim_sent body_limits head framing | Err _ ↦ false ]
+  | incomplete ↦ false
+  | invalid _ ↦ false
+  ]
+
+abbrev pub sent_before : Bool → Bytes
+sent_before continued = cond continued continue_response []
+
+pub data Progress : Type 0 where
+  closed : Progress
+  stays_open : (consumed : ℕ) → (continued : Bool) → Progress
+
+-- What `written` says of `input`, when the server stands at `progress`: when the connection stays open, `written`
+-- answers the requests before `consumed`, then holds the `100 Continue` sent for the next one if `continued`.
+abbrev pub Progresses : Limits → BodyLimits → (Request → Reply) → (input written : Bytes) → Progress → Type 0
+Progresses limits body_limits respond input written closed = Converses limits body_limits respond input written true
+Progresses limits body_limits respond input written (stays_open consumed continued) =
+  (answered : Bytes) × Answered limits body_limits respond input consumed answered
+    × (written ≡ answered ++ sent_before continued)
+    × (continued ≡ true → continues_first limits body_limits (drop consumed input) ≡ true)
