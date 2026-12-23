@@ -109,9 +109,9 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-HTTP-016 | HTTP/3 is out of scope for now. | Review | later |
 | REQ-HTTP-017 | Before routing, the request-target has a form of RFC 9112 §3.2 that its method allows, and the `Host` value is `uri-host [ ":" port ]`. | Proof | v1 |
 | REQ-HTTP-018 | Requests whose HTTP major version is not 1, HTTP/1.1 requests without `Host`, and requests with more than one `Host` are rejected (RFC 9112 §3.2). | Proof | v1 |
-| REQ-HTTP-019 | A request with `Expect: 100-continue` gets `100 Continue` before the server waits for its body, unless the server answers it without reading the body (RFC 9110 §10.1.1). | Proof | v1 |
+| REQ-HTTP-019 | An HTTP/1.1 request with `Expect: 100-continue` gets `100 Continue` before the server waits for its body, unless the server answers it without reading the body. The expectation is ignored in HTTP/1.0 requests (RFC 9110 §10.1.1). | Proof | v1 |
 | REQ-HTTP-020 | Every 2xx, 3xx and 4xx response carries a `Date` field with the time it was generated, in IMF-fixdate (RFC 9110 §6.6.1, §5.6.7). | Proof | v1 |
-| REQ-HTTP-021 | When the server closes a connection, it first shuts down writing and then reads and discards input for a bounded time, so the client receives the last response before any reset (RFC 9112 §9.6). | Proof | v1 |
+| REQ-HTTP-021 | When the server closes a connection, it first shuts down writing and then reads and discards input for a bounded time before it closes, as RFC 9112 §9.6 describes. This lets a client receive the last response before a reset, but that depends on the network and is not claimed. | Proof | v1 |
 
 ## Web framework (WEB) — `rill-service`, `rill-web`
 
