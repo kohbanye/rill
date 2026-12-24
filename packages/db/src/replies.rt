@@ -1,0 +1,403 @@
+use crate::reading::{read_int16, read_int32, read_string, read_values};
+
+/// Whether the session is in a transaction, and whether that has failed.
+#[derive(Clone, Copy)]
+pub enum Status {
+    Idle,
+    Open,
+    Failed,
+}
+
+#[derive(Drop)]
+pub enum Authentication {
+    Done,
+    Password,
+    Md5(Vec<u8>),
+    Sasl(Vec<Vec<u8>>),
+    SaslContinue(Vec<u8>),
+    SaslFinal(Vec<u8>),
+    Unsupported,
+}
+
+#[derive(Drop)]
+pub struct Column {
+    pub name: Vec<u8>,
+    pub type_id: usize,
+}
+
+#[derive(Drop)]
+pub struct Detail {
+    pub code: u8,
+    pub text: Vec<u8>,
+}
+
+/// A message from the server.
+#[derive(Drop)]
+pub enum Reply {
+    Login(Authentication),
+    Key(usize, Vec<u8>),
+    Setting(Vec<u8>, Vec<u8>),
+    Ready(Status),
+    Parsed,
+    Bound,
+    Closed,
+    NoRows,
+    Columns(Vec<Column>),
+    ArgumentTypes(Vec<usize>),
+    Row(Vec<Option<Vec<u8>>>),
+    Completed(Vec<u8>),
+    EmptyQuery,
+    Suspended,
+    Error(Vec<Detail>),
+    Notice(Vec<Detail>),
+    Notification(usize, Vec<u8>, Vec<u8>),
+    /// The server waits for data, binary or text. See `copy_fail`.
+    CopyIn(bool),
+    /// Data follows, binary or text.
+    CopyOut(bool),
+    CopyData(Vec<u8>),
+    CopyDone,
+}
+
+/// Bytes that are no message that this crate reads, or the start of one that is longer than the limit. The bytes after it
+/// can't be read either, so the session is over.
+#[derive(Clone, Copy)]
+pub struct Malformed;
+
+impl core::marker::Model for Malformed {
+    ghost Value = { ⊤ };
+    ghost Malformed = { tt };
+}
+
+fn read_types<'a>(count: usize, input: &'a [u8]) -> Option<(Vec<usize>, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_types count input.now ≡ None
+        | Some (types, rest) ↦ specs.read_types count input.now ≡ Some (types, rest.now)
+        ]
+    }
+{
+    let mut types = Vec::new();
+    let mut missing = count;
+    let mut left = input;
+    while missing > 0 {
+        let (type_id, rest) = read_int32(left)?;
+        types.push(type_id);
+        left = rest;
+        missing -= 1;
+    }
+    Some((types, left))
+}
+
+fn read_column<'a>(input: &'a [u8]) -> Option<(Column, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_column input.now ≡ None
+        | Some (column, rest) ↦ specs.read_column input.now ≡ Some (column, rest.now)
+        ]
+    }
+{
+    let (name, rest) = read_string(input)?;
+    let (_, rest) = read_int32(rest)?;
+    let (_, rest) = read_int16(rest)?;
+    let (type_id, rest) = read_int32(rest)?;
+    let (_, rest) = read_int16(rest)?;
+    let (_, rest) = read_int32(rest)?;
+    let (format, rest) = read_int16(rest)?;
+    if format != 0 {
+        return None;
+    }
+    Some((Column { name, type_id }, rest))
+}
+
+fn read_columns<'a>(count: usize, input: &'a [u8]) -> Option<(Vec<Column>, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_columns count input.now ≡ None
+        | Some (columns, rest) ↦ specs.read_columns count input.now ≡ Some (columns, rest.now)
+        ]
+    }
+{
+    let mut columns = Vec::new();
+    let mut missing = count;
+    let mut left = input;
+    while missing > 0 {
+        let (column, rest) = read_column(left)?;
+        columns.push(column);
+        left = rest;
+        missing -= 1;
+    }
+    Some((columns, left))
+}
+
+fn read_details<'a>(input: &'a [u8]) -> Option<(Vec<Detail>, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_details (length input.now) input.now ≡ None
+        | Some (details, rest) ↦ specs.read_details (length input.now) input.now ≡ Some (details, rest.now)
+        ]
+    }
+{
+    let mut details = Vec::new();
+    let mut fuel = input.len();
+    let mut left = input;
+    while fuel > 0 {
+        let (code, more) = left.split_first()?;
+        if *code == 0 {
+            return Some((details, more));
+        }
+        let (text, rest) = read_string(more)?;
+        details.push(Detail { code: *code, text });
+        left = rest;
+        fuel -= 1;
+    }
+    None
+}
+
+fn read_names<'a>(input: &'a [u8]) -> Option<(Vec<Vec<u8>>, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_names (length input.now) input.now ≡ None
+        | Some (names, rest) ↦ specs.read_names (length input.now) input.now ≡ Some (names, rest.now)
+        ]
+    }
+{
+    let mut names = Vec::new();
+    let mut fuel = input.len();
+    let mut left = input;
+    while fuel > 0 {
+        let (name, rest) = read_string(left)?;
+        if name.is_empty() {
+            return Some((names, rest));
+        }
+        names.push(name);
+        left = rest;
+        fuel -= 1;
+    }
+    None
+}
+
+fn read_authentication(body: &[u8]) -> Option<Authentication>
+    ensures { result ≡ specs.read_authentication body.now }
+{
+    let (code, rest) = read_int32(body)?;
+    if code == 0 && rest.is_empty() {
+        return Some(Authentication::Done);
+    }
+    if code == 3 && rest.is_empty() {
+        return Some(Authentication::Password);
+    }
+    if code == 5 && rest.len() == 4 {
+        return Some(Authentication::Md5(rest.to_vec()));
+    }
+    if code == 10 {
+        let (names, rest) = read_names(rest)?;
+        return if rest.is_empty() { Some(Authentication::Sasl(names)) } else { None };
+    }
+    if code == 11 {
+        return Some(Authentication::SaslContinue(rest.to_vec()));
+    }
+    if code == 12 {
+        return Some(Authentication::SaslFinal(rest.to_vec()));
+    }
+    if code == 8 || (code == 2 || code == 7 || code == 9) && rest.is_empty() {
+        return Some(Authentication::Unsupported);
+    }
+    None
+}
+
+fn read_key(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_key body.now }
+{
+    let (process, secret) = read_int32(body)?;
+    if secret.len() != 4 {
+        return None;
+    }
+    Some(Reply::Key(process, secret.to_vec()))
+}
+
+fn read_setting(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_setting body.now }
+{
+    let (name, rest) = read_string(body)?;
+    let (value, rest) = read_string(rest)?;
+    if rest.is_empty() { Some(Reply::Setting(name, value)) } else { None }
+}
+
+fn read_status(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_status body.now }
+{
+    let (status, rest) = body.split_first()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    match *status {
+        b'I' => Some(Reply::Ready(Status::Idle)),
+        b'T' => Some(Reply::Ready(Status::Open)),
+        b'E' => Some(Reply::Ready(Status::Failed)),
+        _ => None,
+    }
+}
+
+fn read_row_columns(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_row_columns body.now }
+{
+    let (count, rest) = read_int16(body)?;
+    let (found, rest) = read_columns(count, rest)?;
+    if rest.is_empty() { Some(Reply::Columns(found)) } else { None }
+}
+
+fn read_argument_types(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_argument_types body.now }
+{
+    let (count, rest) = read_int16(body)?;
+    let (found, rest) = read_types(count, rest)?;
+    if rest.is_empty() { Some(Reply::ArgumentTypes(found)) } else { None }
+}
+
+fn read_row(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_row body.now }
+{
+    let (count, rest) = read_int16(body)?;
+    let (found, rest) = read_values(count, rest)?;
+    if rest.is_empty() { Some(Reply::Row(found)) } else { None }
+}
+
+fn read_tag(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_tag body.now }
+{
+    let (tag, rest) = read_string(body)?;
+    if rest.is_empty() { Some(Reply::Completed(tag)) } else { None }
+}
+
+fn read_report(body: &[u8]) -> Option<Vec<Detail>>
+    ensures { result ≡ specs.read_report body.now }
+{
+    let (details, rest) = read_details(body)?;
+    if rest.is_empty() { Some(details) } else { None }
+}
+
+fn read_notification(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_notification body.now }
+{
+    let (process, rest) = read_int32(body)?;
+    let (channel, rest) = read_string(rest)?;
+    let (payload, rest) = read_string(rest)?;
+    if rest.is_empty() { Some(Reply::Notification(process, channel, payload)) } else { None }
+}
+
+fn read_formats<'a>(count: usize, input: &'a [u8]) -> Option<(Vec<usize>, &'a [u8])>
+    ensures {
+        elim result [
+          None ↦ specs.read_formats count input.now ≡ None
+        | Some (formats, rest) ↦ specs.read_formats count input.now ≡ Some (formats, rest.now)
+        ]
+    }
+{
+    let mut formats = Vec::new();
+    let mut missing = count;
+    let mut left = input;
+    while missing > 0 {
+        let (format, rest) = read_int16(left)?;
+        formats.push(format);
+        left = rest;
+        missing -= 1;
+    }
+    Some((formats, left))
+}
+
+fn is_binary(whole: usize, columns: &[usize]) -> Option<bool>
+    ensures { result ≡ specs.is_binary whole columns.now }
+{
+    if whole > 1 {
+        return None;
+    }
+    for &column in columns {
+        if column > whole {
+            return None;
+        }
+    }
+    Some(whole == 1)
+}
+
+fn read_copy(body: &[u8]) -> Option<bool>
+    ensures { result ≡ specs.read_copy body.now }
+{
+    let (format, rest) = body.split_first()?;
+    let (count, rest) = read_int16(rest)?;
+    let (columns, rest) = read_formats(count, rest)?;
+    if rest.is_empty() { is_binary(*format as usize, columns.as_slice()) } else { None }
+}
+
+fn plain(kind: u8) -> Option<Reply>
+    ensures { result ≡ specs.plain kind }
+{
+    match kind {
+        b'1' => Some(Reply::Parsed),
+        b'2' => Some(Reply::Bound),
+        b'3' => Some(Reply::Closed),
+        b'n' => Some(Reply::NoRows),
+        b'I' => Some(Reply::EmptyQuery),
+        b's' => Some(Reply::Suspended),
+        b'c' => Some(Reply::CopyDone),
+        _ => None,
+    }
+}
+
+fn read_reply(kind: u8, body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_reply kind body.now }
+{
+    match kind {
+        b'R' => Some(Reply::Login(read_authentication(body)?)),
+        b'K' => read_key(body),
+        b'S' => read_setting(body),
+        b'Z' => read_status(body),
+        b'T' => read_row_columns(body),
+        b't' => read_argument_types(body),
+        b'D' => read_row(body),
+        b'C' => read_tag(body),
+        b'E' => Some(Reply::Error(read_report(body)?)),
+        b'N' => Some(Reply::Notice(read_report(body)?)),
+        b'A' => read_notification(body),
+        b'G' => Some(Reply::CopyIn(read_copy(body)?)),
+        b'H' => Some(Reply::CopyOut(read_copy(body)?)),
+        b'd' => Some(Reply::CopyData(body.to_vec())),
+        _ => if body.is_empty() { plain(kind) } else { None },
+    }
+}
+
+fn is_kind(kind: u8) -> bool
+    ensures { result ≡ specs.is_kind kind }
+{
+    match kind {
+        b'1' | b'2' | b'3' | b'n' | b'I' | b's' | b'c' => true,
+        b'R' | b'K' | b'S' | b'Z' | b'T' | b't' | b'D' | b'C' | b'E' | b'N' | b'A' | b'G' | b'H' | b'd' => true,
+        _ => false,
+    }
+}
+
+/// Reads the message at the start of `input`, and tells how many bytes it takes. `None` means that more bytes are
+/// needed. A message of an unknown kind or with a length word over `limit` is refused before the rest of it has come. What
+/// is read may take many times the memory that the message takes, so before the server is known, `limit` should be small.
+/// @req REQ-DB-001
+pub fn next_reply(input: &[u8], limit: usize) -> Result<Option<(Reply, usize)>, Malformed>
+    ensures { result ≡ specs.next_reply limit input.now }
+{
+    let Some((kind, rest)) = input.split_first() else {
+        return Ok(None);
+    };
+    let Some((size, rest)) = read_int32(rest) else {
+        return Ok(None);
+    };
+    if !is_kind(*kind) || size < 4 || size > limit || size > 2147483647 {
+        return Err(Malformed);
+    }
+    if rest.len() < size - 4 {
+        return Ok(None);
+    }
+    let (body, _) = rest.split_at(size - 4);
+    match read_reply(*kind, body) {
+        None => Err(Malformed),
+        Some(reply) => Ok(Some((reply, size + 1))),
+    }
+}
