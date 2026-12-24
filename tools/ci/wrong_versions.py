@@ -1,74 +1,125 @@
 #!/usr/bin/env python3
-"""Checks that proofs refuse each wrong version listed in wrong_versions.json (REQ-VER-009).
+"""Checks that proofs refuse each wrong version listed in wrong_versions.json.
 
-A wrong version replaces one text in one source file. The file is put back afterwards. Arguments pick versions whose
-file or description contains one of them.
+A wrong version replaces one text in a copy of one source file. The repository's own files are not changed.
+Arguments pick versions whose source or description contains one of them.
+
+@req REQ-VER-009
 """
 import json
+import os
 import re
-import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = json.loads((ROOT / "tools" / "ci" / "wrong_versions.json").read_text(encoding="utf-8"))
+WORKSPACE = "_main"
 REQUIREMENT = re.compile(r"^\| (REQ-[A-Z]+-\d+) \|", re.M)
-ERROR = re.compile(r"^error: (.*)$", re.M)
+ERROR = re.compile(r"^error: (.+)$")
+GOAL = re.compile(r"^    goal (.+?)(?:, line \d+)? : (.+)$")
+OPEN_GOALS = re.compile(r"^`([^`]+)` has goals that its tactic doesn't prove$")
+COUNT = re.compile(r"^found (\d+) errors?$", re.M)
 PASSES = "passes its trial"
+REFUSED = 1
 
 
-def target_of(source):
+def script_of(source):
     package = source.split("/")[1]
-    return "//packages/{0}:rill_{0}.dev".format(package)
+    return "packages/{0}/rill_{0}.dev".format(package)
 
 
-def trial(source):
-    run = subprocess.run(["bazel", "run", target_of(source)], cwd=ROOT, capture_output=True, text=True)
+def overlay(runfiles, copy, source, text):
+    """Links to all of `runfiles`, but for `source`, which holds `text`."""
+    original, place = runfiles, copy
+    for part in (Path(WORKSPACE) / source).parts:
+        place.mkdir()
+        for entry in original.iterdir():
+            if entry.name != part:
+                (place / entry.name).symlink_to(entry.absolute())
+        original, place = original / part, place / part
+    place.write_bytes(text)
+
+
+def trial(source, text):
+    script = (ROOT / "bazel-bin" / script_of(source)).resolve()
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder) / "runfiles"
+        overlay(Path(str(script) + ".runfiles"), copy, source, text)
+        run = subprocess.run(
+            [str(script)],
+            cwd=copy / WORKSPACE,
+            env=dict(os.environ, RATTLE_DEV_STATE=str(script) + ".state"),
+            capture_output=True,
+            text=True,
+        )
     return run.returncode, run.stdout + run.stderr
 
 
-def is_expected(found, parts):
-    """Each part of a message is in some error, and each error has one."""
-    return all(any(part in error for error in found) for part in parts) and all(
-        any(part in error for part in parts) for error in found
-    )
+def reasons_in(output):
+    """The open goals, each after its function's name, and the other errors. None if the report is cut."""
+    reasons, errors, function = [], 0, None
+    for line in output.splitlines():
+        error, goal = ERROR.match(line), GOAL.match(line)
+        if error:
+            errors += 1
+            open_goals = OPEN_GOALS.match(error.group(1))
+            function = open_goals.group(1) if open_goals else None
+            if function is None:
+                reasons.append(error.group(1))
+        elif goal and function is not None:
+            reasons.append("{} {} : {}".format(function, *goal.groups()))
+    count = COUNT.search(output)
+    return reasons if count and int(count.group(1)) == errors else None
 
 
-def problem_of(version, requirements):
-    if version["requirement"] not in requirements:
-        return "cites {}, which does not exist".format(version["requirement"])
-    path = ROOT / version["source"]
-    right = path.read_text(encoding="utf-8")
-    if right.count(version["right"]) != 1:
-        return "the right text is in the source {} times".format(right.count(version["right"]))
-    try:
-        path.write_text(right.replace(version["right"], version["wrong"]), encoding="utf-8")
-        status, output = trial(version["source"])
-    finally:
-        path.write_text(right, encoding="utf-8")
-    found = set(ERROR.findall(output))
+def judge(status, output, expected):
+    """Why the trial's end is not the expected refusal, or None if it is."""
     if status == 0:
         return "is accepted"
-    if not is_expected(found, version["refused"]):
-        return "is refused for another reason: {}".format(sorted(found) or output[-2000:])
+    reasons = reasons_in(output)
+    if status != REFUSED or not reasons:
+        return "ends with status {} and no whole report: {}".format(status, output[-2000:])
+    unexpected = [reason for reason in reasons if not any(part in reason for part in expected)]
+    missing = [part for part in expected if not any(part in reason for reason in reasons)]
+    if unexpected or missing:
+        return "is refused for other reasons: {}; not for: {}".format(unexpected, missing)
     return None
 
 
-def stop(number, frame):
-    sys.exit(128 + number)
+def flaw_of(version, requirements):
+    if version["requirement"] not in requirements:
+        return "cites {}, which does not exist".format(version["requirement"])
+    if not version["refused"] or not all(version["refused"]):
+        return "does not say what refuses it"
+    count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
+    return None if count == 1 else "has its right text in the source {} times".format(count)
+
+
+def problem_of(version, requirements):
+    flaw = flaw_of(version, requirements)
+    if flaw is not None:
+        return flaw
+    right = (ROOT / version["source"]).read_bytes()
+    wrong = right.replace(version["right"].encode(), version["wrong"].encode())
+    return judge(*trial(version["source"], wrong), version["refused"])
 
 
 def main():
-    signal.signal(signal.SIGTERM, stop)
-    chosen = [v for v in VERSIONS if not sys.argv[1:] or any(a in v["source"] + v["is"] for a in sys.argv[1:])]
+    versions = json.loads((ROOT / "tools" / "ci" / "wrong_versions.json").read_text(encoding="utf-8"))
+    chosen = [v for v in versions if not sys.argv[1:] or any(a in v["source"] + v["is"] for a in sys.argv[1:])]
     requirements = set(REQUIREMENT.findall((ROOT / "docs" / "requirements.md").read_text(encoding="utf-8")))
-    failed = not chosen
-    for source in sorted({target_of(v["source"]): v["source"] for v in chosen}.values()):
-        status, output = trial(source)
+    sources = {script_of(v["source"]): v["source"] for v in chosen}
+    targets = ["//{}:{}".format(*script.rsplit("/", 1)) for script in sources]
+    if not targets or subprocess.run(["bazel", "build"] + targets, cwd=ROOT).returncode != 0:
+        return 1
+    for script, source in sources.items():
+        status, output = trial(source, (ROOT / source).read_bytes())
         if status != 0 or PASSES not in output:
-            print("{}: the right version does not pass:\n{}".format(target_of(source), output[-2000:]))
+            print("{}: the right version does not pass: {}".format(script, output[-2000:]))
             return 1
+    failed = False
     for version in chosen:
         problem = problem_of(version, requirements)
         failed = failed or problem is not None
