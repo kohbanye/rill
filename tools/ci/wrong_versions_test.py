@@ -30,6 +30,7 @@ GOALS = """error: `lend` has goals that its tactic doesn't prove
       match-count : { branch :
         | inl way
     goal returns, line 3 : ⟦result ≡ count⟧ where count = args.count, result = 0
+      -- the goal fails at `known.args.count` = `58`
 """
 
 
@@ -60,9 +61,9 @@ def found(*errors):
     return "\n".join(errors) + "\nfound {} error{}\n".format(len(errors), "" if len(errors) == 1 else "s")
 
 
-def refusal(output, status=1, source=SOURCE):
+def refusal(output, status=1, source=SOURCE, proof=PROOF):
     with tempfile.TemporaryDirectory() as folder:
-        for name, text in [("src/pool.rt", source), ("proofs/Pool.antt", PROOF)]:
+        for name, text in [("src/pool.rt", source), ("proofs/Pool.antt", proof)]:
             (Path(folder) / name).parent.mkdir()
             (Path(folder) / name).write_text(text, encoding="utf-8")
         return wrong_versions.refusal_in(status, output, Path(folder))
@@ -76,8 +77,11 @@ class Refusal(unittest.TestCase):
 
     def test_holds_a_goal_with_its_values(self):
         self.assertEqual(
-            refusal(found(GOALS)).splitlines()[-1],
-            "    goal returns, line lend + 2 : ⟦result ≡ count⟧ where count = args.count, result = 0",
+            refusal(found(GOALS)).splitlines()[-2:],
+            [
+                "    goal returns, line lend + 2 : ⟦result ≡ count⟧ where count = args.count, result = 0",
+                "      -- the goal fails at `known.args.count` = `58`",
+            ],
         )
         self.assertDiffer(
             found(GOALS),
@@ -86,6 +90,8 @@ class Refusal(unittest.TestCase):
             found(GOALS.replace("its tactic doesn't prove", "`proofs/` doesn't answer")),
             found(GOALS + "    goal add-fits, line 3 : count + 1 < 2 ^ 64\n"),
             found(GOALS + "    goal add-fits, line 3 :\n      count + 1 < 2 ^ 64\n"),
+            found(GOALS + "    goal add-fits, line 3 :\n      count + 2 < 2 ^ 64\n"),
+            found(GOALS.replace("`58`", "`59`")),
         )
 
     def test_leaves_out_what_is_known(self):
@@ -96,6 +102,10 @@ class Refusal(unittest.TestCase):
 
     def test_stays_when_other_declarations_move(self):
         self.assertEqual(refusal(found(moved(8, 7))), refusal(found(moved(9, 8)), source="\n" + SOURCE))
+        introduced = mismatch("the argument introduced at 3:7")
+        further = introduced.replace("3:7", "4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("introduced at lend-returns + 2, column 7", refusal(found(introduced)))
+        self.assertEqual(refusal(found(introduced)), refusal(found(further), proof="\n" + PROOF))
 
     def test_holds_both_sides_of_a_mismatch(self):
         self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
@@ -125,6 +135,10 @@ class Refusals(unittest.TestCase):
     def test_are_read_as_written(self):
         refusals = {"one": refusal(found(GOALS, moved(3))), "two": refusal(found(moved(3)))}
         self.assertEqual(wrong_versions.read_refusals(wrong_versions.write_refusals(refusals)), refusals)
+
+    def test_have_one_name_each(self):
+        text = wrong_versions.write_refusals({"one": "this\n"})
+        self.assertIsNone(wrong_versions.read_refusals(text + "\n" + text))
 
 
 class Flaw(unittest.TestCase):

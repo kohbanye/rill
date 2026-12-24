@@ -27,7 +27,8 @@ COUNT = re.compile(r"\nfound (\d+) errors?\n\Z")
 ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
-KNOWN_FACT = re.compile(r"^(?: {6}| +\| in[lr] ).*\n", re.M)
+KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- no longer known: .*|\| in[lr] \S+)\n", re.M)
+MENTIONED = re.compile(r"(?<= at )(\d+):(\d+)\b")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
 DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
@@ -85,7 +86,9 @@ def reason_in(error, folder):
         error = KNOWN_FACT.sub("", error)
     arrow = ARROW.search(error)
     if arrow:
-        error = GOAL_LINE.sub(lambda m: place_of(folder / arrow.group(1), int(m.group(1))), error)
+        path = folder / arrow.group(1)
+        error = GOAL_LINE.sub(lambda m: place_of(path, int(m.group(1))), error)
+        error = MENTIONED.sub(lambda m: "{}, column {}".format(place_of(path, int(m.group(1))), m.group(2)), error)
     for place in (ARROW, NOTED):
         error = place.sub(
             lambda m: "{}, {}, column {}".format(m.group(1), place_of(folder / m.group(1), int(m.group(2))), m.group(3)), error
@@ -125,8 +128,10 @@ def judge(status, output, refusal, expected):
 
 
 def read_refusals(text):
+    """None if two refusals have one name."""
     parts = SECTION.split(text)[1:]
-    return {name: refusal.rstrip("\n") + "\n" for name, refusal in zip(parts[::2], parts[1::2])}
+    refusals = {name: refusal.rstrip("\n") + "\n" for name, refusal in zip(parts[::2], parts[1::2])}
+    return refusals if len(refusals) == len(parts) // 2 else None
 
 
 def write_refusals(refusals):
@@ -151,7 +156,7 @@ def main(arguments):
     versions = json.loads(VERSIONS.read_text(encoding="utf-8"))
     names = [version["is"] for version in versions]
     refusals = read_refusals(REFUSALS.read_text(encoding="utf-8")) if REFUSALS.exists() else {}
-    if len(set(names)) != len(names) or not records and list(refusals) != names:
+    if refusals is None or len(set(names)) != len(names) or not records and list(refusals) != names:
         print("refusals.txt has to hold one refusal for each version, in the same order")
         return 1
     chosen = [v for v in versions if not words or any(word in v["source"] + v["is"] for word in words)]
