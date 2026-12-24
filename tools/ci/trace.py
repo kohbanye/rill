@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
 import re
 import sys
@@ -7,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
+PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
 REQ_TAG = re.compile(r"@req\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)")
@@ -95,7 +97,19 @@ def main():
             report.error("{}:{}: @req cites unknown requirement {}".format(path, line_number, requirement_id))
 
     specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
+
+    listed = json.loads(PARTIAL.read_text(encoding="utf-8"), object_pairs_hook=list)
+    gaps = dict(listed)
+    if len(gaps) < len(listed):
+        report.error("{}: a requirement is listed twice".format(PARTIAL.relative_to(ROOT)))
+    for requirement_id in gaps:
+        if requirement_id not in requirements:
+            report.error("{}: unknown requirement {}".format(PARTIAL.relative_to(ROOT), requirement_id))
+        elif requirement_id not in specified:
+            report.error("{}: no specification cites {}".format(PARTIAL.relative_to(ROOT), requirement_id))
+
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
+    partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
 
     report.lines += [
@@ -107,13 +121,20 @@ def main():
         "| `@req` citations | {} |".format(len(citations)),
         "| v1 proof requirements | {} |".format(len(proof_requirements)),
         "| ... cited by a specification | {} |".format(len(proof_requirements) - len(unspecified)),
+        "| ... stated only in part | {} |".format(len(partial)),
     ]
     if unspecified:
         report.lines += ["", "<details><summary>v1 proof requirements without a specification</summary>", ""]
         report.lines += ["- {}: {}".format(rid, requirements[rid]["text"]) for rid in unspecified]
         report.lines += ["", "</details>"]
+    if partial:
+        report.lines += ["", "<details><summary>v1 proof requirements stated only in part, and what is missing</summary>", ""]
+        report.lines += ["- {}: {}".format(rid, gaps[rid]) for rid in partial]
+        report.lines += ["", "</details>"]
     if arguments.strict and unspecified:
         report.error("{} v1 proof requirements have no specification".format(len(unspecified)))
+    if arguments.strict and partial:
+        report.error("{} v1 proof requirements are stated only in part".format(len(partial)))
 
     report.emit()
     return 1 if report.errors else 0

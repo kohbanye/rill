@@ -40,7 +40,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and with `--strict` it fails on them.
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
 `policy.py` fails on:
 

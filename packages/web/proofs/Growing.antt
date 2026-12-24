@@ -1,0 +1,292 @@
+-- @req REQ-WEB-012
+-- What clients and the lock may do with a history: add an entry to it, share it, and compare two views of it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleGenerated.Prelude use Bool, List, [], cond, false, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+from RattleOwnership.Model use Model, number, number_of, pair
+from Rattle.core.specs.Threads.Algebra.Parts use IsValid, MaySplit, composing
+from Rattle.rill_web.specs.History use
+  Entry, IsFragment, MayGlimpse, added, agree, before, both_entries, caught_up, closed, closed_end, codes, compose,
+  entries_of, entry, fragment, glimpse, glimpsed, grown, is_free, ledger, merged, none, open_end, opened, recorded, same_code, unowned
+from Rattle.rill_web.specs.State use CatchesUp, Extends, Runs, ran
+from Rattle.rill_web.crate.proofs.Histories use from_zero, same_code_refl, same_code_sound, to_zero
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- The whole of a history: the ledger, with the marks of every client in it.
+abbrev sealed : List Entry → Model
+sealed [] = closed_end
+sealed (first ∷ more) = pair (entry first.code first.mark) (sealed more)
+
+free_right : (n : ℕ) → is_free n 0 ≡ true
+free_right zero = refl
+free_right (suc _) = refl
+
+before_right : (first rest : Model) → IsValid (before first rest) → IsValid rest
+before_right (number _) _ valid = absurd (cc valid)
+before_right (pair _ _) (number zero) valid = absurd (cc valid)
+before_right (pair _ _) (number (suc _)) _ = refl
+before_right (pair _ _) (pair _ _) _ = refl
+
+before_other : (first rest other : Model) → IsValid (before first rest) → IsValid other → IsValid (before first other)
+before_other (number _) _ _ valid _ = absurd (cc valid)
+before_other (pair _ _) _ (number zero) _ valid = absurd (cc valid)
+before_other (pair _ _) _ (number (suc _)) _ _ = refl
+before_other (pair _ _) _ (pair _ _) _ _ = refl
+
+before_pair : (code mark rest : Model) → IsValid rest → before (pair code mark) rest ≡ pair (pair code mark) rest
+before_pair _ _ (number zero) valid = absurd (cc valid)
+before_pair _ _ (number (suc _)) _ = refl
+before_pair _ _ (pair _ _) _ = refl
+
+-- Two entries that compose are the same event, and at most one is owned.
+met : (code other : Model) (mark other_mark : ℕ) (rest : Model)
+  → IsValid (before (both_entries (entry code mark) (entry other other_mark)) rest)
+  → ((same_code code other && is_free mark other_mark) ≡ true)
+    × (before (both_entries (entry code mark) (entry other other_mark)) rest
+      ≡ pair (entry code (mark + other_mark)) rest)
+met code other mark other_mark rest valid = by_match (same_code code other && is_free mark other_mark) refl
+  where
+    by_match : (matches : Bool) → (same_code code other && is_free mark other_mark) ≡ matches
+      → ((same_code code other && is_free mark other_mark) ≡ true)
+        × (before (both_entries (entry code mark) (entry other other_mark)) rest
+          ≡ pair (entry code (mark + other_mark)) rest)
+    by_match true is =
+      (is, rw is (before_pair code (number (mark + other_mark)) rest
+        (before_right (both_entries (entry code mark) (entry other other_mark)) rest valid)))
+    by_match false is = absurd (cc (rw is at valid))
+
+ledger_sealed : (log : List Model) → ledger log ≡ sealed (unowned log)
+ledger_sealed [] = refl
+ledger_sealed (_ ∷ more) = rw (ledger_sealed more) refl
+
+abbrev pub Continues : List Entry → List Model → Type 0
+Continues entries log =
+  (others : List Model) × (log ≡ codes entries ++ others)
+    × (compose (fragment entries) (ledger log) ≡ sealed (entries ++ unowned others))
+
+-- What a client has seen is a first part of the ledger.
+pub continues : (entries : List Entry) (log : List Model)
+  → IsValid (compose (fragment entries) (ledger log)) → Continues entries log
+continues [] log _ = (log, refl, ledger_sealed log)
+continues (_ ∷ _) [] valid = absurd (cc valid)
+continues (first ∷ more) (code ∷ log) valid =
+  let here = met first.code code first.mark 0 (compose (fragment more) (ledger log)) valid in
+  let rest = continues more log
+    (before_right (both_entries (entry first.code first.mark) (entry code 0)) (compose (fragment more) (ledger log))
+      valid) in
+  let same : same_code first.code code ≡ true = grind_qf only (here.0) in
+  (rest.0, rw (sym (same_code_sound first.code code same), rest.1) refl,
+    here.1 ∙ rw (rest.2, to_zero first.mark) refl)
+
+sealed_valid : (entries : List Entry) → IsValid (sealed entries)
+sealed_valid [] = refl
+sealed_valid (_ ∷ _) = refl
+
+added_sealed : (code : Model) (entries : List Entry)
+  → added code (sealed entries) ≡ fragment (entries ++ [ record { code = code; mark = 1 } ])
+added_sealed _ [] = refl
+added_sealed code (_ ∷ more) = rw (added_sealed code more) refl
+
+recorded_sealed : (code : Model) (entries : List Entry)
+  → recorded code (sealed entries) ≡ ledger (codes entries ++ [ code ])
+recorded_sealed _ [] = refl
+recorded_sealed code (_ ∷ more) = rw (recorded_sealed code more) refl
+
+regrown : (code : Model) (entries : List Entry)
+  → compose (added code (sealed entries)) (recorded code (sealed entries))
+    ≡ sealed (entries ++ [ record { code = code; mark = 1 } ])
+regrown code [] = rw (same_code_refl code) refl
+regrown code (first ∷ more) =
+  rw (same_code_refl first.code, free_right first.mark, to_zero first.mark, regrown code more)
+    (before_pair first.code (number first.mark) (sealed (more ++ [ record { code = code; mark = 1 } ]))
+      (sealed_valid (more ++ [ record { code = code; mark = 1 } ])))
+
+-- Nobody else knows how a history ends, so it may grow.
+still_fits : (code : Model) (entries : List Entry) (others : Model) → IsValid (compose (sealed entries) others)
+  → IsValid (compose (sealed (entries ++ [ record { code = code; mark = 1 } ])) others)
+still_fits _ [] (number zero) valid = absurd (cc valid)
+still_fits _ [] (number (suc zero)) _ = refl
+still_fits _ [] (number (suc (suc _))) valid = absurd (cc valid)
+still_fits _ [] (pair _ _) valid = absurd (cc valid)
+still_fits _ (_ ∷ _) (number zero) valid = absurd (cc valid)
+still_fits _ (_ ∷ _) (number (suc zero)) _ = refl
+still_fits _ (_ ∷ _) (number (suc (suc _))) valid = absurd (cc valid)
+still_fits code (first ∷ more) (pair other others) valid =
+  before_other (both_entries (entry first.code first.mark) other) (compose (sealed more) others)
+    (compose (sealed (more ++ [ record { code = code; mark = 1 } ])) others) valid
+    (still_fits code more others
+      (before_right (both_entries (entry first.code first.mark) other) (compose (sealed more) others) valid))
+
+pub may_grow : (code : Model) (entries : List Entry)
+  → MaySplit (composing compose) (sealed entries) (grown code (sealed entries))
+may_grow code entries =
+  (rw (regrown code entries) (sealed_valid (entries ++ [ record { code = code; mark = 1 } ])),
+    λ others valid. rw (regrown code entries) (still_fits code entries others valid))
+
+glimpse_fragment : (entries : List Entry) → glimpse (fragment entries) ≡ fragment (unowned (codes entries))
+glimpse_fragment [] = refl
+glimpse_fragment (_ ∷ more) = rw (glimpse_fragment more) refl
+
+glimpse_ledger : (log : List Model) → glimpse (ledger log) ≡ fragment (unowned log)
+glimpse_ledger [] = refl
+glimpse_ledger (_ ∷ more) = rw (glimpse_ledger more) refl
+
+fragment_valid : (entries : List Entry) → IsValid (fragment entries)
+fragment_valid [] = refl
+fragment_valid (_ ∷ _) = refl
+
+ledger_valid : (log : List Model) → IsValid (ledger log)
+ledger_valid [] = refl
+ledger_valid (_ ∷ _) = refl
+
+fragment_again : (entries : List Entry) → compose (fragment entries) (glimpse (fragment entries)) ≡ fragment entries
+fragment_again [] = refl
+fragment_again (first ∷ more) =
+  rw (same_code_refl first.code, free_right first.mark, to_zero first.mark, fragment_again more)
+    (before_pair first.code (number first.mark) (fragment more) (fragment_valid more))
+
+ledger_again : (log : List Model) → compose (ledger log) (glimpse (ledger log)) ≡ ledger log
+ledger_again [] = refl
+ledger_again (code ∷ more) =
+  rw (same_code_refl code, to_zero 0, ledger_again more) (before_pair code (number 0) (ledger more) (ledger_valid more))
+
+again : (part : Model) → IsValid part → compose part (glimpse part) ≡ part
+  → MaySplit (composing compose) part (glimpsed part)
+again part valid same = (rw same valid, λ others fits. rw same fits)
+
+pub may_share : (entries : List Entry) → MaySplit (composing compose) (fragment entries) (glimpsed (fragment entries))
+may_share entries = again (fragment entries) (fragment_valid entries) (fragment_again entries)
+
+pub may_watch : (log : List Model) → MaySplit (composing compose) (ledger log) (glimpsed (ledger log))
+may_watch log = again (ledger log) (ledger_valid log) (ledger_again log)
+
+-- Two clients of one history have seen the same order.
+pub agreed : (seen others : List Entry) → IsValid (compose (fragment seen) (fragment others))
+  → (agree seen others ≡ true) × (compose (fragment seen) (fragment others) ≡ fragment (merged seen others))
+agreed [] _ _ = (refl, refl)
+agreed (_ ∷ _) [] _ = (refl, refl)
+agreed (first ∷ more) (other ∷ others) valid =
+  let here = met first.code other.code first.mark other.mark (compose (fragment more) (fragment others)) valid in
+  let rest = agreed more others
+    (before_right (both_entries (entry first.code first.mark) (entry other.code other.mark))
+      (compose (fragment more) (fragment others)) valid) in
+  (rw (here.0, rest.0) refl, here.1 ∙ rw rest.1 refl)
+
+pub entries_fragment : (entries : List Entry) → entries_of (fragment entries) ≡ entries
+entries_fragment [] = refl
+entries_fragment (_ ∷ more) = rw (entries_fragment more) refl
+
+codes-append : (entries others : List Entry) → codes (entries ++ others) ≡ codes entries ++ codes others
+codes-append [] _ = refl
+codes-append (_ ∷ more) others = rw (codes-append more others) refl
+
+pub codes_unowned : (history : List Model) → codes (unowned history) ≡ history
+codes_unowned [] = refl
+codes_unowned (_ ∷ more) = rw (codes_unowned more) refl
+
+pub is_fragment : {part : Model} (entries : List Entry) → part ≡ fragment entries → IsFragment part
+is_fragment entries is = is ∙ sym (ap (λ part. fragment (entries_of part)) is ∙ ap fragment (entries_fragment entries))
+
+pub entries_are : {part : Model} (entries : List Entry) → part ≡ fragment entries → entries_of part ≡ entries
+entries_are entries is = ap entries_of is ∙ entries_fragment entries
+
+-- A client and the lock may add an entry together.
+pub grows : (code : Model) {own log : Model} (entries : List Entry) (history : List Model)
+  → own ≡ fragment entries → log ≡ ledger history → IsValid (compose own log)
+  → MaySplit (composing compose) (compose own log) (grown code (compose own log))
+grows code entries history own_is log_is valid =
+  let known : IsValid (compose (fragment entries) (ledger history)) = rw (own_is, log_is) at valid in
+  let found = continues entries history known in
+  rw (own_is, log_is, found.2) (may_grow code (entries ++ unowned found.0))
+
+pub has_grown : (code : Model) {own log own_after log_after : Model} (entries : List Entry) (history : List Model)
+  → own ≡ fragment entries → log ≡ ledger history → IsValid (compose own log)
+  → own_after ≡ added code (compose own log) → log_after ≡ recorded code (compose own log)
+  → IsFragment own_after × Extends entries (entries_of own_after) log_after code history
+has_grown code {own} {log} {own_after} {log_after} entries history own_is log_is valid own_grew log_grew =
+  let known : IsValid (compose (fragment entries) (ledger history)) = rw (own_is, log_is) at valid in
+  let found = continues entries history known in
+  let whole : compose own log ≡ sealed (entries ++ unowned found.0) = rw (own_is, log_is) (found.2) in
+  let mine : List Entry = [ record { code = code; mark = 1 } ] in
+  let now : List Entry = (entries ++ unowned found.0) ++ mine in
+  let own_now : own_after ≡ fragment now =
+    own_grew ∙ ap (added code) whole ∙ added_sealed code (entries ++ unowned found.0) in
+  let old : codes (entries ++ unowned found.0) ≡ history =
+    codes-append entries (unowned found.0) ∙ ap (λ rest. codes entries ++ rest) (codes_unowned found.0) ∙ sym found.1 in
+  (is_fragment now own_now,
+    (found.0, entries_are now own_now,
+      ap codes (entries_are now own_now) ∙ codes-append (entries ++ unowned found.0) mine
+        ∙ ap (λ before. before ++ [ code ]) old,
+      log_grew ∙ ap (recorded code) whole ∙ recorded_sealed code (entries ++ unowned found.0)
+        ∙ ap (λ before. ledger (before ++ [ code ])) old))
+
+pub fragment_whole : {part : Model} (entries : List Entry) → part ≡ fragment entries → MayGlimpse part
+fragment_whole entries is = rw is (may_share entries)
+
+pub ledger_whole : {part : Model} (history : List Model) → part ≡ ledger history → MayGlimpse part
+ledger_whole history is = rw is (may_watch history)
+
+pub shared : {part : Model} (entries : List Entry) → part ≡ fragment entries
+  → glimpse part ≡ fragment (unowned (codes entries))
+shared entries is = ap glimpse is ∙ glimpse_fragment entries
+
+pub watched : {part : Model} (history : List Model) → part ≡ ledger history → glimpse part ≡ fragment (unowned history)
+watched history is = ap glimpse is ∙ glimpse_ledger history
+
+pub joins : {part other : Model} (entries others : List Entry) → part ≡ fragment entries → other ≡ fragment others
+  → IsValid (compose part other)
+  → (agree entries others ≡ true) × (compose part other ≡ fragment (merged entries others))
+joins entries others part_is other_is valid =
+  let known : IsValid (compose (fragment entries) (fragment others)) = rw (part_is, other_is) at valid in
+  let found = agreed entries others known in (found.0, rw (part_is, other_is) (found.1))
+
+opened_sealed : (entries : List Entry) → opened (sealed entries) ≡ fragment entries
+opened_sealed [] = refl
+opened_sealed (_ ∷ more) = rw (opened_sealed more) refl
+
+closed_sealed : (entries : List Entry) → closed (sealed entries) ≡ ledger (codes entries)
+closed_sealed [] = refl
+closed_sealed (_ ∷ more) = rw (closed_sealed more) refl
+
+resealed : (entries : List Entry) → compose (fragment entries) (ledger (codes entries)) ≡ sealed entries
+resealed [] = refl
+resealed (first ∷ more) =
+  rw (same_code_refl first.code, free_right first.mark, to_zero first.mark, resealed more)
+    (before_pair first.code (number first.mark) (sealed more) (sealed_valid more))
+
+may_catch_up : (entries : List Entry) → MaySplit (composing compose) (sealed entries) (caught_up (sealed entries))
+may_catch_up entries =
+  let same : compose (opened (sealed entries)) (closed (sealed entries)) ≡ sealed entries =
+    rw (opened_sealed entries, closed_sealed entries) (resealed entries) in
+  (rw same (sealed_valid entries), λ others valid. rw same valid)
+
+mod _ {own log : Model} (entries : List Entry) (history : List Model) (own_is : own ≡ fragment entries)
+  (log_is : log ≡ ledger history) (valid : IsValid (compose own log)) where
+  met_whole : Continues entries history
+  met_whole = continues entries history (rw (own_is, log_is) at valid)
+
+  whole_is : compose own log ≡ sealed (entries ++ unowned met_whole.0)
+  whole_is = rw (own_is, log_is) (met_whole.2)
+
+  pub catches : MaySplit (composing compose) (compose own log) (caught_up (compose own log))
+  catches = rw whole_is (may_catch_up (entries ++ unowned met_whole.0))
+
+  pub has_caught_up : {own_after log_after : Model} → own_after ≡ opened (compose own log)
+    → log_after ≡ closed (compose own log)
+    → IsFragment own_after × CatchesUp entries (entries_of own_after) log_after history
+  has_caught_up {own_after} {log_after} own_is_now log_is_now =
+    let now : List Entry = entries ++ unowned met_whole.0 in
+    let own_now : own_after ≡ fragment now = own_is_now ∙ ap opened whole_is ∙ opened_sealed now in
+    let same : codes now ≡ history =
+      codes-append entries (unowned met_whole.0) ∙ ap (λ rest. codes entries ++ rest) (codes_unowned met_whole.0)
+        ∙ sym met_whole.1 in
+    (is_fragment now own_now,
+      (met_whole.0, entries_are now own_now, ap codes (entries_are now own_now) ∙ same,
+        log_is_now ∙ ap closed whole_is ∙ closed_sealed now ∙ ap ledger same))
+
+pub runs_on : {A C O : Type 0} {first : A} {step : A → C → A → O → Type 0} {command : Model → C} {output : Model → O}
+  {history : List Model} {before after : A} {code asked answered : Model} {given : C} {result : O}
+  → Runs first step command output history before → code ≡ pair asked answered → command asked ≡ given
+  → output answered ≡ result → step before given after result
+  → Runs first step command output (history ++ [ code ]) after
+runs_on {history} {before} {after} {asked} {answered} runs is asks answers stepped =
+  rw is (ran history before after asked answered runs (rw (asks, answers) stepped))
