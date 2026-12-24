@@ -15,6 +15,8 @@ const SO_REUSEADDR: u32 = 2;
 const SO_RCVTIMEO: u32 = 20;
 const SO_SNDTIMEO: u32 = 21;
 const BACKLOG: u32 = 128;
+const CLOCK_MONOTONIC: u32 = 1;
+const LATEST: u128 = 18446744073709551616 * 1000000000 - 1;
 
 /// The largest requests that a server takes, and how long it waits for a client. Larger requests are refused with 413,
 /// 414 or 431, and a `Content-Length` of 2^63 or more with 400.
@@ -168,12 +170,83 @@ fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, conne
     }
 }
 
-fn timeval(seconds: u32) -> [u8; 16]
-    ensures { result ≡ specs.timeval seconds }
+fn timeval(microseconds: u64) -> [u8; 16]
+    requires { microseconds < 2 ^ 32 * 1000000 }
+    ensures { result ≡ specs.timeval microseconds }
 {
-    let [lowest, low, high, highest] =
-        [seconds % 256, seconds / 256 % 256, seconds / 65536 % 256, seconds / 16777216 % 256];
-    [lowest as u8, low as u8, high as u8, highest as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let seconds = microseconds / 1000000;
+    let rest = microseconds % 1000000;
+    [
+        (seconds % 256) as u8, (seconds / 256 % 256) as u8, (seconds / 65536 % 256) as u8, (seconds / 16777216 % 256) as u8,
+        0, 0, 0, 0,
+        (rest % 256) as u8, (rest / 256 % 256) as u8, (rest / 65536 % 256) as u8, (rest / 16777216 % 256) as u8,
+        0, 0, 0, 0,
+    ]
+}
+
+/// The nanoseconds since the earliest time that the clock can give, or `None` if it cannot be read.
+/// @req REQ-HTTP-023
+fn read_clock() -> Option<u128>
+    always io { specs.Own (specs.ReadsClock io.old) io.log }
+    ensures { (now : ℕ) → result ≡ Some now → now < 2 ^ 64 * 10 ^ 9 }
+    ensures io { (it : specs.ReadsClock io.old io.new) × specs.clock_answer it.call ≡ specs.as_answer it.call result }
+{
+    let mut bytes = [0; 16];
+    if linux::clock_gettime(CLOCK_MONOTONIC, &mut bytes) != 0 {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
+    let seconds = i64::from_le_bytes([a, b, c, d, e, f, g, h]) as i128 + 9223372036854775808;
+    let time = seconds as u128 * 1000000000 + u32::from_le_bytes([i, j, k, l]) as u128;
+    Some(if time < LATEST { time } else { LATEST })
+}
+
+/// Gets the next read of `connection` ready: reads the clock, and limits the read to the time left. `since` is the first
+/// reading since the server began to wait for a head, or for a body if `in_body`. Returns whether the read may follow.
+/// If not, the time has run out, or could not be kept.
+/// @req REQ-HTTP-023
+fn keep_time(config: &Config, connection: u32, in_body: bool, since: &mut Option<u128>) -> bool
+    requires io {
+        (served : List specs.Served) × specs.Serving (specs.service_from config.now served) io.old
+          × specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
+    }
+    requires before_the_end { (start : ℕ) → since.old ≡ Some start → start < 2 ^ 64 * 10 ^ 9 }
+    always io {
+        specs.Own (λ calls. (served : List specs.Served)
+          → specs.Serving (specs.service_from config.now served) io.old
+          → specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
+          → specs.KeepsTime (specs.service_from config.now served) connection io.old calls) io.log
+    }
+    ensures before_the_end { (start : ℕ) → since.new ≡ Some start → start < 2 ^ 64 * 10 ^ 9 }
+    ensures io {
+        (served : List specs.Served)
+          → specs.Serving (specs.service_from config.now served) io.old
+          → specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
+          → specs.KeepsTime (specs.service_from config.now served) connection io.old io.new
+            × (result ≡ true
+              → specs.Awaits (specs.service_from config.now served) connection io.new in_body since.new
+                × (specs.in_time config.now connection io.new ≡ true))
+            × (result ≡ false → specs.ran_out config.now connection io.new ≡ true)
+    }
+{
+    let now = match read_clock() {
+        Some(now) => now,
+        None => return false,
+    };
+    let start = match *since {
+        Some(start) => start,
+        None => now,
+    };
+    *since = Some(start);
+    let time = if in_body { config.body_time } else { config.head_time };
+    let deadline = start + time as u128 * 1000000000;
+    if now < start || deadline <= now {
+        return false;
+    }
+    let left = (deadline - now + 999) / 1000;
+    let most = config.max_wait as u128 * 1000000;
+    let wait = timeval(if left < most { left } else { most } as u64);
+    linux::setsockopt_rcvtimeo(connection, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) == 0
 }
 
 /// Limits how long each read and write of `connection` may wait. Returns whether both limits are set.
@@ -199,7 +272,7 @@ fn limit_waits(config: &Config, connection: u32) -> bool
                   (cond result (specs.talking listener connection) (specs.leaving listener connection)))
     }
 {
-    let wait = timeval(config.max_wait);
+    let wait = timeval(config.max_wait as u64 * 1000000);
     if linux::setsockopt_rcvtimeo(connection, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) != 0 {
         return false;
     }
