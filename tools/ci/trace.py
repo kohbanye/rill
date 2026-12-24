@@ -7,12 +7,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
+UNSEARCHED = {REQUIREMENTS, Path(__file__).resolve(), ROOT / "tools" / "ci" / "trace_test.py"}
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
 TAGGED_IDS = r"\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)"
 REQ_TAG = re.compile(r"@req" + TAGGED_IDS)
 PART_TAG = re.compile(r"@req-part" + TAGGED_IDS)
-ANY_TAG = re.compile(r"@req.*")
+TAG_COMMENT = re.compile(r"^\s*(?:--|//[/!]?)\s*(@.*)")
 WHOLE_TAG = re.compile(r"@req(?:-part)?" + TAGGED_IDS + r"\s*")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
@@ -66,7 +67,7 @@ def searched_files():
         subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in SEARCHED_SUFFIXES and path not in (REQUIREMENTS, Path(__file__).resolve()):
+            if path.suffix in SEARCHED_SUFFIXES and path not in UNSEARCHED:
                 yield path
 
 
@@ -84,14 +85,18 @@ def find_citations(pattern):
     return citations
 
 
+def malformed_tag(line):
+    comment = TAG_COMMENT.match(line)
+    return comment and not WHOLE_TAG.fullmatch(comment.group(1))
+
+
 def check_tags(report):
     for path in searched_files():
         if path.suffix not in SPECIFICATION_SUFFIXES:
             continue
         for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            tag = ANY_TAG.search(line)
-            if tag and not WHOLE_TAG.fullmatch(tag.group()):
-                report.error("{}:{}: malformed tag {!r}".format(path.relative_to(ROOT), line_number, tag.group()))
+            if malformed_tag(line):
+                report.error("{}:{}: malformed tag {!r}".format(path.relative_to(ROOT), line_number, line.strip()))
 
 
 def main():
