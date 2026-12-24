@@ -4,7 +4,7 @@
 -- answers a later version than 3.0 or an extension.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
-  [], Bool, cond, eqb, Err, leb, length, List, None, not, Ok, Option, Result, Some, take, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+  [], Bool, cond, eqb, Err, leb, length, List, None, not, Ok, Option, Result, Some, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 from Rattle.rill_db.specs.Reading use after, read_int16, read_int32, read_string, read_values
 from Rattle.rill_db.specs.Requests use is_mechanism
 from Rattle.rill_db.types use
@@ -117,18 +117,22 @@ read_formats (suc count) input =
   elim (read_int16 input) [ None ↦ None | Some (format, rest) ↦ after [ format ] (read_formats count rest) ]
 
 -- 0 for text and 1 for binary, first for the whole and then for each column, which are all text if the whole is.
-abbrev pub is_binary : (whole : ℕ) (columns : List ℕ) → Option Bool
-is_binary format columns = cond (leb format 1 && all (λ column. leb column format) columns) (Some (eqb format 1)) None
+abbrev pub are_formats : (whole : ℕ) (columns : List ℕ) → Bool
+are_formats format columns = leb format 1 && all (λ column. leb column format) columns
 
-abbrev pub read_copy : Bytes → Option Bool
+abbrev pub read_copy : Bytes → Option (Bool × List ℕ)
 read_copy [] = None
 read_copy (format ∷ more) =
   elim (read_int16 more) [ None ↦ None | Some (count, rest) ↦
   elim (read_formats count rest) [ None ↦ None | Some (columns, left) ↦
-    cond (non_empty left) None (is_binary format columns) ] ]
+    cond (not (non_empty left) && are_formats format columns) (Some (eqb format 1, columns)) None ] ]
 
 abbrev pub read_report : Bytes → Option (List Detail)
 read_report body = whole (λ details. details) (read_details (length body) body)
+
+abbrev pub read_notice : Bytes → Option Reply
+read_notice body =
+  elim (read_report body) [ None ↦ None | Some [] ↦ None | Some (first ∷ more) ↦ Some (Notice (first ∷ more)) ]
 
 abbrev pub read_notification : Bytes → Option Reply
 read_notification body =
@@ -154,9 +158,9 @@ read_reply kind body =
     (cond (eqb kind 83) (read_setting body) (cond (eqb kind 90) (read_status body)
       (cond (eqb kind 84) (read_row_columns body) (cond (eqb kind 116) (read_argument_types body)
         (cond (eqb kind 68) (read_row body) (cond (eqb kind 67) (read_tag body)
-          (cond (eqb kind 69) (over Error (read_report body)) (cond (eqb kind 78) (over Notice (read_report body))
+          (cond (eqb kind 69) (over Error (read_report body)) (cond (eqb kind 78) (read_notice body)
             (cond (eqb kind 65) (read_notification body)
-              (cond (eqb kind 71) (over CopyIn (read_copy body)) (cond (eqb kind 72) (over CopyOut (read_copy body))
+              (cond (eqb kind 71) (over (λ copy. CopyIn copy.0 copy.1) (read_copy body)) (cond (eqb kind 72) (over (λ copy. CopyOut copy.0 copy.1) (read_copy body))
                 (cond (eqb kind 100) (Some (CopyData body))
                   (cond (non_empty body) None (plain kind)))))))))))))))
 
@@ -166,12 +170,20 @@ is_kind kind =
     eqb kind 82 || eqb kind 75 || eqb kind 83 || eqb kind 90 || eqb kind 84 || eqb kind 116 || eqb kind 68 || eqb kind 67
       || eqb kind 69 || eqb kind 78 || eqb kind 65 || eqb kind 71 || eqb kind 72 || eqb kind 100 ]
 
--- The kinds with one length: 4 for those without a body, 5 for `Z` and 12 for `K`.
+-- Whether a message of this kind may have this length word: 4 for a kind without a body, 5 for `Z`, 12 for `K`, 4 more
+-- than 6 for each type of `t`, 2 more than 7 for each column of `G` and `H`, and for the others at least what an empty
+-- one takes.
 abbrev pub may_take : (kind size : ℕ) → Bool
 may_take kind size =
   elim (plain kind) [
     Some _ ↦ eqb size 4
-  | None ↦ cond (eqb kind 90) (eqb size 5) (cond (eqb kind 75) (eqb size 12) true)
+  | None ↦
+      cond (eqb kind 90) (eqb size 5) (cond (eqb kind 75) (eqb size 12)
+        (cond (eqb kind 116) (leb 6 size && leb size 262146 && eqb (size % 4) 2)
+          (cond (eqb kind 71 || eqb kind 72) (leb 7 size && leb size 131077 && eqb (size % 2) 1)
+            (cond (eqb kind 82) (leb 8 size) (cond (eqb kind 65) (leb 10 size)
+              (cond (eqb kind 83 || eqb kind 84 || eqb kind 68) (leb 6 size)
+                (cond (eqb kind 67 || eqb kind 69) (leb 5 size) (cond (eqb kind 78) (leb 7 size) (leb 4 size)))))))))
   ]
 
 abbrev pub answered : (size : ℕ) → Option Reply → Result (Option (Reply × ℕ)) ⊤
@@ -190,7 +202,7 @@ reply_after limit kind input =
 
 -- The message at the start of `input` and the number of bytes that it takes, or `None` if they have not all come. The
 -- kind is refused as soon as it is there if it is unknown, and the length word if it leaves itself out, is over the
--- limit, is negative as an Int32 or is not the one that the kind has.
+-- limit, is negative as an Int32 or is one that `may_take` rules out.
 abbrev pub next_reply : (limit : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
 next_reply _ [] = Ok None
 next_reply limit (kind ∷ input) = cond (is_kind kind) (reply_after limit kind input) (Err tt)

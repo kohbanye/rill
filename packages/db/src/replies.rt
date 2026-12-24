@@ -52,10 +52,11 @@ pub enum Reply {
     Error(Vec<Detail>),
     Notice(Vec<Detail>),
     Notification(usize, Vec<u8>, Vec<u8>),
-    /// The server waits for data, binary or text. See `copy_fail`.
-    CopyIn(bool),
-    /// Data follows, binary or text.
-    CopyOut(bool),
+    /// The server waits for data: whether it is binary, and each column's format, 0 for text and 1 for binary. See
+    /// `copy_fail`.
+    CopyIn(bool, Vec<usize>),
+    /// Data follows, described in the same way.
+    CopyOut(bool, Vec<usize>),
     CopyData(Vec<u8>),
     CopyDone,
 }
@@ -310,27 +311,37 @@ fn read_formats<'a>(count: usize, input: &'a [u8]) -> Option<(Vec<usize>, &'a [u
     Some((formats, left))
 }
 
-fn is_binary(whole: usize, columns: &[usize]) -> Option<bool>
-    ensures { result ≡ specs.is_binary whole columns.now }
+fn are_formats(whole: usize, columns: &[usize]) -> bool
+    ensures { result ≡ specs.are_formats whole columns.now }
 {
     if whole > 1 {
-        return None;
+        return false;
     }
     for &column in columns {
         if column > whole {
-            return None;
+            return false;
         }
     }
-    Some(whole == 1)
+    true
 }
 
-fn read_copy(body: &[u8]) -> Option<bool>
+fn read_copy(body: &[u8]) -> Option<(bool, Vec<usize>)>
     ensures { result ≡ specs.read_copy body.now }
 {
     let (format, rest) = body.split_first()?;
     let (count, rest) = read_int16(rest)?;
     let (columns, rest) = read_formats(count, rest)?;
-    if rest.is_empty() { is_binary(*format as usize, columns.as_slice()) } else { None }
+    if !rest.is_empty() || !are_formats(*format as usize, columns.as_slice()) {
+        return None;
+    }
+    Some((*format == 1, columns))
+}
+
+fn read_notice(body: &[u8]) -> Option<Reply>
+    ensures { result ≡ specs.read_notice body.now }
+{
+    let details = read_report(body)?;
+    if details.is_empty() { None } else { Some(Reply::Notice(details)) }
 }
 
 fn plain(kind: u8) -> Option<Reply>
@@ -361,10 +372,16 @@ fn read_reply(kind: u8, body: &[u8]) -> Option<Reply>
         b'D' => read_row(body),
         b'C' => read_tag(body),
         b'E' => Some(Reply::Error(read_report(body)?)),
-        b'N' => Some(Reply::Notice(read_report(body)?)),
+        b'N' => read_notice(body),
         b'A' => read_notification(body),
-        b'G' => Some(Reply::CopyIn(read_copy(body)?)),
-        b'H' => Some(Reply::CopyOut(read_copy(body)?)),
+        b'G' => {
+            let (binary, columns) = read_copy(body)?;
+            Some(Reply::CopyIn(binary, columns))
+        }
+        b'H' => {
+            let (binary, columns) = read_copy(body)?;
+            Some(Reply::CopyOut(binary, columns))
+        }
         b'd' => Some(Reply::CopyData(body.to_vec())),
         _ => if body.is_empty() { plain(kind) } else { None },
     }
@@ -387,12 +404,19 @@ fn may_take(kind: u8, size: usize) -> bool
         b'1' | b'2' | b'3' | b'n' | b'I' | b's' | b'c' => size == 4,
         b'Z' => size == 5,
         b'K' => size == 12,
-        _ => true,
+        b't' => 6 <= size && size <= 262146 && size % 4 == 2,
+        b'G' | b'H' => 7 <= size && size <= 131077 && size % 2 == 1,
+        b'R' => 8 <= size,
+        b'A' => 10 <= size,
+        b'S' | b'T' | b'D' => 6 <= size,
+        b'C' | b'E' => 5 <= size,
+        b'N' => 7 <= size,
+        _ => 4 <= size,
     }
 }
 
 /// Reads the message at the start of `input`, and tells how many bytes it takes. `None` means that more bytes are
-/// needed. A message of an unknown kind, or with a length word that its kind can't have or that is over `limit`, is
+/// needed. A message of an unknown kind, or with a length word over `limit` or out of its kind's range, is
 /// refused before the rest of it has come. What
 /// is read may take many times the memory that the message takes, so before the server is known, `limit` should be small.
 /// @req REQ-DB-001
