@@ -1,0 +1,199 @@
+use crate::login::{self, Login, LoginFailure, Progress};
+use crate::query::{self, Answer, Broken, Course};
+use crate::replies::{next_reply, Reply, Status};
+use std::io::{self, Errno};
+
+const READ_SIZE: usize = 4096;
+const EINTR: u16 = 4;
+const EIO: u16 = 5;
+const EAGAIN: u16 = 11;
+
+/// Why no more can be read from or written to the server.
+#[derive(Clone, Copy)]
+pub enum Lost {
+    /// The server closed the connection.
+    Closed,
+    /// No byte moved in the time that the socket allows for one call.
+    TimedOut,
+    /// A message that is malformed, or longer than allowed.
+    Malformed,
+    /// Any other error of the socket, with Linux's number.
+    Failed(u16),
+}
+
+fn lost(error: Errno) -> Lost
+    ensures { result ≡ specs.lost_by error.field-0 }
+{
+    if error.0 == EAGAIN { Lost::TimedOut } else { Lost::Failed(error.0) }
+}
+
+/// Writes all the bytes.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub(crate) fn send(file: u32, bytes: &[u8]) -> Result<(), Lost>
+    always io { specs.Own (λ calls. (unsent : List ℕ) × specs.Sends file io.old calls bytes.now unsent) io.log }
+    ensures io {
+        elim result [
+            Ok _ ↦ specs.Sends file io.old io.new bytes.now []
+          | Err reason ↦ ((unsent : List ℕ) × specs.Sends file io.old io.new bytes.now unsent) × specs.Cuts file io.new reason
+        ]
+    }
+{
+    let mut left = bytes;
+    while left.len() > 0 {
+        let written = match io::write(file, left) {
+            Ok(written) => written,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue;
+                }
+                return Err(lost(error));
+            }
+        };
+        if written == 0 {
+            return Err(Lost::Failed(EIO));
+        }
+        left = left.split_at(written).1;
+    }
+    Ok(())
+}
+
+fn push_first(unread: &mut Vec<u8>, chunk: &[u8], count: usize)
+    requires { count ≤ length chunk.now }
+    ensures { unread.new ≡ unread.old ++ take count chunk.now }
+{
+    unread.extend_from_slice(chunk.split_at(count).0);
+}
+
+/// Takes the next message, and reads from the server until it is whole. `unread` holds what came after the last one.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub(crate) fn receive(file: u32, unread: &mut Vec<u8>, limit: usize) -> Result<Reply, Lost>
+    always io { specs.Own (λ calls. specs.Listens file io.old calls) io.log }
+    ensures io {
+        elim result [
+            Ok reply ↦ specs.Receives file limit io.old io.new unread.old unread.new reply
+          | Err reason ↦ (input : List ℕ) × specs.Talks file io.old io.new input []
+              × specs.Stops file limit io.new (unread.old ++ input) reason
+        ]
+    }
+{
+    let mut chunk = [0; READ_SIZE];
+    'reading: loop {
+        match next_reply(unread.as_slice(), limit) {
+            Err(_) => return Err(Lost::Malformed),
+            Ok(Some((reply, size))) => {
+                let left = unread.split_off(size);
+                *unread = left;
+                return Ok(reply);
+            }
+            Ok(None) => {}
+        }
+        let count = match io::read(file, &mut chunk) {
+            Ok(count) => count,
+            Err(error) => {
+                if error.0 == EINTR {
+                    continue 'reading;
+                }
+                return Err(lost(error));
+            }
+        };
+        if count == 0 {
+            return Err(Lost::Closed);
+        }
+        push_first(unread, &chunk, count);
+    }
+}
+
+/// Why a query has no answer. After `NotSent` the session is as it was, and after the others it can't go on. After
+/// `Lost` and `Broken`, nobody knows whether the server has done what the query says.
+#[derive(Drop)]
+pub enum QueryFailure {
+    /// The text or an argument has a zero byte, there are too many arguments, the query is too long, or the limit is
+    /// over 2147483647.
+    NotSent,
+    /// An earlier failure has ended the session, and nothing was sent.
+    Over,
+    Lost(Lost),
+    Broken(Broken),
+}
+
+/// Asks one query and waits for its whole answer.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub(crate) fn ask(
+    file: u32, unread: &mut Vec<u8>, most: usize, text: &str, arguments: &[Option<String>], limit: u32,
+) -> Result<(Answer, Status), QueryFailure>
+    always io { specs.Own (λ calls. specs.AsksAny file io.old calls (specs.ask text.now arguments.now limit)) io.log }
+    ensures io {
+        specs.Answered file most limit io.old io.new unread.old unread.new (specs.ask text.now arguments.now limit) result
+    }
+{
+    let (sent, mut question) = match query::ask(text, arguments, limit) {
+        Ok(asked) => asked,
+        Err(_) => return Err(QueryFailure::NotSent),
+    };
+    match send(file, sent.as_slice()) {
+        Ok(_) => {}
+        Err(reason) => return Err(QueryFailure::Lost(reason)),
+    }
+    'answering: loop {
+        let reply = match receive(file, unread, most) {
+            Ok(reply) => reply,
+            Err(reason) => return Err(QueryFailure::Lost(reason)),
+        };
+        match query::next(question, reply) {
+            Err(reason) => return Err(QueryFailure::Broken(reason)),
+            Ok(Course::Told(answer, status)) => return Ok((answer, status)),
+            Ok(Course::Pending(next)) => question = next,
+        }
+    }
+}
+
+/// Why there is no session.
+#[derive(Drop)]
+pub enum EnterFailure {
+    Lost(Lost),
+    NotLoggedIn(LoginFailure),
+}
+
+/// Sends `startup` and goes through the login. Gives the bytes that came after it.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub(crate) fn enter(file: u32, most: usize, startup: &[u8], login: Login) -> Result<Vec<u8>, EnterFailure>
+    always io { specs.Own (λ calls. specs.Knocks file most io.old calls startup.now login) io.log }
+    ensures io {
+        elim result [
+            Ok left ↦ specs.Enters file most io.old io.new startup.now login left
+          | Err failure ↦ specs.Rejects file most io.old io.new startup.now login failure
+        ]
+    }
+{
+    match send(file, startup) {
+        Ok(_) => {}
+        Err(reason) => return Err(EnterFailure::Lost(reason)),
+    }
+    let mut unread = Vec::new();
+    let mut attempt = login::begin(login);
+    'entering: loop {
+        let reply = match receive(file, &mut unread, most) {
+            Ok(reply) => reply,
+            Err(reason) => return Err(EnterFailure::Lost(reason)),
+        };
+        let mut out = Vec::new();
+        let progress = login::next(attempt, reply, &mut out);
+        match send(file, out.as_slice()) {
+            Ok(_) => {}
+            Err(reason) => return Err(EnterFailure::Lost(reason)),
+        }
+        match progress {
+            Err(failure) => return Err(EnterFailure::NotLoggedIn(failure)),
+            Ok(Progress::LoggedIn) => return Ok(unread),
+            Ok(Progress::Going(next)) => attempt = next,
+        }
+    }
+}

@@ -1,0 +1,129 @@
+-- @req REQ-DB-001
+-- The bytes that a session sends and receives on its socket, and the messages in them.
+from Prim.Native.Nat use suc, ℕ
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, eqb, false, not, true, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from RattleLanguage.Options use all
+pub from Rattle.std.specs.System.Io use Own
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, is_transfer
+from Rattle.rill_db.specs.Replies use next_reply
+from RattleIntegers.Integer use negsuc, pos
+from Rattle.rill_db.specs.Login use Finishes, Refuses, next
+from Rattle.rill_db.specs.Query use Breaks, Settles
+from Rattle.rill_db.types use
+  Asked, Begun, Continue, Finished, NotSent, login-Login as Login, login-Stage as Stage, query-Answer as Answer, query-Question as Question, replies-Reply as Reply, replies-Status as Status,
+  Broken, Closed, Failed, Lost, Malformed, NotLoggedIn, TimedOut, wire-EnterFailure as EnterFailure, wire-Lost as Reason,
+  wire-QueryFailure as QueryFailure
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+abbrev pub is_talk : (file : ℕ) → Exchange → Bool
+is_talk file call = is_transfer "read" file call || is_transfer "write" file call
+
+-- From `before` to `after` a program only read and wrote on `file`, and these are the bytes that came and went.
+abbrev pub Talks : (file : ℕ) (before after : List Exchange) (input output : Bytes) → Type 0
+Talks file before after input output =
+  (bytes_in file after ≡ bytes_in file before ++ input) × (bytes_out file after ≡ bytes_out file before ++ output)
+    × (added : List Exchange) × (before ++ added ≡ after) × (all (is_talk file) added ≡ true)
+
+-- `input` starts with these messages, and `left` is what follows them.
+abbrev pub Holds : (limit : ℕ) (input : Bytes) → List Reply → (left : Bytes) → Type 0
+Holds _ input [] left = input ≡ left
+Holds limit input (reply ∷ more) left =
+  (size : ℕ) × (next_reply limit input ≡ Ok (Some (reply, size))) × Holds limit (drop size input) more left
+
+-- One message was taken from what had come before and what came now, and nothing was sent.
+abbrev pub Receives : (file limit : ℕ) (before after : List Exchange) (unread left : Bytes) → Reply → Type 0
+Receives file limit before after unread left reply =
+  (input : Bytes) × Talks file before after input [] × Holds limit (unread ++ input) [ reply ] left
+
+abbrev pub Listens : (file : ℕ) (before after : List Exchange) → Type 0
+Listens file before after = (input : Bytes) × Talks file before after input []
+
+abbrev pub Sends : (file : ℕ) (before after : List Exchange) (bytes unsent : Bytes) → Type 0
+Sends file before after bytes unsent = (sent : Bytes) × Talks file before after [] sent × (sent ++ unsent ≡ bytes)
+
+abbrev pub lost_by : (error : ℕ) → Reason
+lost_by error = cond (eqb error 11) TimedOut (Failed error)
+
+-- Why nothing moved in this call. EAGAIN, 11, means that the socket's time limit passed (socket(7)). EIO, 5, stands for a
+-- write that took no byte.
+abbrev pub shows : (file : ℕ) → Exchange → Reason → Bool
+shows _ _ Malformed = false
+shows file call Closed = is_transfer "read" file call && elim call.result [ pos count ↦ eqb count 0 | negsuc _ ↦ false ]
+shows file call TimedOut = is_talk file call && elim call.result [ pos _ ↦ false | negsuc before ↦ eqb before 10 ]
+shows file call (Failed error) =
+  is_talk file call
+    && elim call.result [
+      pos count ↦ is_transfer "write" file call && eqb count 0 && eqb error 5
+    | negsuc before ↦ eqb error (suc before) && not (eqb error 11)
+    ]
+
+abbrev pub Cuts : (file : ℕ) (after : List Exchange) → Reason → Type 0
+Cuts file after reason = (earlier : List Exchange) × (last : Exchange) × (earlier ++ [ last ] ≡ after) × (shows file last reason ≡ true)
+
+-- The last call shows the reason, or the bytes that came have a malformed message after some that are not.
+abbrev pub Stops : (file most : ℕ) (after : List Exchange) (heard : Bytes) → Reason → Type 0
+Stops file most after heard reason =
+  Cuts file after reason
+    ⊎ ((replies : List Reply) × (left : Bytes) × (reason ≡ Malformed) × Holds most heard replies left × (next_reply most left ≡ Err tt))
+
+-- A question was sent, and this answer to it came. What came after the answer is left.
+abbrev pub Answers : (file most limit : ℕ) (before after : List Exchange) (question unread left : Bytes) → Answer → Status → Type 0
+Answers file most limit before after question unread left answer status =
+  (input : Bytes) × (replies : List Reply) × Talks file before after input question
+    × Holds most (unread ++ input) replies left × Settles limit Asked replies answer status
+
+-- The question or a part of it was sent.
+abbrev pub Asks : (file : ℕ) (before after : List Exchange) (question : Bytes) → Type 0
+Asks file before after question =
+  (input : Bytes) × (sent : Bytes) × (unsent : Bytes) × Talks file before after input sent × (sent ++ unsent ≡ question)
+
+-- What a program has done if it asked: nothing at all for a question that can't be sent.
+abbrev pub AsksAny : (file : ℕ) (before after : List Exchange) → Result (Bytes × Question) ⊤ → Type 0
+AsksAny _ before after (Err _) = before ≡ after
+AsksAny file before after (Ok (question, _)) = Asks file before after question
+
+abbrev pub NoAnswer : (file most limit : ℕ) (after : List Exchange) (heard : Bytes) → QueryFailure → Type 0
+NoAnswer file most _ after heard (Lost reason) = Stops file most after heard reason
+NoAnswer _ most limit _ heard (Broken reason) =
+  (replies : List Reply) × (left : Bytes) × Holds most heard replies left × Breaks limit Asked replies reason
+NoAnswer _ _ _ _ _ _ = ⊥
+
+abbrev pub Answered :
+  (file most limit : ℕ) (before after : List Exchange) (unread left : Bytes) → Result (Bytes × Question) ⊤
+    → Result (Answer × Status) QueryFailure → Type 0
+Answered file most limit before after unread left (Err _) result =
+  (result ≡ Err NotSent) × (before ≡ after) × (unread ≡ left)
+Answered file most limit before after unread left (Ok (question, _)) (Ok (answer, status)) =
+  Answers file most limit before after question unread left answer status
+Answered file most limit before after unread left (Ok (question, _)) (Err reason) =
+  (input : Bytes) × (sent : Bytes) × (unsent : Bytes) × Talks file before after input sent × (sent ++ unsent ≡ question)
+    × NoAnswer file most limit after (unread ++ input) reason
+
+-- What a client writes when these messages come in a login, one after the other.
+abbrev pub replied : Login → Stage → List Reply → Bytes
+replied _ _ [] = []
+replied login stage (reply ∷ more) =
+  let outcome = next login stage reply in
+  outcome.1 ++ elim outcome.0 [ Err _ ↦ [] | Ok Finished ↦ [] | Ok (Continue after) ↦ replied login after more ]
+
+-- All that was sent is the startup message, and answers to messages that had come. The last one may be cut short.
+abbrev pub Knocks : (file most : ℕ) (before after : List Exchange) (startup : Bytes) → Login → Type 0
+Knocks file most before after startup login =
+  (input : Bytes) × (replies : List Reply) × (left : Bytes) × (sent : Bytes) × (unsent : Bytes) × Talks file before after input sent
+    × Holds most input replies left × (sent ++ unsent ≡ startup ++ replied login Begun replies)
+
+abbrev pub NoLogin : (file most : ℕ) (after : List Exchange) (heard : Bytes) → Login → List Reply → (unsent : Bytes) → EnterFailure → Type 0
+NoLogin file most after heard _ _ _ (Lost reason) = Stops file most after heard reason
+NoLogin _ _ _ _ login replies unsent (NotLoggedIn failure) = Refuses login Begun replies failure × (unsent ≡ [])
+
+abbrev pub Rejects : (file most : ℕ) (before after : List Exchange) (startup : Bytes) → Login → EnterFailure → Type 0
+Rejects file most before after startup login failure =
+  (input : Bytes) × (replies : List Reply) × (left : Bytes) × (sent : Bytes) × (unsent : Bytes) × Talks file before after input sent
+    × Holds most input replies left × (sent ++ unsent ≡ startup ++ replied login Begun replies)
+    × NoLogin file most after input login replies unsent failure
+
+abbrev pub Enters : (file most : ℕ) (before after : List Exchange) (startup : Bytes) → Login → (left : Bytes) → Type 0
+Enters file most before after startup login left =
+  (input : Bytes) × (replies : List Reply) × Talks file before after input (startup ++ replied login Begun replies)
+    × Holds most input replies left × Finishes login Begun replies
