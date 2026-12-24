@@ -4,8 +4,9 @@ use crate::scram::{final_message, first_message, is_server, rest_after, Answer, 
 
 ghost { from Rattle.core.specs.Text.Str use is_utf8 };
 
-/// How a client logs in. With a password, only a server that proves by SCRAM-SHA-256 that it knows the password too is
-/// accepted. Without one, only a server that asks for none.
+/// How a client logs in. With a password, a server is accepted only if it gives the proof of SCRAM-SHA-256, which takes
+/// the keys that are kept for the user. Until there is TLS, that server may still be behind another one that passes the
+/// messages on. Without a password, only a server that asks for none is accepted.
 #[derive(Drop)]
 pub struct Login {
     pub password: Option<String>,
@@ -14,9 +15,8 @@ pub struct Login {
     pub random: [u8; 18],
 }
 
-/// How far a login has come. It begins after `startup`.
 #[derive(Drop)]
-pub enum Stage {
+pub(crate) enum Stage {
     Begun,
     Challenged,
     Answered(Answer),
@@ -25,30 +25,46 @@ pub enum Stage {
 }
 
 #[derive(Drop)]
-pub enum Step {
+pub(crate) enum Step {
     Continue(Stage),
-    /// The session takes queries.
     Finished,
+}
+
+/// A login that has begun and has not ended.
+#[derive(Drop)]
+pub struct Attempt {
+    login: Login,
+    stage: Stage,
+}
+
+#[derive(Drop)]
+pub enum Progress {
+    Going(Attempt),
+    /// The session takes queries.
+    LoggedIn,
 }
 
 #[derive(Drop)]
 pub enum LoginFailure {
     /// The server's own error.
     Refused(Vec<Detail>),
+    /// The server asks for a password, and there is none or an empty one.
     NeedsPassword,
     /// The server offers no SCRAM-SHA-256, or asks for the password itself.
     UnsupportedMethod,
-    /// The server has not proved that it knows the password.
+    /// The server has not given its proof.
     Unproved,
     Unanswerable(Failure),
+    /// The server's text would not be UTF-8.
+    WrongEncoding,
     /// A message that has no place here.
     Unexpected,
 }
 
-fn is_offered(name: &[u8]) -> bool
-    ensures { result ≡ specs.is_mechanism_offered name.now }
+fn is_text(wanted: &[u8], text: &[u8]) -> bool
+    ensures { result ≡ specs.is_text wanted.now text.now }
 {
-    match rest_after(b"SCRAM-SHA-256", name) {
+    match rest_after(wanted, text) {
         None => false,
         Some(rest) => rest.is_empty(),
     }
@@ -58,7 +74,7 @@ fn offers(names: &[Vec<u8>]) -> bool
     ensures { result ≡ specs.offers names.now }
 {
     for name in names {
-        if is_offered(name.as_slice()) {
+        if is_text(b"SCRAM-SHA-256", name.as_slice()) {
             return true;
         }
     }
@@ -81,6 +97,15 @@ fn text_of(bytes: &[u8]) -> Option<&str>
     }
 }
 
+fn lacks_password(login: &Login) -> bool
+    ensures { result ≡ elim login.now.password [ None ↦ true | Some [] ↦ true | Some (_ ∷ _) ↦ false ] }
+{
+    match &login.password {
+        None => true,
+        Some(password) => password.is_empty(),
+    }
+}
+
 fn on_offer(login: &Login, asked: Authentication, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
     ensures result { result ≡ (specs.on_offer login.now asked).0 }
     ensures out { out.new ≡ out.old ++ (specs.on_offer login.now asked).1 }
@@ -91,11 +116,11 @@ fn on_offer(login: &Login, asked: Authentication, out: &mut Vec<u8>) -> Result<S
             Some(_) => Err(LoginFailure::Unproved),
         },
         Authentication::Sasl(names) => {
-            if login.password.is_none() {
-                return Err(LoginFailure::NeedsPassword);
-            }
             if !offers(names.as_slice()) {
                 return Err(LoginFailure::UnsupportedMethod);
+            }
+            if lacks_password(login) {
+                return Err(LoginFailure::NeedsPassword);
             }
             choose(out, first_message(&login.random));
             Ok(Step::Continue(Stage::Challenged))
@@ -164,10 +189,17 @@ fn on_login(login: &Login, stage: Stage, asked: Authentication, out: &mut Vec<u8
     }
 }
 
-/// Takes the login one message further, and writes what to send before the next one is read. After a failure the
-/// connection has to be closed.
-/// @req REQ-DB-001
-pub fn next(login: &Login, stage: Stage, reply: Reply, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
+fn on_setting(name: &[u8], value: &[u8]) -> Result<Step, LoginFailure>
+    ensures { result ≡ (specs.on_setting name.now value.now).0 }
+{
+    if is_text(b"client_encoding", name) && !is_text(b"UTF8", value) {
+        Err(LoginFailure::WrongEncoding)
+    } else {
+        Ok(Step::Continue(Stage::Entered))
+    }
+}
+
+fn step(login: &Login, stage: Stage, reply: Reply, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
     ensures result { result ≡ (specs.next login.now stage reply).0 }
     ensures out { out.new ≡ out.old ++ (specs.next login.now stage reply).1 }
 {
@@ -175,7 +207,14 @@ pub fn next(login: &Login, stage: Stage, reply: Reply, out: &mut Vec<u8>) -> Res
         Reply::Login(asked) => on_login(login, stage, asked, out),
         Reply::Error(details) => Err(LoginFailure::Refused(details)),
         Reply::Notice(_) => Ok(Step::Continue(stage)),
-        Reply::Setting(_, _) => Ok(Step::Continue(stage)),
+        Reply::Setting(name, value) => match stage {
+            Stage::Entered => on_setting(name.as_slice(), value.as_slice()),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        Reply::Notification(_, _, _) => match stage {
+            Stage::Entered => Ok(Step::Continue(Stage::Entered)),
+            _ => Err(LoginFailure::Unexpected),
+        },
         Reply::Key(_, _) => match stage {
             Stage::Entered => Ok(Step::Continue(Stage::Entered)),
             _ => Err(LoginFailure::Unexpected),
@@ -185,5 +224,29 @@ pub fn next(login: &Login, stage: Stage, reply: Reply, out: &mut Vec<u8>) -> Res
             _ => Err(LoginFailure::Unexpected),
         },
         _ => Err(LoginFailure::Unexpected),
+    }
+}
+
+/// Begins a login, after `startup` is sent.
+/// @req REQ-DB-001
+pub fn begin(login: Login) -> Attempt
+    ensures { result ≡ record { login = login; stage = types.Begun } }
+{
+    Attempt { login, stage: Stage::Begun }
+}
+
+/// Takes the login one message further, and writes what to send before the next one is read. After a failure the
+/// connection has to be closed. A server can send any number of notices and settings, so the caller has to set a time
+/// limit, and has to take the key for cancelling out of `Reply::Key` before it passes that message on.
+/// @req REQ-DB-001
+pub fn next(attempt: Attempt, reply: Reply, out: &mut Vec<u8>) -> Result<Progress, LoginFailure>
+    ensures result { result ≡ specs.onwards attempt.login (specs.next attempt.login attempt.stage reply) }
+    ensures out { out.new ≡ out.old ++ (specs.next attempt.login attempt.stage reply).1 }
+{
+    let Attempt { login, stage } = attempt;
+    match step(&login, stage, reply, out) {
+        Err(failure) => Err(failure),
+        Ok(Step::Finished) => Ok(Progress::LoggedIn),
+        Ok(Step::Continue(stage)) => Ok(Progress::Going(Attempt { login, stage })),
     }
 }
