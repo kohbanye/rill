@@ -1,4 +1,4 @@
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 pub from Rattle.std.specs.System.Io use Own, all_calls
 from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
@@ -6,7 +6,7 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Options use all
 from RattleGuarantees.Calls use is_named
 from native.Bool use eqb, leb, ltb
-from native.List use drop
+from native.List use drop, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
@@ -15,7 +15,7 @@ from RattleGenerated.Prelude use None, Option, Some, ⊤
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_http.specs.Parsing use Limits
 from Rattle.rill_http.specs.Connection use
-  Answered, BodyLimits, Converses, Progress, Progresses, Replies, Reply, Request, continues_first,
+  Answered, BodyLimits, Converses, Progress, Progresses, PlacedReplies, Replies, Reply, Request, anywhere, continues_first,
   default_body_limits, default_limits, sent_before
 
 -- @req REQ-HTTP-005, REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-019, REQ-IO-004
@@ -54,11 +54,13 @@ abbrev pub gave : ℤ → ℕ → Bool
 gave (pos it) expected = eqb it expected
 gave (negsuc _) _ = false
 
--- The errors after which `accept4` may be called again (accept(2), "Error handling").
+-- The errors after which `accept4` may be called again: those of accept(2)'s "Error handling", a signal, and a connection
+-- that was aborted or timed out. `EPERM` is not one: a firewall gives it for one connection, but a policy that forbids the
+-- call itself gives it every time, and a server that tried again would spin.
 abbrev pub transient : ℤ → Bool
 transient (pos errno) =
   eqb errno 4 || eqb errno 64 || eqb errno 71 || eqb errno 92 || eqb errno 95 || eqb errno 100 || eqb errno 101
-    || eqb errno 103 || eqb errno 112 || eqb errno 113
+    || eqb errno 103 || eqb errno 110 || eqb errno 112 || eqb errno 113
 transient (negsuc _) = false
 
 -- The call is named `name` and acts on descriptor `file`.
@@ -128,6 +130,11 @@ session_from current file (call ∷ rest) = session_from (cond (opened file call
 abbrev pub session : ℕ → List Exchange → List Exchange
 session = session_from []
 
+-- How many calls there were when `file` was last handed out, that call included. The kernel hands out a number again
+-- once it is closed, so this and not the number tells the connections of a server apart.
+abbrev pub opened_at : ℕ → List Exchange → ℕ
+opened_at file calls = length calls - length (session file calls)
+
 -- The bytes read on `file` since it was last handed out.
 abbrev pub received : ℕ → List Exchange → Bytes
 received file calls = bytes_in file (session file calls)
@@ -151,26 +158,29 @@ default_config = config default_limits default_body_limits
 -- Limits that some useful request meets, and that refuse none for the wrong reason:
 -- - the shortest request line has 14 bytes with its CRLF, and a smaller limit would refuse a client before it sent
 --   anything;
--- - a head ends in one more CRLF and may start with an empty line, so a target is too long for the head alone only
---   after more empty lines than that one;
--- - every HTTP/1.1 request has a `Host` field, whose value may be empty, so its head has at least 23 bytes;
+-- - every HTTP/1.1 request has a `Host` field, whose value may be empty, and one more CRLF, so its head has at least 9
+--   bytes after its line;
 -- - an empty body sent in chunks has 5 bytes. The two limits on bodies are otherwise independent: a server may allow
 --   less in chunks, which take more work to read;
 -- - `converse` needs the last bound.
 abbrev pub is_config : Config → Bool
 is_config config =
-  leb 14 config.limits.max_request_line && leb (config.limits.max_request_line + 4) config.limits.max_head_bytes
-    && leb 23 config.limits.max_head_bytes && leb 1 config.limits.max_fields && leb 4 config.limits.max_field_bytes
+  leb 14 config.limits.max_request_line && leb (config.limits.max_request_line + 9) config.limits.max_head_bytes
+    && leb 1 config.limits.max_fields && leb 4 config.limits.max_field_bytes
     && leb 5 config.body_limits.max_chunked && ltb config.body_limits.max_body (2 ^ 59)
 
--- What a server does: it takes requests up to the limits of `config`, and answers each with a reply that `replies`
--- allows.
+-- What a server does: it takes requests up to the limits of `config`, and answers each request of the connection opened
+-- at call `connection` with a reply that `replies` allows.
 pub record Service : Type 1 where
   pub config : Config
-  pub replies : Replies
+  pub replies : (connection : ℕ) → PlacedReplies
 
+-- A service whose replies do not depend on where a request comes from.
 abbrev pub service_of : Config → Replies → Service
-service_of config replies = record { config = config; replies = replies }
+service_of config replies = record { config = config; replies = λ _. anywhere replies }
+
+abbrev pub replies_on : Service → ℕ → List Exchange → PlacedReplies
+replies_on service file calls = service.replies (opened_at file calls)
 
 -- The application gives just the reply that `respond` says.
 abbrev pub only : (Request → Reply) → Replies
@@ -180,18 +190,19 @@ abbrev pub by_default : Replies → Service
 by_default = service_of default_config
 
 -- `written` is all that a server standing somewhere in a conversation over `input` has sent.
-abbrev pub Speaks : Service → Bytes → Bytes → Type 0
-Speaks service input written =
-  (progress : Progress)
-    × Progresses service.config.limits service.config.body_limits service.replies input written progress
+abbrev pub Speaks : Config → PlacedReplies → Bytes → Bytes → Type 0
+Speaks config replies input written =
+  (progress : Progress) × Progresses config.limits config.body_limits replies input written progress
 
 -- What the server has written on `file`, followed by `pending`, is what a server that answers with `service` would
 -- have sent for what it has read there.
 abbrev pub Owes : Service → ℕ → List Exchange → Bytes → Type 0
-Owes service file calls pending = Speaks service (received file calls) (sent file calls ++ pending)
+Owes service file calls pending =
+  Speaks service.config (replies_on service file calls) (received file calls) (sent file calls ++ pending)
 
--- It makes only the calls of a server, and on every connection it has written only the start of a right
--- conversation over what it has read there. So no connection gets bytes meant for another.
+-- It makes only the calls of a server, and on the latest connection of every number it has written only the start of a
+-- right conversation over what it has read there. A server for which this holds after each of its calls, as `Starts` and
+-- `Serves` say of the log at any time, has done so on every connection, and none gets bytes meant for another.
 abbrev pub Serving : Service → List Exchange → Type 0
 Serving service calls =
   (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes service file calls pending)
@@ -200,7 +211,7 @@ Serving service calls =
 -- and keeps the connection open.
 abbrev pub Settled : Service → ℕ → List Exchange → Type 0
 Settled service connection calls =
-  Converses service.config.limits service.config.body_limits service.replies
+  Converses service.config.limits service.config.body_limits (replies_on service connection calls)
     (received connection calls) (sent connection calls) false
 
 -- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing.
@@ -241,7 +252,7 @@ pub data Talks (service : Service) (connection : ℕ) (before : List Exchange) :
 abbrev pub Ended : Service → ℕ → List Exchange → Type 0
 Ended service connection calls =
   (Settled service connection calls × EndOfInput connection calls)
-    ⊎ (Converses service.config.limits service.config.body_limits service.replies
+    ⊎ (Converses service.config.limits service.config.body_limits (replies_on service connection calls)
         (received connection calls) (sent connection calls) true
       ⊎ Broke connection calls)
 
@@ -277,7 +288,7 @@ Starts service address before calls = Serving service calls × Follows service (
 abbrev pub Answering : Service → ℕ → List Exchange → ℕ → Bool → Bytes → Type 0
 Answering service connection calls consumed continued buffer =
   (answered : Bytes)
-    × Answered service.config.limits service.config.body_limits service.replies
+    × Answered service.config.limits service.config.body_limits (replies_on service connection calls)
         (received connection calls) consumed answered
     × (sent connection calls ≡ answered ++ sent_before continued)
     × (continued ≡ true
