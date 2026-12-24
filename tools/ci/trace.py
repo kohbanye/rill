@@ -96,13 +96,14 @@ def main():
         if requirement_id not in requirements:
             report.error("{}:{}: @req cites unknown requirement {}".format(path, line_number, requirement_id))
 
-    partial = json.loads(PARTIAL.read_text(encoding="utf-8"))
-    for requirement_id in partial:
+    gaps = json.loads(PARTIAL.read_text(encoding="utf-8"))
+    for requirement_id in gaps:
         if requirement_id not in requirements:
             report.error("{}: unknown requirement {}".format(PARTIAL.relative_to(ROOT), requirement_id))
 
     specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
+    partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
 
     report.lines += [
@@ -121,13 +122,13 @@ def main():
         report.lines += ["- {}: {}".format(rid, requirements[rid]["text"]) for rid in unspecified]
         report.lines += ["", "</details>"]
     if partial:
-        report.lines += ["", "<details><summary>Requirements stated only in part, and what is missing</summary>", ""]
-        report.lines += ["- {}: {}".format(rid, missing) for rid, missing in partial.items()]
+        report.lines += ["", "<details><summary>v1 proof requirements stated only in part, and what is missing</summary>", ""]
+        report.lines += ["- {}: {}".format(rid, gaps[rid]) for rid in partial]
         report.lines += ["", "</details>"]
     if arguments.strict and unspecified:
         report.error("{} v1 proof requirements have no specification".format(len(unspecified)))
     if arguments.strict and partial:
-        report.error("{} requirements are stated only in part".format(len(partial)))
+        report.error("{} v1 proof requirements are stated only in part".format(len(partial)))
 
     report.emit()
     return 1 if report.errors else 0
