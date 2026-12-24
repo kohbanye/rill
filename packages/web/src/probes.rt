@@ -1,0 +1,82 @@
+use core::marker::Model;
+use rill_http::Request;
+
+use crate::extract::{Answer, Track, Tracking, With};
+use crate::reply::Status;
+use crate::router::{owned, Route, Routes, Segment};
+
+/// Whether the application can take requests now, as `/ready` tells a load balancer.
+/// @req REQ-NFR-006
+pub trait Check<J>: Drop {
+    ghost checks: { Self → (before : J) → Bool → (after : J) → Type 0 };
+
+    fn is_ready(&self, journal: &mut J) -> bool
+        ensures { Self-Check.checks self.now journal.old result journal.new };
+}
+
+/// Answers 200 to every request that reaches it: the server is alive.
+/// @req REQ-NFR-006
+#[derive(Drop)]
+pub struct Health;
+
+impl Model for Health {
+    ghost Value = { ⊤ };
+    ghost Health = { tt };
+}
+
+impl Answer for Health {
+    type Input = ();
+    type Output = Status;
+
+    ghost outputs = { λ _ _ _ status. status ≡ 200 };
+
+    fn answer(&self, input: (), request: &Request) -> Status {
+        Status::ok()
+    }
+}
+
+/// Answers 200 if the check passes, and 503 if not.
+/// @req REQ-NFR-006
+#[derive(Drop)]
+pub struct Ready<C>(pub C);
+
+impl<C> Model for Ready<C> {
+    ghost Value = { C };
+    ghost Ready = { λ check. check };
+}
+
+impl<J, C: Check<J>> Track<J> for Ready<C> {
+    type Input = ();
+    type Output = Status;
+
+    ghost outputs = { λ check _ _ before status after. specs.tells (C-Check.checks check) before status after };
+
+    fn answer(&self, journal: &mut J, input: (), request: &Request) -> Status {
+        if self.0.is_ready(journal) { Status::ok() } else { Status::service_unavailable() }
+    }
+}
+
+/// `GET /health` and `GET /ready`, added to the routes of `next`. As with any two routes, `next` may have no other
+/// pattern that matches one of these paths, such as `/{name}`.
+/// @req REQ-NFR-006
+pub fn probes<J, C: Check<J>, Next: Routes<J>>(
+    check: C,
+    next: Next,
+) -> Route<J, With<Health>, Route<J, Tracking<Ready<C>>, Next>>
+    ensures {
+        result ≡
+          ((specs.probe specs.health).method, (specs.probe specs.health).pattern, tt,
+            ((specs.probe specs.ready).method, (specs.probe specs.ready).pattern, check, next))
+    }
+{
+    let ready = Route::new(owned(b"GET"), at(b"ready"), Tracking(Ready(check)), next);
+    Route::new(owned(b"GET"), at(b"health"), With(Health), ready)
+}
+
+fn at(name: &[u8]) -> Vec<Segment>
+    ensures { result ≡ [ specs.literal name.now ] }
+{
+    let mut pattern = Vec::new();
+    pattern.push(Segment::Literal(owned(name)));
+    pattern
+}
