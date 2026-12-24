@@ -1,0 +1,272 @@
+use core::marker::Model;
+
+use crate::words::{is_string, push_int16, push_int32, push_string, starts_with};
+
+/// A message that PostgreSQL's protocol has no way to write: a name or a query holds a zero byte, the session has
+/// no user or a parameter that it may not name, there are more than 65535 arguments, or it is longer than 2 GiB. The
+/// server has limits of its own, and closes the connection at a message past them.
+#[derive(Clone, Copy)]
+pub struct Unsendable;
+
+impl Model for Unsendable {
+    ghost Value = { ⊤ };
+    ghost Unsendable = { tt };
+}
+
+#[derive(Clone, Copy)]
+pub enum Sort {
+    Statement,
+    Portal,
+}
+
+fn push_counted(out: &mut Vec<u8>, body: &[u8])
+    ensures { out.new ≡ out.old ++ specs.counted body.now }
+{
+    push_int32(out, body.len() + 4);
+    out.extend_from_slice(body);
+}
+
+fn send(out: &mut Vec<u8>, kind: u8, valid: bool, body: &[u8]) -> Result<(), Unsendable>
+    ensures result { result ≡ specs.answer (valid && specs.fits body.now) }
+    ensures out { out.new ≡ out.old ++ specs.written (valid && specs.fits body.now) (specs.message kind body.now) }
+{
+    if !valid || body.len() > 2147483643 {
+        return Err(Unsendable);
+    }
+    out.push(kind);
+    push_counted(out, body);
+    Ok(())
+}
+
+fn is_parameter_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_parameter_name name.now }
+{
+    !name.is_empty()
+        && is_string(name)
+        && !(name.len() == 4 && starts_with(b"user", name))
+        && !(name.len() == 11 && starts_with(b"replication", name))
+        && !starts_with(b"_pq_.", name)
+}
+
+/// Starts a session, before any other message. The server's answer asks for a password or says that none is needed.
+/// `others` may not have the names `user` or `replication`, nor one that starts with `_pq_.`.
+/// @req REQ-DB-001
+pub fn startup(out: &mut Vec<u8>, user: &[u8], others: &[(Vec<u8>, Vec<u8>)]) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer
+          (specs.is_user user.now && specs.are_parameters others.now && specs.fits (specs.startup_body user.now others.now))
+    }
+    ensures out {
+        out.new ≡ out.old ++ specs.written
+          (specs.is_user user.now && specs.are_parameters others.now && specs.fits (specs.startup_body user.now others.now))
+          (specs.startup user.now others.now)
+    }
+{
+    let mut body = Vec::new();
+    push_int32(&mut body, 196608);
+    push_string(&mut body, b"user");
+    push_string(&mut body, user);
+    let mut valid = !user.is_empty() && is_string(user);
+    for pair in others {
+        valid = valid && is_parameter_name(pair.0.as_slice()) && is_string(pair.1.as_slice());
+        push_string(&mut body, pair.0.as_slice());
+        push_string(&mut body, pair.1.as_slice());
+    }
+    body.push(0);
+    if !valid || body.len() > 2147483643 {
+        return Err(Unsendable);
+    }
+    push_counted(out, body.as_slice());
+    Ok(())
+}
+
+/// Prepares `query` under the name `statement`. The query marks its arguments `$1`, `$2` and so on.
+/// @req REQ-DB-001, REQ-DB-002
+pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer
+          (specs.is_string statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+    }
+    ensures out {
+        out.new ≡ out.old ++ specs.written
+          (specs.is_string statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+          (specs.message 80 (specs.parse_body statement.now query.now))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, statement);
+    push_string(&mut body, query);
+    push_int16(&mut body, 0);
+    send(out, b'P', is_string(statement) && is_string(query), body.as_slice())
+}
+
+/// Gives a prepared statement its arguments, where `None` is NULL, and names the result `portal`.
+/// @req REQ-DB-001, REQ-DB-002
+pub fn bind(out: &mut Vec<u8>, portal: &[u8], statement: &[u8], arguments: &[Option<Vec<u8>>]) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer
+          (specs.is_string portal.now && specs.is_string statement.now && leb (length arguments.now) 65535
+            && specs.fits (specs.bind_body portal.now statement.now arguments.now))
+    }
+    ensures out {
+        out.new ≡ out.old ++ specs.written
+          (specs.is_string portal.now && specs.is_string statement.now && leb (length arguments.now) 65535
+            && specs.fits (specs.bind_body portal.now statement.now arguments.now))
+          (specs.message 66 (specs.bind_body portal.now statement.now arguments.now))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, portal);
+    push_string(&mut body, statement);
+    push_int16(&mut body, 0);
+    push_int16(&mut body, arguments.len());
+    for argument in arguments {
+        push_argument(&mut body, argument);
+    }
+    push_int16(&mut body, 0);
+    let valid = is_string(portal) && is_string(statement) && arguments.len() <= 65535;
+    send(out, b'B', valid, body.as_slice())
+}
+
+fn push_argument(out: &mut Vec<u8>, argument: &Option<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ specs.argument argument.now }
+{
+    match argument {
+        None => push_int32(out, 4294967295),
+        Some(bytes) => {
+            push_int32(out, bytes.len());
+            out.extend_from_slice(bytes.as_slice());
+        }
+    }
+}
+
+/// Runs a portal for at most `rows` rows, or for all of them if `rows` is 0.
+/// @req REQ-DB-001
+pub fn execute(out: &mut Vec<u8>, portal: &[u8], rows: u32) -> Result<(), Unsendable>
+    requires { rows < 2 ^ 31 }
+    ensures result { result ≡ specs.answer (specs.is_string portal.now && specs.fits (specs.execute_body portal.now rows)) }
+    ensures out {
+        out.new ≡ out.old ++ specs.written (specs.is_string portal.now && specs.fits (specs.execute_body portal.now rows))
+          (specs.message 69 (specs.execute_body portal.now rows))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, portal);
+    push_int32(&mut body, rows as usize);
+    send(out, b'E', is_string(portal), body.as_slice())
+}
+
+fn named(sort: Sort, name: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.named_body (specs.sort_byte sort) name.now }
+{
+    let mut body = Vec::new();
+    body.push(match sort {
+        Sort::Statement => b'S',
+        Sort::Portal => b'P',
+    });
+    push_string(&mut body, name);
+    body
+}
+
+/// Asks for the types of a statement's arguments and columns, or of a portal's columns.
+/// @req REQ-DB-001
+pub fn describe(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+    }
+    ensures out {
+        out.new ≡ out.old
+          ++ specs.written (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+            (specs.message 68 (specs.named_body (specs.sort_byte sort) name.now))
+    }
+{
+    send(out, b'D', is_string(name), named(sort, name).as_slice())
+}
+
+/// Lets the server forget a statement or a portal.
+/// @req REQ-DB-001
+pub fn close(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+    }
+    ensures out {
+        out.new ≡ out.old
+          ++ specs.written (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+            (specs.message 67 (specs.named_body (specs.sort_byte sort) name.now))
+    }
+{
+    send(out, b'C', is_string(name), named(sort, name).as_slice())
+}
+
+/// Ends a group of messages: the server answers all of them, and after an error skips to this one.
+/// @req REQ-DB-001
+pub fn sync(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.message 83 [] }
+{
+    out.push(b'S');
+    push_counted(out, b"");
+}
+
+/// Ends the session.
+/// @req REQ-DB-001
+pub fn terminate(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.message 88 [] }
+{
+    out.push(b'X');
+    push_counted(out, b"");
+}
+
+/// Chooses one of the SASL mechanisms that the server offered, with the mechanism's first message.
+/// @req REQ-DB-001
+pub fn sasl_initial(out: &mut Vec<u8>, mechanism: &[u8], first: &Option<Vec<u8>>) -> Result<(), Unsendable>
+    ensures result {
+        result ≡ specs.answer (specs.is_string mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
+    }
+    ensures out {
+        out.new ≡ out.old
+          ++ specs.written (specs.is_string mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
+            (specs.message 112 (specs.sasl_body mechanism.now first.now))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, mechanism);
+    push_argument(&mut body, first);
+    send(out, b'p', is_string(mechanism), body.as_slice())
+}
+
+/// @req REQ-DB-001
+pub fn sasl_response(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Unsendable>
+    ensures result { result ≡ specs.answer (specs.fits data.now) }
+    ensures out { out.new ≡ out.old ++ specs.written (specs.fits data.now) (specs.message 112 data.now) }
+{
+    send(out, b'p', true, data)
+}
+
+/// Answers a server that asks for the password itself. For a server that asks for its MD5 sum, `password` is that sum.
+/// @req REQ-DB-001
+pub fn password(out: &mut Vec<u8>, password: &[u8]) -> Result<(), Unsendable>
+    ensures result { result ≡ specs.answer (specs.is_string password.now && specs.fits (specs.string password.now)) }
+    ensures out {
+        out.new ≡ out.old ++ specs.written (specs.is_string password.now && specs.fits (specs.string password.now))
+          (specs.message 112 (specs.string password.now))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, password);
+    send(out, b'p', is_string(password), body.as_slice())
+}
+
+/// Ends a `COPY` from the client, which this crate has no data for, as failed with this message. Until then the server
+/// ignores `sync`.
+/// @req REQ-DB-001
+pub fn copy_fail(out: &mut Vec<u8>, reason: &[u8]) -> Result<(), Unsendable>
+    ensures result { result ≡ specs.answer (specs.is_string reason.now && specs.fits (specs.string reason.now)) }
+    ensures out {
+        out.new ≡ out.old ++ specs.written (specs.is_string reason.now && specs.fits (specs.string reason.now))
+          (specs.message 102 (specs.string reason.now))
+    }
+{
+    let mut body = Vec::new();
+    push_string(&mut body, reason);
+    send(out, b'f', is_string(reason), body.as_slice())
+}
