@@ -2,9 +2,11 @@ use core::marker::Model;
 
 use crate::words::{is_string, push_int16, push_int32, push_string, starts_with};
 
-/// A message that PostgreSQL's protocol has no way to write: a name or a query holds a zero byte, the session has
-/// no user or a parameter that it may not name, there are more than 65535 arguments, or it is longer than 2 GiB. The
-/// server has limits of its own, and closes the connection at a message past them.
+/// A message that can't be written, or that the server would read as another one than was meant: a text holds a zero
+/// byte, the name of a user, database, statement or portal is longer than 63 bytes, the session has no user or a
+/// parameter that it may not name, a SASL mechanism's name is none, there are more than 65535 arguments, more than
+/// 2147483647 rows are asked for, or it is longer than 2 GiB. The server has limits of its own, and closes the
+/// connection at a message past them.
 #[derive(Clone, Copy)]
 pub struct Unsendable;
 
@@ -48,6 +50,18 @@ fn is_parameter_name(name: &[u8]) -> bool
         && !starts_with(b"_pq_.", name)
 }
 
+fn is_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_name name.now }
+{
+    is_string(name) && name.len() <= 63
+}
+
+fn is_parameter_value(name: &[u8], value: &[u8]) -> bool
+    ensures { result ≡ specs.is_parameter_value name.now value.now }
+{
+    is_string(value) && (!(name.len() == 8 && starts_with(b"database", name)) || value.len() <= 63)
+}
+
 /// Starts a session, before any other message. The server's answer asks for a password or says that none is needed.
 /// `others` may not have the names `user` or `replication`, nor one that starts with `_pq_.`.
 /// @req REQ-DB-001
@@ -66,9 +80,11 @@ pub fn startup(out: &mut Vec<u8>, user: &[u8], others: &[(Vec<u8>, Vec<u8>)]) ->
     push_int32(&mut body, 196608);
     push_string(&mut body, b"user");
     push_string(&mut body, user);
-    let mut valid = !user.is_empty() && is_string(user);
+    let mut valid = !user.is_empty() && is_name(user);
     for pair in others {
-        valid = valid && is_parameter_name(pair.0.as_slice()) && is_string(pair.1.as_slice());
+        valid = valid
+            && is_parameter_name(pair.0.as_slice())
+            && is_parameter_value(pair.0.as_slice(), pair.1.as_slice());
         push_string(&mut body, pair.0.as_slice());
         push_string(&mut body, pair.1.as_slice());
     }
@@ -85,11 +101,11 @@ pub fn startup(out: &mut Vec<u8>, user: &[u8], others: &[(Vec<u8>, Vec<u8>)]) ->
 pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Unsendable>
     ensures result {
         result ≡ specs.answer
-          (specs.is_string statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+          (specs.is_name statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
     }
     ensures out {
         out.new ≡ out.old ++ specs.written
-          (specs.is_string statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+          (specs.is_name statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
           (specs.message 80 (specs.parse_body statement.now query.now))
     }
 {
@@ -97,7 +113,7 @@ pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Un
     push_string(&mut body, statement);
     push_string(&mut body, query);
     push_int16(&mut body, 0);
-    send(out, b'P', is_string(statement) && is_string(query), body.as_slice())
+    send(out, b'P', is_name(statement) && is_string(query), body.as_slice())
 }
 
 /// Gives a prepared statement its arguments, where `None` is NULL, and names the result `portal`.
@@ -105,16 +121,19 @@ pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Un
 pub fn bind(out: &mut Vec<u8>, portal: &[u8], statement: &[u8], arguments: &[Option<Vec<u8>>]) -> Result<(), Unsendable>
     ensures result {
         result ≡ specs.answer
-          (specs.is_string portal.now && specs.is_string statement.now && leb (length arguments.now) 65535
+          (specs.is_bind portal.now statement.now arguments.now
             && specs.fits (specs.bind_body portal.now statement.now arguments.now))
     }
     ensures out {
         out.new ≡ out.old ++ specs.written
-          (specs.is_string portal.now && specs.is_string statement.now && leb (length arguments.now) 65535
+          (specs.is_bind portal.now statement.now arguments.now
             && specs.fits (specs.bind_body portal.now statement.now arguments.now))
           (specs.message 66 (specs.bind_body portal.now statement.now arguments.now))
     }
 {
+    if !is_name(portal) || !is_name(statement) || arguments.len() > 65535 || !are_arguments(arguments) {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_string(&mut body, portal);
     push_string(&mut body, statement);
@@ -124,8 +143,20 @@ pub fn bind(out: &mut Vec<u8>, portal: &[u8], statement: &[u8], arguments: &[Opt
         push_argument(&mut body, argument);
     }
     push_int16(&mut body, 0);
-    let valid = is_string(portal) && is_string(statement) && arguments.len() <= 65535;
-    send(out, b'B', valid, body.as_slice())
+    send(out, b'B', true, body.as_slice())
+}
+
+fn are_arguments(arguments: &[Option<Vec<u8>>]) -> bool
+    ensures { result ≡ specs.are_arguments arguments.now }
+{
+    for argument in arguments {
+        if let Some(bytes) = argument {
+            if !is_string(bytes.as_slice()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn push_argument(out: &mut Vec<u8>, argument: &Option<Vec<u8>>)
@@ -143,17 +174,16 @@ fn push_argument(out: &mut Vec<u8>, argument: &Option<Vec<u8>>)
 /// Runs a portal for at most `rows` rows, or for all of them if `rows` is 0.
 /// @req REQ-DB-001
 pub fn execute(out: &mut Vec<u8>, portal: &[u8], rows: u32) -> Result<(), Unsendable>
-    requires { rows < 2 ^ 31 }
-    ensures result { result ≡ specs.answer (specs.is_string portal.now && specs.fits (specs.execute_body portal.now rows)) }
+    ensures result { result ≡ specs.answer (specs.is_name portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows)) }
     ensures out {
-        out.new ≡ out.old ++ specs.written (specs.is_string portal.now && specs.fits (specs.execute_body portal.now rows))
+        out.new ≡ out.old ++ specs.written (specs.is_name portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows))
           (specs.message 69 (specs.execute_body portal.now rows))
     }
 {
     let mut body = Vec::new();
     push_string(&mut body, portal);
     push_int32(&mut body, rows as usize);
-    send(out, b'E', is_string(portal), body.as_slice())
+    send(out, b'E', is_name(portal) && rows <= 2147483647, body.as_slice())
 }
 
 fn named(sort: Sort, name: &[u8]) -> Vec<u8>
@@ -172,30 +202,30 @@ fn named(sort: Sort, name: &[u8]) -> Vec<u8>
 /// @req REQ-DB-001
 pub fn describe(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
     ensures result {
-        result ≡ specs.answer (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+        result ≡ specs.answer (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
     }
     ensures out {
         out.new ≡ out.old
-          ++ specs.written (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+          ++ specs.written (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
             (specs.message 68 (specs.named_body (specs.sort_byte sort) name.now))
     }
 {
-    send(out, b'D', is_string(name), named(sort, name).as_slice())
+    send(out, b'D', is_name(name), named(sort, name).as_slice())
 }
 
 /// Lets the server forget a statement or a portal.
 /// @req REQ-DB-001
 pub fn close(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
     ensures result {
-        result ≡ specs.answer (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+        result ≡ specs.answer (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
     }
     ensures out {
         out.new ≡ out.old
-          ++ specs.written (specs.is_string name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+          ++ specs.written (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
             (specs.message 67 (specs.named_body (specs.sort_byte sort) name.now))
     }
 {
-    send(out, b'C', is_string(name), named(sort, name).as_slice())
+    send(out, b'C', is_name(name), named(sort, name).as_slice())
 }
 
 /// Ends a group of messages: the server answers all of them, and after an error skips to this one.
@@ -216,22 +246,36 @@ pub fn terminate(out: &mut Vec<u8>)
     push_counted(out, b"");
 }
 
+fn is_mechanism(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_mechanism name.now }
+{
+    if name.is_empty() || name.len() > 20 {
+        return false;
+    }
+    for &byte in name {
+        if !(65 <= byte && byte <= 90 || 48 <= byte && byte <= 57 || byte == 45 || byte == 95) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Chooses one of the SASL mechanisms that the server offered, with the mechanism's first message.
 /// @req REQ-DB-001
 pub fn sasl_initial(out: &mut Vec<u8>, mechanism: &[u8], first: &Option<Vec<u8>>) -> Result<(), Unsendable>
     ensures result {
-        result ≡ specs.answer (specs.is_string mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
+        result ≡ specs.answer (specs.is_mechanism mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
     }
     ensures out {
         out.new ≡ out.old
-          ++ specs.written (specs.is_string mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
+          ++ specs.written (specs.is_mechanism mechanism.now && specs.fits (specs.sasl_body mechanism.now first.now))
             (specs.message 112 (specs.sasl_body mechanism.now first.now))
     }
 {
     let mut body = Vec::new();
     push_string(&mut body, mechanism);
     push_argument(&mut body, first);
-    send(out, b'p', is_string(mechanism), body.as_slice())
+    send(out, b'p', is_mechanism(mechanism), body.as_slice())
 }
 
 /// @req REQ-DB-001
