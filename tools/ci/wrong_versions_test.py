@@ -6,17 +6,9 @@ from pathlib import Path
 
 import wrong_versions
 
-TACTIC = "`accept-accept` has goals that its tactic doesn't prove"
-GOAL = TACTIC + ": returns : ⟦result ≡ specs.accept head.now"
-REFUSAL = """error: `accept-accept` has goals that its tactic doesn't prove
-   --> src/pool.rt:1:1
-    |
-1   | fn lend() {
-    | ^^^^^^^^^
-    goal returns, line 319 : ⟦result ≡ specs.accept head.now⟧ where head = args.head
-"""
 SOURCE = """fn lend() {
     keep(session, only);
+    return session;
     return session;
 }
 
@@ -24,69 +16,115 @@ pub(crate) fn send() {
     return session;
 }
 """
+PROOF = """pub lend-returns {𝓁} :
+  (known : ℕ)
+    → known ≡ known
+lend-returns _ = refl
+"""
+GOALS = """error: `lend` has goals that its tactic doesn't prove
+ --> src/pool.rt:1:1
+  |
+1 | fn lend() {
+  | ^^^^^^^^^
+      args : { count : ℕ; }
+      match-count : { branch :
+        | inl way
+    goal returns, line 3 : ⟦result ≡ count⟧ where count = args.count, result = 0
+"""
 
 
-def moved(line_number):
-    return """error: this value may have been moved. Clone it
-   --> src/pool.rt:{0}:12
-    |
+def moved(line_number, moved_at=2):
+    return """error: this value may have been moved
+ --> src/pool.rt:{0}:12
+  |
 {0} |     return session;
-    |            ^^^^^^^
-note: the move is at src/pool.rt:2:10
-    |
-2 |     keep(session, only);
-    |          ^^^^^^^
-""".format(line_number)
+  |            ^^^^^^^
+note: the move is at src/pool.rt:{1}:10
+  |
+{1} |     keep(session, only);
+  |          ^^^^^^^
+""".format(line_number, moved_at)
+
+
+def mismatch(found_type):
+    return """error: as printed, the two types differ only where one has `file` (expected)
+ --> proofs/Pool.antt:3:7
+  |
+3 |     → known ≡ known
+  |       ^^^^^
+      and the other has `{}` (found)
+""".format(found_type)
 
 
 def found(*errors):
     return "\n".join(errors) + "\nfound {} error{}\n".format(len(errors), "" if len(errors) == 1 else "s")
 
 
+def refusal(output, status=1, source=SOURCE):
+    with tempfile.TemporaryDirectory() as folder:
+        for name, text in [("src/pool.rt", source), ("proofs/Pool.antt", PROOF)]:
+            (Path(folder) / name).parent.mkdir()
+            (Path(folder) / name).write_text(text, encoding="utf-8")
+        return wrong_versions.refusal_in(status, output, Path(folder))
+
+
+class Refusal(unittest.TestCase):
+    def assertDiffer(self, *outputs):
+        refusals = [refusal(output) for output in outputs]
+        self.assertNotIn(None, refusals)
+        self.assertEqual(len(set(refusals)), len(refusals))
+
+    def test_holds_a_goal_with_its_values(self):
+        self.assertEqual(
+            refusal(found(GOALS)).splitlines()[-1],
+            "    goal returns, line lend + 2 : ⟦result ≡ count⟧ where count = args.count, result = 0",
+        )
+        self.assertDiffer(
+            found(GOALS),
+            found(GOALS.replace("result = 0", "result = 1")),
+            found(GOALS.replace("result = 0", "result =")),
+            found(GOALS.replace("its tactic doesn't prove", "`proofs/` doesn't answer")),
+            found(GOALS + "    goal add-fits, line 3 : count + 1 < 2 ^ 64\n"),
+            found(GOALS + "    goal add-fits, line 3 :\n      count + 1 < 2 ^ 64\n"),
+        )
+
+    def test_leaves_out_what_is_known(self):
+        self.assertEqual(refusal(found(GOALS)), refusal(found(GOALS.replace("count : ℕ", "count : ℕ; more : ℕ"))))
+
+    def test_tells_apart_places(self):
+        self.assertDiffer(found(moved(3)), found(moved(4)), found(moved(8)), found(moved(3, moved_at=3)))
+
+    def test_stays_when_other_declarations_move(self):
+        self.assertEqual(refusal(found(moved(8, 7))), refusal(found(moved(9, 8)), source="\n" + SOURCE))
+
+    def test_holds_both_sides_of_a_mismatch(self):
+        self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
+        self.assertDiffer(found(mismatch("listener")), found(mismatch("connection")))
+
+    def test_counts_errors_in_any_order(self):
+        self.assertEqual(refusal(found(GOALS, moved(3))), refusal(found(moved(3), GOALS)))
+        self.assertDiffer(found(moved(3)), found(moved(3), moved(3)))
+
+    def test_is_none_for_a_cut_report(self):
+        cut = ["", GOALS, "killed\n" + found(GOALS), found(GOALS).replace("1 error", "2 errors"), found(GOALS) + "more\n", found()]
+        for output in cut:
+            self.assertIsNone(refusal(output))
+        self.assertIsNone(refusal(found(GOALS), status=137))
+
+
 class Judge(unittest.TestCase):
-    def reasons(self, output):
-        with tempfile.TemporaryDirectory() as folder:
-            (Path(folder) / "src").mkdir()
-            (Path(folder) / "src" / "pool.rt").write_text(SOURCE)
-            return wrong_versions.reasons_in(output, Path(folder))
+    def test_takes_the_expected_refusal_alone(self):
+        self.assertIsNone(wrong_versions.judge(1, "", "this", "this"))
+        self.assertIn("is accepted", wrong_versions.judge(0, "", None, "this"))
+        self.assertIn("no whole report", wrong_versions.judge(137, "", None, "this"))
+        self.assertIn("+that", wrong_versions.judge(1, "", "that", "this"))
+        self.assertIn("+that", wrong_versions.judge(1, "", "that", None))
 
-    def judge(self, status, output, *expected):
-        return wrong_versions.judge(status, output, self.reasons(output), list(expected))
 
-    def test_takes_the_expected_refusal(self):
-        self.assertIsNone(self.judge(1, found(REFUSAL), GOAL))
-
-    def test_reports_a_version_that_is_accepted(self):
-        self.assertIn("is accepted", self.judge(0, "rill_http passes its trial.", GOAL))
-
-    def test_reads_each_goal_of_a_function(self):
-        overflow = "    goal add-fits, line 300 : hosts + 1 < 2 ^ 64\n"
-        self.assertEqual(self.reasons(found(REFUSAL + overflow)), [TACTIC + ": add-fits : hosts + 1 < 2 ^ 64", GOAL])
-        self.assertIn("other reasons", self.judge(1, found(REFUSAL + overflow), GOAL))
-
-    def test_tells_a_failed_tactic_from_a_missing_proof(self):
-        unanswered = REFUSAL.replace("its tactic doesn't prove", "`proofs/` doesn't answer")
-        self.assertEqual(self.reasons(found(unanswered)), [GOAL.replace("its tactic doesn't prove", "`proofs/` doesn't answer")])
-
-    def test_tells_apart_places_of_one_message(self):
-        in_lend = "src/pool.rt, lend, `session`: this value may have been moved."
-        in_send = in_lend.replace("lend", "send")
-        self.assertIsNone(self.judge(1, found(moved(3), moved(7)), in_send, in_lend))
-        self.assertIn("other reasons", self.judge(1, found(moved(3), moved(3)), in_send, in_lend))
-        self.assertIn("other reasons", self.judge(1, found(moved(3)), in_lend, in_lend))
-
-    def test_takes_no_report_that_it_cannot_read(self):
-        unreadable = [
-            "",
-            REFUSAL,
-            found(REFUSAL).replace("1 error", "2 errors"),
-            found(REFUSAL + "    goal add-fits, line 43 :\n      hosts + 1 < 2 ^ 64\n"),
-            found(REFUSAL, "error: `other` has goals that its tactic doesn't prove\n"),
-            found(REFUSAL, "error: out of memory\n"),
-        ]
-        for output in unreadable:
-            self.assertIn("no report that can be read", self.judge(1, output, GOAL))
-        self.assertIn("status 137", self.judge(137, found(REFUSAL), GOAL))
+class Refusals(unittest.TestCase):
+    def test_are_read_as_written(self):
+        refusals = {"one": refusal(found(GOALS, moved(3))), "two": refusal(found(moved(3)))}
+        self.assertEqual(wrong_versions.read_refusals(wrong_versions.write_refusals(refusals)), refusals)
 
 
 class Flaw(unittest.TestCase):
@@ -94,7 +132,6 @@ class Flaw(unittest.TestCase):
         "requirement": "REQ-VER-009",
         "source": "tools/ci/wrong_versions_test.py",
         "right": "class " + "Flaw",
-        "refused": [GOAL],
     }
 
     def flaw(self, **changes):
@@ -105,9 +142,6 @@ class Flaw(unittest.TestCase):
 
     def test_reports_an_entry_that_cannot_be_judged(self):
         self.assertIn("does not exist", self.flaw(requirement="REQ-VER-999"))
-        self.assertIn("does not say", self.flaw(refused=[]))
-        self.assertIn("does not say", self.flaw(refused=[1]))
-        self.assertIn("does not say", self.flaw(refused=GOAL))
         self.assertIn("0 times", self.flaw(right="class " + "Absent"))
 
 

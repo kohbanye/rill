@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Checks that proofs refuse each wrong version listed in wrong_versions.json.
+"""Checks that proofs refuse each wrong version listed in wrong_versions.json, for the reasons in refusals.txt.
 
 A wrong version replaces one text in a copy of one source file. The repository's own files are not changed.
-Arguments pick versions whose source or description contains one of them.
+Arguments pick versions whose source or description contains one of them. With --record, the reasons found are
+written to refusals.txt instead, to be read before they are committed.
 
 @req REQ-VER-009
 """
@@ -12,19 +13,24 @@ import re
 import subprocess
 import sys
 import tempfile
+from difflib import unified_diff
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+VERSIONS = ROOT / "tools" / "ci" / "wrong_versions.json"
+REFUSALS = ROOT / "tools" / "ci" / "refusals.txt"
 WORKSPACE = "_main"
 REQUIREMENT = re.compile(r"^\| (REQ-[A-Z]+-\d+) \|", re.M)
-ERROR = re.compile(r"^error: ", re.M)
-OPEN_GOALS = re.compile(r"`[^`]+` has goals that .+$")
-GOAL_LINE = re.compile(r"^\s*goal\b", re.M)
-GOAL = re.compile(r"^\s*goal (.+?)(?:, line \d+)? : (.+?)(?:⟧ where .*)?$", re.M)
-PLACE = re.compile(r"^ *--> (\S+?):(\d+):\d+\n *\|\n *\d+ \| (.*)\n *\| ( *)(\^+)", re.M)
-DECLARATION = re.compile(r"^\s*(?:(?:pub(?:\(crate\))?|abbrev|unfoldable) )*(?:fn (\w+)|(\S+)(?: \{[^}]*\})? : )")
-FIRST_SENTENCE = re.compile(r"^.*?\.(?= )|^.*$")
-COUNT = re.compile(r"^found (\d+) errors?$", re.M)
+SECTION = re.compile(r"^==== (.+) ====\n", re.M)
+ERROR = re.compile(r"^(?=error: )", re.M)
+COUNT = re.compile(r"\nfound (\d+) errors?\n\Z")
+ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
+NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
+OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
+KNOWN_FACT = re.compile(r"^(?: {6}| +\| in[lr] ).*\n", re.M)
+GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
+GUTTER = re.compile(r"^ *\d* *\|", re.M)
+DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
 PASSES = "passes its trial"
 REFUSED = 1
 
@@ -47,6 +53,7 @@ def overlay(runfiles, copy, source, text):
 
 
 def trial(source, text):
+    """The exit status, the output, and the refusal in it."""
     script = (ROOT / "bazel-bin" / script_of(source)).resolve()
     with tempfile.TemporaryDirectory() as folder:
         copy = Path(folder) / "runfiles"
@@ -59,95 +66,114 @@ def trial(source, text):
             text=True,
         )
         output = run.stdout + run.stderr
-        return run.returncode, output, reasons_in(output, copy / WORKSPACE)
+        return run.returncode, output, refusal_in(run.returncode, output, copy / WORKSPACE)
 
 
-def declaration_at(path, line_number):
-    lines = path.read_text(encoding="utf-8").splitlines()[:line_number]
-    found = next(filter(None, map(DECLARATION.match, reversed(lines))), None)
-    return found and (found.group(1) or found.group(2))
+def place_of(path, line_number):
+    """The line, counted from the start of the declaration that it is in."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    for number in range(line_number, 0, -1):
+        declaration = DECLARATION.match(lines[number - 1])
+        if declaration:
+            return "{} + {}".format(declaration.group(1) or declaration.group(2), line_number - number)
+    return "+ {}".format(line_number)
 
 
-def reasons_in_error(error, folder):
-    """Each open goal, or the message after its place: the file, the declaration and the text that is marked."""
-    message, _, details = error.partition("\n")
-    if OPEN_GOALS.match(message):
-        goals = GOAL.findall(details)
-        if not goals or len(goals) != len(GOAL_LINE.findall(details)):
-            return None
-        return ["{}: {} : {}".format(message, *goal) for goal in goals]
-    place = PLACE.search(details)
-    if place is None:
-        return None
-    path, line_number, line, before, marked = place.groups()
-    declaration = declaration_at(folder / path, int(line_number))
-    text = line[len(before) :][: len(marked)]
-    return ["{}, {}, `{}`: {}".format(path, declaration, text, FIRST_SENTENCE.match(message).group())]
+def reason_in(error, folder):
+    """The error without its line numbers, and an open goal without the list of what is known there."""
+    if OPEN_GOALS.match(error):
+        error = KNOWN_FACT.sub("", error)
+    arrow = ARROW.search(error)
+    if arrow:
+        error = GOAL_LINE.sub(lambda m: place_of(folder / arrow.group(1), int(m.group(1))), error)
+    for place in (ARROW, NOTED):
+        error = place.sub(
+            lambda m: "{}, {}, column {}".format(m.group(1), place_of(folder / m.group(1), int(m.group(2))), m.group(3)), error
+        )
+    return GUTTER.sub("|", error).rstrip() + "\n"
 
 
-def reasons_in(output, folder):
-    """All that the report says against the crate, or None if a part of it is cut or can't be read."""
-    errors = ERROR.split(output)[1:]
+def refusal_in(status, output, folder):
+    """The whole report, with places that stay when other declarations change. None if there is none, or it is cut."""
     count = COUNT.search(output)
-    reasons = [reasons_in_error(error, folder) for error in errors]
-    if count is None or int(count.group(1)) != len(errors) or None in reasons:
+    if status != REFUSED or count is None:
         return None
-    return sorted(reason for some in reasons for reason in some)
-
-
-def judge(status, output, reasons, expected):
-    """Why the trial's end is not the expected refusal, or None if it is."""
-    if status == 0:
-        return "is accepted"
-    if status != REFUSED or not reasons:
-        return "ends with status {} and no report that can be read: {}".format(status, output[-2000:])
-    if reasons != sorted(expected):
-        return "is refused for other reasons: {}".format(json.dumps(reasons, ensure_ascii=False, indent=2))
-    return None
-
-
-def are_reasons(refused):
-    return isinstance(refused, list) and bool(refused) and all(isinstance(r, str) for r in refused)
+    before, *errors = ERROR.split(output[: count.start() + 1])
+    if before.strip() or not errors or len(errors) != int(count.group(1)):
+        return None
+    return "\n".join(sorted(reason_in(error, folder) for error in errors))
 
 
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
-    if not are_reasons(version["refused"]):
-        return "does not say what refuses it"
     count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
     return None if count == 1 else "has its right text in the source {} times".format(count)
 
 
-def problem_of(version, requirements):
-    flaw = flaw_of(version, requirements)
-    if flaw is not None:
-        return flaw
-    right = (ROOT / version["source"]).read_bytes()
-    wrong = right.replace(version["right"].encode(), version["wrong"].encode())
-    return judge(*trial(version["source"], wrong), version["refused"])
+def judge(status, output, refusal, expected):
+    """Why the trial's end is not the expected refusal, or None if it is."""
+    if status == 0:
+        return "is accepted"
+    if refusal is None:
+        return "ends with status {} and no whole report:\n{}".format(status, output[-2000:])
+    if refusal != expected:
+        return "is refused for other reasons:\n" + "\n".join(
+            unified_diff((expected or "").splitlines(), refusal.splitlines(), "expected", "found", lineterm="")
+        )
+    return None
 
 
-def main():
-    versions = json.loads((ROOT / "tools" / "ci" / "wrong_versions.json").read_text(encoding="utf-8"))
-    chosen = [v for v in versions if not sys.argv[1:] or any(a in v["source"] + v["is"] for a in sys.argv[1:])]
-    requirements = set(REQUIREMENT.findall((ROOT / "docs" / "requirements.md").read_text(encoding="utf-8")))
-    sources = {script_of(v["source"]): v["source"] for v in chosen}
-    targets = ["//{}:{}".format(*script.rsplit("/", 1)) for script in sources]
-    if not targets or subprocess.run(["bazel", "build"] + targets, cwd=ROOT).returncode != 0:
-        return 1
-    for script, source in sources.items():
+def read_refusals(text):
+    parts = SECTION.split(text)[1:]
+    return {name: refusal.rstrip("\n") + "\n" for name, refusal in zip(parts[::2], parts[1::2])}
+
+
+def write_refusals(refusals):
+    return "\n".join("==== {} ====\n{}".format(name, refusal) for name, refusal in refusals.items())
+
+
+def builds(sources):
+    targets = ["//{}:{}".format(*script_of(source).rsplit("/", 1)) for source in sources]
+    if subprocess.run(["bazel", "build"] + targets, cwd=ROOT).returncode != 0:
+        return False
+    for source in sources:
         status, output, _ = trial(source, (ROOT / source).read_bytes())
         if status != 0 or PASSES not in output:
-            print("{}: the right version does not pass: {}".format(script, output[-2000:]))
-            return 1
+            print("{}: the right version does not pass:\n{}".format(script_of(source), output[-2000:]))
+            return False
+    return True
+
+
+def main(arguments):
+    records = "--record" in arguments
+    words = [argument for argument in arguments if argument != "--record"]
+    versions = json.loads(VERSIONS.read_text(encoding="utf-8"))
+    names = [version["is"] for version in versions]
+    refusals = read_refusals(REFUSALS.read_text(encoding="utf-8")) if REFUSALS.exists() else {}
+    if len(set(names)) != len(names) or not records and list(refusals) != names:
+        print("refusals.txt has to hold one refusal for each version, in the same order")
+        return 1
+    chosen = [v for v in versions if not words or any(word in v["source"] + v["is"] for word in words)]
+    requirements = set(REQUIREMENT.findall((ROOT / "docs" / "requirements.md").read_text(encoding="utf-8")))
+    if not chosen or not builds({script_of(v["source"]): v["source"] for v in chosen}.values()):
+        return 1
     failed = False
     for version in chosen:
-        problem = problem_of(version, requirements)
+        problem = flaw_of(version, requirements)
+        if problem is None:
+            right = (ROOT / version["source"]).read_bytes()
+            wrong = right.replace(version["right"].encode(), version["wrong"].encode())
+            status, output, refusal = trial(version["source"], wrong)
+            if records and refusal is not None:
+                refusals[version["is"]] = refusal
+            problem = judge(status, output, refusal, refusals.get(version["is"]))
         failed = failed or problem is not None
         print("{}: {}: {}".format(version["source"], version["is"], problem or "refused"), flush=True)
+    if records:
+        REFUSALS.write_text(write_refusals({n: refusals[n] for n in names if n in refusals}), encoding="utf-8")
     return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
