@@ -22,7 +22,7 @@ pub struct Transaction {
 pub enum BeginFailure {
     /// The session is in a transaction that a query of the program's own began.
     InTransaction,
-    /// The server's error. The session can go on.
+    /// The server's error.
     Refused(Vec<Detail>),
     /// The session is over.
     NotBegun(QueryFailure),
@@ -33,9 +33,10 @@ pub enum BeginFailure {
 pub enum Ending {
     Committed,
     /// None of it was kept. The details are those of an error at the commit, such as a deferred constraint or two
-    /// serializable transactions in conflict. They are empty if a query had failed before.
+    /// serializable transactions in conflict. They are empty if a query had failed before the commit.
     RolledBack(Vec<Detail>),
-    /// The session ended before the server's answer came. The server may have committed the transaction or not.
+    /// The session ended before an answer came that makes sense. The server may have committed the transaction or not.
+    /// After `Over`, `COMMIT` was not even sent, so only a query of the program's own can have committed.
     Unknown(QueryFailure),
 }
 
@@ -77,19 +78,39 @@ fn begun(heard: Session, told: Result<(Answer, Status), QueryFailure>) -> Result
                 Err((shut(heard), BeginFailure::NotBegun(QueryFailure::Broken(Broken::OutOfOrder))))
             }
         }
-        Ok((Answer::Rejected(details), Status::Idle)) => Err((heard, BeginFailure::Refused(details))),
+        Ok((Answer::Rejected(details, _), Status::Idle)) => Err((heard, BeginFailure::Refused(details))),
+        Ok((Answer::Rejected(details, _), Status::Failed)) => Err((shut(heard), BeginFailure::Refused(details))),
         Ok(_) => Err((shut(heard), BeginFailure::NotBegun(QueryFailure::Broken(Broken::OutOfOrder)))),
         Err(reason) => Err((heard, BeginFailure::NotBegun(reason))),
     }
+}
+
+fn is_end(tag: &[u8]) -> bool
+    ensures { result ≡ specs.is_end tag.now }
+{
+    is_text(b"COMMIT", tag) || is_text(b"ROLLBACK", tag)
 }
 
 fn leaves(told: &Result<(Answer, Status), QueryFailure>) -> bool
     ensures { result ≡ specs.leaves told.now }
 {
     match told {
-        Ok((Answer::Table(table), status)) => is_idle(*status) || is_text(b"COMMIT", table.tag.as_slice()),
+        Ok((Answer::Table(table), status)) => is_idle(*status) || is_end(table.tag.as_slice()),
+        Ok((Answer::Rejected(_, Some(tag)), status)) => is_idle(*status) || is_end(tag.as_slice()),
         Ok((_, status)) => is_idle(*status),
         Err(_) => false,
+    }
+}
+
+fn ended(heard: Session, tag: Vec<u8>, details: Vec<Detail>) -> (Session, Ending)
+    ensures { result ≡ specs.ended heard tag details }
+{
+    if is_text(b"COMMIT", tag.as_slice()) {
+        (heard, Ending::Committed)
+    } else if is_text(b"ROLLBACK", tag.as_slice()) {
+        (heard, Ending::RolledBack(details))
+    } else {
+        (shut(heard), Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder)))
     }
 }
 
@@ -97,16 +118,10 @@ fn committed(heard: Session, told: Result<(Answer, Status), QueryFailure>) -> (S
     ensures { result ≡ specs.committed heard told }
 {
     match told {
-        Ok((Answer::Table(table), Status::Idle)) => {
-            if is_text(b"COMMIT", table.tag.as_slice()) {
-                (heard, Ending::Committed)
-            } else if is_text(b"ROLLBACK", table.tag.as_slice()) {
-                (heard, Ending::RolledBack(Vec::new()))
-            } else {
-                (shut(heard), Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder)))
-            }
-        }
-        Ok((Answer::Rejected(details), Status::Idle)) => (heard, Ending::RolledBack(details)),
+        Ok((Answer::Table(table), Status::Idle)) => ended(heard, table.tag, Vec::new()),
+        Ok((Answer::Rejected(details, Some(tag)), Status::Idle)) => ended(heard, tag, details),
+        Ok((Answer::Rejected(details, None), Status::Idle)) => (heard, Ending::RolledBack(details)),
+        Ok((Answer::Rejected(details, None), Status::Failed)) => (shut(heard), Ending::RolledBack(details)),
         Ok(_) => (shut(heard), Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder))),
         Err(reason) => (heard, Ending::Unknown(reason)),
     }
@@ -133,6 +148,9 @@ impl Session {
         always io { specs.Own (specs.StartsIn self isolation io.old) io.log }
         ensures io { specs.Starts self isolation io.old io.new result }
     {
+        if self.is_over {
+            return Err((self, BeginFailure::NotBegun(QueryFailure::Over)));
+        }
         if !is_idle(self.status) {
             return Err((self, BeginFailure::InTransaction));
         }
@@ -144,7 +162,8 @@ impl Session {
 
 impl Transaction {
     /// Asks one query in the transaction, as `Session::ask` does. A query that ends the transaction by itself, such as a
-    /// `COMMIT`, is answered, but ends the session.
+    /// `COMMIT`, is answered, but ends the session. So does `ROLLBACK TO SAVEPOINT`, which the server's answers don't
+    /// tell from `ROLLBACK AND CHAIN`.
     /// @req REQ-DB-001, REQ-DB-002, REQ-DB-005
     #[partial]
     #[never_panics]
@@ -176,8 +195,8 @@ impl Transaction {
         committed(session, told)
     }
 
-    /// Ends the transaction and keeps nothing of it. If the session ends before the server has answered, the server
-    /// does the same by itself.
+    /// Ends the transaction and keeps nothing of it, unless a query of the program's own has committed it. If the server
+    /// doesn't answer as it should, the session is over, and the server rolls back when it is closed.
     /// @req REQ-DB-005
     #[partial]
     #[never_panics]
@@ -205,7 +224,7 @@ fn notices_a_query_that_ends_the_transaction()
     panics_only_if { ⊤ }
 {
     assert!(!leaves(&told(b"INSERT 0 1", Status::Open)));
-    assert!(!leaves(&told(b"ROLLBACK", Status::Open)));
+    assert!(leaves(&told(b"ROLLBACK", Status::Open)));
     assert!(leaves(&told(b"ROLLBACK", Status::Idle)));
     assert!(leaves(&told(b"COMMIT", Status::Open)));
     assert!(!leaves(&Err(QueryFailure::NotSent)));
