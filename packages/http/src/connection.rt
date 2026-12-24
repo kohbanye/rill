@@ -208,6 +208,88 @@ pub fn refuse(reason: &Refusal, out: &mut Vec<u8>)
 
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
+/// What the server has heard of the first request in its input.
+#[derive(Drop)]
+pub enum Heard {
+    /// The request is not whole yet. `in_body` says that its head is, and `continued` that `100 Continue` is sent for it.
+    Waits { in_body: bool, continued: bool },
+    /// The request is refused, and the connection has to be closed.
+    Refused,
+    /// The application has to answer this request, which takes so many bytes of the input.
+    Asks(Request, usize),
+}
+
+impl Model for Heard {
+    ghost Value = { specs.Heard };
+    ghost Waits = { λ in_body continued. specs.waits in_body continued };
+    ghost Refused = { specs.refused };
+    ghost Asks = { λ request size. specs.asks request size };
+}
+
+/// Hears the first request in `input`, and appends to `out` what has to be written before its answer: `100 Continue`, or
+/// the response that refuses it. `continued` and `decoder` are as for `converse`. Once the request is answered, the next
+/// one starts with `Decoder::fresh()`.
+/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-WEB-008
+pub fn hear(
+    limits: &Limits, body_limits: &BodyLimits, input: &[u8], continued: bool, decoder: &mut Decoder, out: &mut Vec<u8>,
+) -> Heard
+    requires { body_limits.now.max_body < 2 ^ 59 }
+    requires resumes { specs.Resumes limits.now body_limits.now input.now decoder.old }
+    ensures {
+        (written : List ℕ) × (out.new ≡ out.old ++ written)
+          × specs.Hears limits.now body_limits.now input.now continued written result
+    }
+    ensures resumes {
+        (in_body still : Bool) → result ≡ specs.waits in_body still
+          → specs.Resumes limits.now body_limits.now input.now decoder.new
+    }
+    ensures caught_up {
+        (in_body still : Bool) → result ≡ specs.waits in_body still → specs.CaughtUp limits.now input.now decoder.new
+    }
+    ensures within { (request : specs.Request) (size : ℕ) → result ≡ specs.asks request size → 0 < size × size ≤ length input.now }
+{
+    let (head, size) = match parse_head(limits, input) {
+        HeadParse::Incomplete => return Heard::Waits { in_body: false, continued },
+        HeadParse::Invalid(error) => {
+            refuse(&Refusal::Unparsable(error), out);
+            return Heard::Refused;
+        }
+        HeadParse::Complete(head, size) => (head, size),
+    };
+    let framing = match accept(&head) {
+        Ok(framing) => framing,
+        Err(fault) => {
+            refuse(&Refusal::Unacceptable(fault), out);
+            return Heard::Refused;
+        }
+    };
+    let continues = interim(body_limits, &head, &framing);
+    if continues && !continued {
+        out.extend_from_slice(CONTINUE);
+    }
+    match read_body(body_limits, &framing, decoder, &input[size..]) {
+        BodyRead::Waits => Heard::Waits { in_body: true, continued: continues },
+        BodyRead::Refused(reason) => {
+            refuse(&reason, out);
+            Heard::Refused
+        }
+        BodyRead::Read(body, used) => Heard::Asks(Request { head, body }, size + used),
+    }
+}
+
+/// Writes the answer to `request`. Returns whether the connection has to be closed after it.
+/// @req REQ-HTTP-007, REQ-HTTP-008, REQ-WEB-008
+pub fn write_answer(request: &Request, reply: &Reply, out: &mut Vec<u8>) -> bool
+    requires { specs.is_framed reply.now ≡ true }
+    ensures { result ≡ specs.closes_after request.now.head }
+    ensures written { out.new ≡ out.old ++ specs.answer (specs.closes_after request.now.head) request.now reply.now }
+    ensures bytes { specs.all (specs.between 0 255) reply.now.body ≡ true }
+{
+    let closes = closes_after(&request.head);
+    write_response(&reply.head, reply.body.as_slice(), closes, is_head_request(&request.head), out);
+    closes
+}
+
 /// Answers each request that `input` holds in full, appending the responses to `out`. `continued` says that
 /// `100 Continue` is already sent for the first request, and `decoder` has read a first part of its body if that is
 /// chunked. A connection starts with `Decoder::fresh()`, and gives back the same decoder with the bytes left to answer.
@@ -253,48 +335,18 @@ pub fn converse<J, H: Respond<J>>(
     let mut offset: usize = 0;
     let mut skip = continued;
     loop {
-        let rest = &input[offset..];
-        let (head, size) = match parse_head(limits, rest) {
-            HeadParse::Incomplete => {
-                *in_body = false;
-                return Progress::Open { consumed: offset, continued: skip };
+        match hear(limits, body_limits, &input[offset..], skip, decoder, out) {
+            Heard::Waits { in_body: waits_for_body, continued: still } => {
+                *in_body = waits_for_body;
+                return Progress::Open { consumed: offset, continued: still };
             }
-            HeadParse::Invalid(error) => {
-                refuse(&Refusal::Unparsable(error), out);
-                return Progress::Closed;
-            }
-            HeadParse::Complete(head, size) => (head, size),
-        };
-        let framing = match accept(&head) {
-            Ok(framing) => framing,
-            Err(fault) => {
-                refuse(&Refusal::Unacceptable(fault), out);
-                return Progress::Closed;
-            }
-        };
-        let continues = interim(body_limits, &head, &framing);
-        if continues && !skip {
-            out.extend_from_slice(CONTINUE);
-        }
-        match read_body(body_limits, &framing, decoder, &rest[size..]) {
-            BodyRead::Waits => {
-                *in_body = true;
-                return Progress::Open { consumed: offset, continued: continues };
-            }
-            BodyRead::Refused(reason) => {
-                refuse(&reason, out);
-                return Progress::Closed;
-            }
-            BodyRead::Read(body, used) => {
-                let closes = closes_after(&head);
-                let omit_body = is_head_request(&head);
-                let request = Request { head, body };
+            Heard::Refused => return Progress::Closed,
+            Heard::Asks(request, size) => {
                 let reply = handler.respond(journal, &request);
-                write_response(&reply.head, reply.body.as_slice(), closes, omit_body, out);
-                if closes {
+                if write_answer(&request, &reply, out) {
                     return Progress::Closed;
                 }
-                offset += size + used;
+                offset += size;
                 skip = false;
                 *decoder = Decoder::fresh();
             }
