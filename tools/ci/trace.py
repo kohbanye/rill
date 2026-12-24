@@ -96,12 +96,15 @@ def main():
         if requirement_id not in requirements:
             report.error("{}:{}: @req cites unknown requirement {}".format(path, line_number, requirement_id))
 
+    specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
+
     gaps = json.loads(PARTIAL.read_text(encoding="utf-8"))
     for requirement_id in gaps:
         if requirement_id not in requirements:
             report.error("{}: unknown requirement {}".format(PARTIAL.relative_to(ROOT), requirement_id))
+        elif requirement_id not in specified:
+            report.error("{}: no specification cites {}".format(PARTIAL.relative_to(ROOT), requirement_id))
 
-    specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
     partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
