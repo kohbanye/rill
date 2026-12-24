@@ -10,6 +10,7 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
 REQ_TAG = re.compile(r"@req\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)")
+PART_TAG = re.compile(r"@req-part\s+(" + REQUIREMENT_ID + r")")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -66,7 +67,7 @@ def searched_files():
                 yield path
 
 
-def find_citations():
+def find_citations(pattern):
     citations = []
     for path in searched_files():
         try:
@@ -74,7 +75,7 @@ def find_citations():
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(lines, 1):
-            for tag in REQ_TAG.finditer(line):
+            for tag in pattern.finditer(line):
                 for requirement_id in re.findall(REQUIREMENT_ID, tag.group(1)):
                     citations.append((requirement_id, path.relative_to(ROOT), line_number))
     return citations
@@ -88,14 +89,16 @@ def main():
 
     report = Report()
     requirements = read_requirements(report)
-    citations = find_citations()
+    citations = find_citations(REQ_TAG)
+    parts = find_citations(PART_TAG)
 
-    for requirement_id, path, line_number in citations:
+    for requirement_id, path, line_number in citations + parts:
         if requirement_id not in requirements:
             report.error("{}:{}: @req cites unknown requirement {}".format(path, line_number, requirement_id))
 
     specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
+    partial = [rid for rid in proof_requirements if rid in {part for part, _, _ in parts}]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
 
     report.lines += [
@@ -107,13 +110,20 @@ def main():
         "| `@req` citations | {} |".format(len(citations)),
         "| v1 proof requirements | {} |".format(len(proof_requirements)),
         "| ... cited by a specification | {} |".format(len(proof_requirements) - len(unspecified)),
+        "| ... stated only in part | {} |".format(len(partial)),
     ]
     if unspecified:
         report.lines += ["", "<details><summary>v1 proof requirements without a specification</summary>", ""]
         report.lines += ["- {}: {}".format(rid, requirements[rid]["text"]) for rid in unspecified]
         report.lines += ["", "</details>"]
+    if partial:
+        report.lines += ["", "<details><summary>v1 proof requirements stated only in part</summary>", ""]
+        report.lines += ["- {}: {}".format(rid, requirements[rid]["text"]) for rid in partial]
+        report.lines += ["", "</details>"]
     if arguments.strict and unspecified:
         report.error("{} v1 proof requirements have no specification".format(len(unspecified)))
+    if arguments.strict and partial:
+        report.error("{} v1 proof requirements are stated only in part".format(len(partial)))
 
     report.emit()
     return 1 if report.errors else 0
