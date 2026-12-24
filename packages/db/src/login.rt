@@ -1,0 +1,189 @@
+use crate::replies::{Authentication, Detail, Reply, Status};
+use crate::requests::{sasl_initial, sasl_response};
+use crate::scram::{final_message, first_message, is_server, rest_after, Answer, Failure, Rounds};
+
+ghost { from Rattle.core.specs.Text.Str use is_utf8 };
+
+/// How a client logs in. With a password, only a server that proves by SCRAM-SHA-256 that it knows the password too is
+/// accepted. Without one, only a server that asks for none.
+#[derive(Drop)]
+pub struct Login {
+    pub password: Option<String>,
+    pub rounds: Rounds,
+    /// New bytes that are hard to guess, for each login.
+    pub random: [u8; 18],
+}
+
+/// How far a login has come. It begins after `startup`.
+#[derive(Drop)]
+pub enum Stage {
+    Begun,
+    Challenged,
+    Answered(Answer),
+    Proved,
+    Entered,
+}
+
+#[derive(Drop)]
+pub enum Step {
+    Continue(Stage),
+    /// The session takes queries.
+    Finished,
+}
+
+#[derive(Drop)]
+pub enum LoginFailure {
+    /// The server's own error.
+    Refused(Vec<Detail>),
+    NeedsPassword,
+    /// The server offers no SCRAM-SHA-256, or asks for the password itself.
+    UnsupportedMethod,
+    /// The server has not proved that it knows the password.
+    Unproved,
+    Unanswerable(Failure),
+    /// A message that has no place here.
+    Unexpected,
+}
+
+fn is_offered(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_mechanism_offered name.now }
+{
+    match rest_after(b"SCRAM-SHA-256", name) {
+        None => false,
+        Some(rest) => rest.is_empty(),
+    }
+}
+
+fn offers(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.offers names.now }
+{
+    for name in names {
+        if is_offered(name.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn choose(out: &mut Vec<u8>, first: Vec<u8>)
+    requires { length first ≡ 33 }
+    ensures { out.new ≡ out.old ++ specs.message 112 (specs.sasl_body specs.mechanism (Some first)) }
+{
+    let _ = sasl_initial(out, b"SCRAM-SHA-256", &Some(first));
+}
+
+fn text_of(bytes: &[u8]) -> Option<&str>
+    ensures { elim result [ None ↦ is_utf8 bytes.now ≡ false | Some text ↦ (is_utf8 bytes.now ≡ true) × (text.now ≡ bytes.now) ] }
+{
+    match str::from_utf8(bytes) {
+        Err(_) => None,
+        Ok(text) => Some(text),
+    }
+}
+
+fn on_offer(login: &Login, asked: Authentication, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
+    ensures result { result ≡ (specs.on_offer login.now asked).0 }
+    ensures out { out.new ≡ out.old ++ (specs.on_offer login.now asked).1 }
+{
+    match asked {
+        Authentication::Done => match &login.password {
+            None => Ok(Step::Continue(Stage::Entered)),
+            Some(_) => Err(LoginFailure::Unproved),
+        },
+        Authentication::Sasl(names) => {
+            if login.password.is_none() {
+                return Err(LoginFailure::NeedsPassword);
+            }
+            if !offers(names.as_slice()) {
+                return Err(LoginFailure::UnsupportedMethod);
+            }
+            choose(out, first_message(&login.random));
+            Ok(Step::Continue(Stage::Challenged))
+        }
+        Authentication::SaslContinue(_) => Err(LoginFailure::Unexpected),
+        Authentication::SaslFinal(_) => Err(LoginFailure::Unexpected),
+        _ => Err(LoginFailure::UnsupportedMethod),
+    }
+}
+
+fn on_challenge(login: &Login, challenge: &[u8], out: &mut Vec<u8>) -> Result<Step, LoginFailure>
+    ensures result { result ≡ (specs.with_password login.now login.now.password challenge.now).0 }
+    ensures out { out.new ≡ out.old ++ (specs.with_password login.now login.now.password challenge.now).1 }
+{
+    let Some(password) = &login.password else {
+        return Err(LoginFailure::NeedsPassword);
+    };
+    let Some(text) = text_of(challenge) else {
+        return Err(LoginFailure::Unexpected);
+    };
+    match final_message(login.rounds, password.as_str(), &login.random, text) {
+        Err(failure) => Err(LoginFailure::Unanswerable(failure)),
+        Ok(answer) => match sasl_response(out, answer.message.as_slice()) {
+            Err(_) => Err(LoginFailure::Unexpected),
+            Ok(_) => Ok(Step::Continue(Stage::Answered(answer))),
+        },
+    }
+}
+
+fn on_last(answer: &Answer, last: &[u8]) -> bool
+    ensures { result ≡ (is_utf8 last.now && specs.is_server answer.now last.now) }
+{
+    match text_of(last) {
+        None => false,
+        Some(text) => is_server(answer, text),
+    }
+}
+
+fn on_login(login: &Login, stage: Stage, asked: Authentication, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
+    ensures result { result ≡ (specs.on_login login.now stage asked).0 }
+    ensures out { out.new ≡ out.old ++ (specs.on_login login.now stage asked).1 }
+{
+    match stage {
+        Stage::Begun => on_offer(login, asked, out),
+        Stage::Challenged => match asked {
+            Authentication::SaslContinue(challenge) => on_challenge(login, challenge.as_slice(), out),
+            Authentication::Done => Err(LoginFailure::Unproved),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        Stage::Answered(answer) => match asked {
+            Authentication::SaslFinal(last) => {
+                if on_last(&answer, last.as_slice()) {
+                    Ok(Step::Continue(Stage::Proved))
+                } else {
+                    Err(LoginFailure::Unproved)
+                }
+            }
+            Authentication::Done => Err(LoginFailure::Unproved),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        Stage::Proved => match asked {
+            Authentication::Done => Ok(Step::Continue(Stage::Entered)),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        Stage::Entered => Err(LoginFailure::Unexpected),
+    }
+}
+
+/// Takes the login one message further, and writes what to send before the next one is read. After a failure the
+/// connection has to be closed.
+/// @req REQ-DB-001
+pub fn next(login: &Login, stage: Stage, reply: Reply, out: &mut Vec<u8>) -> Result<Step, LoginFailure>
+    ensures result { result ≡ (specs.next login.now stage reply).0 }
+    ensures out { out.new ≡ out.old ++ (specs.next login.now stage reply).1 }
+{
+    match reply {
+        Reply::Login(asked) => on_login(login, stage, asked, out),
+        Reply::Error(details) => Err(LoginFailure::Refused(details)),
+        Reply::Notice(_) => Ok(Step::Continue(stage)),
+        Reply::Setting(_, _) => Ok(Step::Continue(stage)),
+        Reply::Key(_, _) => match stage {
+            Stage::Entered => Ok(Step::Continue(Stage::Entered)),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        Reply::Ready(status) => match (stage, status) {
+            (Stage::Entered, Status::Idle) => Ok(Step::Finished),
+            _ => Err(LoginFailure::Unexpected),
+        },
+        _ => Err(LoginFailure::Unexpected),
+    }
+}

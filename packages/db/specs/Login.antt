@@ -1,0 +1,108 @@
+-- @req REQ-DB-001
+-- The messages of a login in their order (PostgreSQL 19, §54.2.1 and §54.3).
+from Rattle.core.specs.Text.Str use is_utf8
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.rill_db.specs.Requests use fits, sasl_body
+from Rattle.rill_db.specs.Scram use final_message, first_message, is_server, rest_after
+from Rattle.rill_db.specs.Words use message
+from Rattle.rill_db.types use
+  Answered, Begun, Challenged, Continue, Done, Entered, Error, Finished, Idle, Key, Login as LoginReply, Md5,
+  NeedsPassword, Notice, Password, Proved, Ready, Refused, Sasl, SaslContinue, SaslFinal, Setting, Unanswerable, Unexpected,
+  Unproved, Unsupported, UnsupportedMethod, login-Login as Login, login-LoginFailure as LoginFailure,
+  login-Stage as Stage, login-Step as Step, replies-Status as Status, replies-Authentication as Authentication, replies-Reply as Reply,
+  scram-Answer as Answer, scram-Failure as Failure
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+abbrev pub Outcome : Type 0
+Outcome = Result Step LoginFailure × Bytes
+
+abbrev pub go_on : Stage → Outcome
+go_on stage = (Ok (Continue stage), [])
+
+abbrev pub fail : LoginFailure → Outcome
+fail failure = (Err failure, [])
+
+-- SCRAM-SHA-256
+abbrev pub mechanism : Bytes
+mechanism = [ 83, 67, 82, 65, 77, 45, 83, 72, 65, 45, 50, 53, 54 ]
+
+abbrev pub is_mechanism_offered : (name : Bytes) → Bool
+is_mechanism_offered name = elim (rest_after mechanism name) [ Some [] ↦ true | Some (_ ∷ _) ↦ false | None ↦ false ]
+
+abbrev pub offers : List Bytes → Bool
+offers [] = false
+offers (name ∷ more) = is_mechanism_offered name || offers more
+
+-- A server that asks for no password has not proved that it knows it. If there is one, the login ends.
+abbrev pub on_done : (password : Option Bytes) → Outcome
+on_done None = go_on Entered
+on_done (Some _) = fail Unproved
+
+abbrev pub on_names : Login → (password : Option Bytes) → List Bytes → Outcome
+on_names _ None _ = fail NeedsPassword
+on_names login (Some _) names =
+  cond (offers names)
+    (Ok (Continue Challenged), message 112 (sasl_body mechanism (Some (first_message login.random))))
+    (fail UnsupportedMethod)
+
+abbrev pub on_offer : Login → Authentication → Outcome
+on_offer login Done = on_done login.password
+on_offer login (Sasl names) = on_names login login.password names
+on_offer _ (SaslContinue _) = fail Unexpected
+on_offer _ (SaslFinal _) = fail Unexpected
+on_offer _ _ = fail UnsupportedMethod
+
+abbrev pub answering : Result Answer Failure → Outcome
+answering (Ok answer) =
+  cond (fits answer.message) (Ok (Continue (Answered answer)), message 112 answer.message) (fail Unexpected)
+answering (Err failure) = fail (Unanswerable failure)
+
+abbrev pub with_password : Login → (password : Option Bytes) → (challenge : Bytes) → Outcome
+with_password _ None _ = fail NeedsPassword
+with_password login (Some password) challenge =
+  cond (is_utf8 challenge) (answering (final_message login.rounds password login.random challenge)) (fail Unexpected)
+
+abbrev pub on_login : Login → Stage → Authentication → Outcome
+on_login login Begun asked = on_offer login asked
+on_login login Challenged (SaslContinue challenge) = with_password login login.password challenge
+on_login _ (Answered answer) (SaslFinal last) =
+  cond (is_utf8 last && is_server answer last) (go_on Proved) (fail Unproved)
+on_login _ Proved Done = go_on Entered
+on_login _ Challenged Done = fail Unproved
+on_login _ (Answered _) Done = fail Unproved
+on_login _ _ _ = fail Unexpected
+
+abbrev pub on_ready : Stage → Status → Outcome
+on_ready Entered Idle = (Ok Finished, [])
+on_ready _ _ = fail Unexpected
+
+-- What the client does and sends when a message comes.
+abbrev pub next : Login → Stage → Reply → Outcome
+next login stage (LoginReply asked) = on_login login stage asked
+next _ _ (Error details) = fail (Refused details)
+next _ stage (Notice _) = go_on stage
+next _ stage (Setting _ _) = go_on stage
+next _ Entered (Key _ _) = go_on Entered
+next _ stage (Ready status) = on_ready stage status
+next _ _ _ = fail Unexpected
+
+-- The messages that take a login from a stage to its end.
+abbrev pub Finishes : Login → Stage → List Reply → Type 0
+Finishes _ _ [] = ⊥
+Finishes login stage (reply ∷ more) =
+  elim (next login stage reply).0 [ Err _ ↦ ⊥ | Ok Finished ↦ more ≡ [] | Ok (Continue after) ↦ Finishes login after more ]
+
+-- One of the messages is a last one of SCRAM that proves that the server knows the password, for the answer to an
+-- earlier one.
+abbrev pub ProvedBy : Answer → List Reply → Type 0
+ProvedBy _ [] = ⊥
+ProvedBy answer (reply ∷ more) =
+  ((last : Bytes) × (reply ≡ LoginReply (SaslFinal last)) × (is_server answer last ≡ true)) ⊎ ProvedBy answer more
+
+abbrev pub ServerProved : Login → (password : Bytes) → List Reply → Type 0
+ServerProved _ _ [] = ⊥
+ServerProved login password (reply ∷ more) =
+  ((challenge : Bytes) × (answer : Answer) × (reply ≡ LoginReply (SaslContinue challenge))
+      × (final_message login.rounds password login.random challenge ≡ Ok answer) × ProvedBy answer more)
+    ⊎ ServerProved login password more
