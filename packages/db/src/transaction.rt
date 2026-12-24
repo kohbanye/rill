@@ -1,0 +1,232 @@
+use crate::login::is_text;
+use crate::query::{Answer, Broken};
+use crate::replies::{Detail, Status};
+use crate::session::Session;
+use crate::wire::QueryFailure;
+#[cfg(test)]
+use crate::query::Rows;
+
+#[derive(Clone, Copy)]
+pub enum Isolation {
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+/// A transaction, which has its session to itself. It has to be committed or rolled back.
+pub struct Transaction {
+    session: Session,
+}
+
+#[derive(Drop)]
+pub enum BeginFailure {
+    /// The session is in a transaction that a query of the program's own began.
+    InTransaction,
+    /// The server's error.
+    Refused(Vec<Detail>),
+    /// The session is over.
+    NotBegun(QueryFailure),
+}
+
+/// What is known of a transaction that was to be committed.
+#[derive(Drop)]
+pub enum Ending {
+    Committed,
+    /// None of it was kept. The details are those of an error at the commit, such as a deferred constraint or two
+    /// serializable transactions in conflict. They are empty if a query had failed before the commit. If the session is
+    /// over, the server may hold the locks of the transaction until the session is closed.
+    RolledBack(Vec<Detail>),
+    /// The session ended before an answer came that makes sense. The server may have committed the transaction or not.
+    /// After `Over`, `COMMIT` was not even sent, so only a query of the program's own can have committed.
+    Unknown(QueryFailure),
+}
+
+fn begin_text(isolation: Isolation) -> &'static str
+    ensures { result.now ≡ specs.begin_text isolation }
+{
+    match isolation {
+        Isolation::ReadCommitted => "BEGIN ISOLATION LEVEL READ COMMITTED",
+        Isolation::RepeatableRead => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        Isolation::Serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE",
+    }
+}
+
+fn is_idle(status: Status) -> bool
+    ensures { result ≡ specs.is_idle status }
+{
+    match status {
+        Status::Idle => true,
+        _ => false,
+    }
+}
+
+fn shut(session: Session) -> Session
+    ensures { result ≡ specs.shut session }
+{
+    let mut session = session;
+    session.is_over = true;
+    session
+}
+
+fn begun(heard: Session, told: Result<(Answer, Status), QueryFailure>) -> Result<Transaction, (Session, BeginFailure)>
+    ensures { result ≡ specs.begun heard told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => {
+            if is_text(b"BEGIN", table.tag.as_slice()) {
+                Ok(Transaction { session: heard })
+            } else {
+                Err((shut(heard), BeginFailure::NotBegun(QueryFailure::Broken(Broken::OutOfOrder))))
+            }
+        }
+        Ok((Answer::Rejected(details, _), Status::Idle)) => Err((heard, BeginFailure::Refused(details))),
+        Ok((Answer::Rejected(details, _), Status::Failed)) => Err((shut(heard), BeginFailure::Refused(details))),
+        Ok(_) => Err((shut(heard), BeginFailure::NotBegun(QueryFailure::Broken(Broken::OutOfOrder)))),
+        Err(reason) => Err((heard, BeginFailure::NotBegun(reason))),
+    }
+}
+
+fn is_end(tag: &[u8]) -> bool
+    ensures { result ≡ specs.is_end tag.now }
+{
+    is_text(b"COMMIT", tag) || is_text(b"ROLLBACK", tag)
+}
+
+fn leaves(told: &Result<(Answer, Status), QueryFailure>) -> bool
+    ensures { result ≡ specs.leaves told.now }
+{
+    match told {
+        Ok((Answer::Table(table), status)) => is_idle(*status) || is_end(table.tag.as_slice()),
+        Ok((Answer::Rejected(_, Some(tag)), status)) => is_idle(*status) || is_end(tag.as_slice()),
+        Ok((_, status)) => is_idle(*status),
+        Err(_) => false,
+    }
+}
+
+fn ended(heard: Session, tag: Vec<u8>, details: Vec<Detail>) -> (Session, Ending)
+    ensures { result ≡ specs.ended heard tag details }
+{
+    if is_text(b"COMMIT", tag.as_slice()) {
+        (heard, Ending::Committed)
+    } else if is_text(b"ROLLBACK", tag.as_slice()) {
+        (heard, Ending::RolledBack(details))
+    } else {
+        (shut(heard), Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder)))
+    }
+}
+
+fn committed(heard: Session, told: Result<(Answer, Status), QueryFailure>) -> (Session, Ending)
+    ensures { result ≡ specs.committed heard told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Idle)) => ended(heard, table.tag, Vec::new()),
+        Ok((Answer::Rejected(details, Some(tag)), Status::Idle)) => ended(heard, tag, details),
+        Ok((Answer::Rejected(details, None), Status::Idle)) => (heard, Ending::RolledBack(details)),
+        Ok((Answer::Rejected(details, None), Status::Failed)) => (shut(heard), Ending::RolledBack(details)),
+        Ok(_) => (shut(heard), Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder))),
+        Err(reason) => (heard, Ending::Unknown(reason)),
+    }
+}
+
+fn rolled_back(heard: Session, told: Result<(Answer, Status), QueryFailure>) -> Session
+    ensures { result ≡ specs.rolled_back heard told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Idle)) => {
+            if is_text(b"ROLLBACK", table.tag.as_slice()) { heard } else { shut(heard) }
+        }
+        Ok(_) => shut(heard),
+        Err(_) => heard,
+    }
+}
+
+impl Session {
+    /// Begins a transaction. If this fails, the session comes back.
+    /// @req REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn begin(self, isolation: Isolation) -> Result<Transaction, (Session, BeginFailure)>
+        always io { specs.Own (specs.StartsIn self isolation io.old) io.log }
+        ensures io { specs.Starts self isolation io.old io.new result }
+    {
+        if self.is_over {
+            return Err((self, BeginFailure::NotBegun(QueryFailure::Over)));
+        }
+        if !is_idle(self.status) {
+            return Err((self, BeginFailure::InTransaction));
+        }
+        let mut session = self;
+        let told = session.ask(begin_text(isolation), &[], 0);
+        begun(session, told)
+    }
+}
+
+impl Transaction {
+    /// Asks one query in the transaction, as `Session::ask` does. A query that ends the transaction by itself, such as a
+    /// `COMMIT`, is answered, but ends the session. So does `ROLLBACK TO SAVEPOINT`, which the server's answers don't
+    /// tell from `ROLLBACK AND CHAIN`.
+    /// @req REQ-DB-001, REQ-DB-002, REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn ask(&mut self, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Answer, Status), QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old.session io.old calls (specs.ask text.now arguments.now limit)) io.log }
+        ensures io {
+            (heard : types.session-Session) × specs.AnsweredIn self.old.session heard limit io.old io.new (specs.ask text.now arguments.now limit) result
+                × (self.new.session ≡ specs.kept heard result)
+        }
+    {
+        let told = self.session.ask(text, arguments, limit);
+        if leaves(&told) {
+            self.session.is_over = true;
+        }
+        told
+    }
+
+    /// Ends the transaction and keeps what it did, if the server can.
+    /// @req REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn commit(self) -> (Session, Ending)
+        always io { specs.Own (λ calls. specs.AsksIn self.session io.old calls (specs.ask specs.commit_text [] 0)) io.log }
+        ensures io { specs.AskedOnce self.session specs.commit_text [] 0 specs.committed io.old io.new result }
+    {
+        let Transaction { session } = self;
+        let mut session = session;
+        let told = session.ask("COMMIT", &[], 0);
+        committed(session, told)
+    }
+
+    /// Ends the transaction and keeps nothing of it, unless a query of the program's own has committed it. If the server
+    /// doesn't answer as it should, the session is over, and the server rolls back when it is closed.
+    /// @req REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn rollback(self) -> Session
+        always io { specs.Own (λ calls. specs.AsksIn self.session io.old calls (specs.ask specs.rollback_text [] 0)) io.log }
+        ensures io { specs.AskedOnce self.session specs.rollback_text [] 0 specs.rolled_back io.old io.new result }
+    {
+        let Transaction { session } = self;
+        let mut session = session;
+        let told = session.ask("ROLLBACK", &[], 0);
+        rolled_back(session, told)
+    }
+}
+
+#[cfg(test)]
+fn told(tag: &[u8], status: Status) -> Result<(Answer, Status), QueryFailure> {
+    let mut copy = Vec::new();
+    copy.extend_from_slice(tag);
+    Ok((Answer::Table(Rows { columns: Vec::new(), rows: Vec::new(), tag: copy, is_cut: false }), status))
+}
+
+/// @req REQ-DB-005
+#[test]
+fn notices_a_query_that_ends_the_transaction()
+    panics_only_if { ⊤ }
+{
+    assert!(!leaves(&told(b"INSERT 0 1", Status::Open)));
+    assert!(leaves(&told(b"ROLLBACK", Status::Open)));
+    assert!(leaves(&told(b"ROLLBACK", Status::Idle)));
+    assert!(leaves(&told(b"COMMIT", Status::Open)));
+    assert!(!leaves(&Err(QueryFailure::NotSent)));
+}

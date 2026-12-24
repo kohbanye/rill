@@ -1,3 +1,4 @@
+use crate::first_word::may_prepare;
 use crate::login::{is_other_encoding, is_text};
 use crate::replies::{Column, Detail, Reply, Status};
 use crate::requests::{bind, describe, execute, parse, sync, Sort, Unsendable};
@@ -20,8 +21,9 @@ pub enum Answer {
     /// The query's text was empty.
     Nothing,
     /// The server's first error. It doesn't say that the query left nothing behind: a statement can commit as it runs, and
-    /// some effects outlive a rollback, such as those on sequences and advisory locks.
-    Rejected(Vec<Detail>),
+    /// some effects outlive a rollback, such as those on sequences and advisory locks. If the server had already told
+    /// that the statement was done, its name for what it did comes too.
+    Rejected(Vec<Detail>, Option<Vec<u8>>),
 }
 
 #[derive(Drop)]
@@ -76,6 +78,9 @@ fn write_question(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], l
         ]
     }
 {
+    if may_prepare(text.as_bytes()) {
+        return Err(Unsendable);
+    }
     parse(out, b"", text)?;
     bind(out, b"", b"", arguments)?;
     describe(out, Sort::Portal, b"")?;
@@ -85,8 +90,10 @@ fn write_question(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], l
 }
 
 /// The messages that ask one query, to be sent together. `limit` is the most rows to get, or 0 for all, which are kept in
-/// memory until the last one has come.
-/// @req REQ-DB-001, REQ-DB-002
+/// memory until the last one has come. `PREPARE TRANSACTION` is not sent, as such a transaction would outlive its session
+/// without an end. That goes for any text whose first word begins with `PREPARE`, or comes after a comment that holds
+/// another comment.
+/// @req REQ-DB-001, REQ-DB-002, REQ-DB-005
 pub fn ask(text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Vec<u8>, Question), Unsendable>
     ensures { result ≡ specs.ask text.now arguments.now limit }
 {
@@ -174,10 +181,14 @@ fn on_error(phase: Phase, details: Vec<Detail>) -> Phase
 {
     match phase {
         Phase::Ended(answer) => match answer {
-            Answer::Rejected(first) => Phase::Ended(Answer::Rejected(first)),
-            _ => Phase::Ended(Answer::Rejected(details)),
+            Answer::Rejected(first, done) => Phase::Ended(Answer::Rejected(first, done)),
+            Answer::Nothing => Phase::Ended(Answer::Rejected(details, Some(Vec::new()))),
+            Answer::Table(table) => {
+                let done = if table.is_cut { None } else { Some(table.tag) };
+                Phase::Ended(Answer::Rejected(details, done))
+            }
         },
-        _ => Phase::Ended(Answer::Rejected(details)),
+        _ => Phase::Ended(Answer::Rejected(details, None)),
     }
 }
 

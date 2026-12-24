@@ -1,0 +1,110 @@
+-- @req REQ-DB-005
+-- A transaction on a session: how it begins, what may be asked in it, and what is known when it ends (PostgreSQL 19,
+-- §54.2.3, §54.2.9 and `BEGIN`, `COMMIT`, `ROLLBACK`). That it ends at all is not stated here: a `Transaction` has no
+-- `Drop`, so the compiler refuses a program that loses one.
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, true, ℕ, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Session use AnsweredIn, AsksIn
+from Rattle.rill_db.types use
+  Broken, Committed, Failed, Idle, InTransaction, NotBegun, Open, OutOfOrder, Over, ReadCommitted, Refused, Rejected, RepeatableRead,
+  RolledBack, Serializable, Table, Unknown, query-Answer as Answer, wire-QueryFailure as QueryFailure,
+  replies-Detail as Detail, replies-Status as Status, session-Session as Session, transaction-BeginFailure as BeginFailure,
+  transaction-Ending as Ending, transaction-Isolation as Isolation, transaction-Transaction as Transaction
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- BEGIN
+abbrev pub begin_tag : Bytes
+begin_tag = [ 66, 69, 71, 73, 78 ]
+
+-- COMMIT
+abbrev pub commit_text : Bytes
+commit_text = [ 67, 79, 77, 77, 73, 84 ]
+
+-- ROLLBACK
+abbrev pub rollback_text : Bytes
+rollback_text = [ 82, 79, 76, 76, 66, 65, 67, 75 ]
+
+-- READ COMMITTED, REPEATABLE READ and SERIALIZABLE. READ UNCOMMITTED is the first of these in PostgreSQL.
+abbrev pub level : Isolation → Bytes
+level ReadCommitted = [ 82, 69, 65, 68, 32, 67, 79, 77, 77, 73, 84, 84, 69, 68 ]
+level RepeatableRead = [ 82, 69, 80, 69, 65, 84, 65, 66, 76, 69, 32, 82, 69, 65, 68 ]
+level Serializable = [ 83, 69, 82, 73, 65, 76, 73, 90, 65, 66, 76, 69 ]
+
+-- BEGIN ISOLATION LEVEL, and the level
+abbrev pub begin_text : Isolation → Bytes
+begin_text isolation =
+  [ 66, 69, 71, 73, 78, 32, 73, 83, 79, 76, 65, 84, 73, 79, 78, 32, 76, 69, 86, 69, 76, 32 ] ++ level isolation
+
+abbrev pub Told : Type 0
+Told = Result (Answer × Status) QueryFailure
+
+abbrev pub is_idle : Status → Bool
+is_idle Idle = true
+is_idle _ = false
+
+abbrev pub shut : Session → Session
+shut session = record session { is_over = true }
+
+-- `heard` is the session after the question, and the second argument what it gave.
+abbrev pub begun : (heard : Session) → Told → Result Transaction (Session × BeginFailure)
+begun heard (Ok (Table table, Open)) =
+  cond (is_text begin_tag table.tag) (Ok (record { session = heard })) (Err (shut heard, NotBegun (Broken OutOfOrder)))
+begun heard (Ok (Rejected details _, Idle)) = Err (heard, Refused details)
+begun heard (Ok (Rejected details _, Failed)) = Err (shut heard, Refused details)
+begun heard (Ok _) = Err (shut heard, NotBegun (Broken OutOfOrder))
+begun heard (Err reason) = Err (heard, NotBegun reason)
+
+-- `AND CHAIN` ends a transaction and begins another at once, so the status alone doesn't tell. `ROLLBACK TO SAVEPOINT`
+-- has the same tag as `ROLLBACK AND CHAIN`, so it counts as an end too.
+abbrev pub is_end : (tag : Bytes) → Bool
+is_end tag = is_text commit_text tag || is_text rollback_text tag
+
+-- A query can end the transaction by itself. Then its answer still counts, but the session is over.
+abbrev pub leaves : Told → Bool
+leaves (Ok (Table table, status)) = is_idle status || is_end table.tag
+leaves (Ok (Rejected _ (Some tag), status)) = is_idle status || is_end tag
+leaves (Ok (_, status)) = is_idle status
+leaves (Err _) = false
+
+abbrev pub kept : (heard : Session) → Told → Session
+kept heard told = cond (leaves told) (shut heard) heard
+
+-- The server commits before it says COMMIT, so an error after that undoes nothing. It answers `COMMIT` with ROLLBACK if
+-- the transaction had failed.
+abbrev pub ended : (heard : Session) (tag : Bytes) → List Detail → Session × Ending
+ended heard tag details =
+  cond (is_text commit_text tag) (heard, Committed)
+    (cond (is_text rollback_text tag) (heard, RolledBack details) (shut heard, Unknown (Broken OutOfOrder)))
+
+abbrev pub committed : (heard : Session) → Told → Session × Ending
+committed heard (Ok (Table table, Idle)) = ended heard table.tag []
+committed heard (Ok (Rejected details (Some tag), Idle)) = ended heard tag details
+committed heard (Ok (Rejected details None, Idle)) = (heard, RolledBack details)
+committed heard (Ok (Rejected details None, Failed)) = (shut heard, RolledBack details)
+committed heard (Ok _) = (shut heard, Unknown (Broken OutOfOrder))
+committed heard (Err reason) = (heard, Unknown reason)
+
+abbrev pub rolled_back : (heard : Session) → Told → Session
+rolled_back heard (Ok (Table table, Idle)) = cond (is_text rollback_text table.tag) heard (shut heard)
+rolled_back heard (Ok _) = shut heard
+rolled_back heard (Err _) = heard
+
+-- `text` was asked once on the session, and `out` is what `gives` makes of the answer.
+abbrev pub AskedOnce : {A : Type 0} (old : Session) (text : Bytes) (given : List (Option Bytes)) (limit : ℕ)
+  → (gives : Session → Told → A) → (before after : List Exchange) → (out : A) → Type 0
+AskedOnce old text given limit gives before after out =
+  (heard : Session) × (told : Told) × AnsweredIn old heard limit before after (ask text given limit) told × (out ≡ gives heard told)
+
+abbrev pub Starts : Session → Isolation → (before after : List Exchange) → Result Transaction (Session × BeginFailure) → Type 0
+Starts old isolation before after out =
+  cond old.is_over ((before ≡ after) × (out ≡ Err (old, NotBegun Over)))
+    (cond (is_idle old.status) (AskedOnce old (begin_text isolation) [] 0 begun before after out)
+      ((before ≡ after) × (out ≡ Err (old, InTransaction))))
+
+abbrev pub StartsIn : Session → Isolation → (before after : List Exchange) → Type 0
+StartsIn old isolation before after =
+  cond old.is_over (before ≡ after)
+    (cond (is_idle old.status) (AsksIn old before after (ask (begin_text isolation) [] 0)) (before ≡ after))
