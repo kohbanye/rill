@@ -146,7 +146,7 @@ pub async fn get_user(
 
 `Json` is a JSON value. A number is kept as the text it is written in, so none loses precision, and an object is a list of its members. The grammar of RFC 8259 is a relation between values and texts. `encode` writes a value without white space, and its contract gives the exact bytes and says that they are a text of that value. It takes no value nested deeper than `MAX_DEPTH`. `decode` reads a value under `Limits` on the size of the input, the depth and the number of values. Its contract says that it gives the value of the text whenever there is one within the limits, and otherwise an error that is true of the input. So decoding inverts encoding for every value within the limits.
 
-`FromJson` is a type that JSON values stand for, with its limits on the text, and `ToJson` one whose values are written as JSON. `bool`, `u64` and `String` are both, and lemmas say that reading what was written gives the value back.
+`FromJson` is a type that JSON values stand for, with its limits on the text, and `ToJson` one whose values are written as JSON. `bool`, `u64`, `String` and a `Vec` of such a type are both, and lemmas say that reading what was written gives the value back. `ToJson` also says how many arrays and objects its values may have inside each other, and a handler compiles only if its result stays within `MAX_DEPTH`.
 
 Planned: implementations for structs and enums are derived by `macro_rules!`, together with their round-trip lemmas.
 
