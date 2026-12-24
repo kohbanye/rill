@@ -1,11 +1,11 @@
 -- A login with a password ends only after the server has proved that it knows it.
 from Rattle.core.specs.Text.Str use is_utf8
-from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Result, Some, cond, false, inl, inr, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Result, Some, cond, eqb, false, inl, inr, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from Rattle.rill_db.specs use
   Finishes, Outcome, ProvedBy, ServerProved, answering, fail, final_message, first_message, fits, go_on, is_server, on_setting,
-  mechanism, message, offers, on_done, on_names, sasl_body, with_password
+  mechanism, message, offers, on_done, on_names, rest_after, sasl_body, is_text, lower, next, with_password
 from Rattle.rill_db.types use
-  Answered, ArgumentTypes, Begun, Bound, Challenged, Continue, Entered, Finished, NeedsPassword, Proved, Unexpected, Unproved, UnsupportedMethod, Closed, Columns, Completed, CopyData, CopyDone, CopyIn, CopyOut, Done,
+  Answered, ArgumentTypes, Begun, Bound, Challenged, Continue, Entered, Finished, NeedsPassword, login-LoginFailure as LoginFailure, login-Stage as Stage, login-Step as Step, Proved, Unexpected, Unproved, UnsupportedMethod, Closed, Columns, Completed, CopyData, CopyDone, CopyIn, CopyOut, Done,
   EmptyQuery, Error, Idle, Key, Login as LoginReply, Md5, NoRows, Notice, Notification, Parsed, Password, Ready, Row, Sasl,
   SaslContinue, SaslFinal, Setting, Suspended, Unsupported, login-Login as Login, replies-Reply as Reply,
   scram-Answer as Answer, scram-Failure as Failure
@@ -164,10 +164,38 @@ proved-before-the-end login p own (CopyOut _ _ ∷ _) finishes = absurd finishes
 proved-before-the-end login p own (CopyData _ ∷ _) finishes = absurd finishes
 proved-before-the-end login p own (CopyDone ∷ _) finishes = absurd finishes
 
+-- A setting that leaves the text in UTF-8: any other than `client_encoding`, or this one with a name of UTF-8.
+abbrev pub KeepsUtf8 : (name value : Bytes) → Type 0
+KeepsUtf8 name value =
+  (lower name ≢ [ 99, 108, 105, 101, 110, 116, 95, 101, 110, 99, 111, 100, 105, 110, 103 ])
+    ⊎ (value ≡ [ 85, 84, 70, 56 ]) ⊎ (value ≡ [ 85, 78, 73, 67, 79, 68, 69 ])
+
+is-text : (wanted text : Bytes) → is_text wanted text ≡ true → text ≡ wanted
+is-text [] [] _ = refl
+is-text [] (_ ∷ _) is = absurd cc
+is-text (_ ∷ _) [] is = absurd cc
+is-text (wanted ∷ more) (byte ∷ text) is = go (eqb wanted byte) refl (is-text more text) is
+  where
+    go : (same : Bool) → eqb wanted byte ≡ same → (is_text more text ≡ true → text ≡ more)
+      → elim (cond same (rest_after more text) None) [ Some [] ↦ true | Some (_ ∷ _) ↦ false | None ↦ false ] ≡ true
+      → byte ∷ text ≡ wanted ∷ more
+    go true same rest is = grind_qf (rest is, same)
+    go false _ _ is = absurd cc
+
+kept : (name value : Bytes) → KeepsUtf8 name value → on_setting name value ≡ go_on Entered
+kept name value (inl other) = go (is_text [ 99, 108, 105, 101, 110, 116, 95, 101, 110, 99, 111, 100, 105, 110, 103 ] (lower name)) refl
+  where
+    go : (test : Bool) → is_text [ 99, 108, 105, 101, 110, 116, 95, 101, 110, 99, 111, 100, 105, 110, 103 ] (lower name) ≡ test
+      → on_setting name value ≡ go_on Entered
+    go true is = absurd (other (is-text _ (lower name) is))
+    go false is = rw is refl
+kept name value (inr (inl utf8)) = rw utf8 (grind_qf)
+kept name value (inr (inr unicode)) = rw unicode (grind_qf)
+
 -- What a server may send between `AuthenticationOk` and `ReadyForQuery`.
 abbrev pub IsBetween : List Reply → Type 0
 IsBetween [] = ⊤
-IsBetween (Setting name value ∷ more) = (on_setting name value ≡ go_on Entered) × IsBetween more
+IsBetween (Setting name value ∷ more) = KeepsUtf8 name value × IsBetween more
 IsBetween (Key _ _ ∷ more) = IsBetween more
 IsBetween (Notice _ ∷ more) = IsBetween more
 IsBetween (Notification _ _ _ ∷ more) = IsBetween more
@@ -176,7 +204,7 @@ IsBetween (_ ∷ _) = ⊥
 between-ends : (login : Login) (between : List Reply) → IsBetween between
   → Finishes login Entered (between ++ [ Ready Idle ])
 between-ends login [] _ = refl
-between-ends login (Setting name value ∷ more) (accepted, others) = rw accepted (between-ends login more others)
+between-ends login (Setting name value ∷ more) (keeps, others) = rw (kept name value keeps) (between-ends login more others)
 between-ends login (Key _ _ ∷ more) others = between-ends login more others
 between-ends login (Notice _ ∷ more) others = between-ends login more others
 between-ends login (Notification _ _ _ ∷ more) others = between-ends login more others
@@ -216,3 +244,40 @@ proof-is-accepted login byte password own names offered challenge answer text an
 pub no-password-is-accepted : (login : Login) → login.password ≡ None → (between : List Reply) → IsBetween between
   → Finishes login Begun (LoginReply Done ∷ between ++ [ Ready Idle ])
 no-password-is-accepted login none between is_between = rw none (between-ends (record login { password = None }) between is_between)
+
+abbrev pub is_notice : Reply → Bool
+is_notice (Notice _) = true
+is_notice _ = false
+
+abbrev pub without_notices : List Reply → List Reply
+without_notices [] = []
+without_notices (reply ∷ more) = cond (is_notice reply) (without_notices more) (reply ∷ without_notices more)
+
+notice-waits : (login : Login) (stage : Stage) (reply : Reply) → is_notice reply ≡ true → next login stage reply ≡ go_on stage
+notice-waits login stage reply is = grind_qf
+
+-- @req REQ-DB-001
+-- Notices may come at any point, also while the client and the server prove what they know (§54.2.7).
+pub notices-change-nothing : (login : Login) (stage : Stage) (replies : List Reply)
+  → Finishes login stage (without_notices replies ++ [ Ready Idle ]) → Finishes login stage (replies ++ [ Ready Idle ])
+notices-change-nothing login stage [] finishes = finishes
+notices-change-nothing login stage (reply ∷ more) finishes =
+  go (is_notice reply) refl finishes (λ after. notices-change-nothing login after more)
+  where
+    some_left : (list : List Reply) → list ++ [ Ready Idle ] ≡ [] → ⊥
+    some_left [] none = cc
+    some_left (_ ∷ _) none = cc
+
+    other : (outcome : Outcome) → Goes login outcome (without_notices more ++ [ Ready Idle ])
+      → ((after : Stage) → Finishes login after (without_notices more ++ [ Ready Idle ]) → Finishes login after (more ++ [ Ready Idle ]))
+      → Goes login outcome (more ++ [ Ready Idle ])
+    other (Err _, _) goes _ = goes
+    other (Ok Finished, _) none _ = absurd (some_left (without_notices more) none)
+    other (Ok (Continue after), _) goes rest = rest after goes
+
+    go : (test : Bool) → is_notice reply ≡ test
+      → Finishes login stage (cond test (without_notices more) (reply ∷ without_notices more) ++ [ Ready Idle ])
+      → ((after : Stage) → Finishes login after (without_notices more ++ [ Ready Idle ]) → Finishes login after (more ++ [ Ready Idle ]))
+      → Finishes login stage (reply ∷ more ++ [ Ready Idle ])
+    go true is goes rest = rw (notice-waits login stage reply is) (rest stage goes)
+    go false _ goes rest = other (next login stage reply) goes rest
