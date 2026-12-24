@@ -209,6 +209,7 @@ const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 /// Answers each request that `input` holds in full, appending the responses to `out`. `continued` says that
 /// `100 Continue` is already sent for the first request, and `decoder` has read a first part of its body if that is
 /// chunked. A connection starts with `Decoder::fresh()`, and gives back the same decoder with the bytes left to answer.
+/// If the connection stays open, `in_body` tells whether those bytes hold a head already, and so wait for its body.
 /// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019
 /// @req REQ-WEB-008
 pub fn converse<J, H: Respond<J>>(
@@ -219,6 +220,7 @@ pub fn converse<J, H: Respond<J>>(
     input: &[u8],
     continued: bool,
     decoder: &mut Decoder,
+    in_body: &mut bool,
     out: &mut Vec<u8>,
 ) -> Progress
     requires { body_limits.now.max_body < 2 ^ 59 }
@@ -240,13 +242,21 @@ pub fn converse<J, H: Respond<J>>(
         (consumed : ℕ) (kept : Bool) → result ≡ specs.stays_open consumed kept
           → specs.CaughtUp limits.now (drop consumed input.now) decoder.new
     }
+    ensures unfinished {
+        (consumed : ℕ) (kept : Bool) → result ≡ specs.stays_open consumed kept
+          → (specs.is_unfinished limits.now body_limits.now (drop consumed input.now) ≡ true)
+            × (in_body.new ≡ specs.has_head limits.now (drop consumed input.now))
+    }
 {
     let mut offset: usize = 0;
     let mut skip = continued;
     loop {
         let rest = &input[offset..];
         let (head, size) = match parse_head(limits, rest) {
-            HeadParse::Incomplete => return Progress::Open { consumed: offset, continued: skip },
+            HeadParse::Incomplete => {
+                *in_body = false;
+                return Progress::Open { consumed: offset, continued: skip };
+            }
             HeadParse::Invalid(error) => {
                 refuse(&Refusal::Unparsable(error), out);
                 return Progress::Closed;
@@ -265,7 +275,10 @@ pub fn converse<J, H: Respond<J>>(
             out.extend_from_slice(CONTINUE);
         }
         match read_body(body_limits, &framing, decoder, &rest[size..]) {
-            BodyRead::Waits => return Progress::Open { consumed: offset, continued: continues },
+            BodyRead::Waits => {
+                *in_body = true;
+                return Progress::Open { consumed: offset, continued: continues };
+            }
             BodyRead::Refused(reason) => {
                 refuse(&reason, out);
                 return Progress::Closed;
@@ -313,7 +326,7 @@ fn answers_pipelined_requests_in_order()
     let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
     let mut out = Vec::new();
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET";
-    let progress = converse(&limits(), &body_limits, &Echo, &mut (), input, false, &mut Decoder::fresh(), &mut out);
+    let progress = converse(&limits(), &body_limits, &Echo, &mut (), input, false, &mut Decoder::fresh(), &mut false, &mut out);
     assert!(matches!(progress, Progress::Closed));
     assert!(out.as_slice() == b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
@@ -325,7 +338,7 @@ fn continues_before_a_body()
     let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
     let mut out = Vec::new();
     let head = b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
-    match converse(&limits(), &body_limits, &Echo, &mut (), head, false, &mut Decoder::fresh(), &mut out) {
+    match converse(&limits(), &body_limits, &Echo, &mut (), head, false, &mut Decoder::fresh(), &mut false, &mut out) {
         Progress::Open { consumed, continued } => {
             assert!(consumed == 0);
             assert!(continued);

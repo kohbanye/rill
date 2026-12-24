@@ -19,7 +19,7 @@ None of these is an axiom. Each one appears as a hypothesis of the theorems it a
 |---|---|---|
 | E1 | The kernel behaves as Rattle's Linux model says. | Everything |
 | E2 | Bytes read from a socket are what the peer sent. | Authenticity without TLS; this is why the proxy link must be trusted |
-| E3 | The monotonic clock never goes back. | Timeouts |
+| E3 | The monotonic clock never goes back. | What the deadlines of REQ-HTTP-023 mean; they are proved of the clock's readings, whatever those are |
 | E4 | PostgreSQL honours the declared isolation level and constraints. | Transaction properties |
 | E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity |
 | E6 | A supervisor restarts the process after an abort. | Availability |

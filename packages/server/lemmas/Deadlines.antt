@@ -1,0 +1,170 @@
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from Prim.Native.String use String
+from RattleIntegers.Integer use ℤ, negsuc, pos
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_http.specs.Awaiting use awaited, awaits
+from Rattle.rill_http.specs.Connection use default_body_limits, default_limits
+from Rattle.rill_http.specs.Target use target_fits
+from Rattle.rill_server.specs.Conversations use Config, Permits, Service, Settled, config, follows_up, in_time, long, ran_out, talking, timeval
+from Rattle.rill_spec.specs.Bytes use Bytes
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, subst, ◌≡◌
+
+-- At most 60 seconds for one read, 90 for a head and 300 for a body.
+abbrev timed : Config
+timed = config default_limits default_body_limits 60 90 300
+
+abbrev call : String → List ℕ → List Bytes → List Bytes → ℤ → Exchange
+call name arguments sent received result =
+  record { request = record { name = name; arguments = arguments; sent = sent }; received = received; result = result }
+
+abbrev clock_at : (seconds : ℕ) → Exchange
+clock_at seconds = call "clock_gettime" [ 1 ] [] [ long seconds ++ long 0 ] (pos 0)
+
+abbrev limited_to : (microseconds : ℕ) → Exchange
+limited_to microseconds = call "setsockopt_rcvtimeo" [ 4, 1, 20, 1, 16 ] [ timeval microseconds ] [] (pos 0)
+
+abbrev reads : Bytes → Exchange
+reads bytes = call "read" [ 4, 8192 ] [] [ bytes ] (pos (length bytes))
+
+abbrev accepts : Exchange
+accepts = call "accept4" [ 3, 1, 524288 ] [] [] (pos 4)
+
+-- "GET / HTTP/1.1" CRLF
+abbrev request_line : Bytes
+request_line = [ 71, 69, 84, 32, 47, 32, 72, 84, 84, 80, 47, 49, 46, 49, 13, 10 ]
+
+-- "Host: a" CRLF
+abbrev host : Bytes
+host = [ 72, 111, 115, 116, 58, 32, 97, 13, 10 ]
+
+-- "Content-Length: 2" CRLF CRLF
+abbrev two_bytes : Bytes
+two_bytes = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104, 58, 32, 50, 13, 10, 13, 10 ]
+
+-- @req REQ-HTTP-011
+abbrev started : List Exchange
+started = [ accepts, clock_at 1000, limited_to 60000000 ]
+
+the_first_read_may_wait_a_minute : in_time timed 4 started ≡ true
+the_first_read_may_wait_a_minute = refl
+
+a_read_needs_the_clock : in_time timed 4 [ accepts, limited_to 60000000 ] ≡ false
+a_read_needs_the_clock = refl
+
+-- @req REQ-HTTP-011
+-- Bytes that do not complete the head leave the deadline at 1090.
+abbrev slow : List Exchange
+slow = started ++ [ reads request_line, clock_at 1050 ]
+
+a_slow_head_gets_the_time_left : in_time timed 4 (slow ++ [ limited_to 40000000 ]) ≡ true
+a_slow_head_gets_the_time_left = refl
+
+a_slow_head_gets_no_new_minute : in_time timed 4 (slow ++ [ limited_to 60000000 ]) ≡ false
+a_slow_head_gets_no_new_minute = refl
+
+a_clock_read_twice_moves_no_deadline : in_time timed 4 (slow ++ [ clock_at 1060, limited_to 30000000 ]) ≡ true
+a_clock_read_twice_moves_no_deadline = refl
+
+abbrev too_slow : List Exchange
+too_slow = started ++ [ reads request_line, clock_at 1090 ]
+
+a_head_too_slow_runs_out : ran_out timed 4 too_slow ≡ true
+a_head_too_slow_runs_out = refl
+
+a_slow_head_has_not_run_out : ran_out timed 4 slow ≡ false
+a_slow_head_has_not_run_out = refl
+
+-- @req REQ-HTTP-011
+-- The head is complete, so the body gets its own 300 seconds from the next reading.
+abbrev in_the_body : List Exchange
+in_the_body = started ++ [ reads (request_line ++ host ++ two_bytes), clock_at 1080 ]
+
+a_body_is_awaited : awaits default_limits default_body_limits (request_line ++ host ++ two_bytes) ≡ awaited 0 true
+unfolding target_fits
+a_body_is_awaited = refl
+
+a_body_has_its_own_deadline :
+  in_time timed 4 (in_the_body ++ [ limited_to 60000000, reads [ 65 ], clock_at 1379, limited_to 1000000 ]) ≡ true
+unfolding target_fits
+a_body_has_its_own_deadline = refl
+
+a_slow_body_runs_out :
+  ran_out timed 4 (in_the_body ++ [ limited_to 60000000, reads [ 65 ], clock_at 1380 ]) ≡ true
+unfolding target_fits
+a_slow_body_runs_out = refl
+
+-- After the body, the head of the next request is awaited.
+the_next_head_has_its_own_deadline :
+  in_time timed 4 (in_the_body ++ [ limited_to 60000000, reads [ 65, 66 ], clock_at 2000, limited_to 60000000 ]) ≡ true
+unfolding target_fits
+the_next_head_has_its_own_deadline = refl
+
+abbrev no_clock : Exchange
+no_clock = call "clock_gettime" [ 1 ] [] [ [] ] (negsuc 21)
+
+keeping_time_can_fail : ran_out timed 4 (started ++ [ no_clock ]) ≡ true
+keeping_time_can_fail = refl
+
+abbrev limit_fails : (microseconds : ℕ) → Exchange
+limit_fails microseconds = call "setsockopt_rcvtimeo" [ 4, 1, 20, 1, 16 ] [ timeval microseconds ] [] (negsuc 32)
+
+limiting_the_read_can_fail : ran_out timed 4 (slow ++ [ limit_fails 40000000 ]) ≡ true
+limiting_the_read_can_fail = refl
+
+-- A server may not leave a client that is in time by making a call that fails.
+a_wrong_limit_that_fails_is_no_reason_to_leave : ran_out timed 4 (slow ++ [ limit_fails 1 ]) ≡ false
+a_wrong_limit_that_fails_is_no_reason_to_leave = refl
+
+abbrev writes : Bytes → Exchange
+writes bytes = call "write" [ 4, length bytes ] [ bytes ] [] (pos (length bytes))
+
+-- @req REQ-HTTP-023
+-- An answer that took from 1050 to 1200 leaves the client all its time.
+sending_starts_the_time_again :
+  in_time timed 4 (slow ++ [ writes [ 65 ], clock_at 1200, limited_to 60000000 ]) ≡ true
+sending_starts_the_time_again = refl
+
+a_write_that_sends_nothing_does_not :
+  ran_out timed 4 (slow ++ [ call "write" [ 4, 1 ] [ [ 65 ] ] [] (negsuc 3), clock_at 1200 ]) ≡ true
+a_write_that_sends_nothing_does_not = refl
+
+a_clock_that_goes_back_runs_out : ran_out timed 4 (started ++ [ clock_at 999 ]) ≡ true
+a_clock_that_goes_back_runs_out = refl
+
+-- @req REQ-HTTP-023
+-- A reading serves one limit, so a second needs the clock again.
+an_old_reading_sets_no_limit : in_time timed 4 (slow ++ [ limit_fails 1, limited_to 40000000 ]) ≡ false
+an_old_reading_sets_no_limit = refl
+
+-- @req REQ-HTTP-023
+-- Once the time has run out, no call on the connection may follow but `close`.
+nothing_follows_the_deadline :
+  (service : Service) (call : Exchange) → service.config ≡ timed
+    → Permits service (talking 3 4) (talking 3 4) too_slow call → ⊥
+nothing_follows_the_deadline service call is permitted =
+    absurd (cc (subst (λ config. ran_out config 4 too_slow ≡ false) is permitted.1.1, a_head_too_slow_runs_out))
+
+no_reading_goes_unused :
+  (service : Service) → service.config ≡ timed → Permits service (talking 3 4) (talking 3 4) slow (clock_at 1060) → ⊥
+no_reading_goes_unused service is permitted =
+    absurd (cc (subst (λ config. follows_up config 4 slow (clock_at 1060) ≡ true) is permitted.2))
+
+no_limit_goes_unused :
+  (service : Service) → service.config ≡ timed → Permits service (talking 3 4) (talking 3 4) started (clock_at 1010) → ⊥
+no_limit_goes_unused service is permitted =
+    absurd (cc (subst (λ config. follows_up config 4 started (clock_at 1010) ≡ true) is permitted.2))
+
+no_limit_comes_without_a_reading :
+  (service : Service) → service.config ≡ timed
+    → Permits service (talking 3 4) (talking 3 4) (started ++ [ reads request_line ]) (limited_to 60000000) → ⊥
+no_limit_comes_without_a_reading service is permitted =
+    absurd (cc (subst (λ config. follows_up config 4 (started ++ [ reads request_line ]) (limited_to 60000000) ≡ true) is permitted.2))
+
+-- A server that has closed the conversation is not settled, so it closes the connection without looking at the clock.
+only_a_settled_server_begins_to_wait :
+  (service : Service) (calls : List Exchange) → Permits service (talking 3 4) (talking 3 4) calls (clock_at 1010)
+    → Settled service 4 calls
+only_a_settled_server_begins_to_wait service calls permitted = permitted.0.1 refl

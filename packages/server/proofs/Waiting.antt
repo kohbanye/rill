@@ -1,0 +1,303 @@
+-- How reads and writes move the time of a connection.
+from RattleGenerated.Prelude use ThisTarget
+mod Waiting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some, ltb
+from RattleIntegers.Integer use pos, positive_part, ℤ, ◌≤ℤ◌
+from native.Bool use eqb
+from native.List use drop, length, take
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_in, bytes_out, count_of, output_of
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.std.specs.Lemmas.Io use append_nothing
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_http.specs.Awaiting use awaited, awaits
+from Rattle.rill_http.specs.Connection use Answered, continues_first
+from Rattle.rill_http.specs.Turns use Acts, Asked, Takes, Turn, from_turns
+from Rattle.rill_server.crate.proofs.Holding use eqb-self
+from Rattle.rill_server.crate.proofs.Steps use moves, nothing_read, opens, session_is_new, settled_moved, write_moves
+from Rattle.rill_server.crate.proofs.Timing use timer_after, timer_input
+from Rattle.rill_server.specs use
+  Answering, Awaits, Config, Idle, Ready, Rests, KeepsTime, Served, Service, Serving, Settled, Talks, Timer, after_limit, after_transfer, at_rest, gave, in_time,
+  is_config, is_empty, is_over, Lasts, limits_rightly, on, opened, opened_at, ran_out, reads_clock, received, replies_on, sent, served_on, service_from,
+  since_of, tick, ticks, timer_of, waits_for_same
+from Rattle.rill_server.crate.proofs.Holding use talks_then
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (config : Config) (connection : ℕ) {before after : List Exchange} (call : Exchange) (is_next : before ++ [ call ] ≡ after)
+    (still : opened connection call ≡ false) (no_clock : reads_clock call ≡ false) where
+  abbrev was : Timer
+  was = timer_of config connection before
+
+  pub transfer_since : on "setsockopt_rcvtimeo" connection call ≡ false → (output : Bytes) → output_of connection call ≡ output
+      → since_of config connection after
+        ≡ cond (waits_for_same config (received connection before) (received connection after) && is_empty output) (since_of config connection before) None
+  transfer_since no_limit output is =
+      let input = was.input ++ bytes_in connection [ call ] in
+      let moved : timer_of config connection after ≡ after_transfer config input was (bytes_out connection [ call ]) =
+          timer_after config connection call is_next still ∙ rw (no_clock, no_limit) refl in
+      let input_is : input ≡ received connection after = sym (ap (λ t. t.input) moved) ∙ timer_input config connection after in
+      ap (λ t. t.since) moved
+        ∙ ap (λ i. cond (waits_for_same config i input && is_empty (bytes_out connection [ call ])) was.since None)
+            (timer_input config connection before)
+        ∙ ap (λ i. cond (waits_for_same config (received connection before) i && is_empty (bytes_out connection [ call ])) was.since None) input_is
+        ∙ ap (λ o. cond (waits_for_same config (received connection before) (received connection after) && is_empty o) was.since None)
+            (append_nothing (output_of connection call) ∙ is)
+
+  pub transfer_idle : on "setsockopt_rcvtimeo" connection call ≡ false → Idle config connection after
+  transfer_idle no_limit =
+      let moved : timer_of config connection after
+          ≡ after_transfer config (was.input ++ bytes_in connection [ call ]) was (bytes_out connection [ call ]) =
+          timer_after config connection call is_next still ∙ rw (no_clock, no_limit) refl in
+      (ap (λ t. t.ran_out) moved, ap (λ t. t.now) moved, ap (λ t. t.is_set) moved)
+
+  -- Without a count there is no deadline to run out.
+  pub none_idle : since_of config connection before ≡ None → Idle config connection after
+  none_idle none =
+      let moved : timer_of config connection after
+          ≡ cond (on "setsockopt_rcvtimeo" connection call)
+              (after_limit (limits_rightly config connection was call) (gave call.result 0) (was.input ++ bytes_in connection [ call ]) was)
+              (after_transfer config (was.input ++ bytes_in connection [ call ]) was (bytes_out connection [ call ])) =
+          timer_after config connection call is_next still ∙ rw no_clock refl in
+      let (lasts, no_reading, no_limit) = by_kind (on "setsockopt_rcvtimeo" connection call) in
+      (ap (λ t. t.ran_out) moved ∙ lasts, ap (λ t. t.now) moved ∙ no_reading, ap (λ t. t.is_set) moved ∙ no_limit)
+    where
+      input : Bytes
+      input = was.input ++ bytes_in connection [ call ]
+
+      after_call : Bool → Timer
+      after_call limits =
+          cond limits (after_limit (limits_rightly config connection was call) (gave call.result 0) input was)
+            (after_transfer config input was (bytes_out connection [ call ]))
+
+      by_kind : (limits : Bool)
+          → ((after_call limits).ran_out ≡ false) × ((after_call limits).now ≡ None) × ((after_call limits).is_set ≡ false)
+      by_kind true = (rw none refl, refl, rw none refl)
+      by_kind false = (refl, refl, refl)
+
+  -- A call that does not read the clock starts no count.
+  pub still_none : since_of config connection before ≡ None → since_of config connection after ≡ None
+  still_none none =
+      let moved : timer_of config connection after
+          ≡ cond (on "setsockopt_rcvtimeo" connection call)
+              (after_limit (limits_rightly config connection was call) (gave call.result 0) (was.input ++ bytes_in connection [ call ]) was)
+              (after_transfer config (was.input ++ bytes_in connection [ call ]) was (bytes_out connection [ call ])) =
+          timer_after config connection call is_next still ∙ rw no_clock refl in
+      ap (λ t. t.since) moved ∙ by_kind (on "setsockopt_rcvtimeo" connection call)
+    where
+      input : Bytes
+      input = was.input ++ bytes_in connection [ call ]
+
+      either : (kept : Bool) → cond kept was.since None ≡ None
+      either true = none
+      either false = refl
+
+      by_kind : (limits : Bool)
+          → (cond limits (after_limit (limits_rightly config connection was call) (gave call.result 0) input was)
+              (after_transfer config input was (bytes_out connection [ call ]))).since ≡ None
+      by_kind true = none
+      by_kind false = either (waits_for_same config was.input input && is_empty (bytes_out connection [ call ]))
+
+both_same : (in_body : Bool) → cond in_body in_body (not in_body) ≡ true
+both_same true = refl
+both_same false = refl
+
+waits_on : (config : Config) (input : Bytes) → waits_for_same config input input ≡ true
+waits_on config input =
+    let waiting = awaits config.limits config.body_limits input in
+    rw (eqb-self waiting.start) (both_same waiting.in_body)
+
+and_true : (b : Bool) → b && true ≡ b
+and_true true = refl
+and_true false = refl
+
+pub read_since : (config : Config) (service : Service) {connection size : ℕ} {before after : List Exchange} (it : Reads connection size before after)
+    → since_of config connection after
+      ≡ cond (waits_for_same config (received connection before) (received connection after)) (since_of config connection before) None
+read_since config service {connection} {before = before} {after = after} it =
+    transfer_since config connection it.call it.is_next (moves service it connection).2 (rw it.name refl) (rw it.name refl) []
+        (moves service it connection).1
+      ∙ ap (λ b. cond b (since_of config connection before) None) (and_true (waits_for_same config (received connection before) (received connection after)))
+
+pub read_rests : (config : Config) (service : Service) {connection size : ℕ} {before after : List Exchange} (it : Reads connection size before after)
+    → is_over connection after ≡ false → Rests config connection after
+read_rests config service {connection} it still =
+    (still, transfer_idle config connection it.call it.is_next (moves service it connection).2 (rw it.name refl) (rw it.name refl))
+
+pub write_rests : (config : Config) (service : Service) {connection : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    (it : Writes connection bytes before after) → is_over connection after ≡ false → Rests config connection after
+write_rests config service {connection} it still =
+    (still, transfer_idle config connection it.call it.is_next (write_moves service it connection).2 (rw it.name refl) (rw it.name refl))
+
+pub read_none_since : (config : Config) (service : Service) {connection size : ℕ} {before after : List Exchange}
+    (it : Reads connection size before after) → received connection after ≡ received connection before
+    → since_of config connection after ≡ since_of config connection before
+read_none_since config service {connection} {before = before} it same =
+    read_since config service it
+      ∙ ap (λ r. cond (waits_for_same config (received connection before) r) (since_of config connection before) None) same
+      ∙ ap (λ b. cond b (since_of config connection before) None) (waits_on config (received connection before))
+
+mod _ (config : Config) (service : Service) {connection : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    (it : Writes connection bytes before after) (same : received connection after ≡ received connection before) where
+  wrote : since_of config connection after ≡ cond (is_empty (take (count_of it.call) bytes)) (since_of config connection before) None
+  wrote =
+      let own = eqb-self connection in
+      transfer_since config connection it.call it.is_next (write_moves service it connection).2 (rw it.name refl) (rw it.name refl)
+          (take (count_of it.call) bytes)
+          ((write_moves service it connection).0 ∙ ap (λ b. cond b (take (count_of it.call) bytes) []) own)
+        ∙ ap (λ r. cond (waits_for_same config (received connection before) r && is_empty (take (count_of it.call) bytes))
+              (since_of config connection before) None) same
+        ∙ ap (λ b. cond (b && is_empty (take (count_of it.call) bytes)) (since_of config connection before) None)
+            (waits_on config (received connection before))
+
+  pub wrote_nothing : count_of it.call ≡ 0 → since_of config connection after ≡ since_of config connection before
+  wrote_nothing none = wrote ∙ ap (λ n. cond (is_empty (take n bytes)) (since_of config connection before) None) none
+
+  pub wrote_some : 0 < count_of it.call → since_of config connection after ≡ None
+  wrote_some some = wrote ∙ ap (λ b. cond b (since_of config connection before) None) (taken (count_of it.call) bytes some it.not_empty)
+    where
+      taken : (count : ℕ) (all : List ℕ) → 0 < count → 0 < length all → is_empty (take count all) ≡ false
+      taken zero _ some _ = absurd (omega (some))
+      taken (suc _) [] _ some = absurd (omega (some))
+      taken (suc _) (_ ∷ _) _ _ = refl
+
+pub accepted_since : (config : Config) {arguments : List ℕ} {given : List (List ℕ)} {before after : List Exchange}
+    (it : Appends (request "accept4" arguments given) before after) (answer : ℤ)
+    → answer ≡ it.call.result → pos 0 ≤ℤ answer → since_of config (positive_part answer) after ≡ None
+accepted_since config {before = before} it answer answered nonnegative =
+    let file = positive_part answer in
+    ap (since_of config file) (sym it.is_next)
+      ∙ ap (λ calls. (ticks config file at_rest calls).since) (session_is_new before it.call file (opens it answer answered nonnegative))
+
+pub accepted_idle : (config : Config) {arguments : List ℕ} {given : List (List ℕ)} {before after : List Exchange}
+    (it : Appends (request "accept4" arguments given) before after) (answer : ℤ)
+    → answer ≡ it.call.result → pos 0 ≤ℤ answer → Idle config (positive_part answer) after
+accepted_idle config {before = before} it answer answered nonnegative =
+    let file = positive_part answer in
+    let fresh : timer_of config file (before ++ [ it.call ]) ≡ at_rest =
+        ap (ticks config file at_rest) (session_is_new before it.call file (opens it answer answered nonnegative)) in
+    subst (Idle config file) it.is_next (ap (λ t. t.ran_out) fresh, ap (λ t. t.now) fresh, ap (λ t. t.is_set) fresh)
+
+pub awaits_nothing : (config : Config) → is_config config ≡ true → (input : Bytes) → [] ≡ input
+    → awaits config.limits config.body_limits input ≡ awaited 0 false
+awaits_nothing config valid input is =
+    ap (awaits config.limits config.body_limits) (sym is) ∙ rw (nothing_read config valid) refl
+
+-- The loop of `answer` at its head: what the application has served on `connection`, and where the server stands there.
+abbrev pub Standing : {Journal : Type 0} → Config → Acts Journal → (first last : Journal) → List Served → (connection : ℕ)
+    → (before calls : List Exchange) → (continued : Bool) → (buffer : Bytes) → (in_body : Bool) → (since : Option ℕ) → (goes_on : Type 0) → Type 0
+Standing config acts first last served connection before calls continued buffer in_body since goes_on =
+  (turns : List Turn) × (bound : ℕ) × Takes acts first turns bound last × (consumed : ℕ) × (bound ≤ consumed)
+    × (let service = service_from config (served ++ served_on (opened_at connection before) turns) in
+       Serving service calls × Answering service connection calls consumed continued buffer
+         × Talks service connection before calls × Settled service connection calls × goes_on
+         × (opened_at connection calls ≡ opened_at connection before) × (since_of config connection calls ≡ since))
+    × Asked config.limits config.body_limits (received connection calls) turns
+    × (answered : Bytes) × Answered config.limits config.body_limits (from_turns turns) (received connection calls) consumed answered
+    × (awaits config.limits config.body_limits (received connection calls) ≡ awaited consumed in_body)
+
+mod _ {Journal : Type 0} (config : Config) (acts : Acts Journal) (first last : Journal) (served : List Served) (connection : ℕ)
+    (before calls after : List Exchange) (continued : Bool) (buffer : Bytes) (in_body : Bool) (since later : Option ℕ) (result : Bool)
+    (standing : Standing config acts first last served connection before calls continued buffer in_body since (Rests config connection calls))
+    (kept : (served : List Served) → Serving (service_from config served) calls
+      → Awaits (service_from config served) connection calls in_body since
+      → KeepsTime (service_from config served) connection calls after
+        × (result ≡ true → Ready (service_from config served) connection after in_body later × (in_time config connection after ≡ true))
+        × (result ≡ false → ran_out config connection after ≡ true)) where
+  abbrev service : Service
+  service = service_from config (served ++ served_on (opened_at connection before) standing.0)
+
+  abbrev timing : KeepsTime service connection calls after
+      × (result ≡ true → Ready service connection after in_body later × (in_time config connection after ≡ true))
+      × (result ≡ false → ran_out config connection after ≡ true)
+  timing = kept (served ++ served_on (opened_at connection before) standing.0) standing.5.0
+      (standing.5.3, standing.5.4, standing.5.6, ap (λ a. a.in_body) standing.9)
+
+  asked_still : Asked config.limits config.body_limits (received connection after) standing.0
+  asked_still = subst (λ r. Asked config.limits config.body_limits r standing.0) (sym timing.0.2) standing.6
+
+  place : opened_at connection after ≡ opened_at connection before
+  place = timing.0.4 ∙ standing.5.5
+
+  answering_still : Answering service connection after standing.3 continued buffer
+  answering_still =
+      let (answered, earlier, sent_is, continues, buffer_is) = standing.5.1 in
+      ( answered,
+        subst (λ n. Answered config.limits config.body_limits (service.replies n) (received connection after) standing.3 answered) (sym timing.0.4)
+          (subst (λ r. Answered config.limits config.body_limits (replies_on service connection calls) r standing.3 answered) (sym timing.0.2) earlier),
+        timing.0.3 ∙ sent_is,
+        subst (λ r. continued ≡ true → continues_first config.limits config.body_limits (drop standing.3 r) ≡ true) (sym timing.0.2) continues,
+        buffer_is ∙ ap (drop standing.3) (sym timing.0.2) )
+
+  pub still_standing : result ≡ true
+      → Standing config acts first last served connection before after continued buffer in_body later (Lasts config connection after) × (in_time config connection after ≡ true)
+  still_standing worked =
+      let (awaiting, in_time_is) = timing.1 worked in
+      ( ( standing.0, standing.1, standing.2, standing.3, standing.4,
+          ( timing.0.0, answering_still, talks_then standing.5.2 timing.0.1, awaiting.0, awaiting.1, place, awaiting.2 ),
+          asked_still, standing.7,
+          subst (λ r. Answered config.limits config.body_limits (from_turns standing.0) r standing.3 standing.7) (sym timing.0.2) standing.8,
+          ap (awaits config.limits config.body_limits) timing.0.2 ∙ standing.9 ),
+        in_time_is )
+
+-- What the server keeps of the first reading after it has read, answered, and written `count` bytes.
+abbrev pub Restarts : (count later : ℕ) (was is : Bool) (since kept : Option ℕ) → Type 0
+Restarts count later was is since kept =
+  ((0 < count) × (kept ≡ None)) ⊎ (((0 < later) × (kept ≡ None)) ⊎ (((beq is was ≡ false) × (kept ≡ None))
+    ⊎ ((count ≤ 0) × (later ≤ 0) × (beq is was ≡ true) × (kept ≡ since))))
+
+pub next_since : (config : Config) (before after : Bytes) (consumed later count : ℕ) (was is : Bool) (since kept : Option ℕ)
+    → awaits config.limits config.body_limits before ≡ awaited consumed was
+    → awaits config.limits config.body_limits after ≡ awaited (consumed + later) is
+    → Restarts count later was is since kept
+    → cond (eqb count 0) (cond (waits_for_same config before after) since None) None ≡ kept
+next_since config before after consumed later count was is since kept before_is after_is restarts =
+    rw (before_is, after_is) (by_kind restarts)
+  where
+    both_none : (a b c : Bool) → a && (b && c) ≡ false → cond a (cond (b && c) since None) None ≡ None
+    both_none true true true all = absurd (cc (all))
+    both_none true true false _ = refl
+    both_none true false _ _ = refl
+    both_none false _ _ _ = refl
+
+    differs : (a b : Bool) → beq b a ≡ false → cond a b (not b) ≡ false
+    differs true true same = absurd (cc (same))
+    differs true false _ = refl
+    differs false true _ = refl
+    differs false false same = absurd (cc (same))
+
+    agrees : (a b : Bool) → beq b a ≡ true → cond a b (not b) ≡ true
+    agrees true true _ = refl
+    agrees true false other = absurd (cc (other))
+    agrees false true other = absurd (cc (other))
+    agrees false false _ = refl
+
+    last_false : (a b c : Bool) → c ≡ false → a && (b && c) ≡ false
+    last_false true true _ fails = fails
+    last_false true false _ _ = refl
+    last_false false _ _ _ = refl
+
+    middle_false : (a b c : Bool) → b ≡ false → a && (b && c) ≡ false
+    middle_false true _ _ fails = rw fails refl
+    middle_false false _ _ _ = refl
+
+    by_kind : Restarts count later was is since kept
+        → cond (eqb count 0) (cond (eqb consumed (consumed + later) && cond was is (not is)) since None) None ≡ kept
+    by_kind (inl (some, none)) =
+        let nonzero : eqb count 0 ≡ false = grind (some) in
+        rw nonzero (sym none)
+    by_kind (inr (inl (some, none))) =
+        let moved : eqb consumed (consumed + later) ≡ false = grind (some) in
+        both_none (eqb count 0) (eqb consumed (consumed + later)) (cond was is (not is))
+          (middle_false (eqb count 0) (eqb consumed (consumed + later)) (cond was is (not is)) moved) ∙ sym none
+    by_kind (inr (inr (inl (other, none)))) =
+        both_none (eqb count 0) (eqb consumed (consumed + later)) (cond was is (not is))
+          (last_false (eqb count 0) (eqb consumed (consumed + later)) (cond was is (not is)) (differs was is other)) ∙ sym none
+    by_kind (inr (inr (inr (nothing, stays, same, kept_is)))) =
+        let zero_count : eqb count 0 ≡ true = grind (nothing) in
+        let same_start : eqb consumed (consumed + later) ≡ true = grind (stays) in
+        let same_kind : cond was is (not is) ≡ true = agrees was is same in
+        rw (zero_count, same_start, same_kind) (sym kept_is)
