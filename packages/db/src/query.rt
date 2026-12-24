@@ -1,0 +1,211 @@
+use crate::login::is_other_encoding;
+use crate::replies::{Column, Detail, Reply, Status};
+use crate::requests::{bind, describe, execute, parse, sync, Sort, Unsendable};
+
+/// What a query gave. A statement without a result has no columns and no rows.
+#[derive(Drop)]
+pub struct Rows {
+    pub columns: Vec<Column>,
+    /// A value for each column, in text format, or `None` for NULL. Nothing checks that the bytes are UTF-8.
+    pub rows: Vec<Vec<Option<Vec<u8>>>>,
+    /// The server's name for what it did, such as `INSERT 0 1`. It is empty if `is_cut`.
+    pub tag: Vec<u8>,
+    /// Whether the limit was reached, so that there may be more rows.
+    pub is_cut: bool,
+}
+
+#[derive(Drop)]
+pub enum Answer {
+    Table(Rows),
+    /// The query's text was empty.
+    Nothing,
+    /// The server's first error. What the query did since the last commit is undone, but a statement that commits as it
+    /// runs, such as a `CALL`, can have kept earlier work.
+    Rejected(Vec<Detail>),
+}
+
+#[derive(Drop)]
+pub(crate) enum Phase {
+    Asked,
+    Planned,
+    Opened,
+    Reading(Vec<Column>, Vec<Vec<Option<Vec<u8>>>>),
+    Running,
+    Ended(Answer),
+}
+
+#[derive(Drop)]
+pub(crate) enum Turn {
+    Halfway(Phase),
+    Settled(Answer, Status),
+}
+
+/// A query whose answer has not come to its end.
+#[derive(Drop)]
+pub struct Question {
+    limit: u32,
+    phase: Phase,
+}
+
+#[derive(Drop)]
+pub enum Course {
+    Pending(Question),
+    /// The session takes the next query, and is in a transaction or not.
+    Told(Answer, Status),
+}
+
+/// Why the session can't go on.
+#[derive(Clone, Copy)]
+pub enum Broken {
+    /// The server's text is no longer UTF-8.
+    OtherEncoding,
+    /// A message that has no place here.
+    OutOfOrder,
+    /// The query is a `COPY`, which this crate has no messages for. The server may have done it or not.
+    IsCopy,
+}
+
+fn write_question(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(), Unsendable>
+    ensures {
+        elim result [
+            Ok _ ↦ (specs.is_question text.now arguments.now limit ≡ true)
+                × (out.new ≡ out.old ++ specs.question text.now arguments.now limit)
+          | Err _ ↦ specs.is_question text.now arguments.now limit ≡ false
+        ]
+    }
+{
+    parse(out, b"", text)?;
+    bind(out, b"", b"", arguments)?;
+    describe(out, Sort::Portal, b"")?;
+    execute(out, b"", limit)?;
+    sync(out);
+    Ok(())
+}
+
+/// The messages that ask one query, to be sent together. `limit` is the most rows to get, or 0 for all, which are kept in
+/// memory until the last one has come.
+/// @req REQ-DB-001
+pub fn ask(text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Vec<u8>, Question), Unsendable>
+    ensures { result ≡ specs.ask text.now arguments.now limit }
+{
+    let mut out = Vec::new();
+    match write_question(&mut out, text, arguments, limit) {
+        Ok(_) => Ok((out, Question { limit, phase: Phase::Asked })),
+        Err(failure) => Err(failure),
+    }
+}
+
+fn takes_row(limit: u32, width: usize, rows: &[Vec<Option<Vec<u8>>>], row: &[Option<Vec<u8>>]) -> bool
+    ensures { result ≡ specs.takes_row limit width rows.now row.now }
+{
+    row.len() == width && (limit == 0 || rows.len() < limit as usize)
+}
+
+fn in_table(limit: u32, columns: Vec<Column>, rows: Vec<Vec<Option<Vec<u8>>>>, reply: Reply) -> Result<Turn, Broken>
+    ensures { result ≡ specs.in_table limit columns rows reply }
+{
+    match reply {
+        Reply::Row(row) => {
+            if !takes_row(limit, columns.len(), rows.as_slice(), row.as_slice()) {
+                return Err(Broken::OutOfOrder);
+            }
+            let mut rows = rows;
+            rows.push(row);
+            Ok(Turn::Halfway(Phase::Reading(columns, rows)))
+        }
+        Reply::Completed(tag) => {
+            Ok(Turn::Halfway(Phase::Ended(Answer::Table(Rows { columns, rows, tag, is_cut: false }))))
+        }
+        Reply::Suspended => {
+            if limit == 0 || rows.len() != limit as usize {
+                return Err(Broken::OutOfOrder);
+            }
+            Ok(Turn::Halfway(Phase::Ended(Answer::Table(Rows { columns, rows, tag: Vec::new(), is_cut: true }))))
+        }
+        _ => Err(Broken::OutOfOrder),
+    }
+}
+
+fn without_table(reply: Reply) -> Result<Turn, Broken>
+    ensures { result ≡ specs.without_table reply }
+{
+    match reply {
+        Reply::Completed(tag) => {
+            let rows = Rows { columns: Vec::new(), rows: Vec::new(), tag, is_cut: false };
+            Ok(Turn::Halfway(Phase::Ended(Answer::Table(rows))))
+        }
+        Reply::EmptyQuery => Ok(Turn::Halfway(Phase::Ended(Answer::Nothing))),
+        Reply::CopyIn(_, _) => Err(Broken::IsCopy),
+        Reply::CopyOut(_, _) => Err(Broken::IsCopy),
+        _ => Err(Broken::OutOfOrder),
+    }
+}
+
+fn in_order(limit: u32, phase: Phase, reply: Reply) -> Result<Turn, Broken>
+    ensures { result ≡ specs.in_order limit phase reply }
+{
+    match phase {
+        Phase::Asked => match reply {
+            Reply::Parsed => Ok(Turn::Halfway(Phase::Planned)),
+            _ => Err(Broken::OutOfOrder),
+        },
+        Phase::Planned => match reply {
+            Reply::Bound => Ok(Turn::Halfway(Phase::Opened)),
+            _ => Err(Broken::OutOfOrder),
+        },
+        Phase::Opened => match reply {
+            Reply::Columns(columns) => Ok(Turn::Halfway(Phase::Reading(columns, Vec::new()))),
+            Reply::NoRows => Ok(Turn::Halfway(Phase::Running)),
+            _ => Err(Broken::OutOfOrder),
+        },
+        Phase::Reading(columns, rows) => in_table(limit, columns, rows, reply),
+        Phase::Running => without_table(reply),
+        Phase::Ended(answer) => match reply {
+            Reply::Ready(status) => Ok(Turn::Settled(answer, status)),
+            _ => Err(Broken::OutOfOrder),
+        },
+    }
+}
+
+fn on_error(phase: Phase, details: Vec<Detail>) -> Phase
+    ensures { result ≡ specs.on_error phase details }
+{
+    match phase {
+        Phase::Ended(answer) => match answer {
+            Answer::Rejected(first) => Phase::Ended(Answer::Rejected(first)),
+            _ => Phase::Ended(Answer::Rejected(details)),
+        },
+        _ => Phase::Ended(Answer::Rejected(details)),
+    }
+}
+
+fn proceed(limit: u32, phase: Phase, reply: Reply) -> Result<Turn, Broken>
+    ensures { result ≡ specs.proceed limit phase reply }
+{
+    match reply {
+        Reply::Error(details) => Ok(Turn::Halfway(on_error(phase, details))),
+        Reply::Notice(_) => Ok(Turn::Halfway(phase)),
+        Reply::Notification(_, _, _) => Ok(Turn::Halfway(phase)),
+        Reply::Setting(name, value) => {
+            if is_other_encoding(name.as_slice(), value.as_slice()) {
+                Err(Broken::OtherEncoding)
+            } else {
+                Ok(Turn::Halfway(phase))
+            }
+        }
+        _ => in_order(limit, phase, reply),
+    }
+}
+
+/// Takes a query one message further. If this fails, the connection has to be closed.
+/// @req REQ-DB-001
+pub fn next(question: Question, reply: Reply) -> Result<Course, Broken>
+    ensures { result ≡ specs.onwards_in question.limit (specs.proceed question.limit question.phase reply) }
+{
+    let Question { limit, phase } = question;
+    match proceed(limit, phase, reply) {
+        Err(reason) => Err(reason),
+        Ok(Turn::Settled(answer, status)) => Ok(Course::Told(answer, status)),
+        Ok(Turn::Halfway(phase)) => Ok(Course::Pending(Question { limit, phase })),
+    }
+}
