@@ -1,0 +1,194 @@
+use crate::login::{Login, LoginFailure};
+use crate::query::Answer;
+use crate::replies::Status;
+use crate::requests::{startup, terminate, Unsendable};
+use crate::scram::Rounds;
+use crate::wire::{self, EnterFailure, Lost, QueryFailure};
+use std::os::linux;
+
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const SOCK_CLOEXEC: u32 = 0x80000;
+const SOL_SOCKET: u32 = 1;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
+const LOGIN_MOST: usize = 30000;
+
+#[derive(Clone, Copy)]
+pub struct Server {
+    pub address: [u8; 4],
+    pub port: u16,
+    /// The seconds that connecting, and each read and write, may wait.
+    pub wait: u32,
+    /// The longest message to accept, in bytes, without the byte that says its kind. During the login it is at most 30000.
+    pub most: usize,
+}
+
+/// A connection that has logged in. It has to be closed, and has no `Drop`, so the compiler refuses to let it go out of scope.
+pub struct Session {
+    file: u32,
+    unread: Vec<u8>,
+    most: usize,
+    is_over: bool,
+}
+
+#[derive(Drop)]
+pub enum OpenFailure {
+    /// The user's or the database's name can't be sent.
+    BadName,
+    NoRandomBytes,
+    /// No socket, or no connection to the server.
+    Unreachable,
+    Lost(Lost),
+    NotLoggedIn(LoginFailure),
+}
+
+fn socket_address(server: &Server) -> [u8; 16]
+    ensures { result ≡ specs.socket_address server.now }
+{
+    let [a, b, c, d] = server.address;
+    [2, 0, (server.port / 256) as u8, (server.port % 256) as u8, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn time_limit(seconds: u32) -> [u8; 16]
+    ensures { result ≡ specs.time_limit seconds }
+{
+    [
+        (seconds % 256) as u8, (seconds / 256 % 256) as u8, (seconds / 65536 % 256) as u8, (seconds / 16777216 % 256) as u8,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+#[partial]
+#[never_panics]
+fn draw() -> Option<[u8; 18]>
+    always io { specs.Own (specs.Appends specs.drawing io.old) io.log }
+    ensures io {
+        elim result [
+            Some random ↦ specs.Draws random io.old io.new
+          | None ↦ (it : specs.Appends specs.drawing io.old io.new) × (it.call.result ≢ pos 18)
+        ]
+    }
+{
+    let mut random = [0; 18];
+    if linux::getrandom(&mut random, 0) != 18 {
+        return None;
+    }
+    Some(random)
+}
+
+#[partial]
+#[never_panics]
+fn reach(server: &Server, file: u32) -> bool
+    always io { specs.Own (specs.Begins (specs.reaching server.now file) io.old) io.log }
+    ensures io {
+        cond result (specs.Runs (specs.reaching server.now file) io.old io.new)
+          (specs.Falters (specs.reaching server.now file) io.old io.new)
+    }
+{
+    let wait = time_limit(server.wait);
+    if linux::setsockopt_rcvtimeo(file, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) != 0 {
+        return false;
+    }
+    if linux::setsockopt_sndtimeo(file, SOL_SOCKET, SO_SNDTIMEO, Some(&wait), 16) != 0 {
+        return false;
+    }
+    if linux::connect(file, Some(&socket_address(server)), 16) != 0 {
+        return false;
+    }
+    true
+}
+
+fn login_most(server: &Server) -> usize
+    ensures { result ≡ specs.login_most server.now }
+{
+    if server.most <= LOGIN_MOST { server.most } else { LOGIN_MOST }
+}
+
+fn refusal(failure: EnterFailure) -> OpenFailure
+    ensures { result ≡ specs.refused failure }
+{
+    match failure {
+        EnterFailure::Lost(reason) => OpenFailure::Lost(reason),
+        EnterFailure::NotLoggedIn(reason) => OpenFailure::NotLoggedIn(reason),
+    }
+}
+
+/// Connects to the server and logs in.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub fn open(
+    server: &Server, user: &[u8], database: &[u8], password: Option<String>, rounds: Rounds,
+) -> Result<Session, OpenFailure>
+    requires { 0 < server.now.wait }
+    always io { specs.Own (specs.Opens server.now user.now database.now password rounds io.old) io.log }
+    ensures io { specs.Opened server.now user.now database.now password rounds io.old io.new result }
+{
+    let mut hello = Vec::new();
+    match startup(&mut hello, user, database) {
+        Ok(_) => {}
+        Err(_) => return Err(OpenFailure::BadName),
+    }
+    let random = match draw() {
+        Some(random) => random,
+        None => return Err(OpenFailure::NoRandomBytes),
+    };
+    let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if opened < 0 || opened > 0x7fff_ffff {
+        return Err(OpenFailure::Unreachable);
+    }
+    let file = opened as u32;
+    if !reach(server, file) {
+        unsafe { linux::close(file) };
+        return Err(OpenFailure::Unreachable);
+    }
+    match wire::enter(file, login_most(server), hello.as_slice(), Login { password, rounds, random }) {
+        Ok(unread) => return Ok(Session { file, unread, most: server.most, is_over: false }),
+        Err(failure) => {
+            unsafe { linux::close(file) };
+            return Err(refusal(failure));
+        }
+    }
+}
+
+impl Session {
+    /// Asks one query, with its arguments apart from its text, and waits for the answer: `limit` rows at
+    /// most, or all of them if it is 0. They are all kept in memory.
+    /// @req REQ-DB-001, REQ-DB-002
+    #[partial]
+    #[never_panics]
+    pub fn ask(&mut self, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Answer, Status), QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old io.old calls (specs.ask text.now arguments.now limit)) io.log }
+        ensures io { specs.AnsweredIn self.old self.new limit io.old io.new (specs.ask text.now arguments.now limit) result }
+    {
+        if self.is_over {
+            return Err(QueryFailure::Over);
+        }
+        match wire::ask(self.file, &mut self.unread, self.most, text, arguments, limit) {
+            Ok(told) => Ok(told),
+            Err(QueryFailure::NotSent) => Err(QueryFailure::NotSent),
+            Err(failure) => {
+                self.is_over = true;
+                Err(failure)
+            }
+        }
+    }
+
+    /// Takes leave of the server, whether it still listens or not, and closes the socket.
+    /// @req REQ-DB-001
+    #[partial]
+    #[never_panics]
+    pub fn close(self)
+        always io { specs.Own (λ calls. specs.Leaves self io.old calls ⊎ specs.Ends self io.old calls) io.log }
+        ensures io { specs.Ends self io.old io.new }
+    {
+        let Session { file, unread: _, most: _, is_over } = self;
+        if !is_over {
+            let mut farewell = Vec::new();
+            terminate(&mut farewell);
+            let _ = wire::send(file, farewell.as_slice());
+        }
+        unsafe { linux::close(file) };
+    }
+}
