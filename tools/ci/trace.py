@@ -98,7 +98,10 @@ def main():
 
     specified = {rid for rid, path, _ in citations if path.suffix in SPECIFICATION_SUFFIXES}
 
-    gaps = json.loads(PARTIAL.read_text(encoding="utf-8"))
+    listed = json.loads(PARTIAL.read_text(encoding="utf-8"), object_pairs_hook=list)
+    gaps = dict(listed)
+    if len(gaps) < len(listed):
+        report.error("{}: a requirement is listed twice".format(PARTIAL.relative_to(ROOT)))
     for requirement_id in gaps:
         if requirement_id not in requirements:
             report.error("{}: unknown requirement {}".format(PARTIAL.relative_to(ROOT), requirement_id))
