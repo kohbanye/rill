@@ -138,7 +138,7 @@ pub async fn get_user(
 - **Authorization**: the same `Access` states the policy as one predicate over the principal, the handler's operation, its captures and the request. `handle` also requires a proof that the policy permits them. `Guard` checks both and otherwise answers 401 with a challenge or 403.
 - **Middleware**: a middleware is a service that wraps another, and its reply function is the inner one's, transformed by a spec. `Limited` refuses content longer than its limit with 413. `Cors` answers preflights from allowed origins and writes every `Access-Control-*` field and `Vary` itself. Its replies are framed whenever the inner service's are.
 - **OpenAPI**: `Router::openapi` returns an OpenAPI 3.2 document of the routes, whose bytes are a function of the route table. Captures are named by position, and routes that end in `{*rest}` are left out, as a path parameter holds one segment.
-- **Shared state**: updates run under a leveled mutex, where only total code is allowed. Transitions are specified as `Step state command state' output`, and a ghost log proves that concurrent updates linearize.
+- **Shared state**: an application's state is a `Machine`, whose `apply` takes it from one state to the next as its `step` says. `Shared` keeps it behind a mutex, so commands take effect one at a time, and proves that each command starts from a state reachable from a start. A command is moved into `apply`, so it takes effect once. `apply` is partial: Rattle refuses generic calls under a leveled lock, and Rill promises safety, not liveness.
 
 ### rill-codec
 
