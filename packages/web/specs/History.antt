@@ -1,0 +1,146 @@
+-- @req REQ-WEB-012
+-- Ghost state for the one history of a shared machine. The lock holds the `ledger`, the whole history. Each client
+-- holds a `fragment`: a first part of the history, and which of its entries are the client's own. Parts compose if
+-- they agree on the entries, at most one of them is the ledger, no fragment is longer than the ledger, and no entry
+-- is owned twice.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌
+pub from RattleOwnership.Model use Model, number, number_of, pair
+from Rattle.core.specs.Threads.Algebra.Parts use MaySplit, composing
+
+abbrev pub same_code : Model → Model → Bool
+same_code (number a) (number b) = eqb a b
+same_code (pair a b) (pair c d) = same_code a c && same_code b d
+same_code (number _) (pair _ _) = false
+same_code (pair _ _) (number _) = false
+
+-- Of two marks, at most one is set.
+abbrev pub is_free : ℕ → ℕ → Bool
+is_free zero _ = true
+is_free (suc _) zero = true
+is_free (suc _) (suc _) = false
+
+-- An entry of a part: what happened, and a mark that is 1 for the part that owns the entry.
+abbrev pub entry : Model → ℕ → Model
+entry code mark = pair code (number mark)
+
+abbrev pub none : Model
+none = number 0
+
+-- The end of a fragment: more may follow.
+abbrev pub open_end : Model
+open_end = number 1
+
+-- The end of the ledger: nothing follows.
+abbrev pub closed_end : Model
+closed_end = number 2
+
+abbrev pub both_entries : Model → Model → Model
+both_entries (pair code mark) (pair other other_mark) =
+  cond (same_code code other && is_free (number_of mark) (number_of other_mark))
+    (entry code (number_of mark + number_of other_mark)) none
+both_entries (number _) _ = none
+both_entries (pair _ _) (number _) = none
+
+-- An entry before the rest, unless either is `none`.
+abbrev pub before : Model → Model → Model
+before (number _) _ = none
+before (pair _ _) (number zero) = none
+before (pair code mark) (number (suc n)) = pair (pair code mark) (number (suc n))
+before (pair code mark) (pair next rest) = pair (pair code mark) (pair next rest)
+
+-- `part` with a part that has no entries.
+abbrev pub ended : Model → ℕ → Model
+ended part zero = none
+ended part (suc zero) = part
+ended part (suc (suc _)) = none
+
+abbrev pub compose : Model → Model → Model
+compose (number zero) _ = none
+compose (number (suc zero)) other = other
+compose (number (suc (suc n))) (number m) = ended (number (suc (suc n))) m
+compose (number (suc (suc n))) (pair _ _) = none
+compose (pair first rest) (number m) = ended (pair first rest) m
+compose (pair first rest) (pair other others) = before (both_entries first other) (compose rest others)
+
+abbrev pub ledger : List Model → Model
+ledger [] = closed_end
+ledger (code ∷ more) = pair (entry code 0) (ledger more)
+
+-- An entry of a history as its client sees it.
+pub record Entry : Type 0 where
+  pub code : Model
+  pub mark : ℕ
+
+abbrev pub fragment : List Entry → Model
+fragment [] = open_end
+fragment (first ∷ more) = pair (entry first.code first.mark) (fragment more)
+
+abbrev pub entries_of : Model → List Entry
+entries_of (number _) = []
+entries_of (pair (number _) more) = entries_of more
+entries_of (pair (pair code mark) more) = record { code = code; mark = number_of mark } ∷ entries_of more
+
+-- A client's part, and not the lock's.
+abbrev pub IsFragment : Model → Type 0
+IsFragment part = part ≡ fragment (entries_of part)
+
+abbrev pub codes : List Entry → List Model
+codes [] = []
+codes (first ∷ more) = first.code ∷ codes more
+
+abbrev pub unowned : List Model → List Entry
+unowned [] = []
+unowned (code ∷ more) = record { code = code; mark = 0 } ∷ unowned more
+
+-- The history with a new last entry, as the client that added it and as the lock see it.
+abbrev pub added : Model → Model → Model
+added code (number _) = pair (entry code 1) open_end
+added code (pair first rest) = pair first (added code rest)
+
+abbrev pub recorded : Model → Model → Model
+recorded code (number _) = pair (entry code 0) closed_end
+recorded code (pair (number _) rest) = recorded code rest
+recorded code (pair (pair first _) rest) = pair (entry first 0) (recorded code rest)
+
+abbrev pub grown : Model → Model → Model × Model
+grown code whole = (added code whole, recorded code whole)
+
+-- The history as a client that sees all of it, and as the lock.
+abbrev pub opened : Model → Model
+opened (number _) = open_end
+opened (pair first rest) = pair first (opened rest)
+
+abbrev pub closed : Model → Model
+closed (number _) = closed_end
+closed (pair (number _) rest) = closed rest
+closed (pair (pair first _) rest) = pair (entry first 0) (closed rest)
+
+abbrev pub caught_up : Model → Model × Model
+caught_up whole = (opened whole, closed whole)
+
+-- A second fragment, or the first one of a ledger, that owns no entry.
+abbrev pub glimpse : Model → Model
+glimpse (number _) = open_end
+glimpse (pair (number _) rest) = glimpse rest
+glimpse (pair (pair first _) rest) = pair (entry first 0) (glimpse rest)
+
+-- A part that may give a glimpse and stay as it is.
+abbrev pub MayGlimpse : Model → Type 0
+MayGlimpse part = MaySplit (composing compose) part (part, glimpse part)
+
+abbrev pub glimpsed : Model → Model × Model
+glimpsed part = (part, glimpse part)
+
+-- Two fragments of one history: one is a first part of the other, and no entry is owned twice.
+abbrev pub agree : List Entry → List Entry → Bool
+agree [] _ = true
+agree (_ ∷ _) [] = true
+agree (first ∷ more) (other ∷ others) =
+  (same_code first.code other.code && is_free first.mark other.mark) && agree more others
+
+abbrev pub merged : List Entry → List Entry → List Entry
+merged [] others = others
+merged (first ∷ more) [] = first ∷ more
+merged (first ∷ more) (other ∷ others) =
+  record { code = first.code; mark = first.mark + other.mark } ∷ merged more others

@@ -1,0 +1,283 @@
+use core::algebra::{Algebra, Element};
+use core::cell::{HasKey, Seen};
+use core::marker::Model;
+use core::mem;
+use std::sync::KeyedMutex;
+
+use crate::record::{Mark, Record};
+
+/// The algebra of the parts of a history; see `specs/History.antt`.
+pub struct Log;
+
+unsafe impl Algebra for Log {
+    ghost compose = { specs.composing specs.history.compose };
+}
+
+/// A state that changes only by its own steps: `apply` takes it from `self.old` to `self.new`, as `step` says.
+/// Keep it in plain data, since a clause sees nothing inside a cell or a lock. A history knows only what `step` says of
+/// its states, so `step` repeats any invariant of the type that clients rely on.
+/// @req REQ-WEB-012
+pub trait Machine: Drop + Send {
+    type Command: Record + Drop;
+    type Output: Record + Drop;
+
+    ghost step: { Self → Self-Command → Self → Self-Output → Type 0 };
+
+    fn apply(&mut self, command: Self::Command) -> Self::Output
+        ensures { Self-Machine.step self.old command self.new result };
+}
+
+#[derive(Drop)]
+#[keyed_by(Machine)]
+struct Held<M: Machine> {
+    machine: M,
+    first: Seen<M>,
+    log: Element<Log>,
+    ghost records: {
+        specs.Records first.1
+          (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+          M-Command-Record.read M-Output-Record.read log.part machine
+    },
+}
+
+impl<M: Machine> HasKey for Held<M> {
+    ghost Key = { specs.Origin M };
+    ghost key = { λ held. record { name = held.log.name; first = held.first.1 } };
+}
+
+impl<M: Machine> Held<M> {
+    fn run(&mut self, own: &mut Element<Log>, command: M::Command) -> M::Output
+        requires name { own.old.name ≡ self.old.log.name }
+        requires shape { specs.IsFragment own.old.part }
+        ensures key { (self.new.log.name ≡ self.old.log.name) × (self.new.first.1 ≡ self.old.first.1) }
+        ensures stepped { M-Machine.step self.old.machine command self.new.machine result }
+        ensures name { own.new.name ≡ own.old.name }
+        ensures shape { specs.IsFragment own.new.part }
+        ensures applied {
+            specs.Applied self.old.first.1
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read (specs.history.entries_of own.old.part)
+              (specs.history.entries_of own.new.part) command result
+        }
+    {
+        let asked = command.record();
+        let output = self.machine.apply(command);
+        let answered = output.record();
+        add_entry(own, &mut self.log, Mark::pair(asked, answered));
+        output
+    }
+
+    fn glimpse(&mut self) -> Element<Log>
+        ensures key { (self.new.log.name ≡ self.old.log.name) × (self.new.first.1 ≡ self.old.first.1) }
+        ensures unchanged { self.new.machine ≡ self.old.machine }
+        ensures name { result.name ≡ self.old.log.name }
+        ensures shape { specs.IsFragment result.part }
+        ensures seen {
+            specs.Watched self.old.first.1
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read (specs.history.entries_of result.part)
+        }
+    {
+        glimpse(&mut self.log)
+    }
+    fn refresh(&mut self, own: &mut Element<Log>)
+        requires name { own.old.name ≡ self.old.log.name }
+        requires shape { specs.IsFragment own.old.part }
+        ensures key { (self.new.log.name ≡ self.old.log.name) × (self.new.first.1 ≡ self.old.first.1) }
+        ensures unchanged { self.new.machine ≡ self.old.machine }
+        ensures name { own.new.name ≡ own.old.name }
+        ensures shape { specs.IsFragment own.new.part }
+        ensures refreshed {
+            specs.Refreshed self.old.first.1
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read
+              (specs.history.entries_of own.old.part) (specs.history.entries_of own.new.part)
+        }
+    {
+        catch_up(own, &mut self.log);
+    }
+}
+
+/// Adds a command and its output to the history, as the client's own entry.
+fn add_entry(own: &mut Element<Log>, log: &mut Element<Log>, code: Mark)
+    requires names { own.old.name ≡ log.old.name }
+    requires shape { specs.IsFragment own.old.part }
+    requires whole { (history : List specs.Tree) × (log.old.part ≡ specs.history.ledger history) }
+    ensures names { (own.new.name ≡ own.old.name) × (log.new.name ≡ log.old.name) }
+    ensures shape { specs.IsFragment own.new.part }
+    ensures grown {
+        (history : List specs.Tree) → log.old.part ≡ specs.history.ledger history
+        → specs.Extends (specs.history.entries_of own.old.part) (specs.history.entries_of own.new.part) log.new.part
+            code history
+    }
+{
+    own.exchange(log);
+}
+
+/// Shows a client the whole history.
+fn catch_up(own: &mut Element<Log>, log: &mut Element<Log>)
+    requires names { own.old.name ≡ log.old.name }
+    requires shape { specs.IsFragment own.old.part }
+    requires whole { (history : List specs.Tree) × (log.old.part ≡ specs.history.ledger history) }
+    ensures names { (own.new.name ≡ own.old.name) × (log.new.name ≡ log.old.name) }
+    ensures shape { specs.IsFragment own.new.part }
+    ensures seen {
+        (history : List specs.Tree) → log.old.part ≡ specs.history.ledger history
+        → specs.CatchesUp (specs.history.entries_of own.old.part) (specs.history.entries_of own.new.part) log.new.part
+            history
+    }
+{
+    own.exchange(log);
+}
+
+fn glimpse(part: &mut Element<Log>) -> Element<Log>
+    requires { specs.MayGlimpse part.old.part }
+    ensures { part.new ≡ part.old }
+    ensures seen { result ≡ record { name = part.old.name; part = specs.history.glimpse part.old.part } }
+{
+    let (kept, seen) = mem::replace(part, Element::new()).split();
+    *part = kept;
+    seen
+}
+
+/// What one client has seen of the history of a `Shared`, and which of its entries are the client's own commands. It
+/// exists only in proofs, and takes no room. Keep it, or `join` it to another: dropping it forgets which commands were
+/// the client's own.
+/// @req REQ-WEB-012
+#[derive(Drop)]
+pub struct History {
+    part: Element<Log>,
+    ghost is_fragment: { specs.IsFragment part.part },
+}
+
+impl Model for History {
+    ghost Value = { specs.View };
+    ghost History = { λ part. record { name = part.name; entries = specs.history.entries_of part.part } };
+}
+
+impl History {
+    /// A client that has seen as much, and has run nothing.
+    pub fn share(&mut self) -> History
+        ensures { self.new ≡ self.old }
+        ensures seen { result ≡ record { name = self.old.name; entries = specs.unowned (specs.codes self.old.entries) } }
+    {
+        History { part: glimpse(&mut self.part) }
+    }
+
+    /// Joins what two clients have seen and run. Both saw one order, and no command is the own command of both.
+    pub fn join(self, other: History) -> History
+        requires { self.name ≡ other.name }
+        ensures { specs.agree self.entries other.entries ≡ true }
+        ensures joined { result ≡ record { name = self.name; entries = specs.merged self.entries other.entries } }
+    {
+        History { part: self.part.join(other.part) }
+    }
+}
+
+/// A machine that threads share, one command at a time. A contract sees the name of its history and the
+/// machine's first state.
+/// @req REQ-WEB-012
+#[derive(Drop)]
+#[keyed_by(Machine)]
+pub struct Shared<M: Machine> {
+    held: KeyedMutex<Held<M>>,
+}
+
+impl<M: Machine> Model for Shared<M> {
+    ghost Value = { specs.Origin M };
+    ghost Shared = { λ held. record { name = held.first.log.name; first = held.first.first.1 } };
+}
+
+impl<M: Machine> Shared<M> {
+    pub fn new(machine: M) -> Shared<M>
+        ensures { result.first ≡ machine }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Shared { held: KeyedMutex::new(Held { first: Seen::of(&machine), machine, log: Element::new() }) }
+    }
+
+    /// A client that has seen some first part of the history, and has run nothing. It need not have seen what another
+    /// client has: for that, use `History::share` or `History::join`.
+    #[partial]
+    #[never_panics]
+    pub fn watch(&self) -> History
+        ensures { result.name ≡ self.now.name }
+        ensures seen {
+            specs.Watched self.now.first
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read result.entries
+        }
+    {
+        let part = self.held.with(|held|
+            ensures key { (held.new.log.name ≡ held.old.log.name) × (held.new.first.1 ≡ held.old.first.1) }
+            ensures unchanged { held.new.machine ≡ held.old.machine }
+            ensures name { result.name ≡ held.old.log.name }
+            ensures shape { specs.IsFragment result.part }
+            ensures seen {
+                specs.Watched held.old.first.1
+                  (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+                  M-Command-Record.read M-Output-Record.read (specs.history.entries_of result.part)
+            }
+        { held.glimpse() });
+        History { part }
+    }
+
+    /// Runs one command, after all that `history` has seen.
+    #[partial]
+    #[never_panics]
+    pub fn apply(&self, history: &mut History, command: M::Command) -> M::Output
+        requires { history.old.name ≡ self.now.name }
+        ensures same { history.new.name ≡ self.now.name }
+        ensures applied {
+            specs.Applied self.now.first
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read history.old.entries history.new.entries
+              command result
+        }
+    {
+        let own = &mut history.part;
+        self.held.with(move |held|
+            requires name { own.old.name ≡ held.old.log.name }
+            requires shape { specs.IsFragment own.old.part }
+            ensures key { (held.new.log.name ≡ held.old.log.name) × (held.new.first.1 ≡ held.old.first.1) }
+            ensures stepped { M-Machine.step held.old.machine command held.new.machine result }
+            ensures name { own.new.name ≡ own.old.name }
+            ensures shape { specs.IsFragment own.new.part }
+            ensures applied {
+                specs.Applied held.old.first.1
+                  (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+                  M-Command-Record.read M-Output-Record.read (specs.history.entries_of own.old.part)
+                  (specs.history.entries_of own.new.part) command result
+            }
+        { held.run(own, command) })
+    }
+    /// Shows `history` more of what others ran, after all that it has seen. The contract does not say how much more.
+    #[partial]
+    #[never_panics]
+    pub fn refresh(&self, history: &mut History)
+        requires { history.old.name ≡ self.now.name }
+        ensures same { history.new.name ≡ self.now.name }
+        ensures refreshed {
+            specs.Refreshed self.now.first
+              (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+              M-Command-Record.read M-Output-Record.read history.old.entries history.new.entries
+        }
+    {
+        let own = &mut history.part;
+        self.held.with(move |held|
+            requires name { own.old.name ≡ held.old.log.name }
+            requires shape { specs.IsFragment own.old.part }
+            ensures key { (held.new.log.name ≡ held.old.log.name) × (held.new.first.1 ≡ held.old.first.1) }
+            ensures unchanged { held.new.machine ≡ held.old.machine }
+            ensures name { own.new.name ≡ own.old.name }
+            ensures shape { specs.IsFragment own.new.part }
+            ensures refreshed {
+                specs.Refreshed held.old.first.1
+                  (specs.recorded_step M-Command-Record.holds M-Output-Record.holds M-Machine.step)
+                  M-Command-Record.read M-Output-Record.read
+                  (specs.history.entries_of own.old.part) (specs.history.entries_of own.new.part)
+            }
+        { held.refresh(own) })
+    }
+}
