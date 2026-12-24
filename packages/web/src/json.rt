@@ -1,0 +1,165 @@
+use core::marker::Model;
+use rill_codec::{decode, encode, DecodeError, FromJson, ToJson};
+use rill_http::{count_named, is_tchar, Field, Reply, Request, ResponseHead};
+
+use crate::extract::{to_lower, Extract};
+use crate::middleware::first_named;
+use crate::reply::{no_store, IntoReply, Status};
+use crate::router::{empty_reply, owned};
+
+/// As an argument, the body of a request whose Content-Type is `application/json`, read as a `T`. As a result, a 200
+/// with a `T` written as JSON.
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007, REQ-WEB-018, REQ-WEB-019
+#[derive(Drop)]
+pub struct Json<T>(pub T);
+
+impl<T> Model for Json<T> {
+    ghost Value = { T };
+    ghost Json = { λ value. value };
+}
+
+impl<T: FromJson> Extract for Json<T> {
+    ghost taken = { 0 };
+    ghost extracts = { λ _ request. specs.ReadsJson T-FromJson.within T-FromJson.read request };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Json<T>, Reply> {
+        if !is_typed_json(request.head.fields.as_slice()) {
+            return Err(Status::unsupported_media_type().into_reply());
+        }
+        if count_named(request.head.fields.as_slice(), b"content-encoding") != 0 {
+            return Err(coding_refused());
+        }
+        match decode(request.body.as_slice(), T::limits()) {
+            Err(error) => Err(refusal_of(error).into_reply()),
+            Ok(value) => match T::from_json(value) {
+                None => Err(Status::unprocessable_content().into_reply()),
+                Some(argument) => Ok(Json(argument)),
+            },
+        }
+    }
+}
+
+impl<T: ToJson> IntoReply for Json<T> {
+    ghost reply_of = { λ value. specs.json_reply (T-ToJson.written value) };
+    ghost exists = { λ value. specs.is_written (T-ToJson.written value) };
+
+    fn into_reply(self) -> Reply {
+        let body = encode(&self.0.to_json());
+        let mut fields = Vec::new();
+        fields.push(Field { name: owned(b"Content-Type"), value: owned(b"application/json") });
+        fields.push(no_store());
+        Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields }, body }
+    }
+}
+
+fn refusal_of(error: DecodeError) -> Status
+    ensures { result ≡ specs.refusal_of error }
+{
+    match error {
+        DecodeError::Malformed => Status::bad_request(),
+        DecodeError::TooLong | DecodeError::TooDeep | DecodeError::TooManyValues => Status::content_too_large(),
+    }
+}
+
+fn coding_refused() -> Reply
+    ensures { result ≡ specs.coding_refused }
+    ensures framed { specs.answers result ≡ true }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(b"Accept-Encoding"), value: owned(b"identity") });
+    fields.push(no_store());
+    empty_reply(415, b"Unsupported Media Type", fields)
+}
+
+fn is_typed_json(fields: &[Field]) -> bool
+    ensures { result ≡ specs.is_typed_json fields.now }
+{
+    if count_named(fields, b"content-type") != 1 {
+        return false;
+    }
+    match first_named(fields, b"content-type") {
+        None => false,
+        Some(value) => names_type(b"application/json", value.as_slice()),
+    }
+}
+
+fn names_type(wanted: &[u8], value: &[u8]) -> bool
+    ensures { result ≡ specs.names_type wanted.now value.now }
+{
+    let mut left = value;
+    for &letter in wanted {
+        match left.split_first() {
+            None => return false,
+            Some((&byte, rest)) => {
+                if to_lower(byte) != letter {
+                    return false;
+                }
+                left = rest;
+            }
+        }
+    }
+    are_parameters(left)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Place {
+    Between,
+    Semicolon,
+    Name,
+    Equals,
+    Token,
+    Quoted,
+    Escaped,
+}
+
+fn are_parameters(value: &[u8]) -> bool
+    ensures { result ≡ specs.are_parameters types.Between value.now }
+{
+    let mut place = Place::Between;
+    for &byte in value {
+        match next_place(place, byte) {
+            None => return false,
+            Some(next) => place = next,
+        }
+    }
+    matches!(place, Place::Between | Place::Semicolon | Place::Token)
+}
+
+fn next_place(place: Place, byte: u8) -> Option<Place>
+    ensures { result ≡ specs.next_place place byte }
+{
+    match place {
+        Place::Between => match byte {
+            b' ' | b'\t' => Some(Place::Between),
+            b';' => Some(Place::Semicolon),
+            _ => None,
+        },
+        Place::Semicolon => match byte {
+            b' ' | b'\t' | b';' => Some(Place::Semicolon),
+            _ => if is_tchar(byte) { Some(Place::Name) } else { None },
+        },
+        Place::Name => if is_tchar(byte) { Some(Place::Name) } else if byte == b'=' { Some(Place::Equals) } else { None },
+        Place::Equals => if is_tchar(byte) { Some(Place::Token) } else if byte == b'"' { Some(Place::Quoted) } else { None },
+        Place::Token => match byte {
+            b' ' | b'\t' => Some(Place::Between),
+            b';' => Some(Place::Semicolon),
+            _ => if is_tchar(byte) { Some(Place::Token) } else { None },
+        },
+        Place::Quoted => match byte {
+            b'"' => Some(Place::Between),
+            b'\\' => Some(Place::Escaped),
+            _ => if is_text(byte) { Some(Place::Quoted) } else { None },
+        },
+        Place::Escaped => if is_text(byte) { Some(Place::Quoted) } else { None },
+    }
+}
+
+fn is_text(byte: u8) -> bool
+    ensures { result ≡ specs.is_escapable byte }
+{
+    byte == b'\t' || b' ' <= byte && byte != 127
+}

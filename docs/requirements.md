@@ -136,6 +136,8 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-WEB-015 | OpenAPI descriptions are generated from route definitions. | Test | v1 |
 | REQ-WEB-016 | User-facing documentation of guarantees is generated from formal specifications. | Test | later |
 | REQ-WEB-017 | OPTIONS for a path that has routes, but none for OPTIONS, gives 204 with an `Allow` that lists the path's methods and OPTIONS. | Proof | v1 |
+| REQ-WEB-018 | A JSON argument is read from a body whose single `Content-Type` is `application/json`, with any parameters, and that has no `Content-Encoding`; otherwise the reply is 415. A body that is not JSON gives 400, one past a limit 413, and JSON that is no value of the argument's type 422. The 415 comes before the others. After it, a body with too many bytes always gives 413, and one that is not JSON and is also past another limit gives 400 or 413. | Proof | v1 |
+| REQ-WEB-019 | A handler's result written as JSON gives 200 with `Content-Type: application/json` and a text of the value. | Proof | v1 |
 
 ## Serialization (CODEC) — `rill-codec`
 

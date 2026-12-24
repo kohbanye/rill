@@ -1,0 +1,93 @@
+-- @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-018
+-- What an argument that is read from a JSON body gives.
+from RattleGenerated.Prelude use [], Bool, cond, eqb, Err, false, List, None, Ok, Option, Result, Some, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌
+from Rattle.rill_codec.specs.Decoding use Decodes
+from Rattle.rill_codec.types use json-DecodeError as DecodeError, json-Json as Json, json-Limits as Limits, Malformed, TooDeep, TooLong, TooManyValues
+from Rattle.rill_http.specs.BodyFraming use values_named
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Head use Field
+from Rattle.rill_spec.specs.Bytes use Bytes, is_tchar, is_whitespace, to_lower
+from Rattle.rill_web.specs.Challenges use is_escapable, is_qdtext
+from Rattle.rill_web.specs.Dispatch use empty_reply
+from Rattle.rill_web.specs.Replies use no_store, reason_of, status_reply
+from Rattle.rill_web.types use Between, Equals, Escaped, json-Place as Place, Name, Quoted, Semicolon, Token
+
+abbrev pub content_type : Bytes
+content_type = [ 99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101 ]
+
+abbrev pub application_json : Bytes
+application_json = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 115, 111, 110 ]
+
+abbrev pub content_encoding : Bytes
+content_encoding = [ 99, 111, 110, 116, 101, 110, 116, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+-- RFC 9110 §5.6.6: parameters = *( OWS ";" OWS [ parameter ] ), parameter = token "=" ( token / quoted-string ).
+abbrev pub next_place : Place → ℕ → Option Place
+next_place Between byte = cond (is_whitespace byte) (Some Between) (cond (eqb byte 59) (Some Semicolon) None)
+next_place Semicolon byte =
+  cond (is_whitespace byte) (Some Semicolon) (cond (eqb byte 59) (Some Semicolon) (cond (is_tchar byte) (Some Name) None))
+next_place Name byte = cond (is_tchar byte) (Some Name) (cond (eqb byte 61) (Some Equals) None)
+next_place Equals byte = cond (is_tchar byte) (Some Token) (cond (eqb byte 34) (Some Quoted) None)
+next_place Token byte =
+  cond (is_tchar byte) (Some Token) (cond (is_whitespace byte) (Some Between) (cond (eqb byte 59) (Some Semicolon) None))
+next_place Quoted byte =
+  cond (eqb byte 34) (Some Between) (cond (eqb byte 92) (Some Escaped) (cond (is_qdtext byte) (Some Quoted) None))
+next_place Escaped byte = cond (is_escapable byte) (Some Quoted) None
+
+abbrev pub may_end : Place → Bool
+may_end Between = true
+may_end Semicolon = true
+may_end Name = false
+may_end Equals = false
+may_end Token = true
+may_end Quoted = false
+may_end Escaped = false
+
+-- Whether `value` goes on from `place` as parameters to its end. JSON defines none (RFC 8259 §11), so their meaning is
+-- not read, but text that is none, as of a second media type that a proxy joined with a comma, is refused.
+abbrev pub are_parameters : Place → Bytes → Bool
+are_parameters place [] = may_end place
+are_parameters place (byte ∷ rest) = elim (next_place place byte) [ None ↦ false | Some next ↦ are_parameters next rest ]
+
+-- Whether a Content-Type names the media type `wanted`, given in lower case; upper case is the same.
+abbrev pub names_type : (wanted value : Bytes) → Bool
+names_type [] value = are_parameters Between value
+names_type (_ ∷ _) [] = false
+names_type (letter ∷ wanted) (byte ∷ value) = eqb (to_lower byte) letter && names_type wanted value
+
+-- One Content-Type field, which names `application/json`. With two, parties may differ on which one counts.
+abbrev pub is_typed_json : List Field → Bool
+is_typed_json fields =
+  elim (values_named content_type fields) [
+    | [] ↦ false
+    | value ∷ more ↦ elim more [ [] ↦ names_type application_json value | _ ∷ _ ↦ false ]
+  ]
+
+-- With a content coding, the media type is that of the decoded content (RFC 9110 §8.3), and none is decoded here.
+abbrev pub is_uncoded : List Field → Bool
+is_uncoded fields = elim (values_named content_encoding fields) [ [] ↦ true | _ ∷ _ ↦ false ]
+
+-- RFC 9110 §12.5.3: a 415 for a content coding has Accept-Encoding, here `identity`, and one for another reason has none.
+abbrev pub coding_refused : Reply
+coding_refused =
+  empty_reply 415 (reason_of 415) [ record { name = [ 65, 99, 99, 101, 112, 116, 45, 69, 110, 99, 111, 100, 105, 110, 103 ]; value = [ 105, 100, 101, 110, 116, 105, 116, 121 ] }, no_store ]
+
+-- A body that is no JSON and is also past a limit on depth or values may be refused for either: see `Explains`.
+abbrev pub refusal_of : DecodeError → ℕ
+refusal_of Malformed = 400
+refusal_of TooLong = 413
+refusal_of TooDeep = 413
+refusal_of TooManyValues = 413
+
+-- 422 for JSON that is no value of the argument's type.
+abbrev pub argument_of : {T : Type 0} → (Json → Option T) → Result Json DecodeError → Result T Reply
+argument_of _ (Err error) = Err (status_reply (refusal_of error))
+argument_of read (Ok value) = elim (read value) [ None ↦ Err (status_reply 422) | Some argument ↦ Ok argument ]
+
+abbrev pub ReadsJson : {T : Type 0} → Limits → (Json → Option T) → Request → Result T Reply → Type 0
+ReadsJson limits read request argument =
+  cond (is_typed_json request.head.fields)
+    (cond (is_uncoded request.head.fields)
+      ((decoded : Result Json DecodeError) × Decodes limits request.body decoded × (argument ≡ argument_of read decoded))
+      (argument ≡ Err coding_refused))
+    (argument ≡ Err (status_reply 415))
