@@ -53,27 +53,28 @@ const EINTR: u16 = 4;
 const EIO: u16 = 5;
 
 /// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
-fn write_all<H: Respond>(config: &Config, handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
+fn write_all(config: &Config, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
     requires io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.old × specs.Owes service connection io.old bytes.now
-          × (specs.is_over connection io.old ≡ false)
+        (served : List specs.Served) × specs.Sends (specs.service_from config.now served) connection io.old bytes.now
     }
     always io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Own (λ calls. specs.Serving service calls
-          × specs.Talks service connection io.old calls) io.log
+        specs.Own (λ calls. (served : List specs.Served)
+          → let service = specs.service_from config.now served in
+            specs.Sends service connection io.old bytes.now
+          → specs.Serving service calls × specs.Talks service connection io.old calls) io.log
     }
     ensures io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.new
-          × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
-            × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
-            × (specs.received connection io.new ≡ specs.received connection io.old)
-            × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old))
-          × specs.Talks service connection io.old io.new
-          × ((result ≡ Ok tt) ⊎ specs.Broke connection io.new)
-          × (result ≡ Ok tt → specs.is_over connection io.new ≡ false)
+        (served : List specs.Served)
+          → let service = specs.service_from config.now served in
+            specs.Sends service connection io.old bytes.now
+          → specs.Serving service io.new
+            × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
+              × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
+              × (specs.received connection io.new ≡ specs.received connection io.old)
+              × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old))
+            × specs.Talks service connection io.old io.new
+            × ((result ≡ Ok tt) ⊎ specs.Broke connection io.new)
+            × (result ≡ Ok tt → specs.is_over connection io.new ≡ false)
     }
 {
     while bytes.len() > 0 {
@@ -95,22 +96,25 @@ fn write_all<H: Respond>(config: &Config, handler: &H, connection: u32, mut byte
 }
 
 /// Answers the requests on `connection` until it ends, is refused, or asks to close.
-fn answer<H: Respond>(config: &Config, handler: &H, connection: u32) -> Result<(), Errno>
+fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, connection: u32) -> Result<(), Errno>
     requires valid { specs.is_config config.now ≡ true }
     requires io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.old × specs.Answering service connection io.old 0 false []
-          × (specs.is_over connection io.old ≡ false)
+        (served : List specs.Served) × specs.Fresh (specs.service_from config.now served) connection io.old
     }
     always io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Own (λ calls. specs.Serving service calls
-          × specs.Talks service connection io.old calls) io.log
+        specs.Own (λ calls. (served : List specs.Served)
+          → specs.Fresh (specs.service_from config.now served) connection io.old
+          → (last : J) × specs.Adds config.now (H-Respond.acts handler.now) journal.old last served
+              (specs.opened_at connection io.old)
+              (λ service. specs.Serving service calls × specs.Talks service connection io.old calls)) io.log
     }
     ensures io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.new × specs.Talks service connection io.old io.new
-          × specs.Ended service connection io.new
+        (served : List specs.Served)
+          → specs.Fresh (specs.service_from config.now served) connection io.old
+          → specs.Adds config.now (H-Respond.acts handler.now) journal.old journal.new served
+              (specs.opened_at connection io.old)
+              (λ service. specs.Serving service io.new × specs.Talks service connection io.old io.new
+                × specs.Ended service connection io.new)
     }
 {
     let mut buffer: Vec<u8> = Vec::new();
@@ -134,8 +138,8 @@ fn answer<H: Respond>(config: &Config, handler: &H, connection: u32) -> Result<(
         let mut out = Vec::new();
         let input = buffer.as_slice();
         let progress =
-            converse(&config.limits, &config.body_limits, handler, input, continued, &mut decoder, &mut out);
-        write_all(config, handler, connection, out.as_slice())?;
+            converse(&config.limits, &config.body_limits, handler, journal, input, continued, &mut decoder, &mut out);
+        write_all(config, connection, out.as_slice())?;
         match progress {
             Progress::Closed => return Ok(()),
             Progress::Open { consumed, continued: next } => {
@@ -167,22 +171,27 @@ fn is_transient(errno: isize) -> bool
         || errno == 113
 }
 
-/// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`. `listener` is a
-/// blocking socket: `accept4` waits for the next connection. Returns 1 when `accept4` fails for good, leaving
-/// `listener` for the caller to close.
+/// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`, which takes
+/// `journal` from one request to the next. `listener` is a blocking socket: `accept4` waits for the next connection.
+/// Returns 1 when `accept4` fails for good, leaving `listener` for the caller to close.
 /// @req REQ-HTTP-005, REQ-HTTP-007, REQ-IO-004
-pub fn serve<H: Respond>(config: &Config, handler: &H, listener: u32) -> u8
+pub fn serve<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires io { specs.Serving (specs.service_of config.now (H-Respond.replies handler.now)) io.old }
+    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.new
-          × specs.Steps service (specs.listening listener) io.old io.new (specs.closing listener)
+        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length io.new) journal.old
+              journal.new
+          (λ service. specs.Serving service io.new
+            × specs.Steps service (specs.listening listener) io.old io.new (specs.closing listener))
     }
     always io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Own (specs.Serves service listener io.old) io.log
+        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → (last : J)
+            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length calls) journal.old
+                last
+              (λ service. specs.Serves service listener io.old calls)) io.log
     }
 {
     'accepting: loop {
@@ -199,7 +208,7 @@ pub fn serve<H: Respond>(config: &Config, handler: &H, listener: u32) -> u8
         if connection == listener {
             continue 'accepting;
         }
-        let _ = answer(config, handler, connection);
+        let _ = answer(config, handler, journal, connection);
         unsafe { linux::close(connection) };
     }
 }
@@ -212,19 +221,24 @@ fn loopback(port: u16) -> [u8; 16]
 
 /// Sets `listener` up to listen on 127.0.0.1:`port`, and serves its connections with `handler`. Returns 1 if it cannot,
 /// or when `serve` does, leaving `listener` for the caller to close.
-fn listen_on<H: Respond>(config: &Config, handler: &H, listener: u32, port: u16) -> u8
+fn listen_on<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32, port: u16) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires io { specs.Serving (specs.service_of config.now (H-Respond.replies handler.now)) io.old }
+    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.new
-          × specs.Steps service (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener)
+        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length io.new) journal.old
+              journal.new
+          (λ service. specs.Serving service io.new
+            × specs.Steps service (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener))
     }
     always io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Own (λ calls. specs.Serving service calls
-          × specs.Follows service (specs.created (specs.loopback port) listener) io.old calls) io.log
+        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → (last : J)
+            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length calls) journal.old
+                last
+              (λ service. specs.Serving service calls
+                × specs.Follows service (specs.created (specs.loopback port) listener) io.old calls)) io.log
     }
 {
     let reuse = [1, 0, 0, 0];
@@ -237,25 +251,30 @@ fn listen_on<H: Respond>(config: &Config, handler: &H, listener: u32, port: u16)
     if linux::listen(listener, BACKLOG) != 0 {
         return 1;
     }
-    serve(config, handler, listener)
+    serve(config, handler, journal, listener)
 }
 
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the limits of `config`.
-/// Returns 1 if it cannot listen, or when
-/// `serve` does, after closing the listener.
+/// Returns 1 if it cannot listen, or when `serve` does, after closing the listener. What it promises is what
+/// it needs, so a program may call it again.
 /// @req REQ-HTTP-005, REQ-HTTP-007, REQ-IO-004
-pub fn run_with<H: Respond>(config: &Config, handler: &H, port: u16) -> u8
+pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, port: u16) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires io { specs.Serving (specs.service_of config.now (H-Respond.replies handler.now)) io.old }
+    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Serving service io.new
-          × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done
+        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length io.new) journal.old
+              journal.new
+          (λ service. specs.Serving service io.new
+            × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done)
     }
     always io {
-        let service = specs.service_of config.now (H-Respond.replies handler.now) in
-        specs.Own (specs.Starts service (specs.loopback port) io.old) io.log
+        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
+          → (last : J)
+            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) (length calls) journal.old
+                last
+              (λ service. specs.Starts service (specs.loopback port) io.old calls)) io.log
     }
 {
     let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -263,7 +282,7 @@ pub fn run_with<H: Respond>(config: &Config, handler: &H, port: u16) -> u8
         return 1;
     }
     let listener = opened as u32;
-    let status = listen_on(config, handler, listener, port);
+    let status = listen_on(config, handler, journal, listener, port);
     unsafe { linux::close(listener) };
     status
 }
@@ -271,20 +290,25 @@ pub fn run_with<H: Respond>(config: &Config, handler: &H, port: u16) -> u8
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the default limits. Returns 1 if it
 /// cannot listen, or when `serve` does, after closing the listener.
 /// @req REQ-HTTP-007, REQ-IO-004
-pub fn run<H: Respond>(handler: &H, port: u16) -> u8
-    requires io { specs.Serving (specs.by_default (H-Respond.replies handler.now)) io.old }
+pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
+    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from specs.default_config prior) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        let service = specs.by_default (H-Respond.replies handler.now) in
-        specs.Serving service io.new
-          × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done
+        (prior : List specs.Served) → specs.Serving (specs.service_from specs.default_config prior) io.old
+          → specs.Accounted specs.default_config (H-Respond.acts handler.now) prior (length io.old) (length io.new) journal.old
+              journal.new
+          (λ service. specs.Serving service io.new
+            × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done)
     }
     always io {
-        let service = specs.by_default (H-Respond.replies handler.now) in
-        specs.Own (specs.Starts service (specs.loopback port) io.old) io.log
+        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from specs.default_config prior) io.old
+          → (last : J)
+            × specs.Accounted specs.default_config (H-Respond.acts handler.now) prior (length io.old) (length calls) journal.old
+                last
+              (λ service. specs.Starts service (specs.loopback port) io.old calls)) io.log
     }
 {
-    run_with(&Config::defaults(), handler, port)
+    run_with(&Config::defaults(), handler, journal, port)
 }
 
 #[test]
