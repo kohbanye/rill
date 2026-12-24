@@ -3,7 +3,8 @@ use core::marker::Model;
 use crate::words::{is_string, push_int16, push_int32, push_string, starts_with};
 
 /// A message that can't be written, or that the server would read as another one than was meant: a text holds a zero
-/// byte, the name of a user, database, statement or portal is longer than 63 bytes, the session has no user or a
+/// byte, the name of a user, database, statement or portal is longer than 63 bytes, that of a statement or portal is not
+/// ASCII, the session has no user or a
 /// parameter that it may not name, a SASL mechanism's name is none, there are more than 65535 arguments, more than
 /// 2147483647 rows are asked for, or it is longer than 2 GiB. The server has limits of its own, and closes the
 /// connection at a message past them.
@@ -56,6 +57,20 @@ fn is_name(name: &[u8]) -> bool
     is_string(name) && name.len() <= 63
 }
 
+fn is_label(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_label name.now }
+{
+    if name.len() > 63 {
+        return false;
+    }
+    for &byte in name {
+        if byte == 0 || byte > 127 {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_parameter_value(name: &[u8], value: &[u8]) -> bool
     ensures { result ≡ specs.is_parameter_value name.now value.now }
 {
@@ -101,11 +116,11 @@ pub fn startup(out: &mut Vec<u8>, user: &[u8], others: &[(Vec<u8>, Vec<u8>)]) ->
 pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Unsendable>
     ensures result {
         result ≡ specs.answer
-          (specs.is_name statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+          (specs.is_label statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
     }
     ensures out {
         out.new ≡ out.old ++ specs.written
-          (specs.is_name statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
+          (specs.is_label statement.now && specs.is_string query.now && specs.fits (specs.parse_body statement.now query.now))
           (specs.message 80 (specs.parse_body statement.now query.now))
     }
 {
@@ -113,7 +128,7 @@ pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Un
     push_string(&mut body, statement);
     push_string(&mut body, query);
     push_int16(&mut body, 0);
-    send(out, b'P', is_name(statement) && is_string(query), body.as_slice())
+    send(out, b'P', is_label(statement) && is_string(query), body.as_slice())
 }
 
 /// Gives a prepared statement its arguments, where `None` is NULL, and names the result `portal`.
@@ -131,7 +146,10 @@ pub fn bind(out: &mut Vec<u8>, portal: &[u8], statement: &[u8], arguments: &[Opt
           (specs.message 66 (specs.bind_body portal.now statement.now arguments.now))
     }
 {
-    if !is_name(portal) || !is_name(statement) || arguments.len() > 65535 || !are_arguments(arguments) {
+    if !is_label(portal) || !is_label(statement) || arguments.len() > 65535 || !are_arguments(arguments) {
+        return Err(Unsendable);
+    }
+    if !are_within(arguments, 2147483635 - portal.len() - statement.len()) {
         return Err(Unsendable);
     }
     let mut body = Vec::new();
@@ -144,6 +162,23 @@ pub fn bind(out: &mut Vec<u8>, portal: &[u8], statement: &[u8], arguments: &[Opt
     }
     push_int16(&mut body, 0);
     send(out, b'B', true, body.as_slice())
+}
+
+fn are_within(arguments: &[Option<Vec<u8>>], limit: usize) -> bool
+    ensures { result ≡ leb (length (specs.arguments arguments.now)) limit }
+{
+    let mut left = limit;
+    for argument in arguments {
+        let size = match argument {
+            None => 0,
+            Some(bytes) => bytes.len(),
+        };
+        if left < 4 || left - 4 < size {
+            return false;
+        }
+        left = left - 4 - size;
+    }
+    true
 }
 
 fn are_arguments(arguments: &[Option<Vec<u8>>]) -> bool
@@ -174,16 +209,16 @@ fn push_argument(out: &mut Vec<u8>, argument: &Option<Vec<u8>>)
 /// Runs a portal for at most `rows` rows, or for all of them if `rows` is 0.
 /// @req REQ-DB-001
 pub fn execute(out: &mut Vec<u8>, portal: &[u8], rows: u32) -> Result<(), Unsendable>
-    ensures result { result ≡ specs.answer (specs.is_name portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows)) }
+    ensures result { result ≡ specs.answer (specs.is_label portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows)) }
     ensures out {
-        out.new ≡ out.old ++ specs.written (specs.is_name portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows))
+        out.new ≡ out.old ++ specs.written (specs.is_label portal.now && leb rows 2147483647 && specs.fits (specs.execute_body portal.now rows))
           (specs.message 69 (specs.execute_body portal.now rows))
     }
 {
     let mut body = Vec::new();
     push_string(&mut body, portal);
     push_int32(&mut body, rows as usize);
-    send(out, b'E', is_name(portal) && rows <= 2147483647, body.as_slice())
+    send(out, b'E', is_label(portal) && rows <= 2147483647, body.as_slice())
 }
 
 fn named(sort: Sort, name: &[u8]) -> Vec<u8>
@@ -202,30 +237,30 @@ fn named(sort: Sort, name: &[u8]) -> Vec<u8>
 /// @req REQ-DB-001
 pub fn describe(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
     ensures result {
-        result ≡ specs.answer (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+        result ≡ specs.answer (specs.is_label name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
     }
     ensures out {
         out.new ≡ out.old
-          ++ specs.written (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+          ++ specs.written (specs.is_label name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
             (specs.message 68 (specs.named_body (specs.sort_byte sort) name.now))
     }
 {
-    send(out, b'D', is_name(name), named(sort, name).as_slice())
+    send(out, b'D', is_label(name), named(sort, name).as_slice())
 }
 
 /// Lets the server forget a statement or a portal.
 /// @req REQ-DB-001
 pub fn close(out: &mut Vec<u8>, sort: Sort, name: &[u8]) -> Result<(), Unsendable>
     ensures result {
-        result ≡ specs.answer (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+        result ≡ specs.answer (specs.is_label name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
     }
     ensures out {
         out.new ≡ out.old
-          ++ specs.written (specs.is_name name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
+          ++ specs.written (specs.is_label name.now && specs.fits (specs.named_body (specs.sort_byte sort) name.now))
             (specs.message 67 (specs.named_body (specs.sort_byte sort) name.now))
     }
 {
-    send(out, b'C', is_name(name), named(sort, name).as_slice())
+    send(out, b'C', is_label(name), named(sort, name).as_slice())
 }
 
 /// Ends a group of messages: the server answers all of them, and after an error skips to this one.
