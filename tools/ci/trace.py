@@ -7,14 +7,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
-UNSEARCHED = {REQUIREMENTS, Path(__file__).resolve(), ROOT / "tools" / "ci" / "trace_test.py"}
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
-TAGGED_IDS = r"\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)"
-REQ_TAG = re.compile(r"@req" + TAGGED_IDS)
-PART_TAG = re.compile(r"@req-part" + TAGGED_IDS)
-TAG_COMMENT = re.compile(r"^\s*(?:--|//[/!]?)\s*(@.*)")
-WHOLE_TAG = re.compile(r"@req(?:-part)?" + TAGGED_IDS + r"\s*")
+TAG_COMMENT = re.compile(r"\s*(?:--|//[/!]?|#)\s*(@.*)")
+TAG = re.compile(r"@(req|req-part)\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)\s*")
+STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+STRAY_TAG = re.compile(r"(?<!\w)@\s*req", re.IGNORECASE)
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -67,36 +65,35 @@ def searched_files():
         subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in SEARCHED_SUFFIXES and path not in UNSEARCHED:
+            if path.suffix in SEARCHED_SUFFIXES and path not in (REQUIREMENTS, Path(__file__).resolve()):
                 yield path
 
 
-def find_citations(pattern):
-    citations = []
+def read_tag(line):
+    comment = TAG_COMMENT.match(line)
+    tag = comment and TAG.fullmatch(comment.group(1))
+    return (tag.group(1), re.findall(REQUIREMENT_ID, tag.group(2))) if tag else None
+
+
+def is_malformed(line):
+    return not read_tag(line) and bool(TAG_COMMENT.match(line) or STRAY_TAG.search(STRING.sub("", line)))
+
+
+def find_citations(report):
+    citations = {"req": [], "req-part": []}
     for path in searched_files():
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(lines, 1):
-            for tag in pattern.finditer(line):
-                for requirement_id in re.findall(REQUIREMENT_ID, tag.group(1)):
-                    citations.append((requirement_id, path.relative_to(ROOT), line_number))
-    return citations
-
-
-def malformed_tag(line):
-    comment = TAG_COMMENT.match(line)
-    return comment and not WHOLE_TAG.fullmatch(comment.group(1))
-
-
-def check_tags(report):
-    for path in searched_files():
-        if path.suffix not in SPECIFICATION_SUFFIXES:
-            continue
-        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if malformed_tag(line):
-                report.error("{}:{}: malformed tag {!r}".format(path.relative_to(ROOT), line_number, line.strip()))
+            tag = read_tag(line)
+            if tag:
+                kind, requirement_ids = tag
+                citations[kind] += [(rid, path.relative_to(ROOT), line_number) for rid in requirement_ids]
+            elif path.suffix in SPECIFICATION_SUFFIXES and is_malformed(line):
+                report.error("{}:{}: malformed tag in {!r}".format(path.relative_to(ROOT), line_number, line.strip()))
+    return citations["req"], citations["req-part"]
 
 
 def main():
@@ -107,9 +104,7 @@ def main():
 
     report = Report()
     requirements = read_requirements(report)
-    check_tags(report)
-    citations = find_citations(REQ_TAG)
-    parts = find_citations(PART_TAG)
+    citations, parts = find_citations(report)
 
     for requirement_id, path, line_number in citations + parts:
         if requirement_id not in requirements:

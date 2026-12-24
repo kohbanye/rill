@@ -40,7 +40,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
-`trace.py` fails on malformed or duplicate requirement IDs, on `@req` tags that cite unknown ones, and on comment lines of `.antt` and `.rt` files that start with `@` but are no well-formed tag. It reports v1 proof requirements that no specification or contract cites yet, and those that a `@req-part REQ-AREA-NNN` tag marks as stated only in part. With `--strict` it fails on both.
+`trace.py` fails on malformed or duplicate requirement IDs, on `@req` tags that cite unknown ones, and on malformed tags in `.antt` and `.rt` files. A tag is a comment line of its own, with nothing after its IDs. It reports v1 proof requirements that no specification or contract cites yet, and those that a `@req-part REQ-AREA-NNN` tag marks as stated only in part. With `--strict` it fails on both.
 
 `policy.py` fails on:
 
