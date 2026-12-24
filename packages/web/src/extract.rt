@@ -5,6 +5,7 @@ use crate::reply::IntoReply;
 use crate::router::{bad_request, empty_reply, owned, split_captures, Handle};
 
 ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.rill_http.specs use leaving_journal };
 
 fn is_hexdig(byte: u8) -> bool
     ensures { result ≡ specs.is_hexdig byte }
@@ -284,26 +285,73 @@ impl<H> Model for With<H> {
     ghost With = { λ handler. handler };
 }
 
-impl<H: Answer> Handle for With<H> {
+impl<J, H: Answer> Handle<J> for With<H> {
     ghost reads = { H-Input-Extract.taken };
-    ghost replies = {
-        λ handler captures request reply.
+    ghost acts = {
+        λ handler captures. leaving_journal (λ request reply.
           specs.answered (H-Input-Extract.extracted (take (specs.taken_count H-Input-Extract.taken) captures) request)
             (λ input.
               specs.returned H-Output-IntoReply.exists H-Output-IntoReply.reply_of
                 (H-Answer.outputs handler input request))
-            reply
+            reply)
     };
 
     fn reads() -> usize {
         H::Input::taken()
     }
 
-    fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply {
+    fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
         let (own, _) = split_captures(captures, H::Input::taken());
         match H::Input::extract(own, request) {
             Err(rejection) => rejection,
             Ok(input) => self.0.answer(input, request).into_reply(),
+        }
+    }
+}
+
+/// A handler that keeps a journal from one request to the next: its contract may relate its reply to what earlier
+/// requests left there. It is called as an `Answer` is, and a request that it is not called for leaves the journal as
+/// it was.
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007, REQ-WEB-008
+pub trait Track<J>: Drop {
+    type Input: Extract;
+    type Output: IntoReply;
+
+    ghost outputs: { Self → Self-Input → specs.Request → (before : J) → Self-Output → (after : J) → Type 0 };
+
+    fn answer(&self, journal: &mut J, input: Self::Input, request: &Request) -> Self::Output
+        ensures { Self-Track.outputs self.now input request.now journal.old result journal.new };
+}
+
+#[derive(Drop)]
+pub struct Tracking<H>(pub H);
+
+impl<H> Model for Tracking<H> {
+    ghost Value = { H };
+    ghost Tracking = { λ handler. handler };
+}
+
+impl<J, H: Track<J>> Handle<J> for Tracking<H> {
+    ghost reads = { H-Input-Extract.taken };
+    ghost acts = {
+        λ handler captures before request.
+          specs.answered_keeping
+            (H-Input-Extract.extracted (take (specs.taken_count H-Input-Extract.taken) captures) request)
+            (λ input before reply after.
+              specs.returned H-Output-IntoReply.exists H-Output-IntoReply.reply_of
+                (λ output. H-Track.outputs handler input request before output after) reply)
+            before
+    };
+
+    fn reads() -> usize {
+        H::Input::taken()
+    }
+
+    fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
+        let (own, _) = split_captures(captures, H::Input::taken());
+        match H::Input::extract(own, request) {
+            Err(rejection) => rejection,
+            Ok(input) => self.0.answer(journal, input, request).into_reply(),
         }
     }
 }

@@ -13,11 +13,11 @@ mod state;
 pub use access::{Access, Guard, Protected};
 pub use middleware::{Cors, CorsPolicy, Limited};
 pub use openapi::Endpoint;
-pub use extract::{Answer, Body, Extract, FromHead, Number, Query, Text, With};
+pub use extract::{Answer, Body, Extract, FromHead, Number, Query, Text, Track, Tracking, With};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{End, Handle, Route, Router, Routes, Segment};
 pub use record::{Mark, Record};
-pub use state::{History, Machine, Shared};
+pub use state::{Client, History, Machine, Shared};
 
 #[cfg(test)]
 use rill_http::{Field, Reply, Request, RequestHead, Respond, ResponseHead};
@@ -29,17 +29,17 @@ ghost { from Rattle.rill_http.specs use leaving_journal };
 struct Echo;
 
 #[cfg(test)]
-impl Handle for Echo {
+impl<J> Handle<J> for Echo {
     ghost reads = { 1 };
-    ghost replies = {
-        λ _ captures _ reply. reply ≡ record { head = record { status = 200; reason = []; fields = [] }; body = elim captures [ [] ↦ [] | first ∷ _ ↦ first ] }
+    ghost acts = {
+        λ _ captures. leaving_journal (λ _ reply. reply ≡ record { head = record { status = 200; reason = []; fields = [] }; body = elim captures [ [] ↦ [] | first ∷ _ ↦ first ] })
     };
 
     fn reads() -> usize {
         1
     }
 
-    fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply {
+    fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
         let mut body = Vec::new();
         match captures.split_first() {
             None => {}
@@ -346,7 +346,7 @@ fn guards_answer_401_403_or_the_handler()
     panics_only_if { ⊤ }
 {
     let guard = Guard::new(Keys, Whoami);
-    let anonymous = guard.handle(&[], &request(b"GET", b"/me"));
+    let anonymous = guard.handle(&mut (), &[], &request(b"GET", b"/me"));
     assert!(anonymous.head.status == 401 && anonymous.head.fields.len() == 2);
     assert!(anonymous.head.fields[0].value.as_slice() == b"Bearer realm=\"rill\"");
     let mut asked = request(b"GET", b"/me");
@@ -355,17 +355,17 @@ fn guards_answer_401_403_or_the_handler()
     let mut key = Vec::new();
     key.extend_from_slice(b"Bearer s3cret");
     asked.head.fields.push(Field { name, value: key });
-    assert!(guard.handle(&[], &asked).head.status == 204);
+    assert!(guard.handle(&mut (), &[], &asked).head.status == 204);
     let mut elsewhere = request(b"GET", b"/me");
     let mut other = Vec::new();
     other.extend_from_slice(b"X-Test");
     let mut copied = Vec::new();
     copied.extend_from_slice(b"Bearer s3cret");
     elsewhere.head.fields.push(Field { name: other, value: copied });
-    assert!(guard.handle(&[], &elsewhere).head.status == 401);
+    assert!(guard.handle(&mut (), &[], &elsewhere).head.status == 401);
     asked.head.method = Vec::new();
     asked.head.method.extend_from_slice(b"POST");
-    let denied = guard.handle(&[], &asked);
+    let denied = guard.handle(&mut (), &[], &asked);
     assert!(denied.head.status == 403 && denied.head.fields.len() == 2);
     assert!(denied.head.fields[0].value.as_slice() == b"Bearer error=\"insufficient_scope\"");
 }
@@ -441,7 +441,7 @@ fn describes_routes_in_openapi()
         router::owned(b"GET"),
         users,
         Echo,
-        Route::new(router::owned(b"COPY"), same_users, Echo, Route::new(router::owned(b"GET"), files, Echo, End)),
+        Route::<(), _, _>::new(router::owned(b"COPY"), same_users, Echo, Route::new(router::owned(b"GET"), files, Echo, End)),
     ));
     let document = router.openapi(b"Rill", b"1");
     assert!(
@@ -494,4 +494,41 @@ fn shares_a_machine()
     shared.refresh(&mut joined);
     let last = if first == 7 { 2 } else { 1 };
     assert!(shared.apply(&mut joined, 0) == last);
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Store;
+
+#[cfg(test)]
+impl<'a> Track<Client<'a, Register>> for Store {
+    type Input = Number;
+    type Output = Vec<u8>;
+
+    ghost outputs = { λ _ _ _ _ _ _. ⊤ };
+
+    #[partial]
+    fn answer(&self, register: &mut Client<'a, Register>, input: Number, request: &Request) -> Vec<u8> {
+        let Number(value) = input;
+        let mut text = Vec::new();
+        rill_http::push_decimal(register.run(value), &mut text);
+        text
+    }
+}
+
+/// @req REQ-WEB-008
+#[test]
+#[partial]
+fn hands_the_state_from_one_request_to_the_next()
+    panics_only_if { ⊤ }
+{
+    let shared = Shared::new(Register { value: 0 });
+    let mut pattern = Vec::new();
+    pattern.push(Segment::Capture);
+    let router = Router::new(Route::new(router::owned(b"PUT"), pattern, Tracking(Store), End));
+    let mut register = Client::new(&shared);
+    assert!(router.respond(&mut register, &request(b"PUT", b"/5")).body.as_slice() == b"0");
+    assert!(router.respond(&mut register, &request(b"PUT", b"/x")).head.status == 400);
+    assert!(router.respond(&mut register, &request(b"GET", b"/9")).head.status == 405);
+    assert!(router.respond(&mut register, &request(b"PUT", b"/7")).body.as_slice() == b"5");
 }

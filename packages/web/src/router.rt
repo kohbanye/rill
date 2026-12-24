@@ -1,25 +1,25 @@
-use core::marker::Model;
+use core::marker::{Model, PhantomData};
 use rill_http::{Field, Reply, Request, ResponseHead};
 
 use rill_http::{is_asterisk, names_server, path_of};
 
 use crate::openapi::{Endpoint, openapi};
 
-ghost { from Rattle.rill_http.specs use leaving_journal };
+ghost { from Rattle.rill_http.specs use Acts };
 
-/// Which replies a handler may give, from the segments that its pattern captured and the request. It is given exactly
-/// `reads` captures, the first that its route captured.
+/// What a handler may do, from the segments that its pattern captured: which reply it may give to a request, and what
+/// becomes of the journal. It is given exactly `reads` captures, the first that its route captured.
 /// @req REQ-WEB-003, REQ-WEB-005, REQ-WEB-009
-pub trait Handle: Drop {
-    ghost replies: { Self → List (List ℕ) → specs.Request → specs.Reply → Type 0 };
+pub trait Handle<J>: Drop {
+    ghost acts: { Self → List (List ℕ) → Acts J };
     ghost reads: { ℕ };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Handle.reads };
 
-    fn handle(&self, captures: &[Vec<u8>], request: &Request) -> Reply
+    fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply
         requires captures { length captures.now ≡ Self-Handle.reads }
-        ensures { Self-Handle.replies self.now captures.now request.now result }
+        ensures { Self-Handle.acts self.now captures.now journal.old request.now result journal.new }
         ensures framed { specs.answers result ≡ true };
 }
 
@@ -42,16 +42,20 @@ impl Model for Segment {
 /// A table of routes, tried in order. Only a table that the build accepts can be called, and only with the path
 /// and method of the request, or with GET for a HEAD request.
 /// @req REQ-WEB-002, REQ-WEB-003, REQ-WEB-009
-pub trait Routes: Drop {
-    ghost table: { Self → specs.Table };
+pub trait Routes<J>: Drop {
+    ghost table: { Self → specs.JournalTable J };
 
-    fn call(&self, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply>
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply>
         requires { specs.accepted (specs.routes_of (Self-Routes.table self.now)) ≡ true }
         requires path { specs.path_of request.now.head.target ≡ Some path.now }
         requires method {
             (method.now ≡ request.now.head.method) ⊎ ((request.now.head.method ≡ specs.head) × (method.now ≡ specs.get))
         }
-        ensures { specs.Found (Self-Routes.table self.now) method.now path.now request.now result };
+        ensures {
+            specs.Found (specs.between_journals (Self-Routes.table self.now) journal.old journal.new) method.now
+              path.now request.now result
+        }
+        ensures missed { result ≡ None → journal.new ≡ journal.old };
 
     fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
         ensures { out.new ≡ out.old ++ specs.methods_for (Self-Routes.table self.now) path.now };
@@ -69,10 +73,10 @@ impl Model for End {
     ghost End = { tt };
 }
 
-impl Routes for End {
+impl<J> Routes<J> for End {
     ghost table = { λ _. [] };
 
-    fn call(&self, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
         None
     }
 
@@ -81,48 +85,49 @@ impl Routes for End {
     fn describe(&self, out: &mut Vec<Endpoint>) {}
 }
 
-#[derive(Drop)]
+#[derive_where(Drop)]
 #[keyed_by(Handle)]
-pub struct Route<H: Handle, Next> {
+pub struct Route<J, H: Handle<J>, Next: Drop> {
     method: Vec<u8>,
     pattern: Vec<Segment>,
     handler: H,
     next: Next,
+    journal: PhantomData<J>,
     ghost captures: { H-Handle.reads ≤ specs.captures_in pattern },
 }
 
-impl<H: Handle, Next> Model for Route<H, Next> {
+impl<J, H: Handle<J>, Next: Drop> Model for Route<J, H, Next> {
     ghost Value = { List ℕ × specs.Pattern × H × Next };
-    ghost Route = { λ method pattern handler next. (method, pattern, handler, next) };
+    ghost Route = { λ method pattern handler next journal. (method, pattern, handler, next) };
 }
 
-impl<H: Handle, Next: Routes> Route<H, Next> {
+impl<J, H: Handle<J>, Next: Routes<J>> Route<J, H, Next> {
     /// A route gives its handler at least as many captures as it reads.
     /// @req REQ-WEB-001, REQ-WEB-005
-    pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Route<H, Next>
+    pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Route<J, H, Next>
         requires captures { H-Handle.reads ≤ specs.captures_in pattern }
         ensures { result ≡ (method, pattern, handler, next) }
     {
-        Route { method, pattern, handler, next }
+        Route { method, pattern, handler, next, journal: PhantomData }
     }
 }
 
-impl<H: Handle, Next: Routes> Routes for Route<H, Next> {
+impl<J, H: Handle<J>, Next: Routes<J>> Routes<J> for Route<J, H, Next> {
     ghost table = {
         λ route.
           (record { method = route.0; pattern = route.1 },
-            λ captures. H-Handle.replies route.2 (take (specs.taken_count H-Handle.reads) captures))
+            λ captures. H-Handle.acts route.2 (take (specs.taken_count H-Handle.reads) captures))
             ∷ Next-Routes.table route.3
     };
 
-    fn call(&self, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
         if same(self.method.as_slice(), method) && matches(self.pattern.as_slice(), path) {
             let mut captures = Vec::new();
             capture_into(self.pattern.as_slice(), path, &mut captures);
             let (read, _) = split_captures(captures.as_slice(), H::reads());
-            return Some(with_bytes(self.handler.handle(read, request)));
+            return Some(with_bytes(self.handler.handle(journal, read, request)));
         }
-        self.next.call(method, path, request)
+        self.next.call(journal, method, path, request)
     }
 
     fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
@@ -265,24 +270,25 @@ fn capture_into(pattern: &[Segment], path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
 
 /// Answers each request from a table of routes that the build has checked for conflicts.
 /// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-009
-#[derive(Drop)]
+#[derive_where(Drop)]
 #[keyed_by(Routes)]
-pub struct Router<T: Routes> {
+pub struct Router<J, T: Routes<J>> {
     routes: T,
+    journal: PhantomData<J>,
     ghost accepted: { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true },
 }
 
-impl<T: Routes> Model for Router<T> {
+impl<J, T: Routes<J>> Model for Router<J, T> {
     ghost Value = { T };
-    ghost Router = { λ routes. routes };
+    ghost Router = { λ routes journal. routes };
 }
 
-impl<T: Routes> Router<T> {
-    pub fn new(routes: T) -> Router<T>
+impl<J, T: Routes<J>> Router<J, T> {
+    pub fn new(routes: T) -> Router<J, T>
         requires { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true }
         ensures { result ≡ routes }
     {
-        Router { routes }
+        Router { routes, journal: PhantomData }
     }
 
     /// The OpenAPI document of the routes, for an API with this title and version.
@@ -297,18 +303,25 @@ impl<T: Routes> Router<T> {
         openapi(title, version, endpoints.as_slice())
     }
 
-    fn answer(&self, method: &[u8], path: &[Vec<u8>], request: &Request) -> Reply
+    fn answer(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Reply
         requires { method.now ≡ request.now.head.method }
         requires path { specs.path_of request.now.head.target ≡ Some path.now }
-        ensures { specs.dispatch_path (T-Routes.table self.now) request.now path.now result }
+        ensures {
+            specs.dispatch_path (specs.between_journals (T-Routes.table self.now) journal.old journal.new) request.now
+              path.now result
+        }
+        ensures unrouted {
+            specs.has_route (specs.between_journals (T-Routes.table self.now) journal.old journal.new)
+              request.now.head.method path.now ≡ false → journal.new ≡ journal.old
+        }
         ensures framed { specs.frames result ≡ true }
     {
-        match self.routes.call(method, path, request) {
+        match self.routes.call(journal, method, path, request) {
             Some(reply) => return reply,
             None => {}
         }
         if same(method, b"HEAD") {
-            match self.routes.call(b"GET", path, request) {
+            match self.routes.call(journal, b"GET", path, request) {
                 Some(reply) => return reply,
                 None => {}
             }
@@ -325,8 +338,8 @@ impl<T: Routes> Router<T> {
     }
 }
 
-impl<J, T: Routes> rill_http::Respond<J> for Router<T> {
-    ghost acts = { λ router. leaving_journal (specs.dispatch (T-Routes.table router)) };
+impl<J, T: Routes<J>> rill_http::Respond<J> for Router<J, T> {
+    ghost acts = { λ router. specs.routes_request (T-Routes.table router) };
 
     fn respond(&self, journal: &mut J, request: &Request) -> Reply {
         let method = request.head.method.as_slice();
@@ -342,7 +355,7 @@ impl<J, T: Routes> rill_http::Respond<J> for Router<T> {
         }
         match path_of(target) {
             None => bad_request(),
-            Some(path) => self.answer(method, path.as_slice(), request),
+            Some(path) => self.answer(journal, method, path.as_slice(), request),
         }
     }
 }
