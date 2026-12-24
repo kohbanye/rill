@@ -37,7 +37,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py` and `tools/ci/policy.py` |
-| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler |
+| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
 `trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
@@ -50,6 +50,8 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
 | A library root without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in a library | REQ-VER-007 |
+
+`wrong_versions.py` puts each wrong version of `tools/ci/wrong_versions.json` into the source, one at a time, tries the proofs, and puts the right text back (REQ-VER-009). It fails if a wrong version is accepted, or refused with an error that its `refused` does not hold a part of. An argument picks some versions, as in `tools/ci/wrong_versions.py packages/db`. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 
 ### The pinned compiler
 
