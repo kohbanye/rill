@@ -30,12 +30,15 @@ impl Model for Reply {
     ghost Reply = { λ head body. record { head = head; body = body } };
 }
 
-/// How the application answers a request: with one of the replies that it says it may give, which the server can frame.
-pub trait Respond {
-    ghost replies: { Self → specs.Request → specs.Reply → Type 0 };
+/// How the application answers a request: as `acts` says it may, with a reply that the server can frame. The server
+/// hands the journal that one call leaves to the next call, so a contract can relate the replies to different requests.
+/// An application that needs no journal takes any, and leaves it as it was.
+/// @req REQ-WEB-008
+pub trait Respond<J> {
+    ghost acts: { Self → specs.Acts J };
 
-    fn respond(&self, request: &Request) -> Reply
-        ensures { Self-Respond.replies self.now request.now result }
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply
+        ensures { Self-Respond.acts self.now journal.old request.now result journal.new }
         ensures framed { specs.is_framed result ≡ true };
 }
 
@@ -204,10 +207,11 @@ const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 /// `100 Continue` is already sent for the first request, and `decoder` has read a first part of its body if that is
 /// chunked. A connection starts with `Decoder::fresh()`, and gives back the same decoder with the bytes left to answer.
 /// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019
-pub fn converse<H: Respond>(
+pub fn converse<J, H: Respond<J>>(
     limits: &Limits,
     body_limits: &BodyLimits,
     handler: &H,
+    journal: &mut J,
     input: &[u8],
     continued: bool,
     decoder: &mut Decoder,
@@ -217,8 +221,10 @@ pub fn converse<H: Respond>(
     requires resumes { specs.Resumes limits.now body_limits.now input.now decoder.old }
     requires sent { continued ≡ true → specs.continues_first limits.now body_limits.now input.now ≡ true }
     ensures {
-        (written : List ℕ) × (out.new ≡ out.old ++ written)
-          × specs.Settles limits.now body_limits.now (specs.anywhere (H-Respond.replies handler.now)) input.now
+        (turns : List specs.Turn) × (bound : ℕ) × specs.Takes (H-Respond.acts handler.now) journal.old turns bound journal.new
+          × ((consumed : ℕ) (kept : Bool) → result ≡ specs.stays_open consumed kept → bound ≤ consumed)
+          × (written : List ℕ) × (out.new ≡ out.old ++ written)
+          × specs.Settles limits.now body_limits.now (specs.from_turns turns) input.now
               (specs.sent_before continued ++ written) result
     }
     ensures resumes {
@@ -263,7 +269,7 @@ pub fn converse<H: Respond>(
                 let closes = closes_after(&head);
                 let omit_body = is_head_request(&head);
                 let request = Request { head, body };
-                let reply = handler.respond(&request);
+                let reply = handler.respond(journal, &request);
                 write_response(&reply.head, reply.body.as_slice(), closes, omit_body, out);
                 if closes {
                     return Progress::Closed;
@@ -279,13 +285,13 @@ pub fn converse<H: Respond>(
 #[derive(Drop)]
 struct Echo;
 
-impl Respond for Echo {
-    ghost replies = {
-        λ _ request reply.
-          reply ≡ record { head = record { status = 200; reason = [ 79, 75 ]; fields = [] }; body = request.body }
+impl<J> Respond<J> for Echo {
+    ghost acts = {
+        λ _ before request reply after.
+          (after ≡ before) × (reply ≡ record { head = record { status = 200; reason = [ 79, 75 ]; fields = [] }; body = request.body })
     };
 
-    fn respond(&self, request: &Request) -> Reply {
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply {
         Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields: Vec::new() }, body: owned(request.body.as_slice()) }
     }
 }
@@ -302,7 +308,7 @@ fn answers_pipelined_requests_in_order()
     let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
     let mut out = Vec::new();
     let input = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nGET";
-    let progress = converse(&limits(), &body_limits, &Echo, input, false, &mut Decoder::fresh(), &mut out);
+    let progress = converse(&limits(), &body_limits, &Echo, &mut (), input, false, &mut Decoder::fresh(), &mut out);
     assert!(matches!(progress, Progress::Closed));
     assert!(out.as_slice() == b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
 }
@@ -314,7 +320,7 @@ fn continues_before_a_body()
     let body_limits = BodyLimits { max_body: 1024, max_chunked: 4096 };
     let mut out = Vec::new();
     let head = b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n";
-    match converse(&limits(), &body_limits, &Echo, head, false, &mut Decoder::fresh(), &mut out) {
+    match converse(&limits(), &body_limits, &Echo, &mut (), head, false, &mut Decoder::fresh(), &mut out) {
         Progress::Open { consumed, continued } => {
             assert!(consumed == 0);
             assert!(continued);
