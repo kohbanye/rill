@@ -143,7 +143,9 @@ pub async fn get_user(
 
 ### rill-codec
 
-`Encode` and `Decode` traits whose models are an AnTT `JsonValue`. Implementations for structs and enums are derived by `macro_rules!`, together with their round-trip lemmas. Decoders have explicit limits on size and depth.
+`Json` is a JSON value. A number is kept as the text it is written in, so none loses precision, and an object is a list of its members. The grammar of RFC 8259 is a relation between values and texts. `encode` writes a value without white space, and its contract gives the exact bytes and says that they are a text of that value.
+
+Planned: `Encode` and `Decode` traits whose models are JSON values. Implementations for structs and enums are derived by `macro_rules!`, together with their round-trip lemmas. Decoders have explicit limits on size and depth.
 
 ### rill-db
 
