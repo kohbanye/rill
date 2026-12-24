@@ -29,6 +29,10 @@ GOALS = """error: `lend` has goals that its tactic doesn't prove
       args : { count : ℕ; }
       match-count : { branch :
         | inl way
+          -- no longer known: count
+        | inr (inl way)
+          -- as in the way before, through match-count
+      }
     goal returns, line 3 : ⟦result ≡ count⟧ where count = args.count, result = 0
       -- the goal fails at `known.args.count` = `58`
 """
@@ -95,7 +99,8 @@ class Refusal(unittest.TestCase):
         )
 
     def test_leaves_out_what_is_known(self):
-        self.assertEqual(refusal(found(GOALS)), refusal(found(GOALS.replace("count : ℕ", "count : ℕ; more : ℕ"))))
+        without = [line for line in GOALS.splitlines() if not line.startswith("      ") or "goal" in line]
+        self.assertEqual(refusal(found(GOALS)), refusal(found("\n".join(without) + "\n")))
 
     def test_tells_apart_places(self):
         self.assertDiffer(found(moved(3)), found(moved(4)), found(moved(8)), found(moved(3, moved_at=3)))
