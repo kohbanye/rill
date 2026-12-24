@@ -346,6 +346,16 @@ impl State {
             _ => false,
         }
     }
+
+    #[total]
+    fn is_broken(&self) -> bool
+        ensures { result ≡ specs.is_broken self.now }
+    {
+        match self {
+            State::Broken => true,
+            _ => false,
+        }
+    }
 }
 
 /// Reads until the head is done, and says how many bytes that took.
@@ -541,6 +551,48 @@ fn least(read: usize, state: &State) -> Measures
 }
 
 #[total]
+fn line_so_far(state: &State) -> u128
+    ensures { result ≡ (specs.least 0 state.now).line }
+{
+    match state {
+        State::Lead(_) | State::LeadCr(_) => 14,
+        State::InMethod(_, name) => name.len() as u128 + 13,
+        State::InTarget(_, name, path) => {
+            if path.is_empty() { name.len() as u128 + 13 } else { line_length(name, path) }
+        }
+        State::InProtocol(_, name, path, _) => line_length(name, path),
+        State::InMajor(_, name, path) => line_length(name, path),
+        State::InDot(_, name, path, _) => line_length(name, path),
+        State::InMinor(_, name, path, _) => line_length(name, path),
+        State::LineCr(_, name, path, _, _) => line_length(name, path),
+        State::LineLf(line) => line_length_of(line),
+        State::AtField(line, _, _) => line_length_of(line),
+        State::EndLf(line, _, _) => line_length_of(line),
+        State::InName(line, _, _, _) => line_length_of(line),
+        State::InSpace(line, _, _, _, _) => line_length_of(line),
+        State::InValue(line, _, _, _, _, _, _) => line_length_of(line),
+        State::FieldLf(line, _, _, _, _, _, _) => line_length_of(line),
+        State::Done(head, _) => line_length(&head.method, &head.target),
+        State::Broken => 0,
+    }
+}
+
+#[total]
+fn line_before_break(input: &[u8]) -> u128
+    ensures { result ≡ specs.line_before_break specs.start input.now }
+{
+    let mut state = State::Lead(0);
+    for &byte in input {
+        let line = line_so_far(&state);
+        state = step(state, byte);
+        if state.is_broken() {
+            return line;
+        }
+    }
+    line_so_far(&state)
+}
+
+#[total]
 fn exceeded(limits: &Limits, measured: Measures, within: HeadParse) -> HeadParse
     ensures { result ≡ specs.exceeded limits.now measured within }
 {
@@ -567,7 +619,13 @@ pub fn parse_head(limits: &Limits, input: &[u8]) -> HeadParse
     let measured = least(used, &state);
     match state {
         State::Done(head, _) => exceeded(limits, measured, HeadParse::Complete(head, used)),
-        State::Broken => HeadParse::Invalid(HeadError::Malformed),
+        State::Broken => {
+            if (limits.max_request_line as u128) < line_before_break(input) {
+                HeadParse::Invalid(HeadError::RequestLineTooLong)
+            } else {
+                HeadParse::Invalid(HeadError::Malformed)
+            }
+        }
         _ => exceeded(limits, measured, HeadParse::Incomplete),
     }
 }
@@ -672,6 +730,7 @@ fn refuses_broken_syntax()
     assert!(matches!(parse_head(&limits(), b"GET / HTTP/11\r\n"), HeadParse::Invalid(HeadError::Malformed)));
 }
 
+/// @req REQ-HTTP-005
 #[test]
 fn names_the_limit_that_a_partial_head_breaks()
     panics_only_if { ⊤ }
@@ -682,6 +741,11 @@ fn names_the_limit_that_a_partial_head_breaks()
         parse_head(&small, b"GET /a-target-longer-than-the-whole-head"),
         HeadParse::Invalid(HeadError::RequestLineTooLong)
     ));
+    assert!(matches!(
+        parse_head(&small, b"GET /a-long-tgt HTTP/1.1\r\nBad\r\n\r\n"),
+        HeadParse::Invalid(HeadError::RequestLineTooLong)
+    ));
+    assert!(matches!(parse_head(&small, b"GET / HTTP/1.1\r\nBad\r\n\r\n"), HeadParse::Invalid(HeadError::Malformed)));
     assert!(matches!(parse_head(&small, b"GET / HTTP/1.1\r\nAccept: x"), HeadParse::Invalid(HeadError::FieldTooLarge)));
     assert!(matches!(parse_head(&small, b"GET / HTTP/1.1\r\nA: b\r\nC"), HeadParse::Invalid(HeadError::TooManyFields)));
     assert!(matches!(parse_head(&small, b"GET / HTTP/1.1\r\nA: bbbb    "), HeadParse::Invalid(HeadError::HeadTooLarge)));
