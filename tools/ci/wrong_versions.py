@@ -17,9 +17,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = "_main"
 REQUIREMENT = re.compile(r"^\| (REQ-[A-Z]+-\d+) \|", re.M)
-ERROR = re.compile(r"^error: (.+)$")
-GOAL = re.compile(r"^    goal (.+?)(?:, line \d+)? : (.+)$")
-OPEN_GOALS = re.compile(r"^`([^`]+)` has goals that its tactic doesn't prove$")
+ERROR = re.compile(r"^error: ", re.M)
+OPEN_GOALS = re.compile(r"`([^`]+)` has goals that its tactic doesn't prove$")
+GOAL = re.compile(r"^\s*goal (.+?)(?:, line \d+)? : (.+)$")
+PLACE = re.compile(r"^ *--> (\S+?):\d+:\d+\n *\|\n *\d+ \| (.*)\n *\| ( *)(\^+)", re.M)
 COUNT = re.compile(r"^found (\d+) errors?$", re.M)
 PASSES = "passes its trial"
 REFUSED = 1
@@ -57,41 +58,56 @@ def trial(source, text):
     return run.returncode, run.stdout + run.stderr
 
 
+def reasons_in_error(error):
+    """The open goals, each after its function's name, or the message after the place and the text that it marks."""
+    message, _, details = error.partition("\n")
+    function = OPEN_GOALS.match(message)
+    if function:
+        goals = [GOAL.match(line) for line in details.splitlines()]
+        return ["{} {} : {}".format(function.group(1), *goal.groups()) for goal in goals if goal] or [message]
+    place = PLACE.search(details)
+    if place is None:
+        return [message]
+    path, line, before, marked = place.groups()
+    return ["{} `{}`: {}".format(path, line[len(before) :][: len(marked)], message)]
+
+
 def reasons_in(output):
-    """The open goals, each after its function's name, and the other errors. None if the report is cut."""
-    reasons, errors, function = [], 0, None
-    for line in output.splitlines():
-        error, goal = ERROR.match(line), GOAL.match(line)
-        if error:
-            errors += 1
-            open_goals = OPEN_GOALS.match(error.group(1))
-            function = open_goals.group(1) if open_goals else None
-            if function is None:
-                reasons.append(error.group(1))
-        elif goal and function is not None:
-            reasons.append("{} {} : {}".format(function, *goal.groups()))
+    """None if the report is cut."""
+    errors = ERROR.split(output)[1:]
     count = COUNT.search(output)
-    return reasons if count and int(count.group(1)) == errors else None
+    if count is None or int(count.group(1)) != len(errors):
+        return None
+    return [reason for error in errors for reason in reasons_in_error(error)]
 
 
 def judge(status, output, expected):
-    """Why the trial's end is not the expected refusal, or None if it is."""
+    """Why the trial's end is not the expected refusal, or None if it is. Each part expected stands for one reason."""
     if status == 0:
         return "is accepted"
-    reasons = reasons_in(output)
-    if status != REFUSED or not reasons:
+    unexpected = reasons_in(output)
+    if status != REFUSED or not unexpected:
         return "ends with status {} and no whole report: {}".format(status, output[-2000:])
-    unexpected = [reason for reason in reasons if not any(part in reason for part in expected)]
-    missing = [part for part in expected if not any(part in reason for reason in reasons)]
+    missing = []
+    for part in expected:
+        reason = next((reason for reason in unexpected if part in reason), None)
+        if reason is None:
+            missing.append(part)
+        else:
+            unexpected.remove(reason)
     if unexpected or missing:
         return "is refused for other reasons: {}; not for: {}".format(unexpected, missing)
     return None
 
 
+def are_parts(refused):
+    return isinstance(refused, list) and bool(refused) and all(isinstance(p, str) and p.strip() for p in refused)
+
+
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
-    if not version["refused"] or not all(version["refused"]):
+    if not are_parts(version["refused"]):
         return "does not say what refuses it"
     count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
     return None if count == 1 else "has its right text in the source {} times".format(count)
