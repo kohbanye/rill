@@ -1,4 +1,4 @@
-use crate::login::is_other_encoding;
+use crate::login::{is_other_encoding, is_text};
 use crate::replies::{Column, Detail, Reply, Status};
 use crate::requests::{bind, describe, execute, parse, sync, Sort, Unsendable};
 
@@ -19,8 +19,8 @@ pub enum Answer {
     Table(Rows),
     /// The query's text was empty.
     Nothing,
-    /// The server's first error. What the query did since the last commit is undone, but a statement that commits as it
-    /// runs, such as a `CALL`, can have kept earlier work.
+    /// The server's first error. It doesn't say that the query left nothing behind: a statement can commit as it runs, and
+    /// some effects outlive a rollback, such as those on sequences and advisory locks.
     Rejected(Vec<Detail>),
 }
 
@@ -55,7 +55,7 @@ pub enum Course {
 }
 
 /// Why the session can't go on.
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 pub enum Broken {
     /// The server's text is no longer UTF-8.
     OtherEncoding,
@@ -63,6 +63,8 @@ pub enum Broken {
     OutOfOrder,
     /// The query is a `COPY`, which this crate has no messages for. The server may have done it or not.
     IsCopy,
+    /// The server reported this error and ends the session, as when an administrator shuts it down.
+    Dismissed(Vec<Detail>),
 }
 
 fn write_question(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(), Unsendable>
@@ -84,7 +86,7 @@ fn write_question(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], l
 
 /// The messages that ask one query, to be sent together. `limit` is the most rows to get, or 0 for all, which are kept in
 /// memory until the last one has come.
-/// @req REQ-DB-001
+/// @req REQ-DB-001, REQ-DB-002
 pub fn ask(text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Vec<u8>, Question), Unsendable>
     ensures { result ≡ specs.ask text.now arguments.now limit }
 {
@@ -179,11 +181,30 @@ fn on_error(phase: Phase, details: Vec<Detail>) -> Phase
     }
 }
 
+fn is_fatal(details: &[Detail]) -> bool
+    ensures { result ≡ specs.is_fatal details.now }
+{
+    for detail in details {
+        if (detail.code == b'S' || detail.code == b'V')
+            && (is_text(b"FATAL", detail.text.as_slice()) || is_text(b"PANIC", detail.text.as_slice()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn proceed(limit: u32, phase: Phase, reply: Reply) -> Result<Turn, Broken>
     ensures { result ≡ specs.proceed limit phase reply }
 {
     match reply {
-        Reply::Error(details) => Ok(Turn::Halfway(on_error(phase, details))),
+        Reply::Error(details) => {
+            if is_fatal(details.as_slice()) {
+                Err(Broken::Dismissed(details))
+            } else {
+                Ok(Turn::Halfway(on_error(phase, details)))
+            }
+        }
         Reply::Notice(_) => Ok(Turn::Halfway(phase)),
         Reply::Notification(_, _, _) => Ok(Turn::Halfway(phase)),
         Reply::Setting(name, value) => {
