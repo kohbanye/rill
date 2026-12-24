@@ -1,0 +1,201 @@
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, not, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Requests use connect_method
+from Rattle.rill_http.specs.Target use is_asterisk, names_server, path_of
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.specs.Routes use Path, Route, matches, same
+from Rattle.rill_web.specs.Dispatch use
+  Handler, JournalTable, Table, bad_request, between_journals, captured, dispatch, dispatch_path, find_exact, find_route, get, has_route, head, is_handled, methods_for, no_content,
+  options, routed, routes_request, unrouted
+from std.Path use refl, subst, sym
+
+-- Each handler of `narrow` gives only replies that the one of `wide` on the same route may give.
+abbrev pub Narrows : (narrow wide : Table) → Type 0
+Narrows [] [] = ⊤
+Narrows (entry ∷ more) (other ∷ others) =
+  (entry.0 ≡ other.0)
+    × ((captures : List Bytes) (request : Request) (reply : Reply) → entry.1 captures request reply → other.1 captures request reply)
+    × Narrows more others
+Narrows [] (_ ∷ _) = ⊥
+Narrows (_ ∷ _) [] = ⊥
+
+abbrev NarrowsEntry : (narrow wide : Option (Route × Handler)) → Type 0
+NarrowsEntry None None = ⊤
+NarrowsEntry (Some entry) (Some other) =
+  (entry.0 ≡ other.0)
+    × ((captures : List Bytes) (request : Request) (reply : Reply) → entry.1 captures request reply → other.1 captures request reply)
+NarrowsEntry None (Some _) = ⊥
+NarrowsEntry (Some _) None = ⊥
+
+by_choice : (hit : Bool) {entry other later others : Option (Route × Handler)} → NarrowsEntry entry other → NarrowsEntry later others
+    → NarrowsEntry (cond hit entry later) (cond hit other others)
+by_choice true chosen _ = chosen
+by_choice false _ chosen = chosen
+
+find_exact-narrows : (narrow wide : Table) (method : Bytes) (path : Path) → Narrows narrow wide
+    → NarrowsEntry (find_exact narrow method path) (find_exact wide method path)
+find_exact-narrows [] [] _ _ _ = tt
+find_exact-narrows [] (_ ∷ _) _ _ clash = absurd clash
+find_exact-narrows (_ ∷ _) [] _ _ clash = absurd clash
+find_exact-narrows (entry ∷ more) (other ∷ others) method path (route, given, rest) =
+    rw route
+      (by_choice (same other.0.method method && matches other.0.pattern path) {entry = Some (other.0, entry.1)}
+        {other = Some other} (refl, given) (find_exact-narrows more others method path rest))
+
+methods_for-narrows : (narrow wide : Table) (path : Path) → Narrows narrow wide → methods_for narrow path ≡ methods_for wide path
+methods_for-narrows [] [] _ _ = refl
+methods_for-narrows [] (_ ∷ _) _ clash = absurd clash
+methods_for-narrows (_ ∷ _) [] _ clash = absurd clash
+methods_for-narrows (_ ∷ more) (_ ∷ others) path (route, _, rest) = rw (route, methods_for-narrows more others path rest) refl
+
+or_else : {first other : Option (Route × Handler)} {later others : Option (Route × Handler)}
+    → NarrowsEntry first other → NarrowsEntry later others
+    → NarrowsEntry (elim first [ Some entry ↦ Some entry | None ↦ later ]) (elim other [ Some entry ↦ Some entry | None ↦ others ])
+or_else {first = None} {other = None} _ chosen = chosen
+or_else {first = Some _} {other = Some _} chosen _ = chosen
+or_else {first = None} {other = Some _} clash _ = absurd clash
+or_else {first = Some _} {other = None} clash _ = absurd clash
+
+mod _ (narrow wide : Table) (narrows : Narrows narrow wide) (request : Request) (reply : Reply) where
+  dispatch_path-narrows : (path : Path) → dispatch_path narrow request path reply → dispatch_path wide request path reply
+  dispatch_path-narrows path =
+      by_entry (find_route narrow method path) (find_route wide method path)
+        (or_else (find_exact-narrows narrow wide method path narrows)
+          (by_choice (same method head) {later = None} {others = None} (find_exact-narrows narrow wide get path narrows) tt))
+    where
+      method : Bytes
+      method = request.head.method
+
+      by_entry : (entry other : Option (Route × Handler)) → NarrowsEntry entry other
+        → elim entry [ Some e ↦ routed (e.1 (captured e.0.pattern path) request) reply | None ↦ reply ≡ unrouted narrow request path ]
+        → elim other [ Some e ↦ routed (e.1 (captured e.0.pattern path) request) reply | None ↦ reply ≡ unrouted wide request path ]
+      by_entry None None _ is = rw (← methods_for-narrows narrow wide path narrows) is
+      by_entry (Some entry) (Some other) (route, given) (may, answers_it, exist) =
+          (rw (← route) (given (captured entry.0.pattern path) request reply may), answers_it, exist)
+      by_entry None (Some _) clash _ = absurd clash
+      by_entry (Some _) None clash _ = absurd clash
+
+  -- @req REQ-WEB-009
+  -- A router whose handlers give fewer replies gives fewer replies.
+  pub dispatch-narrows : dispatch narrow request reply → dispatch wide request reply
+  dispatch-narrows =
+      by_tests (same request.head.method connect_method) (is_asterisk request.head.target)
+        (same request.head.method options && names_server request.head.target) (path_of request.head.target)
+    where
+      by_tests : (connects asterisk server : Bool) (path : Option Path)
+        → cond connects (reply ≡ bad_request)
+            (cond asterisk (reply ≡ cond (same request.head.method options) no_content bad_request)
+              (cond server (reply ≡ no_content)
+                (elim path [ None ↦ reply ≡ bad_request | Some path ↦ dispatch_path narrow request path reply ])))
+        → cond connects (reply ≡ bad_request)
+            (cond asterisk (reply ≡ cond (same request.head.method options) no_content bad_request)
+              (cond server (reply ≡ no_content)
+                (elim path [ None ↦ reply ≡ bad_request | Some path ↦ dispatch_path wide request path reply ])))
+      by_tests true _ _ _ given = given
+      by_tests false true _ _ given = given
+      by_tests false false true _ given = given
+      by_tests false false false None given = given
+      by_tests false false false (Some path) given = dispatch_path-narrows path given
+
+-- Each handler of `table` gives only replies that the one of `allowed` on the same route may give, whatever the journal.
+abbrev pub Permits : {Journal : Type 0} → JournalTable Journal → Table → Type 0
+Permits [] [] = ⊤
+Permits {Journal} (entry ∷ more) (other ∷ others) =
+  (entry.0 ≡ other.0)
+    × ((captures : List Bytes) (before after : Journal) (request : Request) (reply : Reply)
+      → entry.1 captures before request reply after → other.1 captures request reply)
+    × Permits more others
+Permits [] (_ ∷ _) = ⊥
+Permits (_ ∷ _) [] = ⊥
+
+narrows-permits : {Journal : Type 0} (table : JournalTable Journal) (allowed : Table) (before after : Journal)
+    → Permits table allowed → Narrows (between_journals table before after) allowed
+narrows-permits [] [] _ _ _ = tt
+narrows-permits [] (_ ∷ _) _ _ clash = absurd clash
+narrows-permits (_ ∷ _) [] _ _ clash = absurd clash
+narrows-permits (_ ∷ more) (_ ∷ others) before after (route, given, rest) =
+    (route, (λ captures request reply. given captures before after request reply), narrows-permits more others before after rest)
+
+-- @req REQ-WEB-009
+-- An application that promises nothing of its journal gives the replies of a router without one.
+pub routes_request-permits : {Journal : Type 0} (table : JournalTable Journal) (allowed : Table) → Permits table allowed
+    → (before after : Journal) (request : Request) (reply : Reply)
+    → routes_request table before request reply after → dispatch allowed request reply
+routes_request-permits table allowed permits before after request reply (dispatched, _) =
+    dispatch-narrows (between_journals table before after) allowed (narrows-permits table allowed before after permits)
+      request reply dispatched
+
+-- Whatever the handlers of `table` do to the journal, `Holds` holds of the journal before and after.
+abbrev pub Relates : {Journal : Type 0} (Holds : Journal → Journal → Type 0) → JournalTable Journal → Type 0
+Relates _ [] = ⊤
+Relates {Journal} Holds (entry ∷ more) =
+  ((captures : List Bytes) (before after : Journal) (request : Request) (reply : Reply)
+      → entry.1 captures before request reply after → Holds before after)
+    × Relates Holds more
+
+mod _ {Journal : Type 0} (Holds : Journal → Journal → Type 0) (before after : Journal) (request : Request) (reply : Reply) where
+  abbrev Shows : Option (Route × Handler) → Type 0
+  Shows None = ⊤
+  Shows (Some entry) = (captures : List Bytes) → entry.1 captures request reply → Holds before after
+
+  shown_by_choice : (hit : Bool) {entry later : Option (Route × Handler)} → Shows entry → Shows later → Shows (cond hit entry later)
+  shown_by_choice true chosen _ = chosen
+  shown_by_choice false _ chosen = chosen
+
+  shown_or_else : {entry later : Option (Route × Handler)} → Shows entry → Shows later
+      → Shows (elim entry [ Some found ↦ Some found | None ↦ later ])
+  shown_or_else {entry = None} _ chosen = chosen
+  shown_or_else {entry = Some _} chosen _ = chosen
+
+  exact_shows : (table : JournalTable Journal) (method : Bytes) (path : Path) → Relates Holds table
+      → Shows (find_exact (between_journals table before after) method path)
+  exact_shows [] _ _ _ = tt
+  exact_shows (entry ∷ more) method path (relates, rest) =
+      shown_by_choice (same entry.0.method method && matches entry.0.pattern path)
+        {entry = Some (entry.0, λ captures request reply. entry.1 captures before request reply after)}
+        (λ captures. relates captures before after request reply) (exact_shows more method path rest)
+
+  -- @req REQ-WEB-008
+  -- What holds of the journal whether or not a request changes it, and of all that the handlers do to it, holds of all
+  -- that the router does.
+  pub routes_request-relates : (table : JournalTable Journal) → Relates Holds table → ((journal : Journal) → Holds journal journal)
+      → routes_request table before request reply after → Holds before after
+  routes_request-relates table relates unchanged (dispatched, kept) =
+      by_handled (is_handled handlers request) refl
+    where
+      handlers : Table
+      handlers = between_journals table before after
+
+      method : Bytes
+      method = request.head.method
+
+      by_entry : (path : Path) (entry : Option (Route × Handler)) → Shows entry
+        → elim entry [ None ↦ false | Some _ ↦ true ] ≡ true
+        → elim entry [ Some e ↦ routed (e.1 (captured e.0.pattern path) request) reply | None ↦ reply ≡ unrouted handlers request path ]
+        → Holds before after
+      by_entry _ None _ clash _ = absurd (cc only (clash))
+      by_entry path (Some entry) shows _ given = shows (captured entry.0.pattern path) given.0
+
+      by_tests : (connects asterisk server : Bool) (path : Option Path)
+        → (not connects && not asterisk && not server
+            && elim path [ None ↦ false | Some path ↦ has_route handlers method path ]) ≡ true
+        → cond connects (reply ≡ bad_request)
+            (cond asterisk (reply ≡ cond (same method options) no_content bad_request)
+              (cond server (reply ≡ no_content)
+                (elim path [ None ↦ reply ≡ bad_request | Some path ↦ dispatch_path handlers request path reply ])))
+        → Holds before after
+      by_tests true _ _ _ clash _ = absurd (cc only (clash))
+      by_tests false true _ _ clash _ = absurd (cc only (clash))
+      by_tests false false true _ clash _ = absurd (cc only (clash))
+      by_tests false false false None clash _ = absurd (cc only (clash))
+      by_tests false false false (Some path) found given =
+          by_entry path (find_route handlers method path)
+            (shown_or_else (exact_shows table method path relates)
+              (shown_by_choice (same method head) {later = None} (exact_shows table get path relates) tt))
+            found given
+
+      by_handled : (handled : Bool) → is_handled handlers request ≡ handled → Holds before after
+      by_handled false is = subst (Holds before) (sym (kept is)) (unchanged before)
+      by_handled true is =
+          by_tests (same method connect_method) (is_asterisk request.head.target)
+            (same method options && names_server request.head.target) (path_of request.head.target) is dispatched
