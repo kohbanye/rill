@@ -1,19 +1,36 @@
+use std::vec::IntoIter;
+
+use crate::from_json::FromJson;
 use crate::json::{Json, Member};
+use crate::to_json::ToJson;
 
 ghost { from std.List use map };
 
-/// The values of an object's members that have these names, in the order of the names. Each has to be there once.
+/// A field's name without the `r#` that lets a keyword be one.
 /// @req REQ-CODEC-006
-pub fn take_fields(value: Json, names: &[&[u8]]) -> Option<Vec<Json>>
-    ensures { result ≡ specs.fields_of (map (λ name. name.now) names.now) value }
+fn field_name(spelled: &str) -> &str
+    ensures { result.now ≡ specs.field_name spelled.now }
+{
+    match spelled.strip_prefix("r#") {
+        None => spelled,
+        Some(name) => name,
+    }
+}
+
+/// The values of an object's members that have these fields' names, in the order of the fields. Each has to be there
+/// once.
+/// @req REQ-CODEC-006
+pub fn take_fields(value: Json, spelled: &[&str]) -> Option<IntoIter<Json>>
+    ensures { result ≡ specs.fields_of (map (λ name. specs.field_name name.now) spelled.now) value }
 {
     let Json::Object(mut members) = value else { return None };
     let mut fields = Vec::new();
-    for name in names {
+    for name in spelled {
+        let wanted = field_name(*name).as_bytes();
         let mut others = Vec::new();
         let mut found = None;
         for member in members {
-            if member.name.as_bytes() != *name {
+            if member.name.as_bytes() != wanted {
                 others.push(member);
             } else if found.is_some() {
                 return None;
@@ -27,18 +44,33 @@ pub fn take_fields(value: Json, names: &[&[u8]]) -> Option<Vec<Json>>
         }
         members = others;
     }
-    Some(fields)
+    Some(fields.into_iter())
 }
 
-/// A field's name without the `r#` that lets a keyword be one.
 /// @req REQ-CODEC-006
-pub fn field_name(spelled: &str) -> &str
-    ensures { result.now ≡ specs.field_name spelled.now }
+pub fn next_field<T: FromJson>(fields: &mut IntoIter<Json>) -> Option<T>
+    ensures { specs.reads_next T-FromJson.read fields.old result fields.new }
 {
-    match spelled.strip_prefix("r#") {
-        None => spelled,
-        Some(name) => name,
-    }
+    T::from_json(fields.next()?)
+}
+
+/// @req REQ-CODEC-006
+pub fn push_field<T: ToJson>(members: &mut Vec<Member>, spelled: &str, value: T)
+    ensures { members.new ≡ specs.with_member members.old (specs.field_name spelled.now) (T-ToJson.written value) }
+    ensures exists { T-ToJson.exists value }
+    ensures text { specs.HasText (T-ToJson.written value) }
+    ensures shallow { specs.depth (T-ToJson.written value) ≤ T-ToJson.nesting }
+{
+    members.push(Member { name: String::from(field_name(spelled)), value: value.to_json() });
+}
+
+/// Of the fields' names, no two may be the same, so that the object has no name twice (RFC 8259 §4).
+/// @req REQ-CODEC-006
+pub fn object_of(members: Vec<Member>) -> Json
+    requires { specs.are_distinct (specs.names_of members) ≡ true }
+    ensures { result ≡ types.Object (types.json-Member-list-back members) }
+{
+    Json::Object(members)
 }
 
 #[macro_export]
@@ -50,21 +82,15 @@ macro_rules! FromJson {
             }
 
             fn from_json(rill_value: $crate::Json) -> ::core::option::Option<$name> {
-                let mut rill_fields = match $crate::take_fields(rill_value, &[$($crate::field_name(::core::stringify!($field)).as_bytes()),*]) {
-                    ::core::option::Option::None => return ::core::option::Option::None,
-                    ::core::option::Option::Some(rill_found) => {
-                        <::std::vec::Vec<$crate::Json> as ::core::iter::IntoIterator>::into_iter(rill_found)
-                    }
-                };
-                ::core::option::Option::Some($name {
-                    $($field: match ::core::iter::Iterator::next(&mut rill_fields) {
-                        ::core::option::Option::None => return ::core::option::Option::None,
-                        ::core::option::Option::Some(rill_field) => match <$type as $crate::FromJson>::from_json(rill_field) {
+                match $crate::take_fields(rill_value, &[$(::core::stringify!($field)),*]) {
+                    ::core::option::Option::None => ::core::option::Option::None,
+                    ::core::option::Option::Some(mut rill_fields) => ::core::option::Option::Some($name {
+                        $($field: match $crate::next_field::<$type>(&mut rill_fields) {
                             ::core::option::Option::None => return ::core::option::Option::None,
                             ::core::option::Option::Some(rill_read) => rill_read,
-                        },
-                    },)*
-                })
+                        },)*
+                    }),
+                }
             }
         }
     };
@@ -87,11 +113,8 @@ macro_rules! ToJson {
 
             fn to_json(self) -> $crate::Json {
                 let mut rill_members = ::std::vec::Vec::new();
-                $(::std::vec::Vec::push(&mut rill_members, $crate::Member {
-                    name: <::std::string::String as ::core::convert::From<_>>::from($crate::field_name(::core::stringify!($field))),
-                    value: <$type as $crate::ToJson>::to_json(self.$field),
-                });)*
-                $crate::Json::Object(rill_members)
+                $($crate::push_field::<$type>(&mut rill_members, ::core::stringify!($field), self.$field);)*
+                $crate::object_of(rill_members)
             }
         }
     };
