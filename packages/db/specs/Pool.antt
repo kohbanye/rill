@@ -1,0 +1,112 @@
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, Ok, Option, Result, cond, ltb, not, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌⊎◌
+pub from RattleOwnership.Model use Model, number, pair
+from Rattle.core.specs.Threads.Algebra.Parts use Composition, composing
+from Rattle.rill_db.specs.Transaction use is_idle
+from Rattle.rill_db.specs.Session use Ends, Leaves, Opened, Opens
+from Rattle.rill_db.types use
+  AllLent, NotOpened, pool-Lease as Lease, pool-LeasedTransaction as LeasedTransaction, pool-LendFailure as LendFailure,
+  pool-Pool as Pool, pool-Spare as Spare, scram-Rounds as Rounds, session-OpenFailure as OpenFailure,
+  session-Server as Server, session-Session as Session, transaction-BeginFailure as BeginFailure,
+  transaction-Transaction as Transaction
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+
+-- No two parts compose, so no two owners have one name.
+-- That no two borrowers have one connection follows so. A name is made with a session that was just opened, and moves
+-- with it: `Lent` takes it out of the spare ones, and `TakenBack` puts back the one of the loan. A `Session` can't be
+-- copied, and the system gives no open socket's number to a new one.
+abbrev pub owned : Model
+owned = number 1
+
+abbrev pub alone : Model → Model → Model
+alone _ _ = number 0
+
+abbrev pub sole : Composition
+sole = composing alone
+
+abbrev pub is_ready : Session → Bool
+is_ready session = not session.is_over && is_idle session.status
+
+-- @req REQ-DB-004
+abbrev pub IsReady : Session → Type 0
+IsReady session = is_ready session ≡ true
+
+abbrev pub Offers :
+  Pool → Server → (user database : Bytes) → Option Bytes → Rounds → (most : ℕ) → Type 0
+Offers pool server user database password rounds most =
+  (pool.server ≡ server) × (pool.user ≡ user) × (pool.database ≡ database) × (pool.password ≡ password)
+    × (pool.rounds ≡ rounds) × (pool.most ≡ most)
+
+-- What a pool was made with never changes.
+abbrev pub SamePool : (old new : Pool) → Type 0
+SamePool old new =
+  (new.server ≡ old.server) × (new.user ≡ old.user) × (new.database ≡ old.database) × (new.password ≡ old.password)
+    × (new.rounds ≡ old.rounds) × (new.most ≡ old.most) × (new.mark ≡ old.mark)
+
+abbrev pub Opening : Pool → (before after : List Exchange) → Result Session OpenFailure → Type 0
+Opening pool = Opened pool.server pool.user pool.database pool.password pool.rounds
+
+-- Lending makes a call only to open a session, if none is spare and there is room.
+abbrev pub Lends : Pool → (before after : List Exchange) → Type 0
+Lends pool before after =
+  (pool.spare ≡ []) × (pool.lent < pool.most) × Opens pool.server pool.user pool.database pool.password pool.rounds before after
+
+-- @req REQ-DB-004
+-- A loan is of a connection that was spare, and is not any more, or that was opened just now.
+abbrev pub Lent : (old new : Pool) (before after : List Exchange) → Result Lease LendFailure → Type 0
+Lent old new before after (Ok lease) =
+  SamePool old new × (new.lent ≡ old.lent + 1) × (lease.home.1 ≡ old.mark) × IsReady lease.session
+    × (((spare : Spare) × (old.spare ≡ new.spare ++ [ spare ]) × (lease.session ≡ spare.session) × (lease.only ≡ spare.only)
+        × (before ≡ after))
+      ⊎ ((old.spare ≡ []) × (new.spare ≡ []) × (old.lent < old.most) × Opening old before after (Ok lease.session)))
+Lent old new before after (Err AllLent) = (new ≡ old) × (old.spare ≡ []) × (old.lent ≡ old.most) × (before ≡ after)
+Lent old new before after (Err (NotOpened reason)) =
+  (new ≡ old) × (old.spare ≡ []) × (old.lent < old.most) × Opening old before after (Err reason)
+
+abbrev pub Departs : Session → (before after : List Exchange) → Type 0
+Departs session before after = Leaves session before after ⊎ Ends session before after
+
+-- @req REQ-DB-004
+-- A connection that is not ready is closed, and is not kept for the next borrower. So is one that the pool has not lent
+-- by its own count.
+abbrev pub is_kept : Pool → Session → Bool
+is_kept pool session = ltb 0 pool.lent && is_ready session
+
+abbrev pub Returns : Pool → Session → (before after : List Exchange) → Type 0
+Returns pool session before after = cond (is_kept pool session) (before ≡ after) (Departs session before after)
+
+abbrev pub TakenBack : (old new : Pool) → Lease → (before after : List Exchange) → Type 0
+TakenBack old new lease before after =
+  SamePool old new × (new.lent ≡ old.lent - 1)
+    × cond (is_kept old lease.session)
+      (((spare : Spare) × (new.spare ≡ old.spare ++ [ spare ]) × (spare.session ≡ lease.session) × (spare.only ≡ lease.only))
+        × (before ≡ after))
+      ((new.spare ≡ old.spare) × Ends lease.session before after)
+
+abbrev pub Discarded : (old new : Pool) → Lease → (before after : List Exchange) → Type 0
+Discarded old new lease before after =
+  SamePool old new × (new.lent ≡ old.lent - 1) × (new.spare ≡ old.spare) × Ends lease.session before after
+
+abbrev pub KeepsLoan : Lease → Result LeasedTransaction (Lease × BeginFailure) → Type 0
+KeepsLoan lease (Ok leased) = (leased.only ≡ lease.only) × (leased.home ≡ lease.home)
+KeepsLoan lease (Err (back, _)) = (back.only ≡ lease.only) × (back.home ≡ lease.home)
+
+abbrev pub without_loan : Result LeasedTransaction (Lease × BeginFailure) → Result Transaction (Session × BeginFailure)
+without_loan (Ok leased) = Ok leased.transaction
+without_loan (Err (lease, failure)) = Err (lease.session, failure)
+
+abbrev pub sessions_of : List Spare → List Session
+sessions_of [] = []
+sessions_of (spare ∷ more) = spare.session ∷ sessions_of more
+
+-- All of these were closed, the last one first.
+abbrev pub AllEnd : List Session → (before after : List Exchange) → Type 0
+AllEnd [] before after = before ≡ after
+AllEnd (session ∷ more) before after = (middle : List Exchange) × AllEnd more before middle × Ends session middle after
+
+-- The last ones were closed, and then perhaps a part of one more.
+abbrev pub Empties : Pool → (before after : List Exchange) → Type 0
+Empties pool before after =
+  (kept : List Session) × (session : Session) × (closed : List Session) × (middle : List Exchange)
+    × (sessions_of pool.spare ≡ kept ++ (session ∷ closed)) × AllEnd closed before middle × Departs session middle after

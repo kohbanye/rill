@@ -1,0 +1,286 @@
+use crate::query::Answer;
+use crate::replies::Status;
+use crate::scram::Rounds;
+use crate::session::{self, OpenFailure, Server, Session};
+use crate::transaction::{BeginFailure, Ending, Isolation, Transaction};
+use crate::wire::QueryFailure;
+use core::algebra::{Algebra, Element};
+use core::cell::Seen;
+
+/// The algebra of a part that has one owner.
+pub struct Sole;
+
+unsafe impl Algebra for Sole {
+    ghost compose = { specs.sole };
+}
+
+/// A connection that nobody has borrowed.
+struct Spare {
+    session: Session,
+    only: Element<Sole>,
+    ghost is_ready: { specs.IsReady session },
+    ghost is_only: { only.part ≡ specs.owned },
+}
+
+/// Connections to one server, at most `most` at a time. It belongs to one thread, such as that of an event loop, and
+/// never waits for a connection to come back. Several pools have so many connections each.
+///
+/// A connection that comes back goes to the next borrower as it is. What a query changed for the whole session is still
+/// there: settings, the role, temporary tables, advisory locks and `LISTEN`. Use `discard` for a connection that was
+/// changed so, or undo the changes before it goes back, such as with `DISCARD ALL`.
+pub struct Pool {
+    server: Server,
+    user: Vec<u8>,
+    database: Vec<u8>,
+    password: Option<String>,
+    rounds: Rounds,
+    most: usize,
+    spare: Vec<Spare>,
+    lent: usize,
+    mark: Element<Sole>,
+    ghost waits: { 0 < server.wait },
+    ghost fits: { length spare + lent ≤ most },
+}
+
+/// A connection on loan. It has to go back to its pool, by `take_back` or `discard`, or be closed.
+pub struct Lease {
+    session: Session,
+    only: Element<Sole>,
+    home: Seen<Element<Sole>>,
+    ghost is_only: { only.part ≡ specs.owned },
+}
+
+/// A transaction on a connection on loan. It has to be committed or rolled back, which leaves the loan.
+pub struct LeasedTransaction {
+    transaction: Transaction,
+    only: Element<Sole>,
+    home: Seen<Element<Sole>>,
+    ghost is_only: { only.part ≡ specs.owned },
+}
+
+/// Why there is no loan.
+#[derive(Drop)]
+pub enum LendFailure {
+    /// As many connections as the pool may have are on loan.
+    AllLent,
+    NotOpened(OpenFailure),
+}
+
+fn is_ready(session: &Session) -> bool
+    ensures { result ≡ specs.is_ready session.now }
+{
+    if session.is_over {
+        return false;
+    }
+    match session.status {
+        Status::Idle => true,
+        _ => false,
+    }
+}
+
+/// No two parts that have an owner have one name: this could only be called for two that had, and shows that there are
+/// none.
+/// @req REQ-DB-004
+fn clash(one: &mut Element<Sole>, other: &mut Element<Sole>)
+    requires { one.old.name ≡ other.old.name }
+    ensures { ⊥ }
+{
+    one.exchange(other);
+}
+
+impl Pool {
+    /// A pool with no connection yet. They are opened when they are needed.
+    /// @req REQ-DB-004
+    pub fn new(
+        server: Server, user: Vec<u8>, database: Vec<u8>, password: Option<String>, rounds: Rounds, most: usize,
+    ) -> Pool
+        requires { 0 < server.wait }
+        ensures { specs.Offers result server user database password rounds most }
+        ensures empty { (result.spare ≡ []) × (result.lent ≡ 0) }
+    {
+        Pool { server, user, database, password, rounds, most, spare: Vec::new(), lent: 0, mark: Element::new() }
+    }
+
+    /// Lends a connection that is outside a transaction, as far as the server last said. It opens one if none is spare
+    /// and there is room. A spare one is not tried first: if the server has closed it since, its first query fails.
+    /// @req REQ-DB-004
+    #[partial]
+    #[never_panics]
+    pub fn lend(&mut self) -> Result<Lease, LendFailure>
+        always io { specs.Own (specs.Lends self.old io.old) io.log }
+        ensures io { specs.Lent self.old self.new io.old io.new result }
+    {
+        match self.spare.pop() {
+            Some(Spare { session, only }) => {
+                self.lent += 1;
+                return Ok(Lease { session, only, home: Seen::of(&self.mark) });
+            }
+            None => {}
+        }
+        if self.lent >= self.most {
+            return Err(LendFailure::AllLent);
+        }
+        match session::open(
+            &self.server, self.user.as_slice(), self.database.as_slice(), self.password.clone(), self.rounds,
+        ) {
+            Ok(session) => {
+                self.lent += 1;
+                Ok(Lease { session, only: Element::new(), home: Seen::of(&self.mark) })
+            }
+            Err(failure) => Err(LendFailure::NotOpened(failure)),
+        }
+    }
+
+    /// Takes back a connection that this pool has lent. It is closed instead of kept if it is over, or in a transaction
+    /// that a query of the program's own began, and the server then rolls that transaction back. It is also closed if
+    /// the pool counts none as lent.
+    /// @req REQ-DB-004
+    #[partial]
+    #[never_panics]
+    pub fn take_back(&mut self, lease: Lease)
+        requires { lease.home.1 ≡ self.old.mark }
+        always io { specs.Own (specs.Returns self.old lease.session io.old) io.log }
+        ensures io { specs.TakenBack self.old self.new lease io.old io.new }
+    {
+        let Lease { session, only, home: _ } = lease;
+        let is_lent = self.lent > 0;
+        if is_lent {
+            self.lent -= 1;
+        }
+        if is_lent && is_ready(&session) {
+            self.spare.push(Spare { session, only });
+        } else {
+            session.close();
+        }
+    }
+
+    /// Closes a connection that this pool has lent, and makes room for a new one.
+    /// @req REQ-DB-004
+    #[partial]
+    #[never_panics]
+    pub fn discard(&mut self, lease: Lease)
+        requires { lease.home.1 ≡ self.old.mark }
+        always io { specs.Own (specs.Departs lease.session io.old) io.log }
+        ensures io { specs.Discarded self.old self.new lease io.old io.new }
+    {
+        let Lease { session, only: _, home: _ } = lease;
+        if self.lent > 0 {
+            self.lent -= 1;
+        }
+        session.close();
+    }
+
+    /// Closes the spare connections. Those on loan stay open. They can't go back any more, and have to be closed.
+    /// @req REQ-DB-004
+    #[partial]
+    #[never_panics]
+    pub fn close(self)
+        always io { specs.Own (specs.Empties self io.old) io.log }
+        ensures io { specs.AllEnd (specs.sessions_of self.spare) io.old io.new }
+    {
+        let Pool { server: _, user: _, database: _, password: _, rounds: _, most: _, spare, lent: _, mark: _ } = self;
+        let mut spare = spare;
+        'closing: loop {
+            match spare.pop() {
+                Some(Spare { session, only: _ }) => session.close(),
+                None => break,
+            }
+        }
+        spare.destroy_empty();
+    }
+}
+
+impl Lease {
+    /// Asks one query, as `Session::ask` does.
+    /// @req REQ-DB-001, REQ-DB-002
+    #[partial]
+    #[never_panics]
+    pub fn ask(&mut self, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Answer, Status), QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old.session io.old calls (specs.ask text.now arguments.now limit)) io.log }
+        ensures io {
+            (self.new.only ≡ self.old.only) × (self.new.home ≡ self.old.home)
+                × specs.AnsweredIn self.old.session self.new.session limit io.old io.new (specs.ask text.now arguments.now limit) result
+        }
+    {
+        self.session.ask(text, arguments, limit)
+    }
+
+    /// Begins a transaction. The connection can't be given back before that has ended. If this fails, the loan comes back.
+    /// @req REQ-DB-004, REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn begin(self, isolation: Isolation) -> Result<LeasedTransaction, (Lease, BeginFailure)>
+        always io { specs.Own (specs.StartsIn self.session isolation io.old) io.log }
+        ensures io { specs.Starts self.session isolation io.old io.new (specs.without_loan result) × specs.KeepsLoan self result }
+    {
+        let Lease { session, only, home } = self;
+        match session.begin(isolation) {
+            Ok(transaction) => Ok(LeasedTransaction { transaction, only, home }),
+            Err((session, failure)) => Err((Lease { session, only, home }, failure)),
+        }
+    }
+
+    /// Closes the connection, for a loan whose pool is gone. A pool counts one that is closed so as lent for ever.
+    /// @req REQ-DB-004
+    #[partial]
+    #[never_panics]
+    pub fn close(self)
+        always io { specs.Own (specs.Departs self.session io.old) io.log }
+        ensures io { specs.Ends self.session io.old io.new }
+    {
+        let Lease { session, only: _, home: _ } = self;
+        session.close();
+    }
+}
+
+impl LeasedTransaction {
+    /// Asks one query in the transaction, as `Transaction::ask` does.
+    /// @req REQ-DB-001, REQ-DB-002, REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn ask(&mut self, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Answer, Status), QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old.transaction.session io.old calls (specs.ask text.now arguments.now limit)) io.log }
+        ensures io {
+            (heard : types.session-Session) × (self.new.only ≡ self.old.only) × (self.new.home ≡ self.old.home)
+                × specs.AnsweredIn self.old.transaction.session heard limit io.old io.new (specs.ask text.now arguments.now limit) result
+                × (self.new.transaction.session ≡ specs.kept heard result)
+        }
+    {
+        self.transaction.ask(text, arguments, limit)
+    }
+
+    /// Ends the transaction and keeps what it did, if the server can.
+    /// @req REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn commit(self) -> (Lease, Ending)
+        always io {
+            specs.Own (λ calls. specs.AsksIn self.transaction.session io.old calls (specs.ask specs.commit_text [] 0)) io.log
+        }
+        ensures io {
+            specs.AskedOnce self.transaction.session specs.commit_text [] 0 specs.committed io.old io.new (result.0.session, result.1)
+                × (result.0.only ≡ self.only) × (result.0.home ≡ self.home)
+        }
+    {
+        let LeasedTransaction { transaction, only, home } = self;
+        let (session, ending) = transaction.commit();
+        (Lease { session, only, home }, ending)
+    }
+
+    /// Ends the transaction and keeps nothing of it, as `Transaction::rollback` does.
+    /// @req REQ-DB-005
+    #[partial]
+    #[never_panics]
+    pub fn rollback(self) -> Lease
+        always io {
+            specs.Own (λ calls. specs.AsksIn self.transaction.session io.old calls (specs.ask specs.rollback_text [] 0)) io.log
+        }
+        ensures io {
+            specs.AskedOnce self.transaction.session specs.rollback_text [] 0 specs.rolled_back io.old io.new result.session
+                × (result.only ≡ self.only) × (result.home ≡ self.home)
+        }
+    {
+        let LeasedTransaction { transaction, only, home } = self;
+        Lease { session: transaction.rollback(), only, home }
+    }
+}

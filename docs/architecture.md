@@ -154,7 +154,7 @@ pub async fn get_user(
 
 ### rill-db
 
-A PostgreSQL v3 protocol machine and driver, using only the extended query protocol with bound parameters. The pool is a fixed set of connections behind a semaphore. `Tx` is linear and must be committed or rolled back. The schema is an AnTT specification, and typed rows and queries are generated from it. The generator is untrusted, because its output is verified.
+A PostgreSQL v3 protocol machine and driver, using only the extended query protocol with bound parameters. Each event loop has a pool of its own, which lends at most a fixed number of connections and never waits for one: a borrower that finds none is told so. `Transaction` is linear and must be committed or rolled back. The schema is an AnTT specification, and typed rows and queries are generated from it. The generator is untrusted, because its output is verified.
 
 ### rill-spec, rill-verify, rill-cli
 
