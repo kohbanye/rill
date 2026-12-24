@@ -5,11 +5,12 @@ from Rattle.std.specs.System.Io use Exchange
 from Rattle.rill_http.specs.Awaiting use awaited, awaits
 from Rattle.rill_http.specs.Connection use default_body_limits, default_limits
 from Rattle.rill_http.specs.Target use target_fits
-from Rattle.rill_server.specs.Conversations use Config, Permits, Service, Settled, config, follows_up, in_time, long, ran_out, talking, timeval
+from Rattle.rill_server.specs.Conversations use Config, Permits, Service, Settled, TimesOut, config, follows_up, in_time, is_begun, is_over, long, on, ran_out, talking, timeout_answer, timeval
 from Rattle.rill_spec.specs.Bytes use Bytes
 from native.List use length
 from std.Bool use false, true
 from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Path use refl, subst, ◌≡◌
 
 -- At most 60 seconds for one read, 90 for a head and 300 for a body.
@@ -139,29 +140,69 @@ a_clock_that_goes_back_runs_out = refl
 an_old_reading_sets_no_limit : in_time timed 4 (slow ++ [ limit_fails 1, limited_to 40000000 ]) ≡ false
 an_old_reading_sets_no_limit = refl
 
--- @req REQ-HTTP-023
--- Once the time has run out, no call on the connection may follow but `close`.
-nothing_follows_the_deadline :
-  (service : Service) (call : Exchange) → service.config ≡ timed
-    → Permits service (talking 3 4) (talking 3 4) too_slow call → ⊥
-nothing_follows_the_deadline service call is permitted =
-    absurd (cc (subst (λ config. ran_out config 4 too_slow ≡ false) is permitted.1.1, a_head_too_slow_runs_out))
+-- @req REQ-HTTP-023, REQ-HTTP-024
+-- Once the time has run out, only a 408 may follow on the connection before `close`.
+only_a_timeout_answer_follows_the_deadline :
+  (service : Service) (call : Exchange) → service.config ≡ timed → Permits service (talking 3 4) (talking 3 4) too_slow call
+    → (on "write" 4 call ≡ true) × (call.request.sent ≡ [ timeout_answer ])
+only_a_timeout_answer_follows_the_deadline service call is (_, inl ((_, lasts), _)) =
+    absurd (cc (subst (λ config. ran_out config 4 too_slow ≡ false) is lasts, a_head_too_slow_runs_out))
+only_a_timeout_answer_follows_the_deadline _ _ _ (_, inr (_, writes, sends)) = (writes, sends)
+
+-- @req REQ-HTTP-024
+no_408_comes_before_the_deadline :
+  (service : Service) → service.config ≡ timed → TimesOut service 4 slow → ⊥
+no_408_comes_before_the_deadline service is (late, _, _) =
+    absurd (cc (subst (λ config. ran_out config 4 slow ≡ true) is late, a_slow_head_has_not_run_out))
+
+a_request_cut_short_is_begun : is_begun timed 4 too_slow ≡ true
+a_request_cut_short_is_begun = refl
+
+abbrev idle : List Exchange
+idle = started ++ [ clock_at 1090 ]
+
+an_idle_client_has_begun_nothing : (ran_out timed 4 idle ≡ true) × (is_begun timed 4 idle ≡ false)
+an_idle_client_has_begun_nothing = (refl, refl)
+
+-- A client that stops in the middle of a request: the read waits until the deadline, and gives `EAGAIN`.
+abbrev waits_in_vain : Exchange
+waits_in_vain = call "read" [ 4, 8192 ] [] [] (negsuc 10)
+
+abbrev silent_client : List Exchange
+silent_client = slow ++ [ limited_to 40000000, waits_in_vain ]
+
+a_client_that_stops_runs_out : (ran_out timed 4 silent_client ≡ true) × (is_begun timed 4 silent_client ≡ true)
+a_client_that_stops_runs_out = (refl, refl)
+
+a_client_that_stops_did_not_break : is_over 4 silent_client ≡ false
+a_client_that_stops_did_not_break = refl
+
+a_reset_breaks : is_over 4 (started ++ [ call "read" [ 4, 8192 ] [] [] (negsuc 103) ]) ≡ true
+a_reset_breaks = refl
+
+an_empty_line_begins_nothing : is_begun timed 4 (started ++ [ reads [ 13, 10 ], clock_at 1090 ]) ≡ false
+an_empty_line_begins_nothing = refl
+
+goes_unused :
+  (service : Service) (calls : List Exchange) (call : Exchange) → service.config ≡ timed
+    → follows_up timed 4 calls call ≡ false → on "write" 4 call ≡ false → Permits service (talking 3 4) (talking 3 4) calls call → ⊥
+goes_unused service calls call is unfit _ (_, inl (_, follows)) =
+    absurd (cc (subst (λ config. follows_up config 4 calls call ≡ true) is follows, unfit))
+goes_unused _ _ _ _ _ other (_, inr (_, writes, _)) = absurd (cc (other, writes))
 
 no_reading_goes_unused :
   (service : Service) → service.config ≡ timed → Permits service (talking 3 4) (talking 3 4) slow (clock_at 1060) → ⊥
-no_reading_goes_unused service is permitted =
-    absurd (cc (subst (λ config. follows_up config 4 slow (clock_at 1060) ≡ true) is permitted.2))
+no_reading_goes_unused service is = goes_unused service slow (clock_at 1060) is refl refl
 
 no_limit_goes_unused :
   (service : Service) → service.config ≡ timed → Permits service (talking 3 4) (talking 3 4) started (clock_at 1010) → ⊥
-no_limit_goes_unused service is permitted =
-    absurd (cc (subst (λ config. follows_up config 4 started (clock_at 1010) ≡ true) is permitted.2))
+no_limit_goes_unused service is = goes_unused service started (clock_at 1010) is refl refl
 
 no_limit_comes_without_a_reading :
   (service : Service) → service.config ≡ timed
     → Permits service (talking 3 4) (talking 3 4) (started ++ [ reads request_line ]) (limited_to 60000000) → ⊥
-no_limit_comes_without_a_reading service is permitted =
-    absurd (cc (subst (λ config. follows_up config 4 (started ++ [ reads request_line ]) (limited_to 60000000) ≡ true) is permitted.2))
+no_limit_comes_without_a_reading service is =
+    goes_unused service (started ++ [ reads request_line ]) (limited_to 60000000) is refl refl
 
 -- A server that has closed the conversation is not settled, so it closes the connection without looking at the clock.
 only_a_settled_server_begins_to_wait :

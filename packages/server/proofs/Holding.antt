@@ -1,6 +1,6 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
 from Prim.Native.String use String
-from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Io use Exchange, Writes
 from Rattle.rill_spec.specs.Bytes use Bytes
 from RattleGenerated.Prelude use None, Option, Some
 from RattleIntegers.Integer use eqb_ℤ, negsuc, pos, positive_part, ℤ, neg_ℤ, ◌<ℤ◌, ◌≤ℤ◌
@@ -17,7 +17,7 @@ from Rattle.std.types use io-Errno
 from RattleGenerated.Prelude use Err, Ok, Result
 from Rattle.rill_server.crate.proofs.Steps use as_error
 from Rattle.rill_server.specs use
-  Config, Follows, Idle, Lasts, Permits, Rests, follows_up, reads_clock, is_over, Phase, Service, Settled, Steps, Talks, begun, broke, silent, talked, read_end, stepped, first, gave, next, on, same, talks_on, transient, closing, created, done, listening, opening,
+  Config, Follows, Idle, Lasts, MaySend, Permits, Rests, follows_up, reads_clock, waited_out, is_over, Phase, Service, Settled, Steps, Talks, begun, broke, silent, talked, read_end, stepped, first, gave, next, on, same, talks_on, transient, closing, created, done, listening, opening,
   reusing, bound, talking, accepted, leaving, reads_limited, in_time, keeps_time, limits_wait, same_parts, timeval
 
 pub eqb-self : (n : ℕ) → eqb n n ≡ true
@@ -56,22 +56,22 @@ pub talks_reach : {service : Service} {start : Phase} {listener connection : ℕ
     → Steps service start before calls (talking listener connection)
 talks_reach reached silent = reached
 talks_reach {listener = listener} {connection = connection} reached
-    (talked calls after call earlier is_next allowed settled lasts follows) =
+    (talked calls after call earlier is_next allowed settled goes_on) =
     stepped calls after (talking listener connection) (talking listener connection) call (talks_reach reached earlier) is_next
-      (rw allowed refl) (settled, lasts, follows)
+      (rw allowed refl) (settled, goes_on)
 
 pub talks_then : {service : Service} {connection : ℕ} {before calls after : List Exchange}
     → Talks service connection before calls → Talks service connection calls after → Talks service connection before after
 talks_then earlier silent = earlier
-talks_then earlier (talked calls after call later is_next allowed settled lasts follows) =
-    talked calls after call (talks_then earlier later) is_next allowed settled lasts follows
+talks_then earlier (talked calls after call later is_next allowed settled goes_on) =
+    talked calls after call (talks_then earlier later) is_next allowed settled goes_on
 
 pub talks_reads : {service : Service} {connection : ℕ} {before calls after : List Exchange} (call : Exchange)
     → Talks service connection before calls → calls ++ [ call ] ≡ after → on "read" connection call ≡ true
     → Settled service connection calls × (in_time service.config connection calls ≡ true)
     → Lasts service.config connection calls → Talks service connection before after
 talks_reads {calls = calls} {after = after} call talks is_next reads (settled, timely) lasts =
-    talked calls after call talks is_next (rw reads refl) ((λ _. (settled, timely)), λ _. settled) lasts (rw timely reads)
+    talked calls after call talks is_next (rw reads refl) ((λ _. (settled, timely)), λ _. settled) (inl (lasts, rw timely reads))
 
 pub follows_rest : {config : Config} {connection : ℕ} {calls : List Exchange} (call : Exchange) → Idle config connection calls
     → on "setsockopt_rcvtimeo" connection call ≡ false → follows_up config connection calls call ≡ true
@@ -84,8 +84,9 @@ talks_step {service} {connection} {calls = calls} {after = after} call talks is_
     let no_read : on "read" connection call ≡ false = rw named refl in
     let no_clock : reads_clock call ≡ false = rw named refl in
     talked calls after call talks is_next (rw allowed refl)
-      ((λ reads. absurd (cc (no_read, reads))), λ clock. absurd (cc (no_clock, clock))) (rests.0, rests.1.0)
-      (follows_rest {config = service.config} {connection = connection} {calls = calls} call rests.1 (rw named refl))
+      ((λ reads. absurd (cc (no_read, reads))), λ clock. absurd (cc (no_clock, clock)))
+      (inl ((rests.0, rests.1.0),
+        follows_rest {config = service.config} {connection = connection} {calls = calls} call rests.1 (rw named refl)))
 
 ends : ℕ → Exchange → Bool
 ends connection call = broke connection call || read_end connection call
@@ -276,6 +277,81 @@ error_broke _ (negsuc errno) result error decoded failed other =
     let differ : errno ≢ 3 = λ three. other (number ∙ ap suc three) in
     rw ((eqb-eq-false_iff errno 3).1 differ) refl
 
+-- A read gave an error other than `EINTR` and `EAGAIN`.
+pub read_error_broke : (answer : ℤ) (result : Result ℕ io-Errno) (error : io-Errno)
+    → result ≡ decode Ok as_error answer → result ≡ Err error → error.field-0 ≢ 4 → error.field-0 ≢ 11
+    → elim answer [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3 || eqb errno 10) ] ≡ true
+read_error_broke (pos _) _ _ decoded failed _ _ = absurd (cc (decoded, failed))
+read_error_broke (negsuc errno) result error decoded failed other another =
+    let errored : Err error ≡ Err (record { field-0 = suc errno }) = sym failed ∙ decoded in
+    let same : error ≡ record { field-0 = suc errno } = cc errored in
+    let number : error.field-0 ≡ suc errno = ap (λ e. e.field-0) same in
+    let differ : errno ≢ 3 = λ three. other (number ∙ ap suc three) in
+    let differ_too : errno ≢ 10 = λ ten. another (number ∙ ap suc ten) in
+    rw ((eqb-eq-false_iff errno 3).1 differ, (eqb-eq-false_iff errno 10).1 differ_too) refl
+
+waits_after : ℤ → Bool
+waits_after answer = elim answer [ pos _ ↦ false | negsuc errno ↦ eqb errno 10 ]
+
+waited_as : (connection : ℕ) (call : Exchange) → waits_after call.result ≡ false → waited_out connection call ≡ false
+unfolding waits_after
+waited_as connection call none = rw none (by_name (on "read" connection call))
+  where
+    by_name : (reads : Bool) → reads && false ≡ false
+    by_name true = refl
+    by_name false = refl
+
+errno_of : (errno : ℕ) (result : Result ℕ io-Errno) (error : io-Errno) (number : ℕ)
+    → result ≡ decode Ok as_error (negsuc errno) → result ≡ Err error → error.field-0 ≡ number → suc errno ≡ number
+errno_of errno result error number decoded failed is =
+    let errored : Err error ≡ Err (record { field-0 = suc errno }) = sym failed ∙ decoded in
+    let same : error ≡ record { field-0 = suc errno } = cc errored in
+    sym (ap (λ e. e.field-0) same) ∙ is
+
+some_did_not_wait : (answer : ℤ) (result : Result ℕ io-Errno) (count : ℕ) → result ≡ decode Ok as_error answer → result ≡ Ok count
+    → waits_after answer ≡ false
+unfolding waits_after
+some_did_not_wait (pos _) _ _ _ _ = refl
+some_did_not_wait (negsuc _) _ _ decoded took = absurd (cc (decoded, took))
+
+interrupted_did_not_wait : (answer : ℤ) (result : Result ℕ io-Errno) (error : io-Errno) → result ≡ decode Ok as_error answer
+    → result ≡ Err error → error.field-0 ≡ 4 → waits_after answer ≡ false
+unfolding waits_after
+interrupted_did_not_wait (pos _) _ _ _ _ _ = refl
+interrupted_did_not_wait (negsuc errno) result error decoded failed is =
+    let three : errno ≡ 3 = omega (errno_of errno result error 4 decoded failed is) in
+    rw three refl
+
+did_wait : (answer : ℤ) (result : Result ℕ io-Errno) (error : io-Errno) → result ≡ decode Ok as_error answer
+    → result ≡ Err error → error.field-0 ≡ 11 → waits_after answer ≡ true
+unfolding waits_after
+did_wait (pos _) _ _ decoded failed _ = absurd (cc (decoded, failed))
+did_wait (negsuc errno) result error decoded failed is =
+    let ten : errno ≡ 10 = omega (errno_of errno result error 11 decoded failed is) in
+    rw ten refl
+
+-- A read that gave some bytes, or that a signal interrupted, leaves the connection open and in time.
+pub read_some_goes_on : (connection : ℕ) (calls after : List Exchange) (call : Exchange) (result : Result ℕ io-Errno) (count : ℕ)
+    → calls ++ [ call ] ≡ after → result ≡ decode Ok as_error call.result → result ≡ Ok count → count ≢ 0
+    → (is_over connection after ≡ false) × (waited_out connection call ≡ false)
+read_some_goes_on connection calls after call result count is_next decoded took some =
+    (open_after_some connection calls after call result count is_next decoded took some,
+      waited_as connection call (some_did_not_wait call.result result count decoded took))
+
+pub read_interrupt_goes_on : (connection : ℕ) (calls after : List Exchange) (call : Exchange) (result : Result ℕ io-Errno)
+    (error : io-Errno) → calls ++ [ call ] ≡ after → result ≡ decode Ok as_error call.result → result ≡ Err error
+    → error.field-0 ≡ 4 → (is_over connection after ≡ false) × (waited_out connection call ≡ false)
+read_interrupt_goes_on connection calls after call result error is_next decoded failed interrupted =
+    (open_after_interrupt connection calls after call result error is_next decoded failed interrupted,
+      waited_as connection call (interrupted_did_not_wait call.result result error decoded failed interrupted))
+
+pub read_waited_out : (connection : ℕ) (call : Exchange) (result : Result ℕ io-Errno) (error : io-Errno)
+    → on "read" connection call ≡ true → result ≡ decode Ok as_error call.result → result ≡ Err error → error.field-0 ≡ 11
+    → waited_out connection call ≡ true
+unfolding waits_after
+read_waited_out connection call result error reads decoded failed is =
+    rw reads (did_wait call.result result error decoded failed is)
+
 pub nothing_broke : (failing : ℕ → Bool) (answer : ℤ) (result : Result ℕ io-Errno) → result ≡ decode Ok as_error answer
     → result ≡ Ok 0 → elim answer [ pos it ↦ eqb it 0 | negsuc errno ↦ failing errno ] ≡ true
 nothing_broke _ (pos it) _ decoded took =
@@ -290,7 +366,7 @@ read_ended connection call _ named given empty = rw (named, given, eqb-self conn
 
 pub read_broke : (connection : ℕ) (call : Exchange) (size : ℕ) → call.request.name ≡ "read"
     → call.request.arguments ≡ [ connection, size ]
-    → elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3) ] ≡ true → broke connection call ≡ true
+    → elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3 || eqb errno 10) ] ≡ true → broke connection call ≡ true
 read_broke connection call _ named given failing = rw (named, given, eqb-self connection, failing) refl
 
 pub write_broke : (connection : ℕ) (call : Exchange) (size : ℕ) → call.request.name ≡ "write"
@@ -314,13 +390,25 @@ pub open_after_quiet : (connection : ℕ) (calls after : List Exchange) (call : 
 unfolding ends
 open_after_quiet connection calls after call is_next no_read no_write = open_after connection calls after call is_next (rw (no_read, no_write) refl)
 
+pub talks_writes : {service : Service} {connection : ℕ} {bytes : List ℕ} {before calls after : List Exchange}
+    (it : Writes connection bytes calls after) → Talks service connection before calls → MaySend service connection calls bytes
+    → Talks service connection before after
+talks_writes {connection = connection} it talks (inl rests) =
+    talks_step it.call talks it.is_next (talks_write connection it.call it.name _ it.arguments) it.name rests
+talks_writes {connection = connection} {calls = calls} {after = after} it talks (inr (times_out, is_answer)) =
+    let no_read : on "read" connection it.call ≡ false = rw it.name refl in
+    let no_clock : reads_clock it.call ≡ false = rw it.name refl in
+    talked calls after it.call talks it.is_next (rw (talks_write connection it.call it.name _ it.arguments) refl)
+      ((λ reads. absurd (cc (no_read, reads))), λ clock. absurd (cc (no_clock, clock)))
+      (inr (times_out, rw (it.name, it.arguments, eqb-self connection) refl, it.sent ∙ ap (λ b. [ b ]) is_answer))
+
 pub talks_time : {service : Service} {connection : ℕ} {before calls after : List Exchange} (call : Exchange)
     → Talks service connection before calls → calls ++ [ call ] ≡ after → keeps_time connection call ≡ true
     → is_named "read" call.request.name ≡ false → Settled service connection calls → Lasts service.config connection calls
     → follows_up service.config connection calls call ≡ true → Talks service connection before after
 talks_time {connection = connection} {calls = calls} {after = after} call talks is_next allowed no_read settled lasts follows =
     talked calls after call talks is_next (rw allowed (either (talks_on connection call)))
-      ((λ reads. let read_nothing : on "read" connection call ≡ false = rw no_read refl in absurd (cc (read_nothing, reads))), λ _. settled) lasts follows
+      ((λ reads. let read_nothing : on "read" connection call ≡ false = rw no_read refl in absurd (cc (read_nothing, reads))), λ _. settled) (inl (lasts, follows))
   where
     either : (talks : Bool) → talks || true ≡ true
     either true = refl
