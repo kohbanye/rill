@@ -1,0 +1,174 @@
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from RattleGenerated.Prelude use None, Option, Some
+from RattleGuarantees.Calls use is_named
+from Rattle.rill_server.specs.Conversations use
+  Config, deadline, first, gave, is_begun, long, on, opened_at, read_end, reads_clock, received, replies_on, same, same_parts, sent, Service, Settled,
+  Speaks, talks_on, timeout_answer, transient
+from Rattle.rill_server.specs.Watching use Watch, watch_of
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb, leb, ltb
+from native.List use drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- @req REQ-APP-002, REQ-HTTP-025
+-- Where a server stands that watches many connections in one loop.
+pub data Loop : Type 0 where
+  opening : Bytes → Loop
+  created : Bytes → (listener : ℕ) → Loop
+  reusing : Bytes → (listener : ℕ) → Loop
+  bound : (listener : ℕ) → Loop
+  listening : (listener : ℕ) → Loop
+  polling : (listener poller : ℕ) → Loop
+  watching : (listener poller : ℕ) → (connections : List ℕ) → Loop
+  -- `connection` was accepted, and is yet to be watched.
+  joining : (listener poller : ℕ) → (connections : List ℕ) → (connection : ℕ) → Loop
+  -- `connection` could not be watched, and is yet to be closed.
+  refusing : (listener poller : ℕ) → (connections : List ℕ) → (connection : ℕ) → Loop
+  -- These are yet to be closed, in this order.
+  closing : List ℕ → Loop
+
+abbrev pub is_open : List ℕ → ℕ → Bool
+is_open [] _ = false
+is_open (connection ∷ rest) file = eqb connection file || is_open rest file
+
+abbrev pub without : List ℕ → ℕ → List ℕ
+without [] _ = []
+without (connection ∷ rest) file = cond (eqb connection file) (without rest file) (connection ∷ without rest file)
+
+-- An `epoll_event` for `events` on `file`, whose data is the number of the file.
+abbrev pub event : (events file : ℕ) → Bytes
+event events file = [ events, 0, 0, 0 ] ++ long file
+
+-- `EPOLLIN` or `EPOLLOUT`.
+abbrev pub sets_interest : (name : String) (operation poller file : ℕ) → Exchange → Bool
+sets_interest name operation poller file call =
+  is_named name call.request.name && same call.request.arguments [ poller, operation, file, 1 ]
+    && (same_parts call.request.sent [ event 1 file ] || same_parts call.request.sent [ event 4 file ])
+
+abbrev pub changes_interest : (poller : ℕ) → List ℕ → Exchange → Bool
+changes_interest _ [] _ = false
+changes_interest poller (connection ∷ rest) call =
+  sets_interest "epoll_ctl_mod" 3 poller connection call || changes_interest poller rest call
+
+abbrev pub is_descriptor : ℕ → Bool
+is_descriptor it = ltb it 2147483648
+
+-- A socket that accepts or gives nothing now, `EAGAIN`, is no failure.
+abbrev pub after_accept : (listener poller : ℕ) → List ℕ → Exchange → Loop
+after_accept listener poller connections call =
+  elim call.result [
+    pos it ↦ cond (is_descriptor it)
+      (cond (eqb it listener || eqb it poller || is_open connections it) (watching listener poller connections)
+        (joining listener poller connections it))
+      (closing (connections ++ [ poller, listener ]))
+  | negsuc errno ↦ cond (transient (pos (suc errno)) || eqb errno 10) (watching listener poller connections)
+      (closing (connections ++ [ poller, listener ]))
+  ]
+
+abbrev pub waits_on : (poller : ℕ) → Exchange → Bool
+waits_on poller call = on "epoll_wait" poller call
+
+abbrev pub loop_next : Loop → Exchange → Option Loop
+loop_next (opening address) call =
+  cond (is_named "socket" call.request.name && same call.request.arguments [ 2, 526337, 0 ])
+    (Some (elim call.result [ pos it ↦ cond (is_descriptor it) (created address it) (closing []) | negsuc _ ↦ closing [] ]))
+    None
+loop_next (created address listener) call =
+  cond (on "setsockopt_reuseaddr" listener call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
+      && same_parts call.request.sent [ [ 1, 0, 0, 0 ] ])
+    (Some (cond (gave call.result 0) (reusing address listener) (closing [ listener ])))
+    None
+loop_next (reusing address listener) call =
+  cond (on "bind" listener call && same (drop 1 call.request.arguments) [ 1, 16 ]
+      && same_parts call.request.sent [ address ])
+    (Some (cond (gave call.result 0) (bound listener) (closing [ listener ])))
+    None
+loop_next (bound listener) call =
+  cond (on "listen" listener call) (Some (cond (gave call.result 0) (listening listener) (closing [ listener ]))) None
+loop_next (listening listener) call =
+  cond (is_named "epoll_create1" call.request.name && same call.request.arguments [ 524288 ])
+    (Some (elim call.result [
+       pos it ↦ cond (is_descriptor it && not (eqb it listener)) (polling listener it) (closing [ listener ])
+     | negsuc _ ↦ closing [ listener ]
+     ]))
+    None
+loop_next (polling listener poller) call =
+  cond (sets_interest "epoll_ctl_add" 1 poller listener call)
+    (Some (cond (gave call.result 0) (watching listener poller []) (closing [ poller, listener ])))
+    None
+loop_next (watching listener poller connections) call =
+  cond (reads_clock call || waits_on poller call || changes_interest poller connections call
+      || is_open connections (first call.request.arguments) && talks_on (first call.request.arguments) call)
+    (Some (watching listener poller connections))
+    (cond (on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 526336 ])
+      (Some (after_accept listener poller connections call))
+      (cond (is_named "close" call.request.name && is_open connections (first call.request.arguments))
+        (Some (watching listener poller (without connections (first call.request.arguments))))
+        None))
+loop_next (joining listener poller connections connection) call =
+  cond (sets_interest "epoll_ctl_add" 1 poller connection call)
+    (Some (cond (gave call.result 0) (watching listener poller (connection ∷ connections))
+      (refusing listener poller connections connection)))
+    None
+loop_next (refusing listener poller connections connection) call =
+  cond (on "close" connection call) (Some (watching listener poller connections)) None
+loop_next (closing []) _ = None
+loop_next (closing (file ∷ rest)) call = cond (on "close" file call) (Some (closing rest)) None
+
+-- A read or a write failed, other than by a signal or because it would have to wait, or a write took nothing.
+abbrev pub fails : ℕ → Exchange → Bool
+fails connection call =
+  talks_on connection call
+    && elim call.result [
+      pos it ↦ on "write" connection call && eqb it 0
+    | negsuc errno ↦ not (eqb errno 3 || eqb errno 10)
+    ]
+
+-- Some call since `connection` was accepted ended its use: the client ended its input there, or a read or a write failed.
+abbrev pub is_spent : ℕ → List Exchange → Bool
+is_spent _ [] = false
+is_spent connection (call ∷ rest) = fails connection call || read_end connection call || is_spent connection rest
+
+-- @req REQ-HTTP-024
+-- The time ran out while the server waited for the rest of a request.
+abbrev pub is_up : Watch → Bool
+is_up watch = watch.is_late || watch.is_still
+
+abbrev pub Abandons : Service → ℕ → List Exchange → Bytes → Type 0
+Abandons service connection calls pending =
+  (early later : List Exchange) × (early ++ later ≡ calls)
+    × (is_up (watch_of service.config connection early) ≡ true)
+    × (is_begun service.config connection early ≡ true) × Settled service connection early
+    × (opened_at connection calls ≡ opened_at connection early) × (received connection calls ≡ received connection early)
+    × (sent connection calls ++ pending ≡ sent connection early ++ timeout_answer)
+
+abbrev pub Pending : Service → ℕ → List Exchange → Bytes → Type 0
+Pending service connection calls pending =
+  Speaks service.config (replies_on service connection calls) (received connection calls) (sent connection calls ++ pending)
+    ⊎ Abandons service connection calls pending
+
+-- How many milliseconds the server may wait for its clients before one of them runs out of time, rounded up.
+abbrev pub patience : Config → Watch → (now : ℕ) → ℕ
+patience config watch now =
+  let least : Option ℕ → ℕ = elim [ Some since ↦ since | None ↦ now ] in
+  let head_or_body = deadline config watch.input (least watch.since) in
+  let stillness = least watch.still_since + config.max_wait * 10 ^ 9 in
+  (min head_or_body stillness - now + 999999) / 1000000
+
+abbrev pub waits_at_most : (milliseconds : ℕ) → Exchange → Bool
+waits_at_most milliseconds call = elim call.request.arguments [ [ _, _, wait ] ↦ leb wait milliseconds | _ ↦ false ]
+
+-- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025
+-- When the server may wait: it has just read the clock, no client's time is up, and it wakes before one's is.
+abbrev pub MayWait : Service → List ℕ → List Exchange → Exchange → Type 0
+MayWait service connections calls call =
+  (connection : ℕ) → is_open connections connection ≡ true
+    → (now : ℕ) × ((watch_of service.config connection calls).now ≡ Some now)
+      × (is_up (watch_of service.config connection calls) ≡ false)
+      × (waits_at_most (patience service.config (watch_of service.config connection calls) now) call ≡ true)
