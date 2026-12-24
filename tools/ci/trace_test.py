@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import shutil
 import subprocess
 import sys
@@ -21,18 +22,35 @@ class StrictTraceability(unittest.TestCase):
             (root / "docs" / "requirements.md").write_text(REQUIREMENT, encoding="utf-8")
             (root / "specs" / name).write_text(source, encoding="utf-8")
             command = [sys.executable, "-I", str(root / "tools" / "ci" / "trace.py"), "--strict"]
-            return subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+            environment = {name: value for name, value in os.environ.items() if name != "GITHUB_STEP_SUMMARY"}
+            result = subprocess.run(command, env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return result.returncode == 0
 
     def test_a_citation_covers_a_requirement(self):
         self.assertTrue(self.passes("Lib.antt", "-- @req REQ-WEB-012\n"))
         self.assertTrue(self.passes("lib.rt", "    /// @req REQ-WEB-012 , REQ-WEB-012\n"))
 
     def test_other_text_is_no_tag(self):
-        for line in ['let path = b"/@request";', 'let text = b"@req-part REQ-WEB-012";', "// Write to user@required.test."]:
+        for line in [
+            'let path = b"/@request";',
+            'let text = b"@req-part REQ-WEB-012";',
+            'let text = b"\n// @req-part REQ-WEB-012\n";',
+            'let text = r#""\n// @req-part REQ-WEB-012\n"#;',
+            "let quote = b'\"'; let more = b'\"';",
+            "// Write to user@required.test, or see /@requests for details.",
+            "value @ REQUEST_MIN..=REQUEST_MAX => value,",
+        ]:
             self.assertTrue(self.passes("lib.rt", "// @req REQ-WEB-012\n" + line + "\n"), line)
 
     def test_only_a_tag_covers_a_requirement(self):
-        for source in ["", 'fn probe() { let _ = b"@req REQ-WEB-012"; }\n', "-- REQ-WEB-012\n"]:
+        for source in [
+            "",
+            'fn probe() { let _ = b"@req REQ-WEB-012"; }\n',
+            'let text = b"\n// @req REQ-WEB-012\n";\n',
+            'let text = b"\\"\n// @req REQ-WEB-012\n";\n',
+            'let text = r#""\n// @req REQ-WEB-012\n"#;\n',
+            "// REQ-WEB-012\n",
+        ]:
             self.assertFalse(self.passes("lib.rt", source), source)
 
     def test_a_part_does_not_cover_a_requirement(self):
