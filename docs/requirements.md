@@ -119,7 +119,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 |---|---|---|---|
 | REQ-WEB-001 | A router from method and path to handler, with paths written as `/users/{id}` and `/{*rest}`. | Proof | v1 |
 | REQ-WEB-002 | Conflicting routes fail the build. | Proof | v1 |
-| REQ-WEB-003 | A matching route calls its handler; a matching path with another method gives 405 with `Allow`; anything else gives 404. | Proof | v1 |
+| REQ-WEB-003 | A matching route calls its handler; a matching path with another method gives 405 with `Allow`, except as REQ-WEB-017 says; anything else gives 404. | Proof | v1 |
 | REQ-WEB-004 | Handlers are plain `async fn`s whose argument types say what to extract: path, query, JSON, state, headers. | Proof | v1 |
 | REQ-WEB-005 | When extraction fails, the handler is not called and a defined 4xx is returned. | Proof | v1 |
 | REQ-WEB-006 | Only the last handler argument may consume the request body. | Proof | v1 |
@@ -133,6 +133,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-WEB-014 | By default, responses do not reveal internal error details. | Proof | v1 |
 | REQ-WEB-015 | OpenAPI descriptions are generated from route definitions. | Test | v1 |
 | REQ-WEB-016 | User-facing documentation of guarantees is generated from formal specifications. | Test | later |
+| REQ-WEB-017 | OPTIONS for a path that has routes, but none for OPTIONS, gives 204 with an `Allow` that lists the path's methods and OPTIONS. | Proof | v1 |
 
 ## Serialization (CODEC) — `rill-codec`
 
