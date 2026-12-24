@@ -28,6 +28,7 @@ transfers name call =
 abbrev pub is_serving : Exchange → Bool
 is_serving call =
   is_named "socket" call.request.name || is_named "setsockopt_reuseaddr" call.request.name
+    || is_named "setsockopt_rcvtimeo" call.request.name || is_named "setsockopt_sndtimeo" call.request.name
     || is_named "bind" call.request.name || is_named "listen" call.request.name
     || is_named "accept4" call.request.name || transfers "read" call || transfers "write" call
     || is_named "close" call.request.name
@@ -78,43 +79,68 @@ pub data Phase : Type 0 where
   reusing : Bytes → ℕ → Phase
   bound : ℕ → Phase
   listening : ℕ → Phase
+  accepted : ℕ → ℕ → Phase
+  reads_limited : ℕ → ℕ → Phase
   talking : ℕ → ℕ → Phase
+  leaving : ℕ → ℕ → Phase
   closing : ℕ → Phase
   done : Phase
 
+-- A `struct timeval` of whole seconds, below 2 ^ 32.
+abbrev pub timeval : ℕ → Bytes
+timeval seconds =
+  [ seconds % 256, seconds / 256 % 256, seconds / 65536 % 256, seconds / 16777216 % 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- @req REQ-HTTP-022
+-- The call `name` sets the socket option `option` of `connection`, `SO_RCVTIMEO` or `SO_SNDTIMEO`, to `max_wait` seconds.
+abbrev pub limits_wait : String → (option max_wait connection : ℕ) → Exchange → Bool
+limits_wait name option max_wait connection call =
+  on name connection call && same (drop 1 call.request.arguments) [ 1, option, 1, 16 ]
+    && same_parts call.request.sent [ timeval max_wait ]
+
 -- Where a call takes a server, if the server may make it: a TCP socket, which may reuse its address, is bound to the
--- address and listened on; the listener accepts a connection, which is read, written and closed before the next is
--- accepted; once a call that makes or uses the listener fails for good, the server closes the listener and stops.
+-- address and listened on; the listener accepts a connection, whose reads and writes each get `max_wait` seconds at
+-- most, and which is then read, written and closed before the next is accepted; a connection that cannot be limited so is
+-- closed at once; once a call that makes or uses the listener fails for good, the server closes the listener and stops.
 -- `accept4` may also give the listener's own number, which no kernel does, and the server then accepts again.
-abbrev pub next : Phase → Exchange → Option Phase
-next (opening address) call =
+abbrev pub next : (max_wait : ℕ) → Phase → Exchange → Option Phase
+next _ (opening address) call =
   cond (is_named "socket" call.request.name && same call.request.arguments [ 2, 524289, 0 ])
     (Some (elim call.result [ pos it ↦ cond (ltb it 2147483648) (created address it) done | negsuc _ ↦ done ]))
     None
-next (created address listener) call =
+next _ (created address listener) call =
   cond (on "setsockopt_reuseaddr" listener call && same (drop 1 call.request.arguments) [ 1, 2, 1, 4 ]
       && same_parts call.request.sent [ [ 1, 0, 0, 0 ] ])
     (Some (cond (gave call.result 0) (reusing address listener) (closing listener)))
     None
-next (reusing address listener) call =
+next _ (reusing address listener) call =
   cond (on "bind" listener call && same (drop 1 call.request.arguments) [ 1, 16 ]
       && same_parts call.request.sent [ address ])
     (Some (cond (gave call.result 0) (bound listener) (closing listener)))
     None
-next (bound listener) call =
+next _ (bound listener) call =
   cond (on "listen" listener call) (Some (cond (gave call.result 0) (listening listener) (closing listener))) None
-next (listening listener) call =
+next _ (listening listener) call =
   cond (on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 524288 ])
     (Some (elim call.result [
-       pos it ↦ cond (ltb it 2147483648) (cond (eqb it listener) (listening listener) (talking listener it)) (closing listener)
+       pos it ↦ cond (ltb it 2147483648) (cond (eqb it listener) (listening listener) (accepted listener it)) (closing listener)
      | negsuc errno ↦ cond (transient (pos (suc errno))) (listening listener) (closing listener)
      ]))
     None
-next (talking listener connection) call =
+next max_wait (accepted listener connection) call =
+  cond (limits_wait "setsockopt_rcvtimeo" 20 max_wait connection call)
+    (Some (cond (gave call.result 0) (reads_limited listener connection) (leaving listener connection)))
+    None
+next max_wait (reads_limited listener connection) call =
+  cond (limits_wait "setsockopt_sndtimeo" 21 max_wait connection call)
+    (Some (cond (gave call.result 0) (talking listener connection) (leaving listener connection)))
+    None
+next _ (talking listener connection) call =
   cond (talks_on connection call) (Some (talking listener connection))
     (cond (on "close" connection call) (Some (listening listener)) None)
-next (closing listener) call = cond (on "close" listener call) (Some done) None
-next done _ = None
+next _ (leaving listener connection) call = cond (on "close" connection call) (Some (listening listener)) None
+next _ (closing listener) call = cond (on "close" listener call) (Some done) None
+next _ done _ = None
 
 -- The call handed out the number `file`.
 abbrev pub opened : ℕ → Exchange → Bool
@@ -143,16 +169,17 @@ received file calls = bytes_in file (session file calls)
 abbrev pub sent : ℕ → List Exchange → Bytes
 sent file calls = bytes_out file (session file calls)
 
--- The largest requests that a server takes.
+-- The largest requests that a server takes, and how many seconds one read or write of a connection may wait.
 pub record Config : Type 0 where
   pub limits : Limits
   pub body_limits : BodyLimits
+  pub max_wait : ℕ
 
-abbrev pub config : Limits → BodyLimits → Config
-config limits body_limits = record { limits = limits; body_limits = body_limits }
+abbrev pub config : Limits → BodyLimits → ℕ → Config
+config limits body_limits max_wait = record { limits = limits; body_limits = body_limits; max_wait = max_wait }
 
 abbrev pub default_config : Config
-default_config = config default_limits default_body_limits
+default_config = config default_limits default_body_limits 60
 
 -- @req REQ-HTTP-005
 -- Limits that some useful request meets, and that refuse none for the wrong reason:
@@ -162,12 +189,14 @@ default_config = config default_limits default_body_limits
 --   bytes after its line;
 -- - an empty body sent in chunks has 5 bytes. The two limits on bodies are otherwise independent: a server may allow
 --   less in chunks, which take more work to read;
--- - `converse` needs the last bound.
+-- - `converse` needs the bound on `max_body`;
+-- - to wait 0 seconds is to wait without a limit (socket(7)), and the kernel takes a time below 2^31 for what it is.
 abbrev pub is_config : Config → Bool
 is_config config =
   leb 14 config.limits.max_request_line && leb (config.limits.max_request_line + 9) config.limits.max_head_bytes
     && leb 1 config.limits.max_fields && leb 4 config.limits.max_field_bytes
     && leb 5 config.body_limits.max_chunked && ltb config.body_limits.max_body (2 ^ 59)
+    && leb 1 config.max_wait && ltb config.max_wait (2 ^ 31)
 
 -- What a server does: it takes requests up to the limits of `config`, and answers each request of the connection opened
 -- at call `connection` with a reply that `replies` allows.
@@ -270,7 +299,7 @@ Permits _ _ _ _ _ = ⊤
 pub data Steps (service : Service) (start : Phase) (before : List Exchange) : List Exchange → Phase → Type 0 where
   begun : Steps service start before before start
   stepped : (calls after : List Exchange) (phase later : Phase) (call : Exchange)
-    → Steps service start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
+    → Steps service start before calls phase → calls ++ [ call ] ≡ after → next service.config.max_wait phase call ≡ Some later
     → Permits service phase later calls call → Steps service start before after later
 
 abbrev pub Follows : Service → Phase → List Exchange → List Exchange → Type 0
