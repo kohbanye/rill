@@ -1,0 +1,324 @@
+use crate::base64::{decoded, encoded};
+use crate::hmac::{hmac, stretched, xored};
+use crate::sha256::sha256;
+
+ghost { from Rattle.rill_spec.specs.Bytes use is_alpha };
+
+/// What answers the server's challenge, and what the server's last message has to be.
+#[derive(Drop)]
+pub struct Answer {
+    pub message: Vec<u8>,
+    server: Vec<u8>,
+}
+
+/// The numbers of rounds that the client is ready to compute. Fewer rounds make the password easier to guess for a false
+/// server, and more take longer. PostgreSQL asks for 4096 if it is not set up otherwise.
+#[derive(Clone, Copy)]
+pub struct Rounds {
+    pub least: u32,
+    pub most: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum Failure {
+    /// The password is empty, or has bytes other than printable ASCII, which SASLprep might change or prohibit.
+    UnsupportedPassword,
+    /// The server's message breaks RFC 5802, was not made for this exchange, or has a salt of less than two bytes.
+    BadChallenge,
+    /// The server asks for this number of rounds, which is too low or too high for the client.
+    UnwelcomeRounds(u32),
+}
+
+fn first_bare(nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.first_bare nonce.now }
+{
+    let mut out = b"n=*,r=".to_vec();
+    out.extend_from_slice(nonce);
+    out
+}
+
+/// The first message of a login with SCRAM-SHA-256. The bytes have to be new and hard to guess for every login.
+/// @req REQ-DB-001
+pub fn first_message(random: &[u8; 18]) -> Vec<u8>
+    ensures { result ≡ specs.first_message random.now }
+{
+    let mut out = b"n,,".to_vec();
+    out.extend_from_slice(first_bare(encoded(random).as_slice()).as_slice());
+    out
+}
+
+fn rest_after<'a>(expected: &[u8], input: &'a [u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [
+            None ↦ specs.rest_after expected.now input.now ≡ None
+          | Some rest ↦ specs.rest_after expected.now input.now ≡ Some rest.now
+        ]
+    }
+{
+    let mut left = input;
+    for &wanted in expected {
+        if left.is_empty() || left[0] != wanted {
+            return None;
+        }
+        left = &left[1..];
+    }
+    Some(left)
+}
+
+/// `rest_after`, in a time that does not depend on where the texts differ.
+fn rest_after_secret<'a>(expected: &[u8], input: &'a [u8]) -> Option<&'a [u8]>
+    ensures {
+        elim result [
+            None ↦ specs.rest_after expected.now input.now ≡ None
+          | Some rest ↦ specs.rest_after expected.now input.now ≡ Some rest.now
+        ]
+    }
+{
+    if input.len() < expected.len() {
+        return None;
+    }
+    let mut difference = 0;
+    let mut left = input;
+    for &wanted in expected {
+        difference |= wanted ^ left[0];
+        left = &left[1..];
+    }
+    if difference == 0 { Some(left) } else { None }
+}
+
+fn split(input: &[u8]) -> (Vec<u8>, &[u8])
+    ensures field { result.0 ≡ specs.field input.now }
+    ensures beyond { result.1.now ≡ specs.beyond input.now }
+{
+    let mut field = Vec::new();
+    let mut left = input;
+    while !left.is_empty() && left[0] != 44 {
+        field.push(left[0]);
+        left = &left[1..];
+    }
+    (field, left)
+}
+
+fn count(digits: &[u8]) -> Option<u32>
+    ensures value { result ≡ specs.count digits.now }
+    ensures positive { elim result [ None ↦ ⊤ | Some rounds ↦ 1 ≤ rounds ] }
+{
+    if digits.is_empty() || digits[0] == 48 {
+        return None;
+    }
+    let mut sum: u64 = 0;
+    for &byte in digits {
+        if byte < 48 || byte > 57 {
+            return None;
+        }
+        sum = sum * 10 + (byte - 48) as u64;
+        if sum > 4294967295 {
+            return None;
+        }
+    }
+    Some(sum as u32)
+}
+
+fn is_alpha(byte: u8) -> bool
+    ensures { result ≡ is_alpha byte }
+{
+    byte >= 65 && byte <= 90 || byte >= 97 && byte <= 122
+}
+
+fn is_reserved(name: u8) -> bool
+    ensures { result ≡ specs.is_reserved name }
+{
+    name == 97 || name == 99 || name == 101 || name == 105 || name == 109 || name == 110 || name == 112 || name == 114
+        || name == 115 || name == 118
+}
+
+fn are_extensions(input: &[u8]) -> bool
+    ensures { result ≡ specs.are_extensions input.now }
+{
+    let mut left = input;
+    while !left.is_empty() {
+        if left[0] == 44 {
+            if left.len() < 4 || !is_alpha(left[1]) || is_reserved(left[1]) || left[2] != 61 || left[3] == 44
+                || left[3] == 0
+            {
+                return false;
+            }
+            left = &left[4..];
+        } else if left[0] == 0 {
+            return false;
+        } else {
+            left = &left[1..];
+        }
+    }
+    true
+}
+
+fn is_nonce(own: &[u8], nonce: &[u8]) -> bool
+    ensures { result ≡ specs.is_nonce own.now nonce.now }
+{
+    let Some(added) = rest_after(own, nonce) else {
+        return false;
+    };
+    if added.is_empty() {
+        return false;
+    }
+    for &byte in nonce {
+        if byte < 33 || byte > 126 {
+            return false;
+        }
+    }
+    true
+}
+
+fn rounds_of(nonce: Vec<u8>, salt: Vec<u8>, input: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)>
+    ensures value { result ≡ specs.rounds_of nonce salt input.now }
+    ensures positive { elim result [ None ↦ ⊤ | Some (_, _, rounds) ↦ 1 ≤ rounds ] }
+{
+    let (digits, rest) = split(input);
+    let Some(rounds) = count(digits.as_slice()) else {
+        return None;
+    };
+    if are_extensions(rest) { Some((nonce, salt, rounds)) } else { None }
+}
+
+fn salt_of(nonce: Vec<u8>, input: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)>
+    ensures value { result ≡ specs.salt_of nonce input.now }
+    ensures positive { elim result [ None ↦ ⊤ | Some (_, _, rounds) ↦ 1 ≤ rounds ] }
+{
+    let (text, rest) = split(input);
+    let Some(salt) = decoded(text.as_slice()) else {
+        return None;
+    };
+    if salt.len() < 2 {
+        return None;
+    }
+    let Some(rest) = rest_after(b",i=", rest) else {
+        return None;
+    };
+    rounds_of(nonce, salt, rest)
+}
+
+fn nonce_of(own: &[u8], input: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)>
+    ensures value { result ≡ specs.nonce_of own.now input.now }
+    ensures positive { elim result [ None ↦ ⊤ | Some (_, _, rounds) ↦ 1 ≤ rounds ] }
+{
+    let (nonce, rest) = split(input);
+    if !is_nonce(own, nonce.as_slice()) {
+        return None;
+    }
+    let Some(rest) = rest_after(b",s=", rest) else {
+        return None;
+    };
+    salt_of(nonce, rest)
+}
+
+fn challenge(own: &[u8], message: &[u8]) -> Option<(Vec<u8>, Vec<u8>, u32)>
+    ensures value { result ≡ specs.challenge own.now message.now }
+    ensures positive { elim result [ None ↦ ⊤ | Some (_, _, rounds) ↦ 1 ≤ rounds ] }
+{
+    let Some(rest) = rest_after(b"r=", message) else {
+        return None;
+    };
+    nonce_of(own, rest)
+}
+
+fn without_proof(nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.without_proof nonce.now }
+{
+    let mut out = b"c=biws,r=".to_vec();
+    out.extend_from_slice(nonce);
+    out
+}
+
+fn auth_message(own: &[u8], server_first: &[u8], nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.auth_message own.now server_first.now nonce.now }
+{
+    let mut out = first_bare(own);
+    out.push(44);
+    out.extend_from_slice(server_first);
+    out.push(44);
+    out.extend_from_slice(without_proof(nonce).as_slice());
+    out
+}
+
+fn client_key(salted: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.client_key salted.now }
+{
+    hmac(salted, b"Client Key")
+}
+
+fn client_proof(salted: &[u8], auth: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.client_proof salted.now auth.now }
+{
+    let key = client_key(salted);
+    let signature = hmac(sha256(key.as_slice()).as_slice(), auth);
+    xored(key.as_slice(), signature.as_slice())
+}
+
+fn server_signature(salted: &[u8], auth: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.server_signature salted.now auth.now }
+{
+    hmac(hmac(salted, b"Server Key").as_slice(), auth)
+}
+
+fn proofs_of(salted: &[u8], auth: &[u8], nonce: &[u8]) -> Answer
+    ensures { result ≡ specs.proofs_of salted.now auth.now nonce.now }
+{
+    let mut message = without_proof(nonce);
+    message.extend_from_slice(b",p=");
+    message.extend_from_slice(encoded(client_proof(salted, auth).as_slice()).as_slice());
+    let mut server = b"v=".to_vec();
+    server.extend_from_slice(encoded(server_signature(salted, auth).as_slice()).as_slice());
+    Answer { message, server }
+}
+
+fn is_password(password: &[u8]) -> bool
+    ensures { result ≡ specs.is_password password.now }
+{
+    if password.is_empty() {
+        return false;
+    }
+    for &byte in password {
+        if byte < 32 || byte > 126 {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn final_for(welcome: Rounds, password: &str, own: &[u8], message: &str) -> Result<Answer, Failure>
+    ensures { result ≡ specs.final_for welcome password.now own.now message.now }
+{
+    if !is_password(password.as_bytes()) {
+        return Err(Failure::UnsupportedPassword);
+    }
+    let Some((nonce, salt, rounds)) = challenge(own, message.as_bytes()) else {
+        return Err(Failure::BadChallenge);
+    };
+    if rounds < welcome.least || rounds > welcome.most {
+        return Err(Failure::UnwelcomeRounds(rounds));
+    }
+    let salted = stretched(password.as_bytes(), salt.as_slice(), rounds);
+    let auth = auth_message(own, message.as_bytes(), nonce.as_slice());
+    Ok(proofs_of(salted.as_slice(), auth.as_slice(), nonce.as_slice()))
+}
+
+/// The answer to the server's first message. `random` is what `first_message` was given.
+/// @req REQ-DB-001
+pub fn final_message(welcome: Rounds, password: &str, random: &[u8; 18], message: &str) -> Result<Answer, Failure>
+    ensures { result ≡ specs.final_message welcome password.now random.now message.now }
+{
+    final_for(welcome, password, encoded(random).as_slice(), message)
+}
+
+/// Whether the server's last message proves that it knows the password. The client must not go on with a server
+/// that has not proved this.
+/// @req REQ-DB-001
+pub fn is_server(answer: &Answer, message: &str) -> bool
+    ensures { result ≡ specs.is_server answer.now message.now }
+{
+    let Some(rest) = rest_after_secret(answer.server.as_slice(), message.as_bytes()) else {
+        return false;
+    };
+    rest.is_empty() || rest[0] == 44 && are_extensions(rest)
+}

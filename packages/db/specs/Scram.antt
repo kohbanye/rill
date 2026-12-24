@@ -1,0 +1,149 @@
+-- @req REQ-DB-001
+-- The client of SCRAM-SHA-256 (RFC 5802, RFC 7677) without channel binding.
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, leb, length, not, true, ℕ, ◌&&◌, ◌||◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌∷◌
+from Rattle.rill_db.specs.Base64 use decoded, encoded
+from Rattle.rill_db.specs.Hmac use hmac, stretched, xored
+from Rattle.rill_db.specs.Sha256 use sha256
+from Rattle.rill_db.types use
+  BadChallenge, UnsupportedPassword, UnwelcomeRounds, scram-Rounds as Rounds, scram-Answer as Answer, scram-Failure as Failure
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between, is_alpha, is_digit, is_vchar, non_empty
+
+-- PostgreSQL ignores this name and takes the one of the startup message (§54.3.1), so it is `*`:
+-- n=*,r=NONCE
+abbrev pub first_bare : (nonce : Bytes) → Bytes
+first_bare nonce = [ 110, 61, 42, 44, 114, 61 ] ++ nonce
+
+-- `n,,` says that the client does not support channel binding.
+abbrev pub first_message : (random : Bytes) → Bytes
+first_message random = [ 110, 44, 44 ] ++ first_bare (encoded random)
+
+abbrev pub rest_after : (expected input : Bytes) → Option Bytes
+rest_after [] input = Some input
+rest_after (_ ∷ _) [] = None
+rest_after (wanted ∷ more) (byte ∷ input) = cond (eqb wanted byte) (rest_after more input) None
+
+-- A text up to its first comma, and from there on.
+abbrev pub field : Bytes → Bytes
+field [] = []
+field (byte ∷ more) = cond (eqb byte 44) [] (byte ∷ field more)
+
+abbrev pub beyond : Bytes → Bytes
+beyond [] = []
+beyond (byte ∷ more) = cond (eqb byte 44) (byte ∷ more) (beyond more)
+
+-- posit-number, below 2^32.
+abbrev pub count_from : (sum : ℕ) → Bytes → Option ℕ
+count_from sum [] = Some sum
+count_from sum (byte ∷ more) =
+  cond (is_digit byte && leb (sum * 10 + (byte - 48)) 4294967295) (count_from (sum * 10 + (byte - 48)) more) None
+
+abbrev pub count : Bytes → Option ℕ
+count [] = None
+count (byte ∷ more) = cond (eqb byte 48) None (count_from 0 (byte ∷ more))
+
+-- The attributes that RFC 5802 gives a meaning and a place: a, c, e, i, m, n, p, r, s and v.
+abbrev pub is_reserved : ℕ → Bool
+is_reserved name =
+  eqb name 97 || eqb name 99 || eqb name 101 || eqb name 105 || eqb name 109 || eqb name 110 || eqb name 112
+    || eqb name 114 || eqb name 115 || eqb name 118
+
+-- [`,` extensions], which are ignored. A reserved attribute among them ends the exchange: `m` has to (§5.1), and
+-- another one would repeat or contradict what was read before.
+abbrev mutual
+  pub are_extensions : Bytes → Bool
+  are_extensions [] = true
+  are_extensions (byte ∷ more) = cond (eqb byte 44) (is_attribute more) (not (eqb byte 0) && are_extensions more)
+
+  pub is_attribute : Bytes → Bool
+  is_attribute (name ∷ equals ∷ first ∷ more) =
+    is_alpha name && not (is_reserved name) && eqb equals 61 && not (eqb first 44) && not (eqb first 0)
+      && are_extensions more
+  is_attribute _ = false
+
+-- The client's own nonce, and at least one character of the server's (RFC 5802, erratum 2651).
+abbrev pub is_nonce : (own nonce : Bytes) → Bool
+is_nonce own nonce = elim (rest_after own nonce) [ None ↦ false | Some [] ↦ false | Some (_ ∷ _) ↦ all is_vchar nonce ]
+
+-- What the server asks for: the nonce, the salt and the number of rounds.
+abbrev pub Challenge : Type 0
+Challenge = Bytes × Bytes × ℕ
+
+abbrev pub rounds_of : (nonce salt : Bytes) → (input : Bytes) → Option Challenge
+rounds_of nonce salt input =
+  elim (count (field input)) [
+    None ↦ None
+  | Some rounds ↦ cond (are_extensions (beyond input)) (Some (nonce, salt, rounds)) None
+  ]
+
+-- A salt of less than two bytes is refused (RFC 5802, erratum 2652).
+abbrev pub salt_of : (nonce : Bytes) → (input : Bytes) → Option Challenge
+salt_of nonce input =
+  elim (decoded (field input)) [
+    None ↦ None
+  | Some salt ↦
+      cond (leb 2 (length salt))
+        (elim (rest_after [ 44, 105, 61 ] (beyond input)) [ None ↦ None | Some rest ↦ rounds_of nonce salt rest ]) None
+  ]
+
+abbrev pub nonce_of : (own : Bytes) → (input : Bytes) → Option Challenge
+nonce_of own input =
+  cond (is_nonce own (field input))
+    (elim (rest_after [ 44, 115, 61 ] (beyond input)) [ None ↦ None | Some rest ↦ salt_of (field input) rest ]) None
+
+-- r=NONCE,s=SALT,i=ROUNDS
+abbrev pub challenge : (own message : Bytes) → Option Challenge
+challenge own message =
+  elim (rest_after [ 114, 61 ] message) [ None ↦ None | Some rest ↦ nonce_of own rest ]
+
+-- `biws` is `n,,` in base 64.
+abbrev pub without_proof : (nonce : Bytes) → Bytes
+without_proof nonce = [ 99, 61, 98, 105, 119, 115, 44, 114, 61 ] ++ nonce
+
+abbrev pub auth_message : (own server_first nonce : Bytes) → Bytes
+auth_message own server_first nonce = first_bare own ++ [ 44 ] ++ server_first ++ [ 44 ] ++ without_proof nonce
+
+-- HMAC(SaltedPassword, "Client Key")
+unfoldable pub client_key : (salted : Bytes) → Bytes
+client_key salted = hmac salted [ 67, 108, 105, 101, 110, 116, 32, 75, 101, 121 ]
+
+unfoldable pub client_proof : (salted auth : Bytes) → Bytes
+client_proof salted auth = xored (client_key salted) (hmac (sha256 (client_key salted)) auth)
+
+-- HMAC(SaltedPassword, "Server Key")
+unfoldable pub server_signature : (salted auth : Bytes) → Bytes
+server_signature salted auth = hmac (hmac salted [ 83, 101, 114, 118, 101, 114, 32, 75, 101, 121 ]) auth
+
+abbrev pub proofs_of : (salted auth nonce : Bytes) → Answer
+proofs_of salted auth nonce =
+  record {
+    message = without_proof nonce ++ [ 44, 112, 61 ] ++ encoded (client_proof salted auth);
+    server = [ 118, 61 ] ++ encoded (server_signature salted auth)
+  }
+
+-- SASLprep leaves these texts as they are. It changes some others and prohibits some. Everyone knows the empty one, so a
+-- server's proof would say nothing.
+abbrev pub is_password : Bytes → Bool
+is_password password = non_empty password && all (between 32 126) password
+
+abbrev pub answer_to : Rounds → (password own message : Bytes) → Option Challenge → Result Answer Failure
+answer_to _ _ _ _ None = Err BadChallenge
+answer_to welcome password own message (Some (nonce, salt, rounds)) =
+  cond (leb welcome.least rounds && leb rounds welcome.most)
+    (Ok (proofs_of (stretched password salt rounds) (auth_message own message nonce) nonce)) (Err (UnwelcomeRounds rounds))
+
+abbrev pub final_for : Rounds → (password own message : Bytes) → Result Answer Failure
+final_for welcome password own message =
+  cond (is_password password) (answer_to welcome password own message (challenge own message)) (Err UnsupportedPassword)
+
+abbrev pub final_message : Rounds → (password random message : Bytes) → Result Answer Failure
+final_message welcome password random message = final_for welcome password (encoded random) message
+
+-- v=SIGNATURE. Every other message, such as e=ERROR, says that the server has not proved that it knows the password.
+abbrev pub is_server : Answer → (message : Bytes) → Bool
+is_server answer message =
+  elim (rest_after answer.server message) [
+    None ↦ false
+  | Some [] ↦ true
+  | Some (byte ∷ more) ↦ eqb byte 44 && is_attribute more
+  ]
