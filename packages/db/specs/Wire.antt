@@ -5,7 +5,7 @@ from RattleGenerated.Prelude use
   [], Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, eqb, false, ltb, not, true, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from RattleLanguage.Options use all
 pub from Rattle.std.specs.System.Io use Own
-from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_in, bytes_out, is_transfer
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_in, bytes_out, bytes_read, is_transfer
 from Rattle.rill_db.specs.Replies use next_reply
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from Rattle.rill_db.specs.Login use Continues, Finishes, Outcome, Refuses, next
@@ -39,10 +39,25 @@ Holds _ input [] left = input ≡ left
 Holds limit input (reply ∷ more) left =
   (size : ℕ) × (next_reply limit input ≡ Ok (Some (reply, size))) × Holds limit (drop size input) more left
 
+-- Every read was needed: whenever there was one, no whole message had come yet.
+abbrev pub Needs : (file limit : ℕ) (before after : List Exchange) (unread input : Bytes) → Type 0
+Needs file limit before after unread input =
+  ((before ≡ after) × (input ≡ []))
+    ⊎ ((part : Bytes) × (size : ℕ) × (middle : List Exchange) × Moves (reads_on file) file before middle part []
+      × (next_reply limit (unread ++ part) ≡ Ok None) × (it : Reads file size middle after)
+      × (goes_on it.call.result ≡ true) × (input ≡ part ++ bytes_read it.call))
+
 -- One message was taken from what had come before and what came now, and nothing was sent.
 abbrev pub Receives : (file limit : ℕ) (before after : List Exchange) (unread left : Bytes) → Reply → Type 0
 Receives file limit before after unread left reply =
-  (input : Bytes) × Moves (reads_on file) file before after input [] × Holds limit (unread ++ input) [ reply ] left
+  (input : Bytes) × Needs file limit before after unread input × Holds limit (unread ++ input) [ reply ] left
+
+-- These messages were taken, one after the other.
+abbrev pub Takes : (file limit : ℕ) (before after : List Exchange) (unread left : Bytes) → List Reply → Type 0
+Takes _ _ before after unread left [] = (before ≡ after) × (unread ≡ left)
+Takes file limit before after unread left (reply ∷ more) =
+  (heard : List Exchange) × (rest : Bytes) × Receives file limit before heard unread rest reply
+    × Takes file limit heard after rest left more
 
 -- All of these bytes were sent but `unsent`, and no call failed.
 abbrev pub Sent : (file : ℕ) (before after : List Exchange) (bytes unsent : Bytes) → Type 0
@@ -94,18 +109,13 @@ Stops file most before after unread reason =
   (input : Bytes)
     × (((size : ℕ) × (middle : List Exchange) × Moves (reads_on file) file before middle input []
         × (next_reply most (unread ++ input) ≡ Ok None) × (it : Reads file size middle after) × (read_fails it.call.result reason ≡ true))
-      ⊎ (Moves (reads_on file) file before after input [] × (reason ≡ Malformed) × (next_reply most (unread ++ input) ≡ Err tt)))
-
--- The whole question was sent, and then only reads were made, which gave `input`.
-abbrev pub Listened : (file : ℕ) (before after : List Exchange) (question input : Bytes) → Type 0
-Listened file before after question input =
-  (asked : List Exchange) × Sent file before asked question [] × Moves (reads_on file) file asked after input []
+      ⊎ (Needs file most before after unread input × (reason ≡ Malformed) × (next_reply most (unread ++ input) ≡ Err tt)))
 
 -- A question was sent, and then this answer to it came. What came after the answer is left.
 abbrev pub Answers : (file most limit : ℕ) (before after : List Exchange) (question unread left : Bytes) → Answer → Status → Type 0
 Answers file most limit before after question unread left answer status =
-  (input : Bytes) × (replies : List Reply) × Listened file before after question input
-    × Holds most (unread ++ input) replies left × Settles limit Asked replies answer status
+  (asked : List Exchange) × (replies : List Reply) × Sent file before asked question []
+    × Takes file most asked after unread left replies × Settles limit Asked replies answer status
 
 -- The question is being sent, or was sent whole and an answer is waited for.
 abbrev pub Asks : (file : ℕ) (before after : List Exchange) (question : Bytes) → Type 0
@@ -120,13 +130,13 @@ AsksAny file before after (Ok (question, _)) = Asks file before after question
 -- The whole question was sent, and after these messages more have to come, but none does.
 abbrev pub Unanswered : (file most limit : ℕ) (before after : List Exchange) (question unread : Bytes) → Reason → Type 0
 Unanswered file most limit before after question unread reason =
-  (now : List Exchange) × (input : Bytes) × (replies : List Reply) × (left : Bytes) × Listened file before now question input
-    × Holds most (unread ++ input) replies left × Waits limit Asked replies × Stops file most now after left reason
+  (asked : List Exchange) × (now : List Exchange) × (replies : List Reply) × (left : Bytes) × Sent file before asked question []
+    × Takes file most asked now unread left replies × Waits limit Asked replies × Stops file most now after left reason
 
 abbrev pub Misanswered : (file most limit : ℕ) (before after : List Exchange) (question unread : Bytes) → Disorder → Type 0
 Misanswered file most limit before after question unread reason =
-  (input : Bytes) × (replies : List Reply) × (left : Bytes) × Listened file before after question input
-    × Holds most (unread ++ input) replies left × Breaks limit Asked replies reason
+  (asked : List Exchange) × (replies : List Reply) × (left : Bytes) × Sent file before asked question []
+    × Takes file most asked after unread left replies × Breaks limit Asked replies reason
 
 abbrev pub NoAnswer : (file most limit : ℕ) (before after : List Exchange) (question unread : Bytes) → QueryFailure → Type 0
 NoAnswer file most limit before after question unread (Lost reason) =
@@ -144,10 +154,11 @@ Answered file most limit before after unread left (Ok (question, _)) (Ok (answer
 Answered file most limit before after unread left (Ok (question, _)) (Err reason) =
   NoAnswer file most limit before after question unread reason
 
--- The first byte of a message tells its kind: A, N and S are notifications, notices and settings.
+-- The first byte of a message tells its kind: A is a notification and N a notice. S, a setting, may tell of another
+-- encoding, which has to be known before a question is sent.
 abbrev pub may_be_aside : Bytes → Bool
 may_be_aside [] = true
-may_be_aside (kind ∷ _) = eqb kind 65 || eqb kind 78 || eqb kind 83
+may_be_aside (kind ∷ _) = eqb kind 65 || eqb kind 78
 
 -- What had come before a question: messages that need no question, and at most a part of another one.
 abbrev pub Clears : (most : ℕ) (unread : Bytes) → List Reply → (rest : Bytes) → Type 0
@@ -190,7 +201,7 @@ Onward Last before after unread (Err _, say) _ more = (more ≡ []) × Last befo
 Onward Last before after unread (Ok Finished, say) _ more = (more ≡ []) × Last before after unread say
 Onward _ _ _ _ (Ok (Continue stage), _) going _ = going stage
 
--- A login that goes through these messages. All that there was to say was sent before the next message was read. After
+-- A login that goes through these messages. All that there was to say was sent before the next message was taken. After
 -- the last one the program does what `Last` says.
 abbrev pub Goes :
   Doing → (file most : ℕ) → Login → (before after : List Exchange) (unread say : Bytes) → Stage → List Reply → Type 0
