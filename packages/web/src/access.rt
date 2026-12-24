@@ -1,10 +1,10 @@
-use core::marker::Model;
+use core::marker::{Model, PhantomData};
 use rill_http::{Field, Reply, Request, RequestHead, ResponseHead};
 
 use crate::reply::{IntoReply, Status};
 use crate::router::{owned, split_captures, Handle};
 
-ghost { from Rattle.rill_http.specs use leaving_journal };
+ghost { from Rattle.rill_http.specs use Acts };
 
 /// An application's access control: who a request comes from, the one predicate that says whether a principal may do
 /// an operation on the request and the captures its handler reads, and the challenges that a 401 offers for a request.
@@ -43,14 +43,15 @@ pub trait Access: Drop {
 
 /// A handler that may be called only for a principal that its own access control authenticated from the request and
 /// permits its operation: each caller has to show both, of the access value itself. Its replies are kept from caches.
-/// @req REQ-WEB-010, REQ-WEB-011
-pub trait Protected: Drop {
+/// Its `acts` may relate them to the journal, as those of a `Track` do.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+pub trait Protected<J>: Drop {
     type Access: Access;
 
     ghost access: { Self → Self-Access };
     ghost operation: { Self → Self-Access-Operation };
     ghost reads: { ℕ };
-    ghost replies: { Self → Self-Access-Principal → List (List ℕ) → specs.Request → specs.Reply → Type 0 };
+    ghost acts: { Self → Self-Access-Principal → List (List ℕ) → Acts J };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Protected.reads };
@@ -60,6 +61,7 @@ pub trait Protected: Drop {
 
     fn handle(
         &self,
+        journal: &mut J,
         control: &Self::Access,
         who: &<Self::Access as Access>::Principal,
         captures: &[Vec<u8>],
@@ -72,45 +74,46 @@ pub trait Protected: Drop {
               ≡ true
         }
         requires captures { length captures.now ≡ Self-Protected.reads }
-        ensures { Self-Protected.replies self.now who.now captures.now request.now result }
+        ensures { Self-Protected.acts self.now who.now captures.now journal.old request.now result journal.new }
         ensures framed { specs.answers result ≡ true }
         ensures uncached { specs.uncached result.head.fields ≡ true };
 }
 
 /// A protected handler behind its access control: 401 with the challenge if no principal is authenticated, 403 if
-/// the policy does not permit the request, and otherwise the handler's reply.
-/// @req REQ-WEB-010, REQ-WEB-011
-#[derive(Drop)]
+/// the policy does not permit the request, and otherwise the handler's reply. A 401 and a 403 leave the journal as it was.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[derive_where(Drop)]
 #[keyed_by(Protected)]
-pub struct Guard<H: Protected> {
+pub struct Guard<J, H: Protected<J>> {
     access: H::Access,
     handler: H,
+    journal: PhantomData<J>,
     ghost pinned: { access ≡ H-Protected.access handler },
 }
 
-impl<H: Protected> Guard<H> {
+impl<J, H: Protected<J>> Guard<J, H> {
     /// @req REQ-WEB-010, REQ-WEB-011
-    pub fn new(access: H::Access, handler: H) -> Guard<H>
+    pub fn new(access: H::Access, handler: H) -> Guard<J, H>
         requires { access ≡ H-Protected.access handler }
         ensures { result ≡ (access, handler) }
     {
-        Guard { access, handler }
+        Guard { access, handler, journal: PhantomData }
     }
 }
 
-impl<H: Protected> Model for Guard<H> {
+impl<J, H: Protected<J>> Model for Guard<J, H> {
     ghost Value = { H-Access × H };
-    ghost Guard = { λ access handler. (access, handler) };
+    ghost Guard = { λ access handler journal. (access, handler) };
 }
 
-impl<J, H: Protected> Handle<J> for Guard<H> {
+impl<J, H: Protected<J>> Handle<J> for Guard<J, H> {
     ghost reads = { H-Protected.reads };
     ghost acts = {
-        λ guard captures. leaving_journal (λ request.
-          specs.guarded (H-Access-Access.authenticated guard.0 request.head)
+        λ guard captures before request.
+          specs.guarded_keeping (H-Access-Access.authenticated guard.0 request.head)
             (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures request)
             (H-Access-Access.challenge guard.0 request.head) (λ who. H-Access-Access.denial guard.0 who request)
-            (λ who. H-Protected.replies guard.1 who captures request))
+            (λ who before reply after. H-Protected.acts guard.1 who captures before request reply after) before
     };
 
     fn reads() -> usize {
@@ -122,7 +125,7 @@ impl<J, H: Protected> Handle<J> for Guard<H> {
             None => unauthorized(self.access.challenge(&request.head)),
             Some(who) => {
                 if self.access.permits(&who, &self.handler.operation(), captures, request) {
-                    self.handler.handle(&self.access, &who, captures, request)
+                    self.handler.handle(journal, &self.access, &who, captures, request)
                 } else {
                     forbidden(self.access.denial(&who, request))
                 }
