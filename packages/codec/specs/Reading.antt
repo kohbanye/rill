@@ -1,0 +1,122 @@
+-- What each step of the decoder reads from the front of its input.
+from RattleGenerated.Prelude use [], Bool, eqb, false, List, true, ℕ, ⊤, ◌*◌, ◌++◌, ◌+◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Text.Utf8 use IsScalar
+from Rattle.rill_codec.specs.Decoding use HasTooMany, IsTooDeep, Reaches
+from Rattle.rill_codec.specs.Json use
+  AreItems, AreMembers, backslash, close_brace, close_bracket, colon, Hex, is_space, IsNumber, IsString, IsValue, items_depth, items_values,
+  members_depth, members_values, quote, Short, Spells, Unit16
+from Rattle.rill_codec.types use
+  Array, json-DecodeError as DecodeError, json-Json as Json, json-Json-list-back as items_back, json-Limits as Limits, json-Member as Member,
+  json-Member-list-back as members_back, make, Malformed, Object, TooDeep, TooLong, TooManyValues
+from Rattle.rill_spec.specs.Bytes use Bytes, cr, htab, is_digit, lf, sp
+
+abbrev pub is_space_byte : ℕ → Bool
+is_space_byte byte = eqb byte sp || eqb byte htab || eqb byte lf || eqb byte cr
+
+abbrev pub StartsWith : (ℕ → Bool) → Bool → Bytes → Type 0
+StartsWith _ _ [] = Unit {0}
+StartsWith test answer (byte ∷ _) = test byte ≡ answer
+
+abbrev pub SkipsSpace : (input rest : Bytes) → Type 0
+SkipsSpace input rest = (space : Bytes) × (input ≡ space ++ rest) × (is_space space ≡ true) × StartsWith is_space_byte false rest
+
+-- The bytes that a number is made of.
+abbrev pub in_number : ℕ → Bool
+in_number byte = is_digit byte || eqb byte 45 || eqb byte 43 || eqb byte 46 || eqb byte 101 || eqb byte 69
+
+-- What an escape sequence stands for, without its backslash.
+pub data Escape : (character : ℕ) → Bytes → Type 0 where
+  letter : {name character : ℕ} → Short name character → Escape character [ name ]
+  unit : {character : ℕ} {written : Bytes} → IsScalar character → Unit16 character (backslash ∷ written) → Escape character written
+  pair :
+    {written second : Bytes} (high low : ℕ) → high < 1024 → low < 1024 → Unit16 (0xd800 + high) (backslash ∷ written)
+      → Unit16 (0xdc00 + low) second → Escape (0x1_0000 + high * 1024 + low) (written ++ second)
+
+abbrev pub ReadsEscape : (input : Bytes) (character : ℕ) (rest : Bytes) → Type 0
+ReadsEscape input character rest = (written : Bytes) × (input ≡ written ++ rest) × Escape character written
+
+-- `input` follows an opening quotation mark, and `rest` the closing one.
+abbrev pub ReadsString : (input text rest : Bytes) → Type 0
+ReadsString input text rest = (inside : Bytes) × (input ≡ inside ++ quote ∷ rest) × Spells text inside
+
+abbrev pub ReadsNumber : (input text rest : Bytes) → Type 0
+ReadsNumber input text rest = (input ≡ text ++ rest) × IsNumber text × StartsWith in_number false rest
+
+abbrev pub ReadsHex : (input : Bytes) (unit : ℕ) (rest : Bytes) → Type 0
+ReadsHex input value rest =
+  (a b c d : ℕ) × (p q r s : ℕ) × (input ≡ a ∷ b ∷ c ∷ d ∷ rest) × Hex a p × Hex b q × Hex c r × Hex d s
+    × (value ≡ ((p * 16 + q) * 16 + r) * 16 + s)
+
+-- ---- Values
+
+abbrev pub TakesValue : (input : Bytes) (value : Json) (rest : Bytes) → Type 0
+TakesValue input value rest = (written : Bytes) × (input ≡ written ++ rest) × IsValue value written
+
+-- After a number, its next byte must not belong to it too: `12` does not start with the value 1.
+abbrev pub ReadsValue : (input : Bytes) (value : Json) (rest : Bytes) → Type 0
+ReadsValue input value rest = TakesValue input value rest × StartsWith in_number false rest
+
+-- `input` follows the opening bracket, and `rest` the closing one.
+abbrev pub ReadsItems : (input : Bytes) (items : List Json) (rest : Bytes) → Type 0
+ReadsItems input items rest = (inside : Bytes) × (input ≡ inside ++ close_bracket ∷ rest) × AreItems (items_back items) inside
+
+abbrev pub ReadsMembers : (input : Bytes) (members : List Member) (rest : Bytes) → Type 0
+ReadsMembers input members rest = (inside : Bytes) × (input ≡ inside ++ close_brace ∷ rest) × AreMembers (members_back members) inside
+
+-- A member without the white space around it.
+abbrev pub IsBareMember : Member → Bytes → Type 0
+IsBareMember (make name value) written =
+  (name_text space gap value_text : Bytes) × (written ≡ (name_text ++ space) ++ colon ∷ gap ++ value_text) × IsString name name_text
+    × (is_space space ≡ true) × (is_space gap ≡ true) × IsValue value value_text
+
+abbrev pub TakesMember : (input : Bytes) (member : Member) (rest : Bytes) → Type 0
+TakesMember input member rest = (written : Bytes) × (input ≡ written ++ rest) × IsBareMember member written
+
+abbrev pub ReadsMember : (input : Bytes) (member : Member) (rest : Bytes) → Type 0
+ReadsMember input member rest = TakesMember input member rest × StartsWith in_number false rest
+
+-- ---- Limits
+
+abbrev pub Fits : Limits → (depth values : ℕ) → Type 0
+Fits limits depth values = (depth ≤ limits.max_depth) × (values ≤ limits.max_values)
+
+abbrev pub Exceeds : Limits → (depth values : ℕ) → DecodeError → Type 0
+Exceeds limits depth _ TooDeep = limits.max_depth < depth
+Exceeds limits _ values TooManyValues = limits.max_values < values
+Exceeds _ _ _ _ = ⊥
+
+-- What an error of a part says of the whole input. That a part is malformed follows from there being no other result.
+abbrev pub Blames : Limits → Bytes → DecodeError → Type 0
+Blames limits input TooDeep = IsTooDeep limits input
+Blames limits input TooManyValues = HasTooMany limits input
+Blames _ _ Malformed = ⊤
+Blames _ _ TooLong = ⊥
+
+-- After `start`, a member may begin.
+abbrev pub ReachesMember : (depth begun : ℕ) → Bytes → Type 0
+ReachesMember depth begun start =
+  (name name_text space gap : Bytes) → IsString name name_text → is_space space ≡ true → is_space gap ≡ true
+    → Reaches depth begun (start ++ (name_text ++ space) ++ colon ∷ gap)
+
+abbrev pub items_count : List Json → ℕ
+items_count items = items_values (items_back items)
+
+abbrev pub deepest_item : List Json → ℕ
+deepest_item items = items_depth (items_back items)
+
+abbrev pub members_count : List Member → ℕ
+members_count members = members_values (members_back members)
+
+abbrev pub deepest_member : List Member → ℕ
+deepest_member members = members_depth (members_back members)
+
+-- A member up to its value.
+abbrev pub ReadsName : (input name rest : Bytes) → Type 0
+ReadsName input name rest =
+  (name_text space gap : Bytes) × (input ≡ ((name_text ++ space) ++ colon ∷ gap) ++ rest) × IsString name name_text × (is_space space ≡ true)
+    × (is_space gap ≡ true) × StartsWith is_space_byte false rest
+
+abbrev pub is_scalar : Json → Bool
+is_scalar (Array _) = false
+is_scalar (Object _) = false
+is_scalar _ = true
