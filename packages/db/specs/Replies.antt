@@ -6,6 +6,7 @@ from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
   [], Bool, cond, eqb, Err, leb, length, List, None, not, Ok, Option, Result, Some, take, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
 from Rattle.rill_db.specs.Reading use after, read_int16, read_int32, read_string, read_values
+from Rattle.rill_db.specs.Requests use is_mechanism
 from Rattle.rill_db.types use
   ArgumentTypes, Bound, Closed, Columns, Completed, CopyData, CopyDone, CopyIn, CopyOut, Done, EmptyQuery, Error, Failed, Idle, Key, Login, Md5,
   NoRows, Notice, Notification, Open, Parsed, Password, Ready, replies-Authentication as Authentication, replies-Column as Column,
@@ -46,14 +47,18 @@ read_details (suc fuel) (code ∷ more) =
   | Some (text, rest) ↦ after [ record { code = code; text = text } ] (read_details fuel rest)
   ])
 
--- The names of SASL mechanisms, up to an empty one.
+-- The names of SASL mechanisms, up to an empty one. `sasl_initial` can answer with any of them.
 abbrev pub read_names : (fuel : ℕ) → Bytes → Option (List Bytes × Bytes)
 read_names zero _ = None
 read_names (suc fuel) input =
   elim (read_string input) [
     None ↦ None
-  | Some (name, rest) ↦ cond (non_empty name) (after [ name ] (read_names fuel rest)) (Some ([], rest))
+  | Some (name, rest) ↦ cond (non_empty name) (cond (is_mechanism name) (after [ name ] (read_names fuel rest)) None) (Some ([], rest))
   ]
+
+abbrev pub offer : List Bytes → Option Authentication
+offer [] = None
+offer (name ∷ more) = Some (Sasl (name ∷ more))
 
 abbrev pub whole : {A B : Type 0} → (A → B) → Option (A × Bytes) → Option B
 whole _ None = None
@@ -65,7 +70,7 @@ authentication_as code rest =
   cond (eqb code 0 && not (non_empty rest)) (Some Done)
     (cond (eqb code 3 && not (non_empty rest)) (Some Password)
       (cond (eqb code 5 && eqb (length rest) 4) (Some (Md5 rest))
-        (cond (eqb code 10) (whole Sasl (read_names (length rest) rest))
+        (cond (eqb code 10) (elim (whole (λ names. names) (read_names (length rest) rest)) [ None ↦ None | Some names ↦ offer names ])
           (cond (eqb code 11) (Some (SaslContinue rest))
             (cond (eqb code 12) (Some (SaslFinal rest))
               (cond (eqb code 8 || (eqb code 2 || eqb code 7 || eqb code 9) && not (non_empty rest)) (Some Unsupported) None))))))
@@ -161,20 +166,31 @@ is_kind kind =
     eqb kind 82 || eqb kind 75 || eqb kind 83 || eqb kind 90 || eqb kind 84 || eqb kind 116 || eqb kind 68 || eqb kind 67
       || eqb kind 69 || eqb kind 78 || eqb kind 65 || eqb kind 71 || eqb kind 72 || eqb kind 100 ]
 
+-- The kinds with one length: 4 for those without a body, 5 for `Z` and 12 for `K`.
+abbrev pub may_take : (kind size : ℕ) → Bool
+may_take kind size =
+  elim (plain kind) [
+    Some _ ↦ eqb size 4
+  | None ↦ cond (eqb kind 90) (eqb size 5) (cond (eqb kind 75) (eqb size 12) true)
+  ]
+
 abbrev pub answered : (size : ℕ) → Option Reply → Result (Option (Reply × ℕ)) ⊤
 answered _ None = Err tt
 answered size (Some reply) = Ok (Some (reply, size + 1))
 
--- The message at the start of `input` and the number of bytes that it takes, or `None` if they have not all come. The
--- kind and the length word are refused as soon as they are there, if the kind is unknown or the length leaves itself out,
--- is over the limit or is negative as an Int32.
-abbrev pub next_reply : (limit : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
-next_reply _ [] = Ok None
-next_reply limit (kind ∷ input) =
+abbrev pub reply_after : (limit kind : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
+reply_after limit kind input =
   elim (read_int32 input) [
     None ↦ Ok None
   | Some (size, rest) ↦
-      cond (is_kind kind && leb 4 size && leb size limit && leb size 2147483647)
+      cond (may_take kind size && leb 4 size && leb size limit && leb size 2147483647)
         (cond (leb (size - 4) (length rest)) (answered size (read_reply kind (take (size - 4) rest))) (Ok None))
         (Err tt)
   ]
+
+-- The message at the start of `input` and the number of bytes that it takes, or `None` if they have not all come. The
+-- kind is refused as soon as it is there if it is unknown, and the length word if it leaves itself out, is over the
+-- limit, is negative as an Int32 or is not the one that the kind has.
+abbrev pub next_reply : (limit : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
+next_reply _ [] = Ok None
+next_reply limit (kind ∷ input) = cond (is_kind kind) (reply_after limit kind input) (Err tt)
