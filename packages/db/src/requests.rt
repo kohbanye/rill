@@ -1,13 +1,12 @@
 use core::marker::Model;
 
-use crate::words::{is_string, push_int16, push_int32, push_string, starts_with};
+use crate::words::{is_string, push_int16, push_int32, push_string};
 
 /// A message that can't be written, or that the server would read as another one than was meant: a text holds a zero
-/// byte, the name of a user, database, statement or portal is longer than 63 bytes, that of a statement or portal is not
-/// ASCII, the session has no user or a
-/// parameter that it may not name, a SASL mechanism's name is none, there are more than 65535 arguments, more than
-/// 2147483647 rows are asked for, or it is longer than 2 GiB. The server has limits of its own, and closes the
-/// connection at a message past them.
+/// byte; the user or the database has no name or one longer than 63 bytes; the name of a statement or portal is longer
+/// than that or not ASCII; a SASL mechanism's name is none; there are more than 65535 arguments; more than 2147483647
+/// rows are asked for; or the message is longer than 2 GiB. The server has limits of its own, and closes the connection
+/// at a message past them.
 #[derive(Clone, Copy)]
 pub struct Unsendable;
 
@@ -41,20 +40,10 @@ fn send(out: &mut Vec<u8>, kind: u8, valid: bool, body: &[u8]) -> Result<(), Uns
     Ok(())
 }
 
-fn is_parameter_name(name: &[u8]) -> bool
-    ensures { result ≡ specs.is_parameter_name name.now }
-{
-    !name.is_empty()
-        && is_string(name)
-        && !(name.len() == 4 && starts_with(b"user", name))
-        && !(name.len() == 11 && starts_with(b"replication", name))
-        && !starts_with(b"_pq_.", name)
-}
-
 fn is_name(name: &[u8]) -> bool
     ensures { result ≡ specs.is_name name.now }
 {
-    is_string(name) && name.len() <= 63
+    !name.is_empty() && is_string(name) && name.len() <= 63
 }
 
 fn is_label(name: &[u8]) -> bool
@@ -71,42 +60,28 @@ fn is_label(name: &[u8]) -> bool
     true
 }
 
-fn is_parameter_value(name: &[u8], value: &[u8]) -> bool
-    ensures { result ≡ specs.is_parameter_value name.now value.now }
-{
-    is_string(value) && (!(name.len() == 8 && starts_with(b"database", name)) || value.len() <= 63)
-}
-
-/// Starts a session, before any other message. The server's answer asks for a password or says that none is needed.
-/// `others` may not have the names `user` or `replication`, nor one that starts with `_pq_.`.
+/// Starts a session, before any other message, for text in UTF-8. The server's answer asks for a password or says that
+/// none is needed.
 /// @req REQ-DB-001
-pub fn startup(out: &mut Vec<u8>, user: &[u8], others: &[(Vec<u8>, Vec<u8>)]) -> Result<(), Unsendable>
-    ensures result {
-        result ≡ specs.answer
-          (specs.is_user user.now && specs.are_parameters others.now && specs.fits (specs.startup_body user.now others.now))
-    }
+pub fn startup(out: &mut Vec<u8>, user: &[u8], database: &[u8]) -> Result<(), Unsendable>
+    ensures result { result ≡ specs.answer (specs.is_name user.now && specs.is_name database.now) }
     ensures out {
-        out.new ≡ out.old ++ specs.written
-          (specs.is_user user.now && specs.are_parameters others.now && specs.fits (specs.startup_body user.now others.now))
-          (specs.startup user.now others.now)
+        out.new ≡ out.old ++ specs.written (specs.is_name user.now && specs.is_name database.now)
+          (specs.startup user.now database.now)
     }
 {
+    if !is_name(user) || !is_name(database) {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_int32(&mut body, 196608);
     push_string(&mut body, b"user");
     push_string(&mut body, user);
-    let mut valid = !user.is_empty() && is_name(user);
-    for pair in others {
-        valid = valid
-            && is_parameter_name(pair.0.as_slice())
-            && is_parameter_value(pair.0.as_slice(), pair.1.as_slice());
-        push_string(&mut body, pair.0.as_slice());
-        push_string(&mut body, pair.1.as_slice());
-    }
+    push_string(&mut body, b"database");
+    push_string(&mut body, database);
+    push_string(&mut body, b"client_encoding");
+    push_string(&mut body, b"UTF8");
     body.push(0);
-    if !valid || body.len() > 2147483643 {
-        return Err(Unsendable);
-    }
     push_counted(out, body.as_slice());
     Ok(())
 }
@@ -124,11 +99,14 @@ pub fn parse(out: &mut Vec<u8>, statement: &[u8], query: &[u8]) -> Result<(), Un
           (specs.message 80 (specs.parse_body statement.now query.now))
     }
 {
+    if !is_label(statement) || !is_string(query) || query.len() > 2147483639 - statement.len() {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_string(&mut body, statement);
     push_string(&mut body, query);
     push_int16(&mut body, 0);
-    send(out, b'P', is_label(statement) && is_string(query), body.as_slice())
+    send(out, b'P', true, body.as_slice())
 }
 
 /// Gives a prepared statement its arguments, where `None` is NULL, and names the result `portal`.
@@ -307,10 +285,17 @@ pub fn sasl_initial(out: &mut Vec<u8>, mechanism: &[u8], first: &Option<Vec<u8>>
             (specs.message 112 (specs.sasl_body mechanism.now first.now))
     }
 {
+    let size = match first {
+        None => 0,
+        Some(bytes) => bytes.len(),
+    };
+    if !is_mechanism(mechanism) || size > 2147483638 - mechanism.len() {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_string(&mut body, mechanism);
     push_argument(&mut body, first);
-    send(out, b'p', is_mechanism(mechanism), body.as_slice())
+    send(out, b'p', true, body.as_slice())
 }
 
 /// @req REQ-DB-001
@@ -321,7 +306,8 @@ pub fn sasl_response(out: &mut Vec<u8>, data: &[u8]) -> Result<(), Unsendable>
     send(out, b'p', true, data)
 }
 
-/// Answers a server that asks for the password itself. For a server that asks for its MD5 sum, `password` is that sum.
+/// Answers a server that asks for the password itself. For one that asks for MD5, `password` is the whole answer, `md5`
+/// and the sum that is made from the password, the user and the server's salt.
 /// @req REQ-DB-001
 pub fn password(out: &mut Vec<u8>, password: &[u8]) -> Result<(), Unsendable>
     ensures result { result ≡ specs.answer (specs.is_string password.now && specs.fits (specs.string password.now)) }
@@ -330,9 +316,12 @@ pub fn password(out: &mut Vec<u8>, password: &[u8]) -> Result<(), Unsendable>
           (specs.message 112 (specs.string password.now))
     }
 {
+    if !is_string(password) || password.len() > 2147483642 {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_string(&mut body, password);
-    send(out, b'p', is_string(password), body.as_slice())
+    send(out, b'p', true, body.as_slice())
 }
 
 /// Ends a `COPY` from the client, which this crate has no data for, as failed with this message. Until then the server
@@ -345,7 +334,10 @@ pub fn copy_fail(out: &mut Vec<u8>, reason: &[u8]) -> Result<(), Unsendable>
           (specs.message 102 (specs.string reason.now))
     }
 {
+    if !is_string(reason) || reason.len() > 2147483642 {
+        return Err(Unsendable);
+    }
     let mut body = Vec::new();
     push_string(&mut body, reason);
-    send(out, b'f', is_string(reason), body.as_slice())
+    send(out, b'f', true, body.as_slice())
 }
