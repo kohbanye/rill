@@ -3,6 +3,7 @@
 
 use rill_http::{BodyLimits, Limits, Progress, Respond, converse};
 use std::io::{self, Errno};
+use std::marker::Model;
 use std::os::linux;
 
 const READ_SIZE: usize = 4096;
@@ -13,37 +14,54 @@ const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
 const BACKLOG: u32 = 128;
 
-fn limits() -> Limits
-    ensures { result ≡ specs.default_limits }
-{
-    Limits { max_head_bytes: 16384, max_request_line: 8192, max_field_bytes: 8192, max_fields: 100 }
+/// The largest requests that a server takes. Larger ones are refused with 413, 414 or 431.
+/// `limits.max_request_line` counts the CRLF that ends the line.
+/// @req REQ-HTTP-005
+#[derive(Drop)]
+pub struct Config {
+    pub limits: Limits,
+    pub body_limits: BodyLimits,
 }
 
-fn body_limits() -> BodyLimits
-    ensures { result ≡ specs.default_body_limits }
-{
-    BodyLimits { max_body: 2097152, max_chunked: 2 * 2097152 + 65536 }
+impl Model for Config {
+    ghost Value = { specs.Config };
+    ghost Config = { λ limits body_limits. specs.config limits body_limits };
+}
+
+impl Config {
+    #[total]
+    pub fn defaults() -> Config
+        ensures { result ≡ specs.default_config }
+    {
+        Config {
+            limits: Limits { max_head_bytes: 16384, max_request_line: 8192, max_field_bytes: 8192, max_fields: 100 },
+            body_limits: BodyLimits { max_body: 2097152, max_chunked: 2 * 2097152 + 65536 },
+        }
+    }
 }
 
 const EINTR: u16 = 4;
 const EIO: u16 = 5;
 
 /// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
-fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
+fn write_all<H: Respond>(config: &Config, handler: &H, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
     requires io {
-        specs.Serving (H-Respond.reply handler.now) io.old × specs.Owes (H-Respond.reply handler.now) connection io.old bytes.now
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.old × specs.Owes service connection io.old bytes.now
           × (specs.is_over connection io.old ≡ false)
     }
     always io {
-        specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls
-          × specs.Talks (H-Respond.reply handler.now) connection io.old calls) io.log
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Own (λ calls. specs.Serving service calls
+          × specs.Talks service connection io.old calls) io.log
     }
     ensures io {
-        specs.Serving (H-Respond.reply handler.now) io.new
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.new
           × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
             × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
             × (specs.received connection io.new ≡ specs.received connection io.old))
-          × specs.Talks (H-Respond.reply handler.now) connection io.old io.new
+          × specs.Talks service connection io.old io.new
           × ((result ≡ Ok tt) ⊎ specs.Broke connection io.new)
           × (result ≡ Ok tt → specs.is_over connection io.new ≡ false)
     }
@@ -67,22 +85,24 @@ fn write_all<H: Respond>(handler: &H, connection: u32, mut bytes: &[u8]) -> Resu
 }
 
 /// Answers the requests on `connection` until it ends, is refused, or asks to close.
-fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
+fn answer<H: Respond>(config: &Config, handler: &H, connection: u32) -> Result<(), Errno>
+    requires valid { specs.is_config config.now ≡ true }
     requires io {
-        specs.Serving (H-Respond.reply handler.now) io.old × specs.Answering (H-Respond.reply handler.now) connection io.old 0 false []
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.old × specs.Answering service connection io.old 0 false []
           × (specs.is_over connection io.old ≡ false)
     }
     always io {
-        specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls
-          × specs.Talks (H-Respond.reply handler.now) connection io.old calls) io.log
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Own (λ calls. specs.Serving service calls
+          × specs.Talks service connection io.old calls) io.log
     }
     ensures io {
-        specs.Serving (H-Respond.reply handler.now) io.new × specs.Talks (H-Respond.reply handler.now) connection io.old io.new
-          × specs.Ended (H-Respond.reply handler.now) connection io.new
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.new × specs.Talks service connection io.old io.new
+          × specs.Ended service connection io.new
     }
 {
-    let limits = limits();
-    let body_limits = body_limits();
     let mut buffer: Vec<u8> = Vec::new();
     let mut continued = false;
     let mut chunk = [0; READ_SIZE];
@@ -101,8 +121,8 @@ fn answer<H: Respond>(handler: &H, connection: u32) -> Result<(), Errno>
         }
         buffer.extend_from_slice(chunk.split_at(count).0);
         let mut out = Vec::new();
-        let progress = converse(&limits, &body_limits, handler, buffer.as_slice(), continued, &mut out);
-        write_all(handler, connection, out.as_slice())?;
+        let progress = converse(&config.limits, &config.body_limits, handler, buffer.as_slice(), continued, &mut out);
+        write_all(config, handler, connection, out.as_slice())?;
         match progress {
             Progress::Closed => return Ok(()),
             Progress::Open { consumed, continued: next } => {
@@ -137,14 +157,19 @@ fn is_transient(errno: isize) -> bool
 /// blocking socket: `accept4` waits for the next connection. Returns 1 when `accept4` fails for good, leaving
 /// `listener` for the caller to close.
 /// @req REQ-HTTP-007, REQ-IO-004
-pub fn serve<H: Respond>(handler: &H, listener: u32) -> u8
-    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+pub fn serve<H: Respond>(config: &Config, handler: &H, listener: u32) -> u8
+    requires valid { specs.is_config config.now ≡ true }
+    requires io { specs.Serving (specs.service_of config.now (H-Respond.reply handler.now)) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        specs.Serving (H-Respond.reply handler.now) io.new
-          × specs.Steps (H-Respond.reply handler.now) (specs.listening listener) io.old io.new (specs.closing listener)
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.new
+          × specs.Steps service (specs.listening listener) io.old io.new (specs.closing listener)
     }
-    always io { specs.Own (specs.Serves (H-Respond.reply handler.now) listener io.old) io.log }
+    always io {
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Own (specs.Serves service listener io.old) io.log
+    }
 {
     'accepting: loop {
         let mut address = [0; 128];
@@ -160,7 +185,7 @@ pub fn serve<H: Respond>(handler: &H, listener: u32) -> u8
         if connection == listener {
             continue 'accepting;
         }
-        let _ = answer(handler, connection);
+        let _ = answer(config, handler, connection);
         unsafe { linux::close(connection) };
     }
 }
@@ -173,16 +198,19 @@ fn loopback(port: u16) -> [u8; 16]
 
 /// Sets `listener` up to listen on 127.0.0.1:`port`, and serves its connections with `handler`. Returns 1 if it cannot,
 /// or when `serve` does, leaving `listener` for the caller to close.
-fn listen_on<H: Respond>(handler: &H, listener: u32, port: u16) -> u8
-    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+fn listen_on<H: Respond>(config: &Config, handler: &H, listener: u32, port: u16) -> u8
+    requires valid { specs.is_config config.now ≡ true }
+    requires io { specs.Serving (specs.service_of config.now (H-Respond.reply handler.now)) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        specs.Serving (H-Respond.reply handler.now) io.new
-          × specs.Steps (H-Respond.reply handler.now) (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener)
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.new
+          × specs.Steps service (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener)
     }
     always io {
-        specs.Own (λ calls. specs.Serving (H-Respond.reply handler.now) calls
-          × specs.Follows (H-Respond.reply handler.now) (specs.created (specs.loopback port) listener) io.old calls) io.log
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Own (λ calls. specs.Serving service calls
+          × specs.Follows service (specs.created (specs.loopback port) listener) io.old calls) io.log
     }
 {
     let reuse = [1, 0, 0, 0];
@@ -195,38 +223,62 @@ fn listen_on<H: Respond>(handler: &H, listener: u32, port: u16) -> u8
     if linux::listen(listener, BACKLOG) != 0 {
         return 1;
     }
-    serve(handler, listener)
+    serve(config, handler, listener)
 }
 
-/// Listens on 127.0.0.1:`port` and serves each connection with `handler`. Returns 1 if it cannot listen, or when
+/// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the limits of `config`.
+/// Returns 1 if it cannot listen, or when
 /// `serve` does, after closing the listener.
-/// @req REQ-HTTP-007, REQ-IO-004
-pub fn run<H: Respond>(handler: &H, port: u16) -> u8
-    requires io { specs.Serving (H-Respond.reply handler.now) io.old }
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-IO-004
+pub fn run_with<H: Respond>(config: &Config, handler: &H, port: u16) -> u8
+    requires valid { specs.is_config config.now ≡ true }
+    requires io { specs.Serving (specs.service_of config.now (H-Respond.reply handler.now)) io.old }
     ensures { result ≡ 1 }
     ensures io {
-        specs.Serving (H-Respond.reply handler.now) io.new
-          × specs.Steps (H-Respond.reply handler.now) (specs.opening (specs.loopback port)) io.old io.new specs.done
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Serving service io.new
+          × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done
     }
-    always io { specs.Own (specs.Starts (H-Respond.reply handler.now) (specs.loopback port) io.old) io.log }
+    always io {
+        let service = specs.service_of config.now (H-Respond.reply handler.now) in
+        specs.Own (specs.Starts service (specs.loopback port) io.old) io.log
+    }
 {
     let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if opened < 0 || opened > 0x7fff_ffff {
         return 1;
     }
     let listener = opened as u32;
-    let status = listen_on(handler, listener, port);
+    let status = listen_on(config, handler, listener, port);
     unsafe { linux::close(listener) };
     status
+}
+
+/// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the default limits. Returns 1 if it
+/// cannot listen, or when `serve` does, after closing the listener.
+/// @req REQ-HTTP-007, REQ-IO-004
+pub fn run<H: Respond>(handler: &H, port: u16) -> u8
+    requires io { specs.Serving (specs.by_default (H-Respond.reply handler.now)) io.old }
+    ensures { result ≡ 1 }
+    ensures io {
+        let service = specs.by_default (H-Respond.reply handler.now) in
+        specs.Serving service io.new
+          × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done
+    }
+    always io {
+        let service = specs.by_default (H-Respond.reply handler.now) in
+        specs.Own (specs.Starts service (specs.loopback port) io.old) io.log
+    }
+{
+    run_with(&Config::defaults(), handler, port)
 }
 
 #[test]
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let limits = limits();
+    let Config { limits, body_limits } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
-    let body_limits = body_limits();
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
 }
