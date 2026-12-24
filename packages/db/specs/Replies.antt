@@ -1,0 +1,209 @@
+-- @req REQ-DB-001
+-- The messages that a server sends (PostgreSQL 19, §54.7). Those that no client gets that sends only the messages of
+-- `Requests` are unknown here: `FunctionCallResponse`, `CopyBothResponse`, and `NegotiateProtocolVersion`, which
+-- answers a later version than 3.0 or an extension.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  [], Bool, cond, eqb, Err, leb, length, List, None, not, Ok, Option, Result, Some, take, true, ℕ, ⊤, ◌%◌, ◌&&◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+from Rattle.rill_db.specs.Reading use after, read_int16, read_int32, read_string, read_values
+from Rattle.rill_db.specs.Requests use is_mechanism
+from Rattle.rill_db.types use
+  ArgumentTypes, Bound, Closed, Columns, Completed, CopyData, CopyDone, CopyIn, CopyOut, Done, EmptyQuery, Error, Failed, Idle, Key, Login, Md5,
+  NoRows, Notice, Notification, Open, Parsed, Password, Ready, replies-Authentication as Authentication, replies-Column as Column,
+  replies-Detail as Detail, replies-Reply as Reply, Row, Sasl, SaslContinue, SaslFinal, Setting, Suspended, Unsupported
+from Rattle.rill_spec.specs.Bytes use all, Bytes, non_empty
+
+abbrev pub read_types : (count : ℕ) → Bytes → Option (List ℕ × Bytes)
+read_types zero input = Some ([], input)
+read_types (suc count) input =
+  elim (read_int32 input) [ None ↦ None | Some (type_id, rest) ↦ after [ type_id ] (read_types count rest) ]
+
+-- A column's name, its table, its number there, its type, that type's size and modifier, and its format, which is text
+-- since `bind` asks for no other.
+abbrev pub read_column : Bytes → Option (Column × Bytes)
+read_column input =
+  elim (read_string input) [ None ↦ None | Some (name, rest-1) ↦
+  elim (read_int32 rest-1) [ None ↦ None | Some (_, rest-2) ↦
+  elim (read_int16 rest-2) [ None ↦ None | Some (_, rest-3) ↦
+  elim (read_int32 rest-3) [ None ↦ None | Some (type_id, rest-4) ↦
+  elim (read_int16 rest-4) [ None ↦ None | Some (_, rest-5) ↦
+  elim (read_int32 rest-5) [ None ↦ None | Some (_, rest-6) ↦
+  elim (read_int16 rest-6) [ None ↦ None | Some (format, rest) ↦
+    cond (eqb format 0) (Some (record { name = name; type_id = type_id }, rest)) None ] ] ] ] ] ] ]
+
+abbrev pub read_columns : (count : ℕ) → Bytes → Option (List Column × Bytes)
+read_columns zero input = Some ([], input)
+read_columns (suc count) input =
+  elim (read_column input) [ None ↦ None | Some (column, rest) ↦ after [ column ] (read_columns count rest) ]
+
+-- The fields of an error or a notice, each a code and a text, up to a zero byte. `fuel` bounds their number. An error
+-- without any is read too, so that it is not lost, though the server always gives some.
+abbrev pub read_details : (fuel : ℕ) → Bytes → Option (List Detail × Bytes)
+read_details zero _ = None
+read_details (suc fuel) [] = None
+read_details (suc fuel) (code ∷ more) =
+  cond (eqb code 0) (Some ([], more)) (elim (read_string more) [
+    None ↦ None
+  | Some (text, rest) ↦ after [ record { code = code; text = text } ] (read_details fuel rest)
+  ])
+
+-- The names of SASL mechanisms, up to an empty one. `sasl_initial` can answer with any of them.
+abbrev pub read_names : (fuel : ℕ) → Bytes → Option (List Bytes × Bytes)
+read_names zero _ = None
+read_names (suc fuel) input =
+  elim (read_string input) [
+    None ↦ None
+  | Some (name, rest) ↦ cond (non_empty name) (cond (is_mechanism name) (after [ name ] (read_names fuel rest)) None) (Some ([], rest))
+  ]
+
+abbrev pub offer : List Bytes → Option Authentication
+offer [] = None
+offer (name ∷ more) = Some (Sasl (name ∷ more))
+
+abbrev pub whole : {A B : Type 0} → (A → B) → Option (A × Bytes) → Option B
+whole _ None = None
+whole make (Some (found, rest)) = cond (non_empty rest) None (Some (make found))
+
+-- 2, 7 and 9 ask for Kerberos, GSSAPI and SSPI, and 8 goes on with GSSAPI.
+abbrev pub authentication_as : (code : ℕ) → Bytes → Option Authentication
+authentication_as code rest =
+  cond (eqb code 0 && not (non_empty rest)) (Some Done)
+    (cond (eqb code 3 && not (non_empty rest)) (Some Password)
+      (cond (eqb code 5 && eqb (length rest) 4) (Some (Md5 rest))
+        (cond (eqb code 10) (elim (whole (λ names. names) (read_names (length rest) rest)) [ None ↦ None | Some names ↦ offer names ])
+          (cond (eqb code 11) (Some (SaslContinue rest))
+            (cond (eqb code 12) (Some (SaslFinal rest))
+              (cond (eqb code 8 || (eqb code 2 || eqb code 7 || eqb code 9) && not (non_empty rest)) (Some Unsupported) None))))))
+
+abbrev pub read_authentication : Bytes → Option Authentication
+read_authentication body = elim (read_int32 body) [ None ↦ None | Some (code, rest) ↦ authentication_as code rest ]
+
+-- The key has 4 bytes in version 3.0.
+abbrev pub read_key : Bytes → Option Reply
+read_key body =
+  elim (read_int32 body) [
+    None ↦ None
+  | Some (process, secret) ↦ cond (eqb (length secret) 4) (Some (Key process secret)) None
+  ]
+
+abbrev pub read_setting : Bytes → Option Reply
+read_setting body =
+  elim (read_string body) [ None ↦ None | Some (name, rest) ↦ whole (Setting name) (read_string rest) ]
+
+-- `I`, `T` and `E`.
+abbrev pub read_status : Bytes → Option Reply
+read_status (status ∷ []) =
+  cond (eqb status 73) (Some (Ready Idle))
+    (cond (eqb status 84) (Some (Ready Open)) (cond (eqb status 69) (Some (Ready Failed)) None))
+read_status _ = None
+
+abbrev pub read_row_columns : Bytes → Option Reply
+read_row_columns body =
+  elim (read_int16 body) [ None ↦ None | Some (count, rest) ↦ whole Columns (read_columns count rest) ]
+
+abbrev pub read_argument_types : Bytes → Option Reply
+read_argument_types body =
+  elim (read_int16 body) [ None ↦ None | Some (count, rest) ↦ whole ArgumentTypes (read_types count rest) ]
+
+abbrev pub read_row : Bytes → Option Reply
+read_row body = elim (read_int16 body) [ None ↦ None | Some (count, rest) ↦ whole Row (read_values count rest) ]
+
+abbrev pub read_tag : Bytes → Option Reply
+read_tag body = whole Completed (read_string body)
+
+abbrev pub read_formats : (count : ℕ) → Bytes → Option (List ℕ × Bytes)
+read_formats zero input = Some ([], input)
+read_formats (suc count) input =
+  elim (read_int16 input) [ None ↦ None | Some (format, rest) ↦ after [ format ] (read_formats count rest) ]
+
+-- 0 for text and 1 for binary, first for the whole and then for each column, which are all text if the whole is.
+abbrev pub are_formats : (whole : ℕ) (columns : List ℕ) → Bool
+are_formats format columns = leb format 1 && all (λ column. leb column format) columns
+
+abbrev pub read_copy : Bytes → Option (Bool × List ℕ)
+read_copy [] = None
+read_copy (format ∷ more) =
+  elim (read_int16 more) [ None ↦ None | Some (count, rest) ↦
+  elim (read_formats count rest) [ None ↦ None | Some (columns, left) ↦
+    cond (not (non_empty left) && are_formats format columns) (Some (eqb format 1, columns)) None ] ]
+
+abbrev pub read_report : Bytes → Option (List Detail)
+read_report body = whole (λ details. details) (read_details (length body) body)
+
+abbrev pub read_notice : Bytes → Option Reply
+read_notice body =
+  elim (read_report body) [ None ↦ None | Some [] ↦ None | Some (first ∷ more) ↦ Some (Notice (first ∷ more)) ]
+
+abbrev pub read_notification : Bytes → Option Reply
+read_notification body =
+  elim (read_int32 body) [ None ↦ None | Some (process, rest) ↦
+  elim (read_string rest) [ None ↦ None | Some (channel, left) ↦
+    whole (Notification process channel) (read_string left) ] ]
+
+-- The messages without a body: `1`, `2`, `3`, `n`, `I`, `s` and `c`.
+abbrev pub plain : (kind : ℕ) → Option Reply
+plain kind =
+  cond (eqb kind 49) (Some Parsed) (cond (eqb kind 50) (Some Bound) (cond (eqb kind 51) (Some Closed)
+    (cond (eqb kind 110) (Some NoRows) (cond (eqb kind 73) (Some EmptyQuery) (cond (eqb kind 115) (Some Suspended)
+      (cond (eqb kind 99) (Some CopyDone) None))))))
+
+abbrev pub over : {A B : Type 0} → (A → B) → Option A → Option B
+over _ None = None
+over make (Some found) = Some (make found)
+
+-- `R`, `K`, `S`, `Z`, `T`, `t`, `D`, `C`, `E`, `N`, `A`, `G`, `H` and `d`.
+abbrev pub read_reply : (kind : ℕ) → Bytes → Option Reply
+read_reply kind body =
+  cond (eqb kind 82) (over Login (read_authentication body)) (cond (eqb kind 75) (read_key body)
+    (cond (eqb kind 83) (read_setting body) (cond (eqb kind 90) (read_status body)
+      (cond (eqb kind 84) (read_row_columns body) (cond (eqb kind 116) (read_argument_types body)
+        (cond (eqb kind 68) (read_row body) (cond (eqb kind 67) (read_tag body)
+          (cond (eqb kind 69) (over Error (read_report body)) (cond (eqb kind 78) (read_notice body)
+            (cond (eqb kind 65) (read_notification body)
+              (cond (eqb kind 71) (over (λ copy. CopyIn copy.0 copy.1) (read_copy body)) (cond (eqb kind 72) (over (λ copy. CopyOut copy.0 copy.1) (read_copy body))
+                (cond (eqb kind 100) (Some (CopyData body))
+                  (cond (non_empty body) None (plain kind)))))))))))))))
+
+abbrev pub is_kind : ℕ → Bool
+is_kind kind =
+  elim (plain kind) [ Some _ ↦ true | None ↦
+    eqb kind 82 || eqb kind 75 || eqb kind 83 || eqb kind 90 || eqb kind 84 || eqb kind 116 || eqb kind 68 || eqb kind 67
+      || eqb kind 69 || eqb kind 78 || eqb kind 65 || eqb kind 71 || eqb kind 72 || eqb kind 100 ]
+
+-- Whether a message of this kind may have this length word: 4 for a kind without a body, 5 for `Z`, 12 for `K`, 4 more
+-- than 6 for each type of `t`, and 2 more than 7 for each column of `G` and `H`. `D`, `T` and `E` have what an empty one
+-- takes or at least what one value, column or field takes, and the others at least the length of their shortest.
+abbrev pub may_take : (kind size : ℕ) → Bool
+may_take kind size =
+  elim (plain kind) [
+    Some _ ↦ eqb size 4
+  | None ↦
+      cond (eqb kind 90) (eqb size 5) (cond (eqb kind 75) (eqb size 12)
+        (cond (eqb kind 116) (leb 6 size && leb size 262146 && eqb (size % 4) 2)
+          (cond (eqb kind 71 || eqb kind 72) (leb 7 size && leb size 131077 && eqb (size % 2) 1)
+            (cond (eqb kind 82) (leb 8 size) (cond (eqb kind 65) (leb 10 size)
+              (cond (eqb kind 68) (eqb size 6 || leb 10 size) (cond (eqb kind 84) (eqb size 6 || leb 25 size)
+                (cond (eqb kind 69) (eqb size 5 || leb 7 size) (cond (eqb kind 83) (leb 6 size)
+                  (cond (eqb kind 67) (leb 5 size) (cond (eqb kind 78) (leb 7 size) (leb 4 size))))))))))))
+  ]
+
+abbrev pub answered : (size : ℕ) → Option Reply → Result (Option (Reply × ℕ)) ⊤
+answered _ None = Err tt
+answered size (Some reply) = Ok (Some (reply, size + 1))
+
+abbrev pub reply_after : (limit kind : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
+reply_after limit kind input =
+  elim (read_int32 input) [
+    None ↦ Ok None
+  | Some (size, rest) ↦
+      cond (may_take kind size && leb 4 size && leb size limit && leb size 2147483647)
+        (cond (leb (size - 4) (length rest)) (answered size (read_reply kind (take (size - 4) rest))) (Ok None))
+        (Err tt)
+  ]
+
+-- The message at the start of `input` and the number of bytes that it takes, or `None` if they have not all come. The
+-- kind is refused as soon as it is there if it is unknown, and the length word if it leaves itself out, is over the
+-- limit, is negative as an Int32 or is one that `may_take` rules out.
+abbrev pub next_reply : (limit : ℕ) → Bytes → Result (Option (Reply × ℕ)) ⊤
+next_reply _ [] = Ok None
+next_reply limit (kind ∷ input) = cond (is_kind kind) (reply_after limit kind input) (Err tt)
