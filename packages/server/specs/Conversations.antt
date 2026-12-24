@@ -16,7 +16,7 @@ from Rattle.rill_spec.specs.Bytes use Bytes
 pub from Rattle.rill_http.specs.Connection use default_body_limits, default_limits
 from Rattle.rill_http.specs.Connection use Answered, Converses, Progress, Progresses, Reply, Request, continues_first, sent_before
 
--- @req REQ-HTTP-007, REQ-IO-004
+-- @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-019, REQ-IO-004
 -- A `read` or `write` of some bytes on one number: the only kind that `bytes_in` and `bytes_out` count.
 abbrev pub transfers : String → Exchange → Bool
 transfers name call =
@@ -112,10 +112,6 @@ next (talking listener connection) call =
 next (closing listener) call = cond (on "close" listener call) (Some done) None
 next done _ = None
 
--- The calls since `before` only read and write `connection`.
-abbrev pub Talks : ℕ → List Exchange → List Exchange → Type 0
-Talks connection before calls = (ours : List Exchange) × (before ++ ours ≡ calls) × (all (talks_on connection) ours ≡ true)
-
 -- The call handed out the number `file`.
 abbrev pub opened : ℕ → Exchange → Bool
 opened file call =
@@ -152,6 +148,12 @@ Owes respond file calls pending = Speaks respond (received file calls) (sent fil
 abbrev pub Serving : (Request → Reply) → List Exchange → Type 0
 Serving respond calls = (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes respond file calls pending)
 
+-- The server has answered every complete request it has read on `connection`, sent any `100 Continue` for the next one,
+-- and keeps the connection open.
+abbrev pub Settled : (Request → Reply) → ℕ → List Exchange → Type 0
+Settled respond connection calls =
+  Converses default_limits default_body_limits respond (received connection calls) (sent connection calls) false
+
 -- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing.
 abbrev pub broke : ℕ → Exchange → Bool
 broke connection call =
@@ -169,26 +171,45 @@ abbrev pub EndOfInput : ℕ → List Exchange → Type 0
 EndOfInput connection calls =
   (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (read_end connection call ≡ true)
 
--- The conversation on `connection` is over: the client ended its input and is owed nothing, the server has closed the
--- conversation, or the last read or write there broke.
+-- After the last of `calls`, `connection` is good only for closing: the client ended its input, or a read or write there
+-- broke.
+abbrev pub is_over : ℕ → List Exchange → Bool
+is_over _ [] = false
+is_over connection [ call ] = broke connection call || read_end connection call
+is_over connection (_ ∷ call ∷ rest) = is_over connection (call ∷ rest)
+
+-- The calls since `before` only read and write `connection`, and not once it is over. The server reads only once it is
+-- settled, so that a client that waits for an answer is not kept waiting.
+pub data Talks (respond : Request → Reply) (connection : ℕ) (before : List Exchange) : List Exchange → Type 0 where
+  silent : Talks respond connection before before
+  talked : (calls after : List Exchange) (call : Exchange)
+    → Talks respond connection before calls → calls ++ [ call ] ≡ after → talks_on connection call ≡ true
+    → (on "read" connection call ≡ true → Settled respond connection calls) → is_over connection calls ≡ false
+    → Talks respond connection before after
+
+-- The conversation on `connection` is over: the client ended its input and the server has answered every complete
+-- request in it, the server has closed the conversation, or the last read or write there broke.
 abbrev pub Ended : (Request → Reply) → ℕ → List Exchange → Type 0
 Ended respond connection calls =
-  (Owes respond connection calls [] × EndOfInput connection calls)
+  (Settled respond connection calls × EndOfInput connection calls)
     ⊎ (Converses default_limits default_body_limits respond (received connection calls) (sent connection calls) true
       ⊎ Broke connection calls)
 
--- What moving from one phase to the next needs besides the call: a connection is left only once it has ended.
-abbrev pub Leaves : (Request → Reply) → Phase → Phase → List Exchange → Type 0
-Leaves respond (talking _ connection) (listening _) calls = Ended respond connection calls
-Leaves _ _ _ _ = ⊤
+-- What a call needs, besides `next`, to take a server from one phase to another after `calls`: a connection is read only
+-- once the server is settled there, neither read nor written once it is over, and left only once it has ended.
+abbrev pub Permits : (Request → Reply) → Phase → Phase → List Exchange → Exchange → Type 0
+Permits respond (talking _ connection) (talking _ _) calls call =
+  (on "read" connection call ≡ true → Settled respond connection calls) × (is_over connection calls ≡ false)
+Permits respond (talking _ connection) (listening _) calls _ = Ended respond connection calls
+Permits _ _ _ _ _ = ⊤
 
 -- The calls from `before` to the last of `calls` take a server from `start` to `phase`, one at a time as `next`
--- and `Leaves` allow.
+-- and `Permits` allow.
 pub data Steps (respond : Request → Reply) (start : Phase) (before : List Exchange) : List Exchange → Phase → Type 0 where
   begun : Steps respond start before before start
   stepped : (calls after : List Exchange) (phase later : Phase) (call : Exchange)
     → Steps respond start before calls phase → calls ++ [ call ] ≡ after → next phase call ≡ Some later
-    → Leaves respond phase later calls → Steps respond start before after later
+    → Permits respond phase later calls call → Steps respond start before after later
 
 abbrev pub Follows : (Request → Reply) → Phase → List Exchange → List Exchange → Type 0
 Follows respond start before calls = (phase : Phase) × Steps respond start before calls phase
