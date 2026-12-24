@@ -1,0 +1,205 @@
+ghost { from Prim.Native.Nat use suc };
+
+use crate::json::{DecodeError, Json, Limits, Member};
+use crate::number::read_number;
+use crate::text::{after, read_string, skip_space};
+
+pub fn read_value<'a>(input: &'a str, limits: Limits, depth: usize, begun: usize) -> Result<(Json, &'a str, usize), DecodeError>
+    requires { specs.Fits limits depth begun }
+    ensures found {
+        (value : _) (rest : _) (count : _) → result ≡ Ok (value, rest, count)
+            → specs.TakesValue input.now value rest.now × (count ≡ begun + specs.values value) × specs.Fits limits (depth + specs.depth value) count
+    }
+    ensures refused {
+        (error : _) → result ≡ Err error → (start : List ℕ) → specs.Reaches depth begun start → specs.Blames limits (start ++ input.now) error
+    }
+    ensures complete {
+        (value : types.json-Json) (rest : List ℕ) → specs.ReadsValue input.now value rest
+            → ((left : _) × (result ≡ Ok (value, left, begun + specs.values value)) × (left.now ≡ rest))
+                ⊎ ((error : _) × (result ≡ Err error) × specs.Exceeds limits (depth + specs.depth value) (begun + specs.values value) error)
+    }
+{
+    if !begins_value(input) {
+        return Err(DecodeError::Malformed);
+    }
+    if begun == limits.max_values {
+        return Err(DecodeError::TooManyValues);
+    }
+    if let Some(rest) = after(input, b'[') {
+        if depth == limits.max_depth {
+            return Err(DecodeError::TooDeep);
+        }
+        let (items, rest, count) = read_items(rest, limits, depth, begun)?;
+        return Ok((Json::Array(items), rest, count));
+    }
+    if let Some(rest) = after(input, b'{') {
+        if depth == limits.max_depth {
+            return Err(DecodeError::TooDeep);
+        }
+        let (members, rest, count) = read_members(rest, limits, depth, begun)?;
+        return Ok((Json::Object(members), rest, count));
+    }
+    match read_scalar(input) {
+        None => Err(DecodeError::Malformed),
+        Some((value, rest)) => Ok((value, rest, begun + 1)),
+    }
+}
+
+fn read_items<'a>(input: &'a str, limits: Limits, depth: usize, begun: usize) -> Result<(Vec<Json>, &'a str, usize), DecodeError>
+    requires { depth < limits.max_depth }
+    requires { begun < limits.max_values }
+    ensures found {
+        (items : _) (rest : _) (count : _) → result ≡ Ok (items, rest, count)
+            → specs.ReadsItems input.now items rest.now × (count ≡ suc begun + specs.items_count items)
+                × specs.Fits limits (suc depth + specs.deepest_item items) count
+    }
+    ensures refused {
+        (error : _) → result ≡ Err error → (start : List ℕ) → specs.Reaches depth begun start
+            → specs.Blames limits (start ++ specs.open_bracket ∷ input.now) error
+    }
+    ensures complete {
+        (items : List types.json-Json) (rest : List ℕ) → specs.ReadsItems input.now items rest
+            → ((left : _) × (result ≡ Ok (items, left, suc begun + specs.items_count items)) × (left.now ≡ rest))
+                ⊎ ((error : _) × (result ≡ Err error)
+                    × specs.Exceeds limits (suc depth + specs.deepest_item items) (suc begun + specs.items_count items) error)
+    }
+{
+    let mut items = Vec::new();
+    let mut count = begun + 1;
+    let mut rest = skip_space(input);
+    if let Some(rest) = after(rest, b']') {
+        return Ok((items, rest, count));
+    }
+    loop {
+        let (item, after_item, now) = read_value(rest, limits, depth + 1, count)?;
+        items.push(item);
+        count = now;
+        let next = skip_space(after_item);
+        if let Some(rest) = after(next, b']') {
+            return Ok((items, rest, count));
+        }
+        rest = match after(next, b',') {
+            None => return Err(DecodeError::Malformed),
+            Some(later) => skip_space(later),
+        };
+    }
+}
+
+fn read_members<'a>(input: &'a str, limits: Limits, depth: usize, begun: usize) -> Result<(Vec<Member>, &'a str, usize), DecodeError>
+    requires { depth < limits.max_depth }
+    requires { begun < limits.max_values }
+    ensures found {
+        (members : _) (rest : _) (count : _) → result ≡ Ok (members, rest, count)
+            → specs.ReadsMembers input.now members rest.now × (count ≡ suc begun + specs.members_count members)
+                × specs.Fits limits (suc depth + specs.deepest_member members) count
+    }
+    ensures refused {
+        (error : _) → result ≡ Err error → (start : List ℕ) → specs.Reaches depth begun start
+            → specs.Blames limits (start ++ specs.open_brace ∷ input.now) error
+    }
+    ensures complete {
+        (members : List types.json-Member) (rest : List ℕ) → specs.ReadsMembers input.now members rest
+            → ((left : _) × (result ≡ Ok (members, left, suc begun + specs.members_count members)) × (left.now ≡ rest))
+                ⊎ ((error : _) × (result ≡ Err error)
+                    × specs.Exceeds limits (suc depth + specs.deepest_member members) (suc begun + specs.members_count members) error)
+    }
+{
+    let mut members = Vec::new();
+    let mut count = begun + 1;
+    let mut rest = skip_space(input);
+    if let Some(rest) = after(rest, b'}') {
+        return Ok((members, rest, count));
+    }
+    loop {
+        let (member, after_member, now) = read_member(rest, limits, depth + 1, count)?;
+        members.push(member);
+        count = now;
+        let next = skip_space(after_member);
+        if let Some(rest) = after(next, b'}') {
+            return Ok((members, rest, count));
+        }
+        rest = match after(next, b',') {
+            None => return Err(DecodeError::Malformed),
+            Some(later) => skip_space(later),
+        };
+    }
+}
+
+fn read_member<'a>(input: &'a str, limits: Limits, depth: usize, begun: usize) -> Result<(Member, &'a str, usize), DecodeError>
+    requires { specs.Fits limits depth begun }
+    ensures found {
+        (member : _) (rest : _) (count : _) → result ≡ Ok (member, rest, count)
+            → specs.TakesMember input.now member rest.now × (count ≡ begun + specs.member_values member)
+                × specs.Fits limits (depth + specs.member_depth member) count
+    }
+    ensures refused {
+        (error : _) → result ≡ Err error → (start : List ℕ) → specs.ReachesMember depth begun start
+            → specs.Blames limits (start ++ input.now) error
+    }
+    ensures complete {
+        (member : types.json-Member) (rest : List ℕ) → specs.ReadsMember input.now member rest
+            → ((left : _) × (result ≡ Ok (member, left, begun + specs.member_values member)) × (left.now ≡ rest))
+                ⊎ ((error : _) × (result ≡ Err error)
+                    × specs.Exceeds limits (depth + specs.member_depth member) (begun + specs.member_values member) error)
+    }
+{
+    let Some((name, rest)) = read_name(input) else {
+        return Err(DecodeError::Malformed);
+    };
+    let (value, rest, count) = read_value(rest, limits, depth, begun)?;
+    Ok((Member { name, value }, rest, count))
+}
+
+fn read_name<'a>(input: &'a str) -> Option<(String, &'a str)>
+    ensures found { (name : _) (rest : _) → result ≡ Some (name, rest) → specs.ReadsName input.now name rest.now }
+    ensures missing { result ≡ None → (name rest : List ℕ) → specs.ReadsName input.now name rest → ⊥ }
+{
+    let inside = after(input, b'"')?;
+    let (name, rest) = read_string(inside)?;
+    let value = after(skip_space(rest), b':')?;
+    Some((name, skip_space(value)))
+}
+
+fn read_scalar<'a>(input: &'a str) -> Option<(Json, &'a str)>
+    ensures found {
+        (value : _) (rest : _) → result ≡ Some (value, rest)
+            → specs.TakesValue input.now value rest.now × (specs.values value ≡ 1) × (specs.depth value ≡ 0)
+    }
+    ensures complete {
+        (value : types.json-Json) (rest : List ℕ) → specs.ReadsValue input.now value rest → specs.is_scalar value ≡ true
+            → (left : _) × (result ≡ Some (value, left)) × (left.now ≡ rest)
+    }
+{
+    if let Some(inside) = after(input, b'"') {
+        let (text, rest) = read_string(inside)?;
+        return Some((Json::Text(text), rest));
+    }
+    if let Some(rest) = after_text(input, "null") {
+        return Some((Json::Null, rest));
+    }
+    if let Some(rest) = after_text(input, "true") {
+        return Some((Json::Boolean(true), rest));
+    }
+    if let Some(rest) = after_text(input, "false") {
+        return Some((Json::Boolean(false), rest));
+    }
+    let (text, rest) = read_number(input)?;
+    Some((Json::Number(text), rest))
+}
+
+fn after_text<'a>(input: &'a str, text: &str) -> Option<&'a str>
+    ensures found { (rest : _) → result ≡ Some rest → input.now ≡ text.now ++ rest.now }
+    ensures missing { result ≡ None → (rest : List ℕ) → input.now ≢ text.now ++ rest }
+{
+    input.strip_prefix(text)
+}
+
+fn begins_value(input: &str) -> bool
+    ensures begins { result ≡ true → (byte : ℕ) × (rest : List ℕ) × (input.now ≡ byte ∷ rest) × (specs.begins_value byte ≡ true) }
+    ensures other { result ≡ false → specs.StartsWith specs.begins_value false input.now }
+{
+    match input.as_bytes().first() {
+        None => false,
+        Some(&byte) => byte == b'n' || byte == b't' || byte == b'f' || byte == b'-' || 48 <= byte && byte <= 57 || byte == b'"' || byte == b'[' || byte == b'{',
+    }
+}

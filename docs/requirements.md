@@ -148,6 +148,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-CODEC-005 | Invalid UTF-8 and unpaired surrogates are rejected. | Proof | v1 |
 | REQ-CODEC-006 | Encoders and decoders for structs and enums are derived with `macro_rules!`. | Proof | v1 |
 | REQ-CODEC-007 | `application/x-www-form-urlencoded` and query strings. | Proof | v1 |
+| REQ-CODEC-008 | Decoding JSON loses nothing that the text says: a number keeps the text it was written in, and an object keeps all its members in their order, repeated names included. White space and the way a string is escaped are not kept. Encoding writes the members as they are given, so that names are unique (RFC 8259 §4) is up to the caller. | Proof | v1 |
 
 ## Persistence (DB) — `rill-db`
 
