@@ -1,7 +1,7 @@
 #![targets("x86_64-linux")]
 #![never_panics]
 
-use rill_http::{BodyLimits, Decoder, Limits, Progress, Respond, converse};
+use rill_http::{BodyLimits, Decoder, Limits, Progress, Refusal, Respond, converse, refuse};
 use std::io::{self, Errno};
 use std::marker::Model;
 use std::os::linux;
@@ -30,12 +30,12 @@ const LATEST: u128 = 18446744073709551616 * 1000000000 - 1;
 /// - `max_chunked` counts a chunked body as sent, with its sizes, extensions and trailers, and is at least 5. A body
 ///   sent in chunks has to meet both limits, so raise this one along with `max_body` to take larger ones.
 /// - `max_wait` is how many seconds one read or write may wait for the client, at least 1 and less than 2^31. If no
-///   bytes moved in that time, the server closes the connection. A client that keeps reading a little at a time can
+///   bytes moved in that time, the server closes the connection, as when the time below is up. A client that keeps reading a little at a time can
 ///   take longer in all.
 /// - `head_time` is how many seconds a client has to send a head, from when the server begins to wait for it, and
 ///   `body_time` how many it then has for the body, however it splits the bytes. Both are at least 1 and less than 2^31.
-///   Once the time is up, the server reads no more and closes the connection, without a 408.
-/// @req REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023
+///   Once the time is up, the server reads no more and closes the connection, after a 408 if part of a request came.
+/// @req REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
 #[derive(Drop)]
 pub struct Config {
     pub limits: Limits,
@@ -67,6 +67,7 @@ impl Config {
 
 const EINTR: u16 = 4;
 const EIO: u16 = 5;
+const EAGAIN: u16 = 11;
 
 /// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
 fn write_all(config: &Config, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
@@ -116,7 +117,52 @@ fn write_all(config: &Config, connection: u32, mut bytes: &[u8]) -> Result<(), E
     Ok(())
 }
 
-/// Answers the requests on `connection` until it ends, is refused, or asks to close.
+/// Whether `bytes`, which follow the last complete request, begin another.
+fn begins(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.begins bytes.now }
+{
+    for &byte in bytes {
+        if byte != 13 && byte != 10 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ends the conversation with a client whose time ran out: answers the request that it was sending, if it had begun one.
+/// @req REQ-HTTP-024
+fn time_out(config: &Config, connection: u32, begun: bool) -> Result<(), Errno>
+    requires io {
+        (served : List specs.Served) × specs.Serving (specs.service_from config.now served) io.old
+          × specs.IsLate (specs.service_from config.now served) connection io.old begun
+    }
+    always io {
+        specs.Own (λ calls. (served : List specs.Served)
+          → let service = specs.service_from config.now served in
+            specs.Serving service io.old → specs.IsLate service connection io.old begun
+          → specs.Serving service calls × specs.Talks service connection io.old calls
+            × (specs.received connection calls ≡ specs.received connection io.old)
+            × (specs.opened_at connection calls ≡ specs.opened_at connection io.old)) io.log
+    }
+    ensures io {
+        (served : List specs.Served)
+          → let service = specs.service_from config.now served in
+            specs.Serving service io.old → specs.IsLate service connection io.old begun
+          → specs.Serving service io.new × specs.Talks service connection io.old io.new
+            × (specs.received connection io.new ≡ specs.received connection io.old)
+            × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old)
+            × specs.Ended service connection io.new
+    }
+{
+    if !begun {
+        return Ok(());
+    }
+    let mut out = Vec::new();
+    refuse(&Refusal::TimedOut, &mut out);
+    write_all(config, connection, out.as_slice())
+}
+
+/// Answers the requests on `connection` until it ends, runs out of time, is refused, or asks to close.
 fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, connection: u32) -> Result<(), Errno>
     requires valid { specs.is_config config.now ≡ true }
     requires io {
@@ -146,13 +192,16 @@ fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, conne
     let mut since: Option<u128> = None;
     'reading: loop {
         if !keep_time(config, connection, in_body, &mut since) {
-            return Ok(());
+            return time_out(config, connection, begins(buffer.as_slice()));
         }
         let count = match io::read(connection, &mut chunk) {
             Ok(count) => count,
             Err(error) => {
                 if error.0 == EINTR {
                     continue 'reading;
+                }
+                if error.0 == EAGAIN {
+                    return time_out(config, connection, begins(buffer.as_slice()));
                 }
                 return Err(error);
             }
@@ -240,7 +289,8 @@ fn keep_time(config: &Config, connection: u32, in_body: bool, since: &mut Option
             × (result ≡ true
               → specs.Ready (specs.service_from config.now served) connection io.new in_body since.new
                 × (specs.in_time config.now connection io.new ≡ true))
-            × (result ≡ false → specs.ran_out config.now connection io.new ≡ true)
+            × (result ≡ false
+              → (specs.is_over connection io.new ≡ false) × (specs.ran_out config.now connection io.new ≡ true))
     }
 {
     let now = match read_clock() {
@@ -315,7 +365,8 @@ fn is_transient(errno: isize) -> bool
 /// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`, which takes
 /// `journal` from one request to the next. `listener` is a blocking socket: `accept4` waits for the next connection.
 /// Returns 1 when `accept4` fails for good, leaving `listener` for the caller to close.
-/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
+/// @req REQ-HTTP-024, REQ-IO-004, REQ-WEB-008
 pub fn serve<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32) -> u8
     requires valid { specs.is_config config.now ≡ true }
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
@@ -403,7 +454,8 @@ fn listen_on<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, li
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the limits of `config`.
 /// Returns 1 if it cannot listen, or when `serve` does, after closing the listener. What it promises is what
 /// it needs, so a program may call it again with the same `config`.
-/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
+/// @req REQ-HTTP-024, REQ-IO-004, REQ-WEB-008
 pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, port: u16) -> u8
     requires valid { specs.is_config config.now ≡ true }
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
@@ -435,7 +487,8 @@ pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J,
 
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the default limits. Returns 1 if it
 /// cannot listen, or when `serve` does, after closing the listener.
-/// @req REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
+/// @req REQ-IO-004, REQ-WEB-008
 pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from specs.default_config prior) io.old }
     ensures { result ≡ 1 }

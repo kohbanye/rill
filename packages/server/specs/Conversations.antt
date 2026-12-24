@@ -14,13 +14,15 @@ from std.Logic use ◌⊎◌
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_http.specs.Awaiting use awaits
+pub from Rattle.rill_http.specs.Awaiting use begins
 from Rattle.rill_http.specs.Parsing use Limits
 pub from Rattle.std.specs.System.Time use answer as clock_answer
 from Rattle.std.specs.System.Fs.Control use clock
 from Rattle.std.specs.System.Linux use Appends
 from Rattle.rill_http.specs.Connection use
   Answered, BodyLimits, Converses, Progress, Progresses, PlacedReplies, Replies, Reply, Request, anywhere, continues_first,
-  default_body_limits, default_limits, sent_before
+  default_body_limits, default_limits, refuse, sent_before
+from Rattle.rill_http.specs.Refusing use timed_out
 
 -- @req REQ-HTTP-005, REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-019, REQ-IO-004
 -- A `read` or `write` of some bytes on one number: the only kind that `bytes_in` and `bytes_out` count.
@@ -86,6 +88,10 @@ reads_clock call = is_named "clock_gettime" call.request.name && same call.reque
 -- The server reads the monotonic clock, or limits how long the next read on `connection` may wait.
 abbrev pub keeps_time : ℕ → Exchange → Bool
 keeps_time connection call = reads_clock call || on "setsockopt_rcvtimeo" connection call
+
+-- A read on `connection` gave `EAGAIN`: nothing came in the time that it was allowed (socket(7)).
+abbrev pub waited_out : ℕ → Exchange → Bool
+waited_out connection call = on "read" connection call && elim call.result [ pos _ ↦ false | negsuc errno ↦ eqb errno 10 ]
 
 abbrev pub talks_on : ℕ → Exchange → Bool
 talks_on connection call = on "read" connection call || on "write" connection call
@@ -235,8 +241,9 @@ pub record Timer : Type 0 where
   pub now : Option ℕ
   -- The last call limited the next read to the time left.
   pub is_set : Bool
-  -- The last call read the clock at or after the deadline, or before `since`, which no clock that never goes back gives,
-  -- or it failed to read the clock or to limit the next read.
+  -- The last call read the clock at or after the deadline, or before `since`, which no clock that never goes back gives;
+  -- or it failed to read the clock or to limit the next read; or it was a read that waited for all its time. A write that
+  -- sends nothing changes nothing in this.
   pub ran_out : Bool
 
 abbrev pub at_rest : Timer
@@ -299,13 +306,13 @@ abbrev pub is_empty : Bytes → Bool
 is_empty [] = true
 is_empty (_ ∷ _) = false
 
--- A read or a write. Bytes sent start the time again, so that the client is not charged for the time an answer takes.
-abbrev pub after_transfer : Config → (input : Bytes) → Timer → (sent : Bytes) → Timer
-after_transfer config input timer sent =
+-- A read or a write. Once the time has run out, that stays so until a write sends something. Bytes sent start the time again, so that the client is not charged for the time an answer takes.
+abbrev pub after_transfer : Config → (input : Bytes) → Timer → (sent : Bytes) → (waited : Bool) → Timer
+after_transfer config input timer sent waited =
   record {
     input = input;
     since = cond (waits_for_same config timer.input input && is_empty sent) timer.since None;
-    now = None; is_set = false; ran_out = false
+    now = None; is_set = false; ran_out = waited || timer.ran_out && is_empty sent
   }
 
 abbrev pub tick : Config → ℕ → Timer → Exchange → Timer
@@ -314,7 +321,7 @@ tick config connection timer call =
   cond (reads_clock call) (after_clock config input timer (clock_answer call))
     (cond (on "setsockopt_rcvtimeo" connection call)
       (after_limit (limits_rightly config connection timer call) (gave call.result 0) input timer)
-      (after_transfer config input timer (bytes_out connection [ call ])))
+      (after_transfer config input timer (bytes_out connection [ call ]) (waited_out connection call)))
 
 abbrev pub ticks : Config → ℕ → Timer → List Exchange → Timer
 ticks _ _ timer [] = timer
@@ -359,19 +366,6 @@ abbrev pub Speaks : Config → PlacedReplies → Bytes → Bytes → Type 0
 Speaks config replies input written =
   (progress : Progress) × Progresses config.limits config.body_limits replies input written progress
 
--- What the server has written on `file`, followed by `pending`, is what a server that answers with `service` would
--- have sent for what it has read there.
-abbrev pub Owes : Service → ℕ → List Exchange → Bytes → Type 0
-Owes service file calls pending =
-  Speaks service.config (replies_on service file calls) (received file calls) (sent file calls ++ pending)
-
--- It makes only the calls of a server, and on the latest connection of every number it has written only the start of a
--- right conversation over what it has read there. A server for which this holds after each of its calls, as `Starts` and
--- `Serves` say of the log at any time, has done so on every connection, and none gets bytes meant for another.
-abbrev pub Serving : Service → List Exchange → Type 0
-Serving service calls =
-  (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes service file calls pending)
-
 -- The server has answered every complete request it has read on `connection`, sent any `100 Continue` for the next one,
 -- and keeps the connection open.
 abbrev pub Settled : Service → ℕ → List Exchange → Type 0
@@ -379,22 +373,26 @@ Settled service connection calls =
   Converses service.config.limits service.config.body_limits (replies_on service connection calls)
     (received connection calls) (sent connection calls) false
 
--- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing.
+-- The client has sent part of the next request.
+abbrev pub is_begun : Config → ℕ → List Exchange → Bool
+is_begun config connection calls =
+  let input = received connection calls in
+  begins (drop (awaits config.limits config.body_limits input).start input)
+
+-- @req REQ-HTTP-024
+abbrev pub timeout_answer : Bytes
+timeout_answer = refuse timed_out
+
+-- A read or write on `connection` failed with an error other than `EINTR`, or a write took nothing. A read that waited for
+-- all its time did not break: `ran_out` tells of it.
 abbrev pub broke : ℕ → Exchange → Bool
 broke connection call =
-  (on "read" connection call && elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3) ])
+  (on "read" connection call && elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3 || eqb errno 10) ])
     || (on "write" connection call && elim call.result [ pos it ↦ eqb it 0 | negsuc errno ↦ not (eqb errno 3) ])
-
-abbrev pub Broke : ℕ → List Exchange → Type 0
-Broke connection calls = (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (broke connection call ≡ true)
 
 -- The client ended its input: a read on `connection` gave 0.
 abbrev pub read_end : ℕ → Exchange → Bool
 read_end connection call = on "read" connection call && elim call.result [ pos it ↦ eqb it 0 | negsuc _ ↦ false ]
-
-abbrev pub EndOfInput : ℕ → List Exchange → Type 0
-EndOfInput connection calls =
-  (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (read_end connection call ≡ true)
 
 -- After the last of `calls`, `connection` is good only for closing: the client ended its input, or a read or write there
 -- broke.
@@ -402,6 +400,41 @@ abbrev pub is_over : ℕ → List Exchange → Bool
 is_over _ [] = false
 is_over connection [ call ] = broke connection call || read_end connection call
 is_over connection (_ ∷ call ∷ rest) = is_over connection (call ∷ rest)
+
+-- The time ran out while the client was sending a request, every request before it is answered, and the connection can
+-- still be used.
+abbrev pub TimesOut : Service → ℕ → List Exchange → Type 0
+TimesOut service connection calls =
+  (is_over connection calls ≡ false) × (ran_out service.config connection calls ≡ true)
+    × (is_begun service.config connection calls ≡ true) × Settled service connection calls
+
+-- What the server has written on `file` since its time ran out there, followed by `pending`, is a 408.
+abbrev pub GaveUp : Service → ℕ → List Exchange → Bytes → Type 0
+GaveUp service file calls pending =
+  (early later : List Exchange) × (early ++ later ≡ calls) × TimesOut service file early
+    × (opened_at file calls ≡ opened_at file early) × (received file calls ≡ received file early)
+    × (sent file calls ++ pending ≡ sent file early ++ timeout_answer)
+
+-- What the server has written on `file`, followed by `pending`, is what a server that answers with `service` would
+-- have sent for what it has read there, or that and a 408.
+abbrev pub Owes : Service → ℕ → List Exchange → Bytes → Type 0
+Owes service file calls pending =
+  Speaks service.config (replies_on service file calls) (received file calls) (sent file calls ++ pending)
+    ⊎ GaveUp service file calls pending
+
+-- It makes only the calls of a server, and on the latest connection of every number it has written only the start of a
+-- right conversation over what it has read there, or also of a 408 once its time ran out. A server for which this holds after each of its calls, as `Starts` and
+-- `Serves` say of the log at any time, has done so on every connection, and none gets bytes meant for another.
+abbrev pub Serving : Service → List Exchange → Type 0
+Serving service calls =
+  (all is_serving calls ≡ true) × ((file : ℕ) → (pending : Bytes) × Owes service file calls pending)
+
+abbrev pub Broke : ℕ → List Exchange → Type 0
+Broke connection calls = (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (broke connection call ≡ true)
+
+abbrev pub EndOfInput : ℕ → List Exchange → Type 0
+EndOfInput connection calls =
+  (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (read_end connection call ≡ true)
 
 -- `connection` is not over, and its time has not run out.
 abbrev pub Lasts : Config → ℕ → List Exchange → Type 0
@@ -416,8 +449,8 @@ abbrev pub Rests : Config → ℕ → List Exchange → Type 0
 Rests config connection calls = (is_over connection calls ≡ false) × Idle config connection calls
 
 -- @req REQ-HTTP-023
--- After a reading of the clock the server limits the next read, and then it reads. It sets no limit without a reading. So it cannot let the time run out by
--- checking it over and over.
+-- After a reading of the clock the server limits the next read, and then it reads. It sets no limit without a reading.
+-- So it cannot let the time run out by checking it over and over.
 abbrev pub follows_up : Config → ℕ → List Exchange → Exchange → Bool
 follows_up config connection calls call =
   let timer = timer_of config connection calls in
@@ -430,33 +463,44 @@ Prepared service connection calls call =
   (on "read" connection call ≡ true → Settled service connection calls × (in_time service.config connection calls ≡ true))
     × (reads_clock call ≡ true → Settled service connection calls)
 
--- The calls since `before` only read and write `connection` and keep its time, and not once it is over or its time ran out. The server reads
+-- Where a call on `connection` may follow `calls`: it is not over, and its time has not run out; or its time ran out
+-- during a request, and the call writes a 408.
+abbrev pub GoesOn : Service → ℕ → List Exchange → Exchange → Type 0
+GoesOn service connection calls call =
+  (Lasts service.config connection calls × (follows_up service.config connection calls call ≡ true))
+    ⊎ (TimesOut service connection calls × (on "write" connection call ≡ true) × (call.request.sent ≡ [ timeout_answer ]))
+
+-- The calls since `before` only read and write `connection` and keep its time, as `GoesOn` allows. The server reads
 -- only once it is settled, so that a client that waits for an answer is not kept waiting, and only in time.
 pub data Talks (service : Service) (connection : ℕ) (before : List Exchange) : List Exchange → Type 0 where
   silent : Talks service connection before before
   talked : (calls after : List Exchange) (call : Exchange)
     → Talks service connection before calls → calls ++ [ call ] ≡ after → talks_on connection call || keeps_time connection call ≡ true
     → Prepared service connection calls call
-    → Lasts service.config connection calls → follows_up service.config connection calls call ≡ true
+    → GoesOn service connection calls call
     → Talks service connection before after
 
+-- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
 -- The conversation on `connection` is over: the client ended its input and the server has answered every complete
--- request in it, or its time ran out; the server has closed the conversation; or the last read or write there broke and
--- what the server has written is the start of a right conversation.
+-- request in it, or its time ran out before the client began the next one; its time ran out during a request, and the
+-- server has written a 408; the server has closed the conversation; or the last read or write there broke and what the
+-- server has written is the start of one of these.
 abbrev pub Ended : Service → ℕ → List Exchange → Type 0
 Ended service connection calls =
-  (Settled service connection calls × (EndOfInput connection calls ⊎ (ran_out service.config connection calls ≡ true)))
+  (Settled service connection calls
+    × (EndOfInput connection calls
+      ⊎ ((ran_out service.config connection calls ≡ true) × (is_begun service.config connection calls ≡ false))))
     ⊎ (Converses service.config.limits service.config.body_limits (replies_on service connection calls)
         (received connection calls) (sent connection calls) true
+      ⊎ GaveUp service connection calls []
       ⊎ (Broke connection calls × ((pending : Bytes) × Owes service connection calls pending)))
 
 -- What a call needs, besides `next`, to take a server from one phase to another after `calls`: a connection is read only
--- once the server is settled there and in time, neither used once it is over or its time ran out, and left only once
--- it has ended.
+-- once the server is settled there and in time, not used once it is over, nor for anything but a 408 once its time ran
+-- out, and left only once it has ended.
 abbrev pub Permits : Service → Phase → Phase → List Exchange → Exchange → Type 0
 Permits service (talking _ connection) (talking _ _) calls call =
-  Prepared service connection calls call × Lasts service.config connection calls
-    × (follows_up service.config connection calls call ≡ true)
+  Prepared service connection calls call × GoesOn service connection calls call
 Permits service (talking _ connection) (listening _) calls _ = Ended service connection calls
 Permits _ _ _ _ _ = ⊤
 
