@@ -51,7 +51,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | A library root without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in a library | REQ-VER-007 |
 
-`wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or refused for something else than its `refused` says: `refused` holds, for each open goal and each other error, a part of what the script prints for it. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
+`wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or refused for something else than its `refused` says: `refused` lists each open goal and each other error, as the script prints them. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 
 ### The pinned compiler
 

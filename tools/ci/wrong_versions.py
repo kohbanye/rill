@@ -18,9 +18,12 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE = "_main"
 REQUIREMENT = re.compile(r"^\| (REQ-[A-Z]+-\d+) \|", re.M)
 ERROR = re.compile(r"^error: ", re.M)
-OPEN_GOALS = re.compile(r"`([^`]+)` has goals that its tactic doesn't prove$")
-GOAL = re.compile(r"^\s*goal (.+?)(?:, line \d+)? : (.+)$")
-PLACE = re.compile(r"^ *--> (\S+?):\d+:\d+\n *\|\n *\d+ \| (.*)\n *\| ( *)(\^+)", re.M)
+OPEN_GOALS = re.compile(r"`[^`]+` has goals that .+$")
+GOAL_LINE = re.compile(r"^\s*goal\b", re.M)
+GOAL = re.compile(r"^\s*goal (.+?)(?:, line \d+)? : (.+?)(?:⟧ where .*)?$", re.M)
+PLACE = re.compile(r"^ *--> (\S+?):(\d+):\d+\n *\|\n *\d+ \| (.*)\n *\| ( *)(\^+)", re.M)
+DECLARATION = re.compile(r"^\s*(?:(?:pub(?:\(crate\))?|abbrev|unfoldable) )*(?:fn (\w+)|(\S+)(?: \{[^}]*\})? : )")
+FIRST_SENTENCE = re.compile(r"^.*?\.(?= )|^.*$")
 COUNT = re.compile(r"^found (\d+) errors?$", re.M)
 PASSES = "passes its trial"
 REFUSED = 1
@@ -55,59 +58,62 @@ def trial(source, text):
             capture_output=True,
             text=True,
         )
-    return run.returncode, run.stdout + run.stderr
+        output = run.stdout + run.stderr
+        return run.returncode, output, reasons_in(output, copy / WORKSPACE)
 
 
-def reasons_in_error(error):
-    """The open goals, each after its function's name, or the message after the place and the text that it marks."""
+def declaration_at(path, line_number):
+    lines = path.read_text(encoding="utf-8").splitlines()[:line_number]
+    found = next(filter(None, map(DECLARATION.match, reversed(lines))), None)
+    return found and (found.group(1) or found.group(2))
+
+
+def reasons_in_error(error, folder):
+    """Each open goal, or the message after its place: the file, the declaration and the text that is marked."""
     message, _, details = error.partition("\n")
-    function = OPEN_GOALS.match(message)
-    if function:
-        goals = [GOAL.match(line) for line in details.splitlines()]
-        return ["{} {} : {}".format(function.group(1), *goal.groups()) for goal in goals if goal] or [message]
+    if OPEN_GOALS.match(message):
+        goals = GOAL.findall(details)
+        if not goals or len(goals) != len(GOAL_LINE.findall(details)):
+            return None
+        return ["{}: {} : {}".format(message, *goal) for goal in goals]
     place = PLACE.search(details)
     if place is None:
-        return [message]
-    path, line, before, marked = place.groups()
-    return ["{} `{}`: {}".format(path, line[len(before) :][: len(marked)], message)]
+        return None
+    path, line_number, line, before, marked = place.groups()
+    declaration = declaration_at(folder / path, int(line_number))
+    text = line[len(before) :][: len(marked)]
+    return ["{}, {}, `{}`: {}".format(path, declaration, text, FIRST_SENTENCE.match(message).group())]
 
 
-def reasons_in(output):
-    """None if the report is cut."""
+def reasons_in(output, folder):
+    """All that the report says against the crate, or None if a part of it is cut or can't be read."""
     errors = ERROR.split(output)[1:]
     count = COUNT.search(output)
-    if count is None or int(count.group(1)) != len(errors):
+    reasons = [reasons_in_error(error, folder) for error in errors]
+    if count is None or int(count.group(1)) != len(errors) or None in reasons:
         return None
-    return [reason for error in errors for reason in reasons_in_error(error)]
+    return sorted(reason for some in reasons for reason in some)
 
 
-def judge(status, output, expected):
-    """Why the trial's end is not the expected refusal, or None if it is. Each part expected stands for one reason."""
+def judge(status, output, reasons, expected):
+    """Why the trial's end is not the expected refusal, or None if it is."""
     if status == 0:
         return "is accepted"
-    unexpected = reasons_in(output)
-    if status != REFUSED or not unexpected:
-        return "ends with status {} and no whole report: {}".format(status, output[-2000:])
-    missing = []
-    for part in expected:
-        reason = next((reason for reason in unexpected if part in reason), None)
-        if reason is None:
-            missing.append(part)
-        else:
-            unexpected.remove(reason)
-    if unexpected or missing:
-        return "is refused for other reasons: {}; not for: {}".format(unexpected, missing)
+    if status != REFUSED or not reasons:
+        return "ends with status {} and no report that can be read: {}".format(status, output[-2000:])
+    if reasons != sorted(expected):
+        return "is refused for other reasons: {}".format(json.dumps(reasons, ensure_ascii=False, indent=2))
     return None
 
 
-def are_parts(refused):
-    return isinstance(refused, list) and bool(refused) and all(isinstance(p, str) and p.strip() for p in refused)
+def are_reasons(refused):
+    return isinstance(refused, list) and bool(refused) and all(isinstance(r, str) for r in refused)
 
 
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
-    if not are_parts(version["refused"]):
+    if not are_reasons(version["refused"]):
         return "does not say what refuses it"
     count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
     return None if count == 1 else "has its right text in the source {} times".format(count)
@@ -131,7 +137,7 @@ def main():
     if not targets or subprocess.run(["bazel", "build"] + targets, cwd=ROOT).returncode != 0:
         return 1
     for script, source in sources.items():
-        status, output = trial(source, (ROOT / source).read_bytes())
+        status, output, _ = trial(source, (ROOT / source).read_bytes())
         if status != 0 or PASSES not in output:
             print("{}: the right version does not pass: {}".format(script, output[-2000:]))
             return 1

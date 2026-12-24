@@ -6,67 +6,87 @@ from pathlib import Path
 
 import wrong_versions
 
-GOAL = "accept-accept returns : ⟦result ≡ specs.accept head.now⟧"
+TACTIC = "`accept-accept` has goals that its tactic doesn't prove"
+GOAL = TACTIC + ": returns : ⟦result ≡ specs.accept head.now"
 REFUSAL = """error: `accept-accept` has goals that its tactic doesn't prove
-   --> packages/http/src/accept.rt:292:1
+   --> src/pool.rt:1:1
+    |
+1   | fn lend() {
+    | ^^^^^^^^^
     goal returns, line 319 : ⟦result ≡ specs.accept head.now⟧ where head = args.head
-
-found 1 error
 """
-OVERFLOW = REFUSAL.replace("returns, line 319 : ⟦result ≡ specs.accept head.now⟧", "add-fits, line 300 : hosts + 1 < 2 ^ 64")
-MOVED = """error: this value may have been moved
-   --> packages/db/src/pool.rt:121:35
-    |
-121 |                 return Ok(Lease { session, only });
-    |                                   ^^^^^^^
-note: the move is at packages/db/src/pool.rt:120:33
-    |
-120 |                 self.spare.push(Spare { session, only });
-    |                                 ^^^^^^^^^^^^^^^^^^^^^^^
+SOURCE = """fn lend() {
+    keep(session, only);
+    return session;
+}
 
-found 1 error
+pub(crate) fn send() {
+    return session;
+}
 """
-MOVED_SESSION = "packages/db/src/pool.rt `session`: this value may have been moved"
-OTHER_ERROR = "error: nothing named `hostz` is in scope\n\nfound 1 error\n"
+
+
+def moved(line_number):
+    return """error: this value may have been moved. Clone it
+   --> src/pool.rt:{0}:12
+    |
+{0} |     return session;
+    |            ^^^^^^^
+note: the move is at src/pool.rt:2:10
+    |
+2 |     keep(session, only);
+    |          ^^^^^^^
+""".format(line_number)
+
+
+def found(*errors):
+    return "\n".join(errors) + "\nfound {} error{}\n".format(len(errors), "" if len(errors) == 1 else "s")
 
 
 class Judge(unittest.TestCase):
+    def reasons(self, output):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "src").mkdir()
+            (Path(folder) / "src" / "pool.rt").write_text(SOURCE)
+            return wrong_versions.reasons_in(output, Path(folder))
+
+    def judge(self, status, output, *expected):
+        return wrong_versions.judge(status, output, self.reasons(output), list(expected))
+
     def test_takes_the_expected_refusal(self):
-        self.assertIsNone(wrong_versions.judge(1, REFUSAL, [GOAL]))
+        self.assertIsNone(self.judge(1, found(REFUSAL), GOAL))
 
     def test_reports_a_version_that_is_accepted(self):
-        self.assertIn("is accepted", wrong_versions.judge(0, "rill_http passes its trial.", [GOAL]))
+        self.assertIn("is accepted", self.judge(0, "rill_http passes its trial.", GOAL))
 
-    def test_tells_apart_goals_of_one_function(self):
-        self.assertIn("other reasons", wrong_versions.judge(1, OVERFLOW, [GOAL]))
+    def test_reads_each_goal_of_a_function(self):
+        overflow = "    goal add-fits, line 300 : hosts + 1 < 2 ^ 64\n"
+        self.assertEqual(self.reasons(found(REFUSAL + overflow)), [TACTIC + ": add-fits : hosts + 1 < 2 ^ 64", GOAL])
+        self.assertIn("other reasons", self.judge(1, found(REFUSAL + overflow), GOAL))
 
-    def test_reports_an_error_beside_the_expected_one(self):
-        both = REFUSAL.replace("found 1 error\n", "") + OTHER_ERROR.replace("1 error", "2 errors")
-        self.assertIn("hostz", wrong_versions.judge(1, both, [GOAL]))
-
-    def test_reports_an_expected_goal_that_is_not_there(self):
-        self.assertIn("not for: ['another", wrong_versions.judge(1, REFUSAL, [GOAL, "another goal"]))
+    def test_tells_a_failed_tactic_from_a_missing_proof(self):
+        unanswered = REFUSAL.replace("its tactic doesn't prove", "`proofs/` doesn't answer")
+        self.assertEqual(self.reasons(found(unanswered)), [GOAL.replace("its tactic doesn't prove", "`proofs/` doesn't answer")])
 
     def test_tells_apart_places_of_one_message(self):
-        self.assertIsNone(wrong_versions.judge(1, MOVED, [MOVED_SESSION]))
-        self.assertIn("`{ se", wrong_versions.judge(1, MOVED.replace("      ^^^^^^^\n", "    ^^^^^^^\n"), [MOVED_SESSION]))
+        in_lend = "src/pool.rt, lend, `session`: this value may have been moved."
+        in_send = in_lend.replace("lend", "send")
+        self.assertIsNone(self.judge(1, found(moved(3), moved(7)), in_send, in_lend))
+        self.assertIn("other reasons", self.judge(1, found(moved(3), moved(3)), in_send, in_lend))
+        self.assertIn("other reasons", self.judge(1, found(moved(3)), in_lend, in_lend))
 
-    def test_counts_equal_reasons(self):
-        twice = MOVED.replace("found 1 error\n", "") + MOVED.replace("1 error", "2 errors")
-        self.assertIsNone(wrong_versions.judge(1, twice, [MOVED_SESSION, MOVED_SESSION]))
-        self.assertIn("other reasons", wrong_versions.judge(1, twice, [MOVED_SESSION]))
-        self.assertIn("not for", wrong_versions.judge(1, MOVED, [MOVED_SESSION, MOVED_SESSION]))
-
-    def test_reports_goals_without_a_place(self):
-        placeless = "error: `other` has goals that its tactic doesn't prove\ngoal returns : ⊥\n\nfound 2 errors\n"
-        both = REFUSAL.replace("found 1 error\n", "") + placeless
-        self.assertIn("other returns : ⊥", wrong_versions.judge(1, both, [GOAL]))
-        self.assertIn("`other` has goals", wrong_versions.judge(1, both.replace("goal returns : ⊥", "?"), [GOAL]))
-
-    def test_takes_no_report_that_was_cut(self):
-        self.assertIn("no whole report", wrong_versions.judge(1, REFUSAL.split("found")[0], [GOAL]))
-        self.assertIn("status 137", wrong_versions.judge(137, REFUSAL, [GOAL]))
-        self.assertIn("no whole report", wrong_versions.judge(1, "", [GOAL]))
+    def test_takes_no_report_that_it_cannot_read(self):
+        unreadable = [
+            "",
+            REFUSAL,
+            found(REFUSAL).replace("1 error", "2 errors"),
+            found(REFUSAL + "    goal add-fits, line 43 :\n      hosts + 1 < 2 ^ 64\n"),
+            found(REFUSAL, "error: `other` has goals that its tactic doesn't prove\n"),
+            found(REFUSAL, "error: out of memory\n"),
+        ]
+        for output in unreadable:
+            self.assertIn("no report that can be read", self.judge(1, output, GOAL))
+        self.assertIn("status 137", self.judge(137, found(REFUSAL), GOAL))
 
 
 class Flaw(unittest.TestCase):
@@ -86,7 +106,6 @@ class Flaw(unittest.TestCase):
     def test_reports_an_entry_that_cannot_be_judged(self):
         self.assertIn("does not exist", self.flaw(requirement="REQ-VER-999"))
         self.assertIn("does not say", self.flaw(refused=[]))
-        self.assertIn("does not say", self.flaw(refused=[" "]))
         self.assertIn("does not say", self.flaw(refused=[1]))
         self.assertIn("does not say", self.flaw(refused=GOAL))
         self.assertIn("0 times", self.flaw(right="class " + "Absent"))
