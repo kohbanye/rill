@@ -12,7 +12,7 @@ from Rattle.rill_http.specs.Requests use RequestFault, accept
 from Rattle.rill_http.specs.Refusing use Refusal, unacceptable, unparsable
 from Rattle.rill_http.specs.Response use render_response
 from Rattle.rill_http.specs.Connection use
-  Allowed, Answered, BodyLimits, Converses, Replies, Reply, Request, answer, answered_next, answered_none, closes_after, answers_and_goes_on, answers_last, body_read, body_refused,
+  Allowed, Answered, BodyLimits, Converses, ConversesFrom, PlacedReplies, skipping, Reply, Request, answer, answered_next, answered_none, closes_after, answers_and_goes_on, answers_last, body_read, body_refused,
   body_waits, continue_response, continues_first, interim, interim_sent, read_body, refuse, refuses_body, refuses_head,
   refuses_request, Settles, closed, sent_before, waits_for_body, waits_for_head
 from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
@@ -29,9 +29,9 @@ render-length head layout = grind (lengths)
 
 -- A server that has answered the requests before byte `consumed` of `input` and written `written` goes on correctly
 -- from there: `sent` is what it has already written for the request at `consumed`.
-abbrev pub Resumes : Limits → BodyLimits → Replies → (input written : Bytes) → (consumed : ℕ) → (sent : Bytes) → Type 0
+abbrev pub Resumes : Limits → BodyLimits → PlacedReplies → (input written : Bytes) → (consumed : ℕ) → (sent : Bytes) → Type 0
 Resumes limits body_limits replies input written consumed sent =
-  (rest : Bytes) (closes : Bool) → Converses limits body_limits replies (drop consumed input) (sent ++ rest) closes
+  (rest : Bytes) (closes : Bool) → ConversesFrom limits body_limits replies consumed (drop consumed input) (sent ++ rest) closes
     → Converses limits body_limits replies input (written ++ rest) closes
 
 bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
@@ -80,7 +80,32 @@ body-within body_limits chunked bytes body used found =
       | bad_chunks chunks_too_large ↦ λ decodes. absurd (cc (rw decodes at found))
     ] refl
 
-mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : Bytes) where
+mod _ (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (skipped : ℕ) where
+  skipped_from : {start : ℕ} {input written : Bytes} {closes : Bool}
+      → ConversesFrom limits body_limits (skipping skipped replies) start input written closes
+      → ConversesFrom limits body_limits replies (skipped + start) input written closes
+  skipped_from (waits_for_head input waiting) = waits_for_head input waiting
+  skipped_from (refuses_head input error found) = refuses_head input error found
+  skipped_from (refuses_request input head size fault found refused) = refuses_request input head size fault found refused
+  skipped_from (waits_for_body input head size framing found taken waits) = waits_for_body input head size framing found taken waits
+  skipped_from (refuses_body input head size framing reason found taken refused) =
+      refuses_body input head size framing reason found taken refused
+  skipped_from (answers_last input head size framing body used found taken read ends given allowed) =
+      answers_last input head size framing body used found taken read ends given allowed
+  skipped_from {start} (answers_and_goes_on input head size framing body used rest closes found taken read stays given allowed later) =
+      let moved : skipped + (start + (size + used)) ≡ (skipped + start) + (size + used) = omega in
+      answers_and_goes_on input head size framing body used rest closes found taken read stays given allowed
+        (subst (λ n. ConversesFrom limits body_limits replies n (drop (size + used) input) rest closes) moved (skipped_from later))
+
+  -- A conversation over the input after its first `skipped` bytes is that part of the whole conversation.
+  pub skipped-converses : {input written : Bytes} {closes : Bool}
+      → Converses limits body_limits (skipping skipped replies) input written closes
+      → ConversesFrom limits body_limits replies skipped input written closes
+  skipped-converses {input} {written} {closes} conversed =
+      let whole : skipped + 0 ≡ skipped = omega in
+      subst (λ n. ConversesFrom limits body_limits replies n input written closes) whole (skipped_from conversed)
+
+mod _ (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (input : Bytes) where
 
   pub parses-of : (bytes : Bytes) (parse : HeadParse) → parse_head limits bytes ≡ parse → Parses limits bytes parse
   parses-of bytes parse parsed = subst (λ p. Parses limits bytes p) parsed (parse_head_parses limits bytes)
@@ -155,7 +180,7 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : 
       → Converses limits body_limits replies input ((written ++ catch_up skip body_limits head framing) ++ refuse reason) true
   refused-body written offset skip head size framing reason resumes first parsed accepted refused =
       let caught = caught-up skip head framing (skip-of offset skip head size framing first parsed accepted) in
-      let conversed : Converses limits body_limits replies (drop offset input) (interim body_limits head framing ++ refuse reason) true =
+      let conversed : ConversesFrom limits body_limits replies offset (drop offset input) (interim body_limits head framing ++ refuse reason) true =
           refuses_body (drop offset input) head size framing reason (parses-of (drop offset input) _ parsed) accepted refused in
       let moved : sent_before skip ++ (catch_up skip body_limits head framing ++ refuse reason)
           ≡ interim body_limits head framing ++ refuse reason =
@@ -179,13 +204,13 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : 
       → (skip ≡ true → continues_first limits body_limits (drop offset input) ≡ true)
       → parse_head limits (drop offset input) ≡ complete head size → accept head ≡ Ok framing
       → read_body body_limits framing (after_head offset size) ≡ body_read body used → closes_after head ≡ true
-      → (given : Reply) → Allowed replies (record { head = head; body = body }) given
+      → (given : Reply) → Allowed replies offset (record { head = head; body = body }) given
       → Converses limits body_limits replies input
           ((written ++ catch_up skip body_limits head framing) ++ answer true (record { head = head; body = body }) given) true
   answered-last written offset skip head size framing body used resumes first parsed accepted read closes given allowed =
       let caught = caught-up skip head framing (skip-of offset skip head size framing first parsed accepted) in
       let reply = answer true (record { head = head; body = body }) given in
-      let conversed : Converses limits body_limits replies (drop offset input) (interim body_limits head framing ++ reply) true =
+      let conversed : ConversesFrom limits body_limits replies offset (drop offset input) (interim body_limits head framing ++ reply) true =
           answers_last (drop offset input) head size framing body used (parses-of (drop offset input) _ parsed) accepted read
             closes given allowed in
       let moved : sent_before skip ++ (catch_up skip body_limits head framing ++ reply) ≡ interim body_limits head framing ++ reply =
@@ -199,7 +224,7 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : 
       → (skip ≡ true → continues_first limits body_limits (drop offset input) ≡ true)
       → parse_head limits (drop offset input) ≡ complete head size → accept head ≡ Ok framing
       → read_body body_limits framing (after_head offset size) ≡ body_read body used → closes_after head ≡ false
-      → (given : Reply) → Allowed replies (record { head = head; body = body }) given
+      → (given : Reply) → Allowed replies offset (record { head = head; body = body }) given
       → Resumes limits body_limits replies input
           ((written ++ catch_up skip body_limits head framing) ++ answer false (record { head = head; body = body }) given)
           (offset + (size + used)) (sent_before false)
@@ -207,9 +232,9 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : 
       let caught = caught-up skip head framing (skip-of offset skip head size framing first parsed accepted) in
       let early = catch_up skip body_limits head framing in
       let reply = answer false (record { head = head; body = body }) given in
-      let next : Converses limits body_limits replies (drop (size + used) (drop offset input)) rest closes =
+      let next : ConversesFrom limits body_limits replies (offset + (size + used)) (drop (size + used) (drop offset input)) rest closes =
           rw (drop-drop (size + used) offset input) later in
-      let conversed : Converses limits body_limits replies (drop offset input) ((interim body_limits head framing ++ reply) ++ rest) closes =
+      let conversed : ConversesFrom limits body_limits replies offset (drop offset input) ((interim body_limits head framing ++ reply) ++ rest) closes =
           answers_and_goes_on (drop offset input) head size framing body used rest closes (parses-of (drop offset input) _ parsed)
             accepted read stays given allowed next in
       let moved : sent_before skip ++ ((early ++ reply) ++ rest) ≡ (interim body_limits head framing ++ reply) ++ rest =
@@ -250,15 +275,15 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : Replies) (input : 
       subst (λ o. Resumes limits body_limits replies input o offset sent) (simp (append_assoc) refl) resumes
 
   pub answered-converses : (consumed : ℕ) (written : Bytes) → Answered limits body_limits replies input consumed written
-      → (rest : Bytes) (closes : Bool) → Converses limits body_limits replies (drop consumed input) rest closes
+      → (rest : Bytes) (closes : Bool) → ConversesFrom limits body_limits replies consumed (drop consumed input) rest closes
       → Converses limits body_limits replies input (written ++ rest) closes
   answered-converses _ _ (answered_none _) rest closes conversed = conversed
   answered-converses _ _ (answered_next _ consumed written head size framing body used earlier parsed accepted read stays given allowed)
       rest closes conversed =
       let reply = interim body_limits head framing ++ answer false (record { head = head; body = body }) given in
-      let next : Converses limits body_limits replies (drop (size + used) (drop consumed input)) rest closes =
+      let next : ConversesFrom limits body_limits replies (consumed + (size + used)) (drop (size + used) (drop consumed input)) rest closes =
           rw (drop-drop (size + used) consumed input) conversed in
-      let step : Converses limits body_limits replies (drop consumed input) (reply ++ rest) closes =
+      let step : ConversesFrom limits body_limits replies consumed (drop consumed input) (reply ++ rest) closes =
           answers_and_goes_on (drop consumed input) head size framing body used rest closes parsed accepted read stays given allowed next in
       subst (λ o. Converses limits body_limits replies input o closes) (sym (append_assoc written reply rest))
         (answered-converses consumed written earlier (reply ++ rest) closes step)
