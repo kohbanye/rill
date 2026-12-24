@@ -1,0 +1,161 @@
+-- @req REQ-DB-001
+-- The messages that answer Parse, Bind, Describe of the portal, Execute and Sync, in their order (PostgreSQL 19,
+-- §54.2.3).
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, leb, length, ltb, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.rill_db.specs.Login use is_other_encoding, is_text
+from Rattle.rill_db.specs.Requests use
+  bind_body, execute_body, fits, is_bind, named_body, parse_body
+from Rattle.rill_db.specs.Words use is_string, message
+from Rattle.rill_db.types use
+  Asked, Bound, Columns, Completed, CopyIn, CopyOut, Dismissed, EmptyQuery, Ended, Error, Halfway,
+  IsCopy, NoRows, Nothing, Notice, Notification, Opened, OtherEncoding, OutOfOrder, Parsed, Pending, Planned, Ready, Reading,
+  Rejected, Row, Running, Setting, Settled, Suspended, Table, Told, query-Answer as Answer, query-Broken as Broken,
+  query-Course as Course, query-Phase as Phase, query-Question as Question, query-Rows as Rows, query-Turn as Turn, replies-Column as Column, replies-Detail as Detail,
+  replies-Reply as Reply, replies-Status as Status
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- The messages of one query, for an unnamed statement and portal: the text, the arguments, a question for the columns,
+-- the most rows to send, or 0 for all, and the end of the query, at which the server commits.
+-- @req REQ-DB-002
+abbrev pub question : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Bytes
+question text given limit =
+  message 80 (parse_body [] text) ++ message 66 (bind_body [] [] given) ++ message 68 (named_body 80 [])
+    ++ message 69 (execute_body [] limit) ++ message 83 []
+
+abbrev pub is_question : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Bool
+is_question text given limit =
+  (is_string text && fits (parse_body [] text)) && (is_bind [] [] given && fits (bind_body [] [] given))
+    && leb limit 2147483647
+
+abbrev pub ask : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Result (Bytes × Question) ⊤
+ask text given limit =
+  cond (is_question text given limit) (Ok (question text given limit, record { limit = limit; phase = Asked })) (Err tt)
+
+abbrev pub Act : Type 0
+Act = Result Turn Broken
+
+abbrev pub wait_in : Phase → Act
+wait_in phase = Ok (Halfway phase)
+
+abbrev pub takes_row : (limit width : ℕ) → (rows : List (List (Option Bytes))) → (row : List (Option Bytes)) → Bool
+takes_row limit width rows row = eqb (length row) width && (eqb limit 0 || ltb (length rows) limit)
+
+abbrev pub in_table : (limit : ℕ) → List Column → List (List (Option Bytes)) → Reply → Act
+in_table limit columns rows (Row row) =
+  cond (takes_row limit (length columns) rows row) (wait_in (Reading columns (rows ++ [ row ]))) (Err OutOfOrder)
+in_table _ columns rows (Completed tag) =
+  wait_in (Ended (Table (record { columns = columns; rows = rows; tag = tag; is_cut = false })))
+in_table limit columns rows Suspended =
+  cond (not (eqb limit 0) && eqb (length rows) limit)
+    (wait_in (Ended (Table (record { columns = columns; rows = rows; tag = []; is_cut = true })))) (Err OutOfOrder)
+in_table _ _ _ _ = Err OutOfOrder
+
+-- A COPY has no other place in this protocol than its own messages, so the session ends. It could not go on safely after
+-- `CopyInResponse`: the server ignores the Sync that it has already been sent if it waits for data, but not if it fails
+-- before that, so nothing tells how many `ReadyForQuery` would come after a second one.
+abbrev pub without_table : Reply → Act
+without_table (Completed tag) =
+  wait_in (Ended (Table (record { columns = []; rows = []; tag = tag; is_cut = false })))
+without_table EmptyQuery = wait_in (Ended Nothing)
+without_table (CopyIn _ _) = Err IsCopy
+without_table (CopyOut _ _) = Err IsCopy
+without_table _ = Err OutOfOrder
+
+abbrev pub in_order : (limit : ℕ) → Phase → Reply → Act
+in_order _ Asked Parsed = wait_in Planned
+in_order _ Planned Bound = wait_in Opened
+in_order _ Opened (Columns columns) = wait_in (Reading columns [])
+in_order _ Opened NoRows = wait_in Running
+in_order limit (Reading columns rows) reply = in_table limit columns rows reply
+in_order _ Running reply = without_table reply
+in_order _ (Ended answer) (Ready status) = Ok (Settled answer status)
+in_order _ _ _ = Err OutOfOrder
+
+-- An error ends the query, also after its last row: the commit at Sync can fail. The first error stays.
+abbrev pub on_error : Phase → List Detail → Phase
+on_error (Ended (Rejected first)) _ = Ended (Rejected first)
+on_error _ details = Ended (Rejected details)
+
+-- A severity, `S` or `V` (§54.8), after which the server ends the session: `FATAL` or `PANIC`. Only `S` can be translated.
+abbrev pub is_fatal : List Detail → Bool
+is_fatal [] = false
+is_fatal (detail ∷ more) =
+  ((eqb detail.code 83 || eqb detail.code 86)
+      && (is_text [ 70, 65, 84, 65, 76 ] detail.text || is_text [ 80, 65, 78, 73, 67 ] detail.text))
+    || is_fatal more
+
+abbrev pub proceed : (limit : ℕ) → Phase → Reply → Act
+proceed _ phase (Error details) = cond (is_fatal details) (Err (Dismissed details)) (wait_in (on_error phase details))
+proceed _ phase (Notice _) = wait_in phase
+proceed _ phase (Notification _ _ _) = wait_in phase
+proceed _ phase (Setting name value) = cond (is_other_encoding name value) (Err OtherEncoding) (wait_in phase)
+proceed limit phase reply = in_order limit phase reply
+
+abbrev pub onwards_in : (limit : ℕ) → Act → Result Course Broken
+onwards_in limit act =
+  elim act [
+    Err reason ↦ Err reason
+  | Ok (Settled answer status) ↦ Ok (Told answer status)
+  | Ok (Halfway phase) ↦ Ok (Pending (record { limit = limit; phase = phase }))
+  ]
+
+-- The messages that take a query from a phase to this answer, and to this state of the session.
+abbrev pub Settles : (limit : ℕ) → Phase → List Reply → Answer → Status → Type 0
+Settles _ _ [] _ _ = ⊥
+Settles limit phase (reply ∷ more) answer status =
+  elim (proceed limit phase reply) [
+    Err _ ↦ ⊥
+  | Ok (Settled found state) ↦ (found ≡ answer) × (state ≡ status) × (more ≡ [])
+  | Ok (Halfway after) ↦ Settles limit after more answer status
+  ]
+
+-- What all the messages of an answer say, whatever comes between them and however a client reads them.
+abbrev pub error_in : List Reply → Option (List Detail)
+error_in [] = None
+error_in (Error details ∷ _) = Some details
+error_in (_ ∷ more) = error_in more
+
+abbrev pub columns_in : List Reply → List Column
+columns_in [] = []
+columns_in (Columns columns ∷ _) = columns
+columns_in (NoRows ∷ _) = []
+columns_in (_ ∷ more) = columns_in more
+
+abbrev pub rows_in : List Reply → List (List (Option Bytes))
+rows_in [] = []
+rows_in (Row row ∷ more) = row ∷ rows_in more
+rows_in (NoRows ∷ _) = []
+rows_in (Completed _ ∷ _) = []
+rows_in (Suspended ∷ _) = []
+rows_in (_ ∷ more) = rows_in more
+
+abbrev pub tag_in : List Reply → Bytes
+tag_in [] = []
+tag_in (Completed tag ∷ _) = tag
+tag_in (Suspended ∷ _) = []
+tag_in (_ ∷ more) = tag_in more
+
+abbrev pub is_cut_in : List Reply → Bool
+is_cut_in [] = false
+is_cut_in (Suspended ∷ _) = true
+is_cut_in (Completed _ ∷ _) = false
+is_cut_in (_ ∷ more) = is_cut_in more
+
+abbrev pub is_empty_in : List Reply → Bool
+is_empty_in [] = false
+is_empty_in (EmptyQuery ∷ _) = true
+is_empty_in (Columns _ ∷ _) = false
+is_empty_in (Completed _ ∷ _) = false
+is_empty_in (_ ∷ more) = is_empty_in more
+
+abbrev pub table_in : List Reply → Rows
+table_in replies =
+  record { columns = columns_in replies; rows = rows_in replies; tag = tag_in replies; is_cut = is_cut_in replies }
+
+abbrev pub answer_in : List Reply → Answer
+answer_in replies =
+  elim (error_in replies) [
+    Some details ↦ Rejected details
+  | None ↦ cond (is_empty_in replies) Nothing (Table (table_in replies))
+  ]
