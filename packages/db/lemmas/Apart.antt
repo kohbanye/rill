@@ -1,0 +1,806 @@
+-- What a session does on its socket stays on it, and what that means for the other descriptors of the program.
+from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.String use String
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, Ok, Option, Some, Result, cond, None, false, inl, inr, not, pos, refl, true, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGuarantees.Calls use is_named
+from RattleReordering.Proofs.Claims use named
+from RattleLanguage.Options use all
+from native.Bool use eqb, eqb-eq-true_iff
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleDenotation.Platform use SystemRequest
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_in, bytes_out, input_of, is_transfer, is_vectored, output_of
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use closes, stays_open
+from Rattle.rill_db.specs.Words use message
+from Rattle.rill_db.types use
+  Committed, Failed, Idle, Open, OutOfOrder, Rejected, RolledBack, Table, Unknown, replies-Detail as Detail,
+  AllLent, InTransaction, NotBegun, Nothing, NotOpened as Unopened, pool-LendFailure as LendFailure, pool-Lease as Lease, pool-Pool as Pool, pool-Spare as Spare,
+  transaction-BeginFailure as BeginFailure, transaction-Ending as Ending, transaction-Isolation as Isolation, transaction-Transaction as Transaction,
+  BadName, Begun, Broken, Continue, Finished, Lost, NoRandomBytes, NotLoggedIn, NotSent, Over, Unreachable,
+  session-OpenFailure as OpenFailure, wire-EnterFailure as EnterFailure, query-Answer as Answer, replies-Status as Status, wire-Lost as Reason, wire-QueryFailure as QueryFailure,
+  login-Login as Login, login-Stage as Stage, query-Question as Question, replies-Reply as Reply, scram-Rounds as Rounds, session-Server as Server, session-Session as Session
+from Rattle.rill_db.specs.Apart use 
+  EndsApart, FailsApart, GivesNew, KeepsTo, MadeApart, MadeThen, NoneOn, OpensApart, Spares, gives, is_named_on, is_on, is_open, is_sparing,
+  starts_with
+from Rattle.rill_db.specs.Session use
+  AnsweredIn, AsksIn, Begins, Ends, Falters, Gives, GivesUp, Holding, Leaves, NotOpened, Opened, Opens, Runs, Turned, drawing, ends,
+  login_most, making, reaching, state_after
+from Rattle.rill_db.specs.Pool use AllEnd, Departs, Discarded, Empties, Lends, Lent, Returns, TakenBack, is_kept, sessions_of
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Transaction use AskedOnce, Starts, StartsIn, Told, begin_tag, begin_text, begun, commit_text, committed, ended, is_idle, kept, leaves, rollback_text, rolled_back, shut
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Login use Outcome, next
+from Rattle.rill_db.specs.Requests use is_name, startup
+from Rattle.rill_db.specs.Wire use
+  Answered, AnsweredAnew, Asking, Asks, AsksAnew, Clears, Cuts, Doing, Done, Enters, Failing, FromStart, Goes, Hears, Knocks, Moves, Needs, NoAnswer, Onward, Receives, Rejects, Sent, Speaks, Stops, Takes, Unready, Waiting, goes_on, reads_on, writes_on
+
+both_true : (first second : Bool) → first && second ≡ true → (first ≡ true) × (second ≡ true)
+both_true true true _ = (refl, refl)
+both_true true false wrong = absurd (cc wrong)
+both_true false _ wrong = absurd (cc wrong)
+
+all_implied : (test wider : Exchange → Bool) → ((call : Exchange) → test call ≡ true → wider call ≡ true)
+    → (calls : List Exchange) → all test calls ≡ true → all wider calls ≡ true
+all_implied _ _ _ [] _ = refl
+all_implied test wider widen (call ∷ calls) holds =
+    let parts = both_true (test call) (all test calls) holds in
+    rw (widen call parts.0, all_implied test wider widen calls parts.1) refl
+
+all_joined : (test : Exchange → Bool) (one two : List Exchange) → all test one ≡ true → all test two ≡ true
+    → all test (one ++ two) ≡ true
+all_joined _ [] _ _ last = last
+all_joined test (call ∷ one) two holds last =
+    let parts = both_true (test call) (all test one) holds in
+    rw (parts.0, all_joined test one two parts.1 last) refl
+
+transfer_starts : (file : ℕ) (arguments : List ℕ)
+    → elim arguments as (λ _. Bool) [ [ own, suc _ ] ↦ eqb own file | _ ↦ false ] ≡ true → starts_with file arguments ≡ true
+transfer_starts _ [] wrong = absurd (cc wrong)
+transfer_starts _ [ _ ] wrong = absurd (cc wrong)
+transfer_starts _ (_ ∷ zero ∷ []) wrong = absurd (cc wrong)
+transfer_starts _ (_ ∷ suc _ ∷ []) is = is
+transfer_starts _ (_ ∷ zero ∷ _ ∷ _) wrong = absurd (cc wrong)
+transfer_starts _ (_ ∷ suc _ ∷ _ ∷ _) wrong = absurd (cc wrong)
+
+self : (file : ℕ) → eqb file file ≡ true
+self file = (eqb-eq-true_iff file file).1 refl
+
+mod _ (file : ℕ) where
+  reads_are_on : (call : Exchange) → reads_on file call ≡ true → is_on file call ≡ true
+  reads_are_on call holds =
+      let transfer = both_true (is_transfer "read" file call) (goes_on call.result) holds in
+      let parts = both_true (is_named "read" call.request.name) _ transfer.0 in
+      rw (parts.0, transfer_starts file call.request.arguments parts.1) refl
+
+  writes_are_on : (call : Exchange) → writes_on file call ≡ true → is_on file call ≡ true
+  writes_are_on call holds =
+      let transfer = both_true (is_transfer "write" file call) (goes_on call.result) holds in
+      let parts = both_true (is_named "write" call.request.name) _ transfer.0 in
+      rw (parts.0, transfer_starts file call.request.arguments parts.1) grind
+
+  pub stays : (calls : List Exchange) → KeepsTo file calls calls
+  stays calls = ([], append-nil calls, refl)
+
+  pub stays_as : {before after : List Exchange} → before ≡ after → KeepsTo file before after
+  stays_as {before} is = subst (KeepsTo file before) is (stays before)
+
+  pub goes_further : {before middle after : List Exchange} → KeepsTo file before middle → KeepsTo file middle after
+      → KeepsTo file before after
+  goes_further {before} (one, one_is, one_on) (two, two_is, two_on) =
+      ( one ++ two, sym (append_assoc before one two) ∙ ap (◌++ two) one_is ∙ two_is,
+        all_joined (is_on file) one two one_on two_on )
+
+  one_call : {before after : List Exchange} (call : Exchange) → before ++ [ call ] ≡ after → is_on file call ≡ true
+      → KeepsTo file before after
+  one_call call is on = ([ call ], is, rw on refl)
+
+  by_read : {size : ℕ} {before after : List Exchange} → Reads file size before after → KeepsTo file before after
+  by_read it = one_call it.call it.is_next (rw (it.name, it.arguments) (self file))
+
+  by_write : {bytes : Bytes} {before after : List Exchange} → Writes file bytes before after → KeepsTo file before after
+  by_write it = one_call it.call it.is_next (rw (it.name, it.arguments) (self file))
+
+  by_request : {asked : SystemRequest} {before after : List Exchange} → Appends asked before after
+      → is_named_on asked.name ≡ true → starts_with file asked.arguments ≡ true → KeepsTo file before after
+  by_request it names starts =
+      one_call it.call it.is_next (rw it.is_call.0 (rw (names, starts) refl))
+
+  by_reads : {before after : List Exchange} {input output : Bytes} → Moves (reads_on file) file before after input output
+      → KeepsTo file before after
+  by_reads (_, _, added, is, are) = (added, is, all_implied (reads_on file) (is_on file) reads_are_on added are)
+
+  by_writes : {before after : List Exchange} {input output : Bytes} → Moves (writes_on file) file before after input output
+      → KeepsTo file before after
+  by_writes (_, _, added, is, are) = (added, is, all_implied (writes_on file) (is_on file) writes_are_on added are)
+
+  by_sending : {before after : List Exchange} {bytes unsent : Bytes} → Sent file before after bytes unsent → KeepsTo file before after
+  by_sending (_, moves, _) = by_writes moves
+
+  by_speaking : {before after : List Exchange} {bytes : Bytes} → Speaks file before after bytes → KeepsTo file before after
+  by_speaking (_, _, sent, inl is) = goes_further (by_sending sent) (stays_as is)
+  by_speaking (_, _, sent, inr it) = goes_further (by_sending sent) (by_write it)
+
+  by_hearing : {before after : List Exchange} → Hears file before after → KeepsTo file before after
+  by_hearing (_, _, moves, inl is) = goes_further (by_reads moves) (stays_as is)
+  by_hearing (_, _, moves, inr (_, it)) = goes_further (by_reads moves) (by_read it)
+
+  by_cutting : {before after : List Exchange} {bytes : Bytes} {reason : _} → Cuts file before after bytes reason → KeepsTo file before after
+  by_cutting (_, _, sent, it, _) = goes_further (by_sending sent) (by_write it)
+
+  by_asking : {before after : List Exchange} {question : Bytes} → Asks file before after question → KeepsTo file before after
+  by_asking (inl speaks) = by_speaking speaks
+  by_asking (inr (_, sent, hears)) = goes_further (by_sending sent) (by_hearing hears)
+
+  by_needing : (limit : ℕ) (before after : List Exchange) (unread input : Bytes) → Needs file limit before after unread input
+      → KeepsTo file before after
+  by_needing _ _ _ _ _ (inl (is, _)) = stays_as is
+  by_needing _ _ _ _ _ (inr (_, _, _, moves, _, it, _, _)) = goes_further (by_reads moves) (by_read it)
+
+  by_receiving : (limit : ℕ) (before after : List Exchange) (unread left : Bytes) (reply : Reply)
+      → Receives file limit before after unread left reply → KeepsTo file before after
+  by_receiving limit before after unread _ _ (input, needs, _) = by_needing limit before after unread input needs
+
+  by_clearing : (most : ℕ) (before after : List Exchange) (unread left : Bytes) (replies : List Reply)
+      → Clears file most before after unread left replies → KeepsTo file before after
+  by_clearing _ _ _ _ _ [] (is, _) = stays_as is
+  by_clearing most before after unread left (reply ∷ more) (heard, rest, _, receives, _, clears) =
+      goes_further (by_receiving most before heard unread rest reply receives) (by_clearing most heard after rest left more clears)
+
+  by_asking_anew : (most : ℕ) (before after : List Exchange) (unread : Bytes) (question : Result (Bytes × Question) ⊤)
+      → AsksAnew file most before after unread question → KeepsTo file before after
+  by_asking_anew _ _ _ _ (Err _) is = stays_as is
+  by_asking_anew most before _ unread (Ok _) (inl (replies, cleared, clears, asks)) =
+      goes_further (by_clearing most before cleared unread [] replies clears) (by_asking asks)
+  by_asking_anew _ _ _ _ (Ok _) (inr (_, hears)) = by_hearing hears
+
+  by_taking : (limit : ℕ) (before after : List Exchange) (unread left : Bytes) (replies : List Reply)
+      → Takes file limit before after unread left replies → KeepsTo file before after
+  by_taking _ _ _ _ _ [] (is, _) = stays_as is
+  by_taking limit before after unread left (reply ∷ more) (heard, rest, receives, takes) =
+      goes_further (by_receiving limit before heard unread rest reply receives) (by_taking limit heard after rest left more takes)
+
+  by_stopping : (most : ℕ) (before after : List Exchange) (unread : Bytes) (reason : Reason)
+      → Stops file most before after unread reason → KeepsTo file before after
+  by_stopping _ _ _ _ _ (_, inl (_, _, moves, _, it, _)) = goes_further (by_reads moves) (by_read it)
+  by_stopping most before after unread _ (input, inr (needs, _, _)) = by_needing most before after unread input needs
+
+  by_failing : (most limit : ℕ) (before after : List Exchange) (question unread : Bytes) (failure : QueryFailure)
+      → NoAnswer file most limit before after question unread failure → KeepsTo file before after
+  by_failing _ _ _ _ _ _ (Lost _) (inl cuts) = by_cutting cuts
+  by_failing most _ _ after _ unread (Lost reason) (inr (asked, now, replies, left, sent, takes, _, stops)) =
+      goes_further (goes_further (by_sending sent) (by_taking most asked now unread left replies takes))
+        (by_stopping most now after left reason stops)
+  by_failing most _ _ after _ unread (Broken _) (asked, replies, left, sent, takes, _) =
+      goes_further (by_sending sent) (by_taking most asked after unread left replies takes)
+  by_failing _ _ _ _ _ _ Over wrong = absurd wrong
+  by_failing _ _ _ _ _ _ NotSent wrong = absurd wrong
+
+  by_answering : (most limit : ℕ) (before after : List Exchange) (unread left question : Bytes)
+      (result : Result (Answer × Status) QueryFailure) → Answered file most limit before after unread left question result
+      → KeepsTo file before after
+  by_answering most _ _ after unread left _ (Ok _) (asked, replies, sent, takes, _) =
+      goes_further (by_sending sent) (by_taking most asked after unread left replies takes)
+  by_answering most limit before after unread _ question (Err failure) none =
+      by_failing most limit before after question unread failure none
+
+  by_being_unready : (most : ℕ) (before after : List Exchange) (unread : Bytes) (failure : QueryFailure)
+      → Unready file most before after unread failure → KeepsTo file before after
+  by_being_unready most before after unread (Lost reason) (replies, now, left, clears, _, stops) =
+      goes_further (by_clearing most before now unread left replies clears) (by_stopping most now after left reason stops)
+  by_being_unready most before after unread (Broken _) (replies, now, left, clears, _, reply, rest, receives, _) =
+      goes_further (by_clearing most before now unread left replies clears) (by_receiving most now after left rest reply receives)
+  by_being_unready _ _ _ _ Over wrong = absurd wrong
+  by_being_unready _ _ _ _ NotSent wrong = absurd wrong
+
+  by_answering_anew : (most limit : ℕ) (before after : List Exchange) (unread left : Bytes)
+      (question : Result (Bytes × Question) ⊤) (result : Result (Answer × Status) QueryFailure)
+      → AnsweredAnew file most limit before after unread left question result → KeepsTo file before after
+  by_answering_anew _ _ _ _ _ _ (Err _) _ (_, is, _) = stays_as is
+  by_answering_anew most limit before after unread left (Ok (question, _)) result (inl (replies, cleared, clears, answered)) =
+      goes_further (by_clearing most before cleared unread [] replies clears)
+        (by_answering most limit cleared after [] left question result answered)
+  by_answering_anew most _ before after unread _ (Ok _) _ (inr (failure, _, unready)) =
+      by_being_unready most before after unread failure unready
+
+  abbrev StaysWithin : Doing → Type 0
+  StaysWithin doing = (before after : List Exchange) (unread say : Bytes) → doing before after unread say → KeepsTo file before after
+
+  by_going : (doing : Doing) → StaysWithin doing → (most : ℕ) (login : Login) (before after : List Exchange) (unread say : Bytes)
+      (stage : Stage) (replies : List Reply) → Goes doing file most login before after unread say stage replies → KeepsTo file before after
+  by_going doing within _ _ before after unread say _ [] last = within before after unread say last
+  by_going doing within most login before after unread say stage (reply ∷ more) (asked, heard, rest, sent, receives, onward) =
+      goes_further (goes_further (by_sending sent) (by_receiving most asked heard unread rest reply receives))
+        (by_onward (next login stage reply) (λ later. by_going doing within most login heard after rest (next login stage reply).1 later more) onward)
+    where
+      by_onward : (outcome : Outcome)
+          → ((later : Stage) → Goes doing file most login heard after rest (next login stage reply).1 later more → KeepsTo file heard after)
+          → Onward doing heard after rest outcome (λ later. Goes doing file most login heard after rest (next login stage reply).1 later more) more
+          → KeepsTo file heard after
+      by_onward (Err _, words) _ (_, last) = within heard after rest words last
+      by_onward (Ok Finished, words) _ (_, last) = within heard after rest words last
+      by_onward (Ok (Continue later), _) further goes = further later goes
+
+  by_starting : (doing : Doing) → StaysWithin doing → (most : ℕ) (before after : List Exchange) (hello : Bytes) (login : Login)
+      (replies : List Reply) → FromStart doing file most before after hello login replies → KeepsTo file before after
+  by_starting doing within most before after hello login replies =
+      by_going doing within most login before after [] hello Begun replies
+
+  by_knocking : (most : ℕ) (before after : List Exchange) (hello : Bytes) (login : Login)
+      → Knocks file most before after hello login → KeepsTo file before after
+  by_knocking most before after hello login (replies, goes) =
+      by_starting (Asking file) (λ _ _ _ _ asks. by_asking asks) most before after hello login replies goes
+
+  done_within : (left : Bytes) → StaysWithin (Done file left)
+  done_within _ _ _ _ _ (sent, _) = by_sending sent
+
+  by_rejecting : (most : ℕ) (before after : List Exchange) (hello : Bytes) (login : Login) (failure : EnterFailure)
+      → Rejects file most before after hello login failure → KeepsTo file before after
+  by_rejecting most before after hello login (Lost reason) (inl (replies, goes)) =
+      by_starting (Failing file reason) (λ _ _ _ _ cuts. by_cutting cuts) most before after hello login replies goes
+  by_rejecting most before after hello login (Lost reason) (inr (replies, goes, _)) =
+      by_starting (Waiting file most reason) waiting_within most before after hello login replies goes
+    where
+      waiting_within : StaysWithin (Waiting file most reason)
+      waiting_within _ later unread _ (asked, sent, stops) =
+          goes_further (by_sending sent) (by_stopping most asked later unread reason stops)
+  by_rejecting most before after hello login (NotLoggedIn _) (replies, left, goes, _) =
+      by_starting (Done file left) (done_within left) most before after hello login replies goes
+
+  by_entering : (most : ℕ) (before after : List Exchange) (hello : Bytes) (login : Login) (left : Bytes)
+      → Enters file most before after hello login left → KeepsTo file before after
+  by_entering most before after hello login left (replies, goes, _) =
+      by_starting (Done file left) (done_within left) most before after hello login replies goes
+
+  abbrev AllOn : List SystemRequest → Type 0
+  AllOn [] = Unit {0}
+  AllOn (asked ∷ more) = (is_named_on asked.name ≡ true) × (starts_with file asked.arguments ≡ true) × AllOn more
+
+  by_running : (asked : List SystemRequest) → AllOn asked → (before after : List Exchange) → Runs asked before after
+      → KeepsTo file before after
+  by_running [] _ _ _ is = stays_as is
+  by_running (_ ∷ more) (names, starts, rest) _ after (middle, (it, _), runs) =
+      goes_further (by_request it names starts) (by_running more rest middle after runs)
+
+  by_beginning : (asked : List SystemRequest) → AllOn asked → (before after : List Exchange) → Begins asked before after
+      → KeepsTo file before after
+  by_beginning [] _ _ _ is = stays_as is
+  by_beginning (_ ∷ _) (names, starts, _) _ _ (inl it) = by_request it names starts
+  by_beginning (_ ∷ more) (names, starts, rest) _ after (inr (middle, (it, _), begins)) =
+      goes_further (by_request it names starts) (by_beginning more rest middle after begins)
+
+  by_faltering : (asked : List SystemRequest) → AllOn asked → (before after : List Exchange) → Falters asked before after
+      → KeepsTo file before after
+  by_faltering [] _ _ _ wrong = absurd wrong
+  by_faltering (_ ∷ _) (names, starts, _) _ _ (inl (it, _)) = by_request it names starts
+  by_faltering (_ ∷ more) (names, starts, rest) _ after (inr (middle, (it, _), falters)) =
+      goes_further (by_request it names starts) (by_faltering more rest middle after falters)
+
+  reaching_on : (server : Server) → AllOn (reaching server file)
+  reaching_on server = (refl, self file, (refl, self file, (refl, self file, tt)))
+
+-- @req REQ-DB-004
+-- While a session asks, and once it is answered.
+pub asks_apart : (session : Session) (before after : List Exchange) (question : Result (Bytes × Question) ⊤)
+    → AsksIn session before after question → KeepsTo session.file before after
+asks_apart session before after question = by_state session.is_over
+  where
+    by_state : (over : Bool) → cond over (before ≡ after) (AsksAnew session.file session.most before after session.unread question)
+        → KeepsTo session.file before after
+    by_state true is = stays_as session.file is
+    by_state false asked = by_asking_anew session.file session.most before after session.unread question asked
+
+pub answered_apart : (old new : Session) (limit : ℕ) (before after : List Exchange) (question : Result (Bytes × Question) ⊤)
+    (result : Result (Answer × Status) QueryFailure) → AnsweredIn old new limit before after question result
+    → KeepsTo old.file before after
+answered_apart old new limit before after question result = by_state old.is_over
+  where
+    by_state : (over : Bool)
+        → cond over ((result ≡ Err Over) × (before ≡ after) × (new ≡ old))
+            ((new.file ≡ old.file) × (new.most ≡ old.most) × (new.is_over ≡ ends result)
+              × (new.status ≡ state_after old.status result)
+              × AnsweredAnew old.file old.most limit before after old.unread new.unread question result)
+        → KeepsTo old.file before after
+    by_state true (_, is, _) = stays_as old.file is
+    by_state false (_, _, _, _, answered) =
+        by_answering_anew old.file old.most limit before after old.unread new.unread question result answered
+
+pub leaves_apart : (session : Session) (before after : List Exchange) → Leaves session before after
+    → KeepsTo session.file before after
+leaves_apart session before after = by_state session.is_over
+  where
+    by_state : (over : Bool) → cond over (before ≡ after) (Speaks session.file before after (message 88 []))
+        → KeepsTo session.file before after
+    by_state true is = stays_as session.file is
+    by_state false speaks = by_speaking session.file speaks
+
+pub ends_apart : (session : Session) (before after : List Exchange) → Ends session before after
+    → EndsApart session.file before after
+ends_apart session before after (left, leaves, closes) = (left, by_state session.is_over leaves, closes)
+  where
+    by_state : (over : Bool)
+        → cond over (before ≡ left)
+            (Sent session.file before left (message 88 []) []
+              ⊎ ((reason : Reason) × Cuts session.file before left (message 88 []) reason))
+        → KeepsTo session.file before left
+    by_state true is = stays_as session.file is
+    by_state false (inl sent) = by_sending session.file sent
+    by_state false (inr (_, cuts)) = by_cutting session.file cuts
+
+mod _ (server : Server) (user database : Bytes) (password : Option Bytes) (rounds : Rounds) where
+  abbrev login_as : (random : Bytes) → Login
+  login_as random = record { password = password; rounds = rounds; random = random }
+
+  by_holding : (file : ℕ) (before after : List Exchange) → Holding server user database password rounds file before after
+      → MadeApart file before after
+  by_holding file _ after (_, drawn, made, (draws, _, _), makes, inl begins) =
+      (drawn, made, draws, makes, by_beginning file (reaching server file) (reaching_on file server) made after begins)
+  by_holding file _ after (random, drawn, made, (draws, _, _), makes, inr (reached, runs, knocks)) =
+      ( drawn, made, draws, makes,
+        goes_further file (by_running file (reaching server file) (reaching_on file server) made reached runs)
+          (by_knocking file (login_most server) reached after (startup user database) (login_as random) knocks) )
+
+  -- @req REQ-DB-004
+  -- While a session is opened, and once it is, or once that failed.
+  pub opens_apart : (before after : List Exchange) → Opens server user database password rounds before after
+      → OpensApart before after
+  opens_apart _ _ (_, inl draws) = inl (inr (inl draws))
+  opens_apart _ _ (_, inr (inl (_, drawn, (draws, _, _), makes))) = inl (inr (inr (inl (drawn, draws, makes))))
+  opens_apart before after (_, inr (inr (inl (file, holds)))) = inr (file, by_holding file before after holds)
+  opens_apart before after (_, inr (inr (inr (file, held, holds, closes)))) =
+      let (drawn, made, draws, makes, keeps) = by_holding file before held holds in
+      inl (inr (inr (inr (file, (drawn, made, draws, makes, (held, keeps, closes))))))
+
+  pub opened_apart : (session : Session) (before after : List Exchange)
+      → Opened server user database password rounds before after (Ok session) → MadeApart session.file before after
+  opened_apart session _ after (_, random, drawn, made, reached, (draws, _, _), makes, runs, enters, _, _, _) =
+      ( drawn, made, draws, makes,
+        goes_further session.file
+          (by_running session.file (reaching server session.file) (reaching_on session.file server) made reached runs)
+          (by_entering session.file (login_most server) reached after (startup user database) (login_as random) session.unread enters) )
+
+  by_giving_up : (failing : Bytes → ℕ → (made held : List Exchange) → Type 0)
+      → ((random : Bytes) (file : ℕ) (made held : List Exchange) → failing random file made held → KeepsTo file made held)
+      → (before after : List Exchange) → GivesUp server user database password rounds failing before after → FailsApart before after
+  by_giving_up _ within before after (random, file, drawn, made, held, (draws, _, _), makes, fails, closes) =
+      inr (inr (inr (file, (drawn, made, draws, makes, (held, within random file made held fails, closes)))))
+
+  turned_within : (failure : EnterFailure) (random : Bytes) (file : ℕ) (made held : List Exchange)
+      → Turned server user database password rounds failure random file made held → KeepsTo file made held
+  turned_within failure random file made held (reached, runs, rejects) =
+      goes_further file (by_running file (reaching server file) (reaching_on file server) made reached runs)
+        (by_rejecting file (login_most server) reached held (startup user database) (login_as random) failure rejects)
+
+  not_opened : (before after : List Exchange) (reason : OpenFailure)
+      → NotOpened server user database password rounds before after reason → FailsApart before after
+  not_opened _ _ BadName wrong = absurd wrong
+  not_opened _ _ NoRandomBytes (draws, _) = inr (inl draws)
+  not_opened _ _ Unreachable (inl (_, drawn, (draws, _, _), makes, _)) = inr (inr (inl (drawn, draws, makes)))
+  not_opened before after Unreachable (inr gives_up) =
+      by_giving_up (λ _ file. Falters (reaching server file))
+        (λ _ file. by_faltering file (reaching server file) (reaching_on file server)) before after gives_up
+  not_opened before after (Lost reason) gives_up =
+      by_giving_up (Turned server user database password rounds (Lost reason)) (turned_within (Lost reason)) before after gives_up
+  not_opened before after (NotLoggedIn failure) gives_up =
+      by_giving_up (Turned server user database password rounds (NotLoggedIn failure)) (turned_within (NotLoggedIn failure)) before after gives_up
+
+  pub not_opened_apart : (before after : List Exchange) (reason : OpenFailure)
+      → Opened server user database password rounds before after (Err reason) → FailsApart before after
+  not_opened_apart before after reason = by_names (is_name user && is_name database)
+    where
+      by_names : (named : Bool)
+          → cond named (NotOpened server user database password rounds before after reason) ((reason ≡ BadName) × (before ≡ after))
+          → FailsApart before after
+      by_names true fails = not_opened before after reason fails
+      by_names false (_, is) = inl is
+
+-- @req REQ-DB-004, REQ-DB-005
+-- While a transaction begins, and once a session was asked once for it.
+pub starts_apart : (session : Session) (isolation : Isolation) (before after : List Exchange)
+    → StartsIn session isolation before after → KeepsTo session.file before after
+starts_apart session isolation before after = by_state session.is_over (is_idle session.status) refl
+  where
+    by_state : (over idle : Bool) → session.is_over ≡ over
+        → cond over (before ≡ after)
+            (cond idle (AsksIn session before after (ask (begin_text isolation) [] 0)) (before ≡ after))
+        → KeepsTo session.file before after
+    by_state true _ _ is = stays_as session.file is
+    by_state false true _ asks = asks_apart session before after (ask (begin_text isolation) [] 0) asks
+    by_state false false _ is = stays_as session.file is
+
+pub asked_once_apart : {A : Type 0} (session : Session) (text : Bytes) (given : List (Option Bytes)) (limit : ℕ)
+    (gives : Session → Told → A) (before after : List Exchange) (out : A)
+    → AskedOnce session text given limit gives before after out → KeepsTo session.file before after
+asked_once_apart session text given limit _ before after _ (heard, told, answered, _) =
+    answered_apart session heard limit before after (ask text given limit) told answered
+
+pub started_apart : (session : Session) (isolation : Isolation) (before after : List Exchange)
+    (out : Result Transaction (Session × BeginFailure)) → Starts session isolation before after out
+    → KeepsTo session.file before after
+started_apart session isolation before after out = by_state session.is_over (is_idle session.status)
+  where
+    by_state : (over idle : Bool)
+        → cond over ((before ≡ after) × (out ≡ Err (session, NotBegun Over)))
+            (cond idle (AskedOnce session (begin_text isolation) [] 0 begun before after out)
+              ((before ≡ after) × (out ≡ Err (session, InTransaction))))
+        → KeepsTo session.file before after
+    by_state true _ (is, _) = stays_as session.file is
+    by_state false true asked = asked_once_apart session (begin_text isolation) [] 0 begun before after out asked
+    by_state false false (is, _) = stays_as session.file is
+
+-- @req REQ-DB-004
+-- While a pool lends a connection or takes one back, and once it has.
+pub lends_apart : (pool : Pool) (before after : List Exchange) → Lends pool before after → OpensApart before after
+lends_apart pool before after (_, _, opens) =
+    opens_apart pool.server pool.user pool.database pool.password pool.rounds before after opens
+
+pub lent_apart : (old new : Pool) (before after : List Exchange) (lease : Lease) → Lent old new before after (Ok lease)
+    → (before ≡ after) ⊎ MadeApart lease.session.file before after
+lent_apart _ _ _ _ _ (_, _, _, _, inl (_, _, _, _, is)) = inl is
+lent_apart old _ before after lease (_, _, _, _, inr (_, _, _, opened)) =
+    inr (opened_apart old.server old.user old.database old.password old.rounds lease.session before after opened)
+
+pub not_lent_apart : (old new : Pool) (before after : List Exchange) (reason : LendFailure)
+    → Lent old new before after (Err reason) → FailsApart before after
+not_lent_apart _ _ _ _ AllLent (_, _, _, is) = inl is
+not_lent_apart old _ before after (Unopened reason) (_, _, _, fails) =
+    not_opened_apart old.server old.user old.database old.password old.rounds before after reason fails
+
+pub departs_apart : (session : Session) (before after : List Exchange) → Departs session before after
+    → KeepsTo session.file before after ⊎ EndsApart session.file before after
+departs_apart session before after (inl leaves) = inl (leaves_apart session before after leaves)
+departs_apart session before after (inr ended) = inr (ends_apart session before after ended)
+
+pub returns_apart : (pool : Pool) (session : Session) (before after : List Exchange) → Returns pool session before after
+    → KeepsTo session.file before after ⊎ EndsApart session.file before after
+returns_apart pool session before after = by_state (is_kept pool session)
+  where
+    by_state : (kept : Bool) → cond kept (before ≡ after) (Departs session before after)
+        → KeepsTo session.file before after ⊎ EndsApart session.file before after
+    by_state true is = inl (stays_as session.file is)
+    by_state false departs = departs_apart session before after departs
+
+pub taken_back_apart : (old new : Pool) (lease : Lease) (before after : List Exchange) → TakenBack old new lease before after
+    → (before ≡ after) ⊎ EndsApart lease.session.file before after
+taken_back_apart old new lease before after (_, _, taken) = by_state (is_kept old lease.session) taken
+  where
+    by_state : (kept : Bool)
+        → cond kept
+            (((spare : Spare) × (new.spare ≡ old.spare ++ [ spare ]) × (spare.session ≡ lease.session) × (spare.only ≡ lease.only))
+              × (before ≡ after))
+            ((new.spare ≡ old.spare) × Ends lease.session before after)
+        → (before ≡ after) ⊎ EndsApart lease.session.file before after
+    by_state true (_, is) = inl is
+    by_state false (_, ended) = inr (ends_apart lease.session before after ended)
+
+pub discarded_apart : (old new : Pool) (lease : Lease) (before after : List Exchange) → Discarded old new lease before after
+    → EndsApart lease.session.file before after
+discarded_apart _ _ lease before after (_, _, _, ended) = ends_apart lease.session before after ended
+
+-- @req REQ-IO-004
+-- A program that holds `other` still has it after a session's calls, and no bytes moved on it.
+either_true : (first second : Bool) → first || second ≡ true → (first ≡ true) ⊎ (second ≡ true)
+either_true true _ _ = inl refl
+either_true false _ is = inr is
+
+-- What a call that spares `other` does there.
+abbrev Quiet : (other : ℕ) → Exchange → Type 0
+Quiet other call =
+    (gives other call ≡ false) × (closes other call ≡ false) × (input_of other call ≡ []) × (output_of other call ≡ [])
+
+makes_none : (name : String) → is_named_on name || is_named "close" name ≡ true
+    → is_named "socket" name || is_named "accept4" name ≡ false
+makes_none name is = by_name (either_true (is_named_on name) (is_named "close" name) is)
+  where
+    is_called : (known : String) → is_named "socket" known || is_named "accept4" known ≡ false → is_named known name ≡ true
+        → is_named "socket" name || is_named "accept4" name ≡ false
+    is_called known makes called = subst (λ n. is_named "socket" n || is_named "accept4" n ≡ false) (named known name called) makes
+
+    by_name : (is_named_on name ≡ true) ⊎ (is_named "close" name ≡ true) → is_named "socket" name || is_named "accept4" name ≡ false
+    by_name (inr closing) = is_called "close" refl closing
+    by_name (inl on) =
+        elim (either_true (is_named "read" name || is_named "write" name || is_named "connect" name || is_named "setsockopt_rcvtimeo" name) (is_named "setsockopt_sndtimeo" name) on) [
+          | inr here ↦ is_called "setsockopt_sndtimeo" refl here
+          | inl more5 ↦
+              elim (either_true (is_named "read" name || is_named "write" name || is_named "connect" name) (is_named "setsockopt_rcvtimeo" name) more5) [
+                | inr here ↦ is_called "setsockopt_rcvtimeo" refl here
+                | inl more4 ↦
+                    elim (either_true (is_named "read" name || is_named "write" name) (is_named "connect" name) more4) [
+                      | inr here ↦ is_called "connect" refl here
+                      | inl more3 ↦
+                          elim (either_true (is_named "read" name) (is_named "write" name) more3) [
+                            | inr here ↦ is_called "write" refl here
+                            | inl here ↦ is_called "read" refl here
+                          ]
+                    ]
+              ]
+        ]
+
+no_transfer : (other : ℕ) (name : String) (call : Exchange) → starts_with other call.request.arguments ≡ false
+    → is_transfer name other call ≡ false
+no_transfer other name call = by_arguments call.request.arguments (is_named name call.request.name)
+  where
+    by_arguments : (arguments : List ℕ) (called : Bool) → starts_with other arguments ≡ false
+        → called && elim arguments as (λ _. Bool) [ [ own, suc _ ] ↦ eqb own other | _ ↦ false ] ≡ false
+    by_arguments _ false _ = refl
+    by_arguments [] true _ = refl
+    by_arguments [ _ ] true _ = refl
+    by_arguments (_ ∷ zero ∷ []) true _ = refl
+    by_arguments (_ ∷ suc _ ∷ []) true is = is
+    by_arguments (_ ∷ zero ∷ _ ∷ _) true _ = refl
+    by_arguments (_ ∷ suc _ ∷ _ ∷ _) true _ = refl
+
+no_vector : (other : ℕ) (name : String) (call : Exchange) → starts_with other call.request.arguments ≡ false
+    → is_vectored name other call ≡ false
+no_vector other name call = by_arguments call.request.arguments (is_named name call.request.name)
+  where
+    by_arguments : (arguments : List ℕ) (called : Bool) → starts_with other arguments ≡ false
+        → called && elim arguments as (λ _. Bool) [ own ∷ _ ↦ eqb own other | [] ↦ false ] ≡ false
+    by_arguments _ false _ = refl
+    by_arguments [] true _ = refl
+    by_arguments (_ ∷ _) true is = is
+
+was_false : (test : Bool) → not test ≡ true → test ≡ false
+was_false false _ = refl
+was_false true wrong = absurd (cc wrong)
+
+quiet : (other : ℕ) (call : Exchange) → is_sparing other call ≡ true → Quiet other call
+quiet other call is =
+    elim (either_true (is_named "getrandom" call.request.name || making) using is) [
+      | inl before ↦ elim (either_true (is_named "getrandom" call.request.name) making before) [
+          | inl draws ↦ let name = sym (named "getrandom" call.request.name draws) in
+              (rw name refl, rw name refl, rw name refl, rw name refl)
+          | inr makes ↦
+              let parts = both_true (is_named "socket" call.request.name) (not (gives other call)) makes in
+              let name = sym (named "socket" call.request.name parts.0) in
+              (was_false (gives other call) parts.1, rw name refl, rw name refl, rw name refl)
+        ]
+      | inr on ↦
+          let parts = both_true (is_named_on call.request.name || is_named "close" call.request.name) _ on in
+          let elsewhere = was_false (starts_with other call.request.arguments) parts.1 in
+          ( rw (makes_none call.request.name parts.0) refl, rw elsewhere (never (is_named "close" call.request.name)),
+            rw (no_transfer other "read" call elsewhere, no_vector other "readv" call elsewhere) refl,
+            rw (no_transfer other "write" call elsewhere, no_vector other "writev" call elsewhere) refl )
+    ]
+  where
+    making : Bool
+    making = is_named "socket" call.request.name && not (gives other call)
+
+    using : Bool
+    using = (is_named_on call.request.name || is_named "close" call.request.name) && not (starts_with other call.request.arguments)
+
+    never : (test : Bool) → test && false ≡ false
+    never true = refl
+    never false = refl
+
+mod _ (other : ℕ) where
+  spares_none : (calls : List Exchange) → Spares other calls calls
+  spares_none calls = ([], append-nil calls, refl)
+
+  spares_as : {before after : List Exchange} → before ≡ after → Spares other before after
+  spares_as {before} is = subst (Spares other before) is (spares_none before)
+
+  pub spares_then : {before middle after : List Exchange} → Spares other before middle → Spares other middle after
+      → Spares other before after
+  spares_then {before} (one, one_is, one_on) (two, two_is, two_on) =
+      ( one ++ two, sym (append_assoc before one two) ∙ ap (◌++ two) one_is ∙ two_is,
+        all_joined (is_sparing other) one two one_on two_on )
+
+  spares_one : {asked : SystemRequest} {before after : List Exchange} (it : Appends asked before after)
+      → is_sparing other it.call ≡ true → Spares other before after
+  spares_one it is = ([ it.call ], it.is_next, rw is refl)
+
+  mod _ {file : ℕ} (apart : other ≢ file) where
+    not_first : (arguments : List ℕ) → starts_with file arguments ≡ true → starts_with other arguments ≡ false
+    not_first [] wrong = absurd (cc wrong)
+    not_first (first ∷ _) is = by_test (eqb first other) refl
+      where
+        by_test : (test : Bool) → eqb first other ≡ test → eqb first other ≡ false
+        by_test false is_other = is_other
+        by_test true is_other =
+            absurd (apart (sym ((eqb-eq-true_iff first other).0 is_other) ∙ (eqb-eq-true_iff first file).0 is))
+
+    on_file_spares : (call : Exchange) → is_on file call ≡ true → is_sparing other call ≡ true
+    on_file_spares call on =
+        let parts = both_true (is_named_on call.request.name) (starts_with file call.request.arguments) on in
+        rw (parts.0, not_first call.request.arguments parts.1) grind
+
+    pub keeps_spares : {before after : List Exchange} → KeepsTo file before after → Spares other before after
+    keeps_spares (added, is, on) = (added, is, all_implied (is_on file) (is_sparing other) on_file_spares added on)
+
+    pub ends_spares : {before after : List Exchange} → EndsApart file before after → Spares other before after
+    ends_spares (_, keeps, closes) =
+        spares_then (keeps_spares keeps)
+          (spares_one closes (rw closes.is_call.0 (rw (not_first [ file ] (self file)) refl)))
+
+  drawing_spares : {before after : List Exchange} → Appends drawing before after → Spares other before after
+  drawing_spares it = spares_one it (rw it.is_call.0 refl)
+
+  making_spares : {before after : List Exchange} (it : Appends making before after) → gives other it.call ≡ false
+      → Spares other before after
+  making_spares it is = spares_one it (rw is (rw it.is_call.0 refl))
+
+  none_moved : (calls : List Exchange) → all (is_sparing other) calls ≡ true
+      → (bytes_in other calls ≡ []) × (bytes_out other calls ≡ []) × ((held : Bool) → stays_open held other calls ≡ held)
+  none_moved [] _ = (refl, refl, λ _. refl)
+  none_moved (call ∷ calls) sparing =
+      let parts = both_true (is_sparing other call) (all (is_sparing other) calls) sparing in
+      let (given, closed, heard, said) = quiet other call parts.0 in
+      let (no_input, no_output, held_on) = none_moved calls parts.1 in
+      (rw (heard, no_input) refl, rw (said, no_output) refl, λ held. rw (given, closed) (held_on held))
+
+  after_all : (before added : List Exchange) → all (is_sparing other) added ≡ true
+      → (bytes_in other (before ++ added) ≡ bytes_in other before) × (bytes_out other (before ++ added) ≡ bytes_out other before)
+        × ((held : Bool) → stays_open held other (before ++ added) ≡ stays_open held other before)
+  after_all [] added sparing = none_moved added sparing
+  after_all (call ∷ before) added sparing =
+      let (no_input, no_output, held_on) = after_all before added sparing in
+      ( ap (input_of other call ++◌) no_input, ap (output_of other call ++◌) no_output,
+        λ held. held_on (cond (gives other call) true (cond (closes other call) false held)) )
+
+  -- @req REQ-IO-004
+  -- What sparing `other` is good for: it moves no bytes there, and leaves it open or closed as it was.
+  pub spared : {before after : List Exchange} → Spares other before after
+      → (bytes_in other after ≡ bytes_in other before) × (bytes_out other after ≡ bytes_out other before)
+        × (is_open other after ≡ is_open other before)
+  spared {before} (added, is, sparing) =
+      let (no_input, no_output, held_on) = after_all before added sparing in
+      subst (λ calls. (bytes_in other calls ≡ bytes_in other before) × (bytes_out other calls ≡ bytes_out other before)
+          × (is_open other calls ≡ is_open other before)) is (no_input, no_output, held_on false)
+
+  -- @req REQ-IO-004, REQ-DB-004
+  -- A descriptor that is open is not the one of a new socket, if the system never hands out an open number.
+  mod _ {before after : List Exchange} (new : GivesNew after) (held : is_open other before ≡ true) where
+    gives_another : {drawn made rest : List Exchange} → Appends drawing before drawn → (it : Appends making drawn made)
+        → made ++ rest ≡ after → gives other it.call ≡ false
+    gives_another {drawn} {made} {rest} draws it is = by_test (gives other it.call) refl
+      where
+        whole : drawn ++ (it.call ∷ rest) ≡ after
+        whole = sym (append_assoc drawn [ it.call ] rest) ∙ ap (◌++ rest) it.is_next ∙ is
+
+        still : is_open other drawn ≡ true
+        still = (spared (drawing_spares draws)).2 ∙ held
+
+        by_test : (test : Bool) → gives other it.call ≡ test → gives other it.call ≡ false
+        by_test false given = given
+        by_test true given = absurd (cc (sym still ∙ new drawn it.call rest whole other given))
+
+    not_the_one : (file : ℕ) (call : Exchange) → is_named "socket" call.request.name ≡ true → call.result ≡ pos file
+        → gives other call ≡ false → other ≢ file
+    not_the_one file call makes result given same =
+        let hands_it : gives other call ≡ true = rw (makes, result) (ap (λ n. eqb file n) same ∙ self file) in
+        absurd (cc (sym given ∙ hands_it))
+
+    -- After `file` was made, the calls go on to `after` and spare any other number.
+    made_then : (rest : (made after : List Exchange) → Type 0) (file : ℕ)
+        → ((made : List Exchange) → rest made after → (added : List Exchange) × (made ++ added ≡ after))
+        → ((made : List Exchange) → other ≢ file → rest made after → Spares other made after)
+        → MadeThen rest file before after → Spares other before after
+    made_then rest file grows spares_rest (drawn, made, draws, (makes, result), then) =
+        let (added, is) = grows made then in
+        let given = gives_another draws makes is in
+        let apart = not_the_one file makes.call (rw makes.is_call.0 refl) result given in
+        spares_then (spares_then (drawing_spares draws) (making_spares makes given)) (spares_rest made apart then)
+
+    pub made_spares : (file : ℕ) → MadeApart file before after → Spares other before after
+    made_spares file =
+        made_then (KeepsTo file) file (λ _ keeps. (keeps.0, keeps.1)) (λ _ apart keeps. keeps_spares apart keeps)
+
+    pub fails_spares : FailsApart before after → Spares other before after
+    fails_spares (inl is) = spares_as is
+    fails_spares (inr (inl draws)) = drawing_spares draws
+    fails_spares (inr (inr (inl (drawn, draws, makes)))) =
+        spares_then (drawing_spares draws) (making_spares makes (gives_another draws makes (append-nil after)))
+    fails_spares (inr (inr (inr (file, made)))) =
+        made_then (EndsApart file) file
+          (λ start (held, keeps, closing).
+            ( keeps.0 ++ [ closing.call ],
+              sym (append_assoc start keeps.0 [ closing.call ]) ∙ ap (◌++ [ closing.call ]) keeps.1 ∙ closing.is_next ))
+          (λ _ apart ended. ends_spares apart ended) made
+
+    pub opens_spares : OpensApart before after → Spares other before after
+    opens_spares (inl fails) = fails_spares fails
+    opens_spares (inr (file, made)) = made_spares file made
+
+  -- @req REQ-DB-004
+  -- While a pool closes its spare sessions, and once it has.
+  pub all_end_spares : (sessions : List Session) → NoneOn other sessions → (before after : List Exchange)
+      → AllEnd sessions before after → Spares other before after
+  all_end_spares [] _ _ _ is = spares_as is
+  all_end_spares (session ∷ more) (apart, none) before after (middle, others, ended) =
+      spares_then (all_end_spares more none before middle others) (ends_spares apart (ends_apart session middle after ended))
+
+  none_in : (kept : List Session) (session : Session) (closed : List Session) → NoneOn other (kept ++ (session ∷ closed))
+      → (other ≢ session.file) × NoneOn other closed
+  none_in [] _ _ none = none
+  none_in (_ ∷ kept) session closed (_, none) = none_in kept session closed none
+
+  pub empties_spares : (pool : Pool) → NoneOn other (sessions_of pool.spare) → (before after : List Exchange)
+      → Empties pool before after → Spares other before after
+  empties_spares pool none before after (kept, session, closed, middle, is, ended, departs) =
+      let (apart, others) = none_in kept session closed (subst (NoneOn other) is none) in
+      spares_then (all_end_spares closed others before middle ended)
+        (elim (departs_apart session middle after departs) [ inl keeps ↦ keeps_spares apart keeps | inr ends_it ↦ ends_spares apart ends_it ])
+
+-- @req REQ-DB-004, REQ-DB-005
+-- The session stays on its socket, so that what is said of one call can be joined with what is said of the next.
+pub same_file : (old new : Session) (limit : ℕ) (before after : List Exchange) (question : Result (Bytes × Question) ⊤)
+    (result : Result (Answer × Status) QueryFailure) → AnsweredIn old new limit before after question result → new.file ≡ old.file
+same_file old new limit before after question result = by_state old.is_over
+  where
+    by_state : (over : Bool)
+        → cond over ((result ≡ Err Over) × (before ≡ after) × (new ≡ old))
+            ((new.file ≡ old.file) × (new.most ≡ old.most) × (new.is_over ≡ ends result)
+              × (new.status ≡ state_after old.status result)
+              × AnsweredAnew old.file old.most limit before after old.unread new.unread question result)
+        → new.file ≡ old.file
+    by_state true (_, _, same) = ap (λ session. session.file) same
+    by_state false (same, _, _, _, _) = same
+
+pub kept_file : (heard : Session) (told : Told) → (kept heard told).file ≡ heard.file
+kept_file heard told = by_test (leaves told)
+  where
+    by_test : (test : Bool) → (cond test (shut heard) heard).file ≡ heard.file
+    by_test true = refl
+    by_test false = refl
+
+pub begun_file : (heard : Session) (told : Told)
+    → elim (begun heard told) [ Ok transaction ↦ transaction.session.file | Err (session, _) ↦ session.file ] ≡ heard.file
+begun_file heard (Ok (Table table, Open)) = by_test (is_text begin_tag table.tag)
+  where
+    by_test : (test : Bool)
+        → elim (cond {A = Result Transaction (Session × BeginFailure)} test (Ok (record { session = heard }))
+            (Err (shut heard, NotBegun (Broken OutOfOrder)))) [
+            Ok transaction ↦ transaction.session.file | Err (session, _) ↦ session.file ] ≡ heard.file
+    by_test true = refl
+    by_test false = refl
+begun_file _ (Ok (Table _, Idle)) = refl
+begun_file _ (Ok (Table _, Failed)) = refl
+begun_file _ (Ok (Rejected _ _, Idle)) = refl
+begun_file _ (Ok (Rejected _ _, Open)) = refl
+begun_file _ (Ok (Rejected _ _, Failed)) = refl
+begun_file _ (Ok (Nothing, Idle)) = refl
+begun_file _ (Ok (Nothing, Open)) = refl
+begun_file _ (Ok (Nothing, Failed)) = refl
+begun_file _ (Err _) = refl
+
+ended_file : (heard : Session) (tag : Bytes) (details : List Detail) → (ended heard tag details).0.file ≡ heard.file
+ended_file heard tag details = by_tests (is_text commit_text tag) (is_text rollback_text tag)
+  where
+    by_tests : (commits rolls : Bool)
+        → (cond {A = Session × Ending} commits (heard, Committed) (cond rolls (heard, RolledBack details) (shut heard, Unknown (Broken OutOfOrder)))).0.file
+          ≡ heard.file
+    by_tests true _ = refl
+    by_tests false true = refl
+    by_tests false false = refl
+
+pub committed_file : (heard : Session) (told : Told) → (committed heard told).0.file ≡ heard.file
+committed_file heard (Ok (Table table, Idle)) = ended_file heard table.tag []
+committed_file _ (Ok (Table _, Open)) = refl
+committed_file _ (Ok (Table _, Failed)) = refl
+committed_file heard (Ok (Rejected details (Some tag), Idle)) = ended_file heard tag details
+committed_file _ (Ok (Rejected _ None, Idle)) = refl
+committed_file _ (Ok (Rejected _ (Some _), Open)) = refl
+committed_file _ (Ok (Rejected _ None, Open)) = refl
+committed_file _ (Ok (Rejected _ (Some _), Failed)) = refl
+committed_file _ (Ok (Rejected _ None, Failed)) = refl
+committed_file _ (Ok (Nothing, Idle)) = refl
+committed_file _ (Ok (Nothing, Open)) = refl
+committed_file _ (Ok (Nothing, Failed)) = refl
+committed_file _ (Err _) = refl
+
+pub rolled_back_file : (heard : Session) (told : Told) → (rolled_back heard told).file ≡ heard.file
+rolled_back_file heard (Ok (Table table, Idle)) = by_test (is_text rollback_text table.tag)
+  where
+    by_test : (test : Bool) → (cond test heard (shut heard)).file ≡ heard.file
+    by_test true = refl
+    by_test false = refl
+rolled_back_file _ (Ok (Table _, Open)) = refl
+rolled_back_file _ (Ok (Table _, Failed)) = refl
+rolled_back_file _ (Ok (Rejected _ _, _)) = refl
+rolled_back_file _ (Ok (Nothing, Idle)) = refl
+rolled_back_file _ (Ok (Nothing, Open)) = refl
+rolled_back_file _ (Ok (Nothing, Failed)) = refl
+rolled_back_file _ (Err _) = refl
