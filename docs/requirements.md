@@ -112,6 +112,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-HTTP-019 | An HTTP/1.1 or later request with `Expect: 100-continue` gets `100 Continue` before the server waits for its body, unless the server answers it without reading the body. The expectation is ignored in HTTP/1.0 requests (RFC 9110 §10.1.1). | Proof | v1 |
 | REQ-HTTP-020 | Every 2xx, 3xx and 4xx response carries a `Date` field with the time it was generated, in IMF-fixdate (RFC 9110 §6.6.1, §5.6.7). | Proof | v1 |
 | REQ-HTTP-021 | When the server closes a connection, it first shuts down writing and then reads and discards input for a bounded time before it closes, as RFC 9112 §9.6 describes. This lets a client receive the last response before a reset, but that depends on the network and is not claimed. | Proof | v1 |
+| REQ-HTTP-022 | Each read and each write of a connection waits for the client no longer than a configured time. The server sets this limit before it reads from the connection, and closes the connection when a read or write fails because its time is up. After a write that sent only part of a response, the server does not close the connection until it has sent the rest, or a later read or write fails or a write takes nothing. That the kernel keeps to the limit is not claimed. | Proof | v1 |
 
 ## Web framework (WEB) — `rill-service`, `rill-web`
 

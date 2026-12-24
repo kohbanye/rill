@@ -12,10 +12,12 @@ const SOCK_STREAM: u32 = 1;
 const SOCK_CLOEXEC: u32 = 0x80000;
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
+const SO_RCVTIMEO: u32 = 20;
+const SO_SNDTIMEO: u32 = 21;
 const BACKLOG: u32 = 128;
 
-/// The largest requests that a server takes. Larger ones are refused with 413, 414 or 431, and a `Content-Length` of
-/// 2^63 or more with 400.
+/// The largest requests that a server takes, and how long it waits for a client. Larger requests are refused with 413,
+/// 414 or 431, and a `Content-Length` of 2^63 or more with 400.
 ///
 /// - `max_request_line` counts the line with its CRLF, and is at least 14. RFC 9112 recommends 8000 or more.
 /// - `max_head_bytes` counts the whole head, with empty lines before it and the one that ends it, and is at least 9
@@ -25,16 +27,20 @@ const BACKLOG: u32 = 128;
 /// - `max_body` counts the bytes of a body once decoded, and is less than 2^59.
 /// - `max_chunked` counts a chunked body as sent, with its sizes, extensions and trailers, and is at least 5. A body
 ///   sent in chunks has to meet both limits, so raise this one along with `max_body` to take larger ones.
-/// @req REQ-HTTP-005
+/// - `max_wait` is how many seconds one read or write may wait for the client, at least 1 and less than 2^31. If no
+///   bytes moved in that time, the server closes the connection. A client that keeps sending or reading a little at a
+///   time can take longer in all.
+/// @req REQ-HTTP-005, REQ-HTTP-022
 #[derive(Drop)]
 pub struct Config {
     pub limits: Limits,
     pub body_limits: BodyLimits,
+    pub max_wait: u32,
 }
 
 impl Model for Config {
     ghost Value = { specs.Config };
-    ghost Config = { λ limits body_limits. specs.config limits body_limits };
+    ghost Config = { λ limits body_limits max_wait. specs.config limits body_limits max_wait };
 }
 
 impl Config {
@@ -45,6 +51,7 @@ impl Config {
         Config {
             limits: Limits { max_head_bytes: 16384, max_request_line: 8192, max_field_bytes: 8192, max_fields: 100 },
             body_limits: BodyLimits { max_body: 2097152, max_chunked: 2 * 2097152 + 65536 },
+            max_wait: 60,
         }
     }
 }
@@ -154,6 +161,44 @@ fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, conne
     }
 }
 
+fn timeval(seconds: u32) -> [u8; 16]
+    ensures { result ≡ specs.timeval seconds }
+{
+    let [lowest, low, high, highest] =
+        [seconds % 256, seconds / 256 % 256, seconds / 65536 % 256, seconds / 16777216 % 256];
+    [lowest as u8, low as u8, high as u8, highest as u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// Limits how long each read and write of `connection` may wait. Returns whether both limits are set.
+/// @req REQ-HTTP-022
+fn limit_waits(config: &Config, connection: u32) -> bool
+    requires io {
+        (served : List specs.Served) × specs.Fresh (specs.service_from config.now served) connection io.old
+    }
+    always io {
+        specs.Own (λ calls. (served : List specs.Served)
+          → specs.Fresh (specs.service_from config.now served) connection io.old
+          → specs.Serving (specs.service_from config.now served) calls
+            × ((listener : ℕ)
+              → specs.Follows (specs.service_from config.now served) (specs.accepted listener connection) io.old calls)) io.log
+    }
+    ensures io {
+        (served : List specs.Served)
+          → specs.Fresh (specs.service_from config.now served) connection io.old
+          → specs.Fresh (specs.service_from config.now served) connection io.new
+            × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old)
+            × ((listener : ℕ)
+              → specs.Steps (specs.service_from config.now served) (specs.accepted listener connection) io.old io.new
+                  (cond result (specs.talking listener connection) (specs.leaving listener connection)))
+    }
+{
+    let wait = timeval(config.max_wait);
+    if linux::setsockopt_rcvtimeo(connection, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) != 0 {
+        return false;
+    }
+    linux::setsockopt_sndtimeo(connection, SOL_SOCKET, SO_SNDTIMEO, Some(&wait), 16) == 0
+}
+
 /// Whether `accept4` failed for the connection it was taking, and the listener can go on: accept(2) passes on
 /// network errors of the new connection, and a signal may interrupt it. Running out of descriptors or memory is not
 /// among them, nor is `EPERM`, since retrying at once may only spin.
@@ -176,7 +221,7 @@ fn is_transient(errno: isize) -> bool
 /// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`, which takes
 /// `journal` from one request to the next. `listener` is a blocking socket: `accept4` waits for the next connection.
 /// Returns 1 when `accept4` fails for good, leaving `listener` for the caller to close.
-/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
 pub fn serve<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32) -> u8
     requires valid { specs.is_config config.now ≡ true }
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
@@ -208,6 +253,10 @@ pub fn serve<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, li
         }
         let connection = accepted as u32;
         if connection == listener {
+            continue 'accepting;
+        }
+        if !limit_waits(config, connection) {
+            unsafe { linux::close(connection) };
             continue 'accepting;
         }
         let _ = answer(config, handler, journal, connection);
@@ -260,7 +309,7 @@ fn listen_on<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, li
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the limits of `config`.
 /// Returns 1 if it cannot listen, or when `serve` does, after closing the listener. What it promises is what
 /// it needs, so a program may call it again with the same `config`.
-/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
 pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, port: u16) -> u8
     requires valid { specs.is_config config.now ≡ true }
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
@@ -292,7 +341,7 @@ pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J,
 
 /// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the default limits. Returns 1 if it
 /// cannot listen, or when `serve` does, after closing the listener.
-/// @req REQ-HTTP-007, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-007, REQ-HTTP-022, REQ-IO-004, REQ-WEB-008
 pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
     requires io { (prior : List specs.Served) × specs.Serving (specs.service_from specs.default_config prior) io.old }
     ensures { result ≡ 1 }
@@ -314,12 +363,14 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
     run_with(&Config::defaults(), handler, journal, port)
 }
 
+/// @req REQ-HTTP-005, REQ-HTTP-022
 #[test]
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits } = Config::defaults();
+    let Config { limits, body_limits, max_wait } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
+    assert!(max_wait == 60);
 }
