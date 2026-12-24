@@ -11,7 +11,7 @@ from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 from std.Logic use ◌⊎◌
-from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_http.specs.Awaiting use awaits
 from Rattle.rill_http.specs.Parsing use Limits
@@ -219,15 +219,17 @@ is_config config =
 -- Where the calls on a connection stand with its deadlines.
 pub record Timer : Type 0 where
   pub input : Bytes
-  -- The first reading of the clock since the server began to wait for what it waits for now.
+  -- The first reading of the clock since the server began to wait for what it waits for now, or last sent something.
   pub since : Option ℕ
-  -- The reading, if the last call but for a limit on the next read was one.
+  -- The last reading, if nothing was read or written after it.
   pub now : Option ℕ
   -- The last call limited the next read to the time left.
   pub is_set : Bool
+  -- The last call read the clock at or after the deadline, or it failed to read the clock or to limit the next read.
+  pub ran_out : Bool
 
 abbrev pub at_rest : Timer
-at_rest = record { input = []; since = None; now = None; is_set = false }
+at_rest = record { input = []; since = None; now = None; is_set = false; ran_out = false }
 
 abbrev pub time_for : Config → Bytes → ℕ
 time_for config input = cond (awaits config.limits config.body_limits input).in_body config.body_time config.head_time
@@ -246,32 +248,59 @@ waits_for_same config before after =
   let later = awaits config.limits config.body_limits after in
   eqb earlier.start later.start && cond earlier.in_body later.in_body (not later.in_body)
 
-abbrev pub is_set_by : Config → ℕ → Timer → Exchange → Bool
-is_set_by config connection timer call =
+-- The call asks to limit the next read to the time left, and some is left.
+abbrev pub limits_rightly : Config → ℕ → Timer → Exchange → Bool
+limits_rightly config connection timer call =
   elim timer.since [
     Some since ↦ elim timer.now [
       Some now ↦ ltb now (deadline config timer.input since)
-        && limits_wait "setsockopt_rcvtimeo" 20 (time_left config timer.input since now) connection call && gave call.result 0
+        && limits_wait "setsockopt_rcvtimeo" 20 (time_left config timer.input since now) connection call
     | None ↦ false
     ]
   | None ↦ false
   ]
 
+abbrev pub first_reading : Option ℕ → ℕ → ℕ
+first_reading (Some since) _ = since
+first_reading None now = now
+
+abbrev pub after_clock : Config → Timer → Result ℕ ℕ → Timer
+after_clock config timer (Ok now) =
+  let since = first_reading timer.since now in
+  record {
+    input = timer.input; since = Some since; now = Some now; is_set = false;
+    ran_out = leb (deadline config timer.input since) now
+  }
+after_clock _ timer (Err _) =
+  record { input = timer.input; since = timer.since; now = None; is_set = false; ran_out = true }
+
+abbrev pub after_limit : (is_right succeeded : Bool) → Timer → Timer
+after_limit is_right succeeded timer =
+  record {
+    input = timer.input; since = timer.since; now = timer.now;
+    is_set = is_right && succeeded; ran_out = is_right && not succeeded
+  }
+
+abbrev pub is_empty : Bytes → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+-- A read or a write. Bytes sent start the time again, so that the client is not charged for the time an answer takes.
+abbrev pub after_transfer : Config → Timer → (got sent : Bytes) → Timer
+after_transfer config timer got sent =
+  let input = timer.input ++ got in
+  record {
+    input = input;
+    since = cond (waits_for_same config timer.input input && is_empty sent) timer.since None;
+    now = None; is_set = false; ran_out = false
+  }
+
 abbrev pub tick : Config → ℕ → Timer → Exchange → Timer
 tick config connection timer call =
-  let input = timer.input ++ bytes_in connection [ call ] in
-  cond (reads_clock call)
-    (elim (clock_answer call) [
-       Ok now ↦ record timer { since = Some (elim timer.since [ Some since ↦ since | None ↦ now ]); now = Some now; is_set = false }
-     | Err _ ↦ record timer { now = None; is_set = false }
-     ])
-    (cond (on "setsockopt_rcvtimeo" connection call) (record timer { is_set = is_set_by config connection timer call })
-      (record {
-         input = input;
-         since = cond (waits_for_same config timer.input input) timer.since None;
-         now = None;
-         is_set = false
-       }))
+  cond (reads_clock call) (after_clock config timer (clock_answer call))
+    (cond (on "setsockopt_rcvtimeo" connection call)
+      (after_limit (limits_rightly config connection timer call) (gave call.result 0) timer)
+      (after_transfer config timer (bytes_in connection [ call ]) (bytes_out connection [ call ])))
 
 abbrev pub ticks : Config → ℕ → Timer → List Exchange → Timer
 ticks _ _ timer [] = timer
@@ -280,26 +309,13 @@ ticks config connection timer (call ∷ rest) = ticks config connection (tick co
 abbrev pub timer_of : Config → ℕ → List Exchange → Timer
 timer_of config connection calls = ticks config connection at_rest (session connection calls)
 
--- @req REQ-HTTP-011
+-- @req REQ-HTTP-011, REQ-HTTP-023
 -- A read may follow: the server has just read the clock, before the deadline, and limited the read to the time left.
 abbrev pub in_time : Config → ℕ → List Exchange → Bool
 in_time config connection calls = (timer_of config connection calls).is_set
 
-abbrev pub is_past : Config → Timer → Bool
-is_past config timer =
-  elim timer.since [
-    Some since ↦ elim timer.now [ Some now ↦ leb (deadline config timer.input since) now | None ↦ false ]
-  | None ↦ false
-  ]
-
--- The last call read the clock at or after the deadline, or keeping time failed.
-abbrev pub ran_out : Config → ℕ → Exchange → List Exchange → Bool
-ran_out config connection call calls =
-  keeps_time connection call && (not (gave call.result 0) || (reads_clock call && is_past config (timer_of config connection calls)))
-
-abbrev pub RanOut : Config → ℕ → List Exchange → Type 0
-RanOut config connection calls =
-  (earlier : List Exchange) × (call : Exchange) × (earlier ++ [ call ] ≡ calls) × (ran_out config connection call calls ≡ true)
+abbrev pub ran_out : Config → ℕ → List Exchange → Bool
+ran_out config connection calls = (timer_of config connection calls).ran_out
 
 -- What a server does: it takes requests up to the limits of `config`, and answers each request of the connection opened
 -- at call `connection` with a reply that `replies` allows.
@@ -384,7 +400,7 @@ pub data Talks (service : Service) (connection : ℕ) (before : List Exchange) :
 -- written is the start of a right conversation.
 abbrev pub Ended : Service → ℕ → List Exchange → Type 0
 Ended service connection calls =
-  (Settled service connection calls × (EndOfInput connection calls ⊎ RanOut service.config connection calls))
+  (Settled service connection calls × (EndOfInput connection calls ⊎ (ran_out service.config connection calls ≡ true)))
     ⊎ (Converses service.config.limits service.config.body_limits (replies_on service connection calls)
         (received connection calls) (sent connection calls) true
       ⊎ (Broke connection calls × ((pending : Bytes) × Owes service connection calls pending)))
