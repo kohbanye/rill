@@ -152,6 +152,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-CODEC-006 | Encoders and decoders for structs and enums are derived with `macro_rules!`. | Proof | v1 |
 | REQ-CODEC-007 | `application/x-www-form-urlencoded` and query strings. | Proof | v1 |
 | REQ-CODEC-008 | Decoding JSON loses nothing that the text says: a number keeps the text it was written in, and an object keeps all its members in their order, repeated names included. White space and the way a string is escaped are not kept. Encoding writes the members as they are given, so that names are unique (RFC 8259 §4) is up to the caller. | Proof | v1 |
+| REQ-CODEC-009 | In a derived decoder, a field of type `Option` may be left out of the object or be `null`, and both mean that it has no value. Any other field has to be there. An encoder writes a field without a value as `null`. | Proof | v1 |
 
 ## Persistence (DB) — `rill-db`
 
