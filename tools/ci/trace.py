@@ -12,6 +12,8 @@ TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
 TAGGED_IDS = r"\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)"
 REQ_TAG = re.compile(r"@req" + TAGGED_IDS)
 PART_TAG = re.compile(r"@req-part" + TAGGED_IDS)
+ANY_TAG = re.compile(r"@req.*")
+WHOLE_TAG = re.compile(r"@req(?:-part)?" + TAGGED_IDS + r"\s*")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -82,6 +84,16 @@ def find_citations(pattern):
     return citations
 
 
+def check_tags(report):
+    for path in searched_files():
+        if path.suffix not in SPECIFICATION_SUFFIXES:
+            continue
+        for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            tag = ANY_TAG.search(line)
+            if tag and not WHOLE_TAG.fullmatch(tag.group()):
+                report.error("{}:{}: malformed tag {!r}".format(path.relative_to(ROOT), line_number, tag.group()))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check that @req tags match docs/requirements.md.")
     parser.add_argument("--strict", action="store_true",
@@ -90,6 +102,7 @@ def main():
 
     report = Report()
     requirements = read_requirements(report)
+    check_tags(report)
     citations = find_citations(REQ_TAG)
     parts = find_citations(PART_TAG)
 
