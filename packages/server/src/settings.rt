@@ -1,0 +1,189 @@
+use crate::Config;
+use rill_http::{BodyLimits, Limits};
+use std::env;
+use std::marker::Model;
+
+const LARGEST_SIZE: u64 = (1 << 59) - 1;
+const LONGEST_TIME: u64 = (1 << 31) - 1;
+
+/// What a server is told by the environment variables that its program starts with. No file is read.
+///
+/// | Variable | Sets | Values |
+/// |---|---|---|
+/// | `RILL_MAX_HEAD_BYTES` | `max_head_bytes` | 23 to 2^59 - 1, and at least 9 more than `RILL_MAX_REQUEST_LINE` |
+/// | `RILL_MAX_REQUEST_LINE` | `max_request_line`, in bytes | 14 to 2^59 - 1 |
+/// | `RILL_MAX_FIELD_BYTES` | `max_field_bytes` | 4 to 2^59 - 1; a field also has to fit into the head |
+/// | `RILL_MAX_FIELDS` | `max_fields` | 1 to 2^59 - 1 |
+/// | `RILL_MAX_BODY` | `max_body`, in bytes | 0 to 2^59 - 1, where 0 refuses every body but an empty one |
+/// | `RILL_MAX_CHUNKED` | `max_chunked`, in bytes | 5 to 2^59 - 1; left out, it is twice `max_body` and 65536 more |
+/// | `RILL_MAX_WAIT_SECONDS` | `max_wait` | 1 to 2^31 - 1 |
+/// | `RILL_HEAD_SECONDS` | `head_time` | 1 to 2^31 - 1 |
+/// | `RILL_BODY_SECONDS` | `body_time` | 1 to 2^31 - 1 |
+/// | `RILL_PORT` | `port` | 1 to 65535 |
+///
+/// A value is 1 to 19 decimal digits and nothing else. A variable that is left out keeps its default, which is that of
+/// `Config::defaults` unless the table says otherwise. Any other name that starts with `RILL_` is a fault, since it may be a
+/// misspelled one. Kubernetes adds such names for a service called `rill`, unless `enableServiceLinks` is false.
+/// @req REQ-NFR-007, REQ-HTTP-005
+#[derive(Drop)]
+pub struct Settings {
+    pub config: Config,
+    pub port: u16,
+}
+
+impl Model for Settings {
+    ghost Value = { specs.Settings };
+    ghost Settings = { λ config port. specs.settings config port };
+}
+
+/// Why the environment holds no settings, with the name of the variable at fault.
+/// @req REQ-NFR-007
+#[derive(Drop)]
+pub enum Fault {
+    Unknown(Vec<u8>),
+    /// The value is not 1 to 19 decimal digits.
+    Unreadable(Vec<u8>),
+    OutOfRange(Vec<u8>),
+    /// `max_head_bytes` is not at least 9 more than `max_request_line`.
+    HeadTooSmall,
+}
+
+impl Model for Fault {
+    ghost Value = { specs.Fault };
+    ghost Unknown = { λ name. specs.unknown name };
+    ghost Unreadable = { λ name. specs.unreadable name };
+    ghost OutOfRange = { λ name. specs.out_of_range name };
+    ghost HeadTooSmall = { specs.head_too_small };
+}
+
+#[total]
+fn is_same(name: &[u8], wanted: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_equal name.now wanted.now }
+{
+    *name == *wanted
+}
+
+#[total]
+fn is_known(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_known name.now }
+{
+    is_same(name, b"RILL_MAX_HEAD_BYTES")
+        || is_same(name, b"RILL_MAX_REQUEST_LINE")
+        || is_same(name, b"RILL_MAX_FIELD_BYTES")
+        || is_same(name, b"RILL_MAX_FIELDS")
+        || is_same(name, b"RILL_MAX_BODY")
+        || is_same(name, b"RILL_MAX_CHUNKED")
+        || is_same(name, b"RILL_MAX_WAIT_SECONDS")
+        || is_same(name, b"RILL_HEAD_SECONDS")
+        || is_same(name, b"RILL_BODY_SECONDS")
+        || is_same(name, b"RILL_PORT")
+}
+
+#[total]
+fn is_reserved(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_reserved name.now }
+{
+    name.len() >= 5 && is_same(name.split_at(5).0, b"RILL_")
+}
+
+#[total]
+fn stranger() -> Option<Vec<u8>>
+    ensures { result ≡ specs.stranger (specs.variables (specs.environment this-call.ends)) }
+{
+    for (name, value) in env::vars_os() {
+        let name = name.into_encoded_bytes();
+        if is_reserved(&name) && !is_known(&name) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+#[total]
+fn number_in(text: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.number_in text.now }
+{
+    if text.len() < 1 || text.len() > 19 {
+        return None;
+    }
+    let mut number = 0;
+    for &digit in text {
+        if digit < b'0' || digit > b'9' {
+            return None;
+        }
+        number = number * 10 + (digit - b'0') as u64;
+    }
+    Some(number)
+}
+
+#[total]
+fn setting(name: &[u8], low: u64, high: u64, default: u64) -> Result<u64, Fault>
+    ensures { result ≡ specs.setting (specs.environment this-call.ends) name.now low high default }
+{
+    let Some(text) = env::var_bytes(name) else {
+        return Ok(default);
+    };
+    let Some(number) = number_in(text) else {
+        return Err(Fault::Unreadable(name.to_vec()));
+    };
+    if low <= number && number <= high { Ok(number) } else { Err(Fault::OutOfRange(name.to_vec())) }
+}
+
+impl Settings {
+    /// @req REQ-NFR-007, REQ-HTTP-005
+    #[total]
+    pub fn from_environment(default_port: u16) -> Result<Settings, Fault>
+        requires { 1 ≤ default_port }
+        ensures { result ≡ specs.settings_in (specs.environment this-call.ends) default_port }
+        ensures usable {
+            (settings : specs.Settings) → result ≡ Ok settings
+              → (specs.is_config settings.config ≡ true) × (1 ≤ settings.port) × (settings.port ≤ 65535)
+        }
+    {
+        if let Some(name) = stranger() {
+            return Err(Fault::Unknown(name));
+        }
+        let Config { limits, body_limits, max_wait, head_time, body_time } = Config::defaults();
+        let max_head_bytes = setting(b"RILL_MAX_HEAD_BYTES", 23, LARGEST_SIZE, limits.max_head_bytes as u64)?;
+        let max_request_line = setting(b"RILL_MAX_REQUEST_LINE", 14, LARGEST_SIZE, limits.max_request_line as u64)?;
+        let max_field_bytes = setting(b"RILL_MAX_FIELD_BYTES", 4, LARGEST_SIZE, limits.max_field_bytes as u64)?;
+        let max_fields = setting(b"RILL_MAX_FIELDS", 1, LARGEST_SIZE, limits.max_fields as u64)?;
+        let max_body = setting(b"RILL_MAX_BODY", 0, LARGEST_SIZE, body_limits.max_body)?;
+        let max_chunked = setting(b"RILL_MAX_CHUNKED", 5, LARGEST_SIZE, 2 * max_body + 65536)?;
+        let max_wait = setting(b"RILL_MAX_WAIT_SECONDS", 1, LONGEST_TIME, max_wait as u64)?;
+        let head_time = setting(b"RILL_HEAD_SECONDS", 1, LONGEST_TIME, head_time as u64)?;
+        let body_time = setting(b"RILL_BODY_SECONDS", 1, LONGEST_TIME, body_time as u64)?;
+        let port = setting(b"RILL_PORT", 1, 65535, default_port as u64)?;
+        if max_request_line + 9 > max_head_bytes {
+            return Err(Fault::HeadTooSmall);
+        }
+        Ok(Settings {
+            config: Config {
+                limits: Limits {
+                    max_head_bytes: max_head_bytes as usize,
+                    max_request_line: max_request_line as usize,
+                    max_field_bytes: max_field_bytes as usize,
+                    max_fields: max_fields as usize,
+                },
+                body_limits: BodyLimits { max_body, max_chunked: max_chunked as usize },
+                max_wait: max_wait as u32,
+                head_time: head_time as u32,
+                body_time: body_time as u32,
+            },
+            port: port as u16,
+        })
+    }
+}
+
+/// @req REQ-NFR-007
+#[test]
+fn reads_only_plain_numbers()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(number_in(b"8080"), Some(8080)));
+    assert!(matches!(number_in(b"0080"), Some(80)));
+    assert!(matches!(number_in(b"9999999999999999999"), Some(9999999999999999999)));
+    assert!(number_in(b"10000000000000000000").is_none());
+    assert!(number_in(b"").is_none() && number_in(b"-1").is_none() && number_in(b"1k").is_none());
+    assert!(number_in(b" 1").is_none() && number_in(b"+1").is_none());
+}

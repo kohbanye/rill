@@ -163,6 +163,10 @@ A PostgreSQL v3 protocol machine and driver, using only the extended query proto
 
 `Transaction::claim` takes an idempotency key in the transaction in which its request acts, and `Claim::finish` commits the answer with it. So what a request does in transactions is committed once, however often it comes, and one that comes again is told the first one's answer. If both come at once, the second waits. At `REPEATABLE READ` and `SERIALIZABLE` the server then refuses it, and it gets the answer when its whole transaction is tried again. What a rollback doesn't undo, such as the next number of a sequence, and what is done outside the database, such as sending a mail, is not covered. The key is a primary key in the table `rill_once`, which the application makes. Its columns are `bytea`, so neither the encoding nor a collation of the database changes them, and `finish` commits only when the server has shown the row that it stored. Lemmas say what follows for all requests with one key. They take the contracts of `claim` and `finish`, and assume that these transactions take turns, that the server tells what is in the table, and that no crash loses a commit, no key is deleted and nothing else writes to the table.
 
+### rill-server
+
+`Settings::from_environment` reads a server's limits, times and port from the environment that its program starts with, such as `RILL_PORT` and `RILL_MAX_BODY`. It opens no file. Its contract gives the result as a function of the environment. A variable that is left out keeps its default. A value that is no number or out of its range is an error that names the variable, and so is any other name that starts with `RILL_`. The settings it returns are ones that `run_with` takes.
+
 ### rill-spec, rill-verify, rill-cli
 
 `rill-spec` holds the shared vocabulary: bytes, ABNF combinators, per-descriptor views of the system call log, `Serves` and `Conversation`. `rill-verify` and `rill-cli` are tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
