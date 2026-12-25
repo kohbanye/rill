@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""@req REQ-VER-009"""
+import tempfile
+import unittest
+from pathlib import Path
+
+import wrong_versions
+
+SOURCE = """fn lend() {
+    keep(session, only);
+    return session;
+    return session;
+}
+
+pub(crate) fn send() {
+    return session;
+}
+"""
+PROOF = """pub lend-returns {𝓁} :
+  (known : ℕ)
+    → known ≡ known
+lend-returns _ = refl
+"""
+GOALS = """error: `lend` has goals that its tactic doesn't prove
+ --> src/pool.rt:1:1
+  |
+1 | fn lend() {
+  | ^^^^^^^^^
+      args : { count : ℕ; }
+      match-count : { branch :
+        | inl way
+          -- no longer known: count
+        | inr (inl way)
+          -- as in the way before, through match-count
+      }
+    goal returns, line 3 : ⟦result ≡ count⟧ where count = args.count, result = 0
+      -- the goal fails at `known.args.count` = `58`
+"""
+
+
+def moved(line_number, moved_at=2):
+    return """error: this value may have been moved
+ --> src/pool.rt:{0}:12
+  |
+{0} |     return session;
+  |            ^^^^^^^
+note: the move is at src/pool.rt:{1}:10
+  |
+{1} |     keep(session, only);
+  |          ^^^^^^^
+""".format(line_number, moved_at)
+
+
+def mismatch(found_type):
+    return """error: as printed, the two types differ only where one has `file` (expected)
+ --> proofs/Pool.antt:3:7
+  |
+3 |     → known ≡ known
+  |       ^^^^^
+      and the other has `{}` (found)
+""".format(found_type)
+
+
+def found(*errors):
+    return "\n".join(errors) + "\nfound {} error{}\n".format(len(errors), "" if len(errors) == 1 else "s")
+
+
+def refusal(output, status=1, source=SOURCE, proof=PROOF):
+    with tempfile.TemporaryDirectory() as folder:
+        for name, text in [("src/pool.rt", source), ("proofs/Pool.antt", proof)]:
+            (Path(folder) / name).parent.mkdir()
+            (Path(folder) / name).write_text(text, encoding="utf-8")
+        return wrong_versions.refusal_in(status, output, Path(folder))
+
+
+class Refusal(unittest.TestCase):
+    def assertDiffer(self, *outputs):
+        refusals = [refusal(output) for output in outputs]
+        self.assertNotIn(None, refusals)
+        self.assertEqual(len(set(refusals)), len(refusals))
+
+    def test_holds_a_goal_with_its_values(self):
+        self.assertEqual(
+            refusal(found(GOALS)).splitlines()[-2:],
+            [
+                "    goal returns, line lend + 2 : ⟦result ≡ count⟧ where count = args.count, result = 0",
+                "      -- the goal fails at `known.args.count` = `58`",
+            ],
+        )
+        self.assertDiffer(
+            found(GOALS),
+            found(GOALS.replace("result = 0", "result = 1")),
+            found(GOALS.replace("result = 0", "result =")),
+            found(GOALS.replace("its tactic doesn't prove", "`proofs/` doesn't answer")),
+            found(GOALS + "    goal add-fits, line 3 : count + 1 < 2 ^ 64\n"),
+            found(GOALS + "    goal add-fits, line 3 :\n      count + 1 < 2 ^ 64\n"),
+            found(GOALS + "    goal add-fits, line 3 :\n      count + 2 < 2 ^ 64\n"),
+            found(GOALS.replace("`58`", "`59`")),
+        )
+
+    def test_leaves_out_what_is_known(self):
+        without = [line for line in GOALS.splitlines() if not line.startswith("      ") or "goal" in line]
+        self.assertEqual(refusal(found(GOALS)), refusal(found("\n".join(without) + "\n")))
+
+    def test_tells_apart_places(self):
+        self.assertDiffer(found(moved(3)), found(moved(4)), found(moved(8)), found(moved(3, moved_at=3)))
+
+    def test_stays_when_other_declarations_move(self):
+        self.assertEqual(refusal(found(moved(8, 7))), refusal(found(moved(9, 8)), source="\n" + SOURCE))
+        introduced = mismatch("the argument introduced at 3:7")
+        further = introduced.replace("3:7", "4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("introduced at lend-returns + 2, column 7", refusal(found(introduced)))
+        self.assertEqual(refusal(found(introduced)), refusal(found(further), proof="\n" + PROOF))
+
+    def test_holds_both_sides_of_a_mismatch(self):
+        self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
+        self.assertDiffer(found(mismatch("listener")), found(mismatch("connection")))
+
+    def test_counts_errors_in_any_order(self):
+        self.assertEqual(refusal(found(GOALS, moved(3))), refusal(found(moved(3), GOALS)))
+        self.assertDiffer(found(moved(3)), found(moved(3), moved(3)))
+
+    def test_is_none_for_a_cut_report(self):
+        cut = ["", GOALS, "killed\n" + found(GOALS), found(GOALS).replace("1 error", "2 errors"), found(GOALS) + "more\n", found()]
+        for output in cut:
+            self.assertIsNone(refusal(output))
+        self.assertIsNone(refusal(found(GOALS), status=137))
+
+
+class Judge(unittest.TestCase):
+    def test_takes_the_expected_refusal_alone(self):
+        self.assertIsNone(wrong_versions.judge(1, "", "this", "this"))
+        self.assertIn("is accepted", wrong_versions.judge(0, "", None, "this"))
+        self.assertIn("no whole report", wrong_versions.judge(137, "", None, "this"))
+        self.assertIn("+that", wrong_versions.judge(1, "", "that", "this"))
+        self.assertIn("+that", wrong_versions.judge(1, "", "that", None))
+
+
+class Refusals(unittest.TestCase):
+    def test_are_read_as_written(self):
+        refusals = {"one": refusal(found(GOALS, moved(3))), "two": refusal(found(moved(3)))}
+        self.assertEqual(wrong_versions.read_refusals(wrong_versions.write_refusals(refusals)), refusals)
+
+    def test_have_one_name_each(self):
+        text = wrong_versions.write_refusals({"one": "this\n"})
+        self.assertIsNone(wrong_versions.read_refusals(text + "\n" + text))
+
+
+class Flaw(unittest.TestCase):
+    version = {
+        "requirement": "REQ-VER-009",
+        "source": "tools/ci/wrong_versions_test.py",
+        "right": "class " + "Flaw",
+    }
+
+    def flaw(self, **changes):
+        return wrong_versions.flaw_of(dict(self.version, **changes), {"REQ-VER-009"})
+
+    def test_takes_a_whole_entry(self):
+        self.assertIsNone(self.flaw())
+
+    def test_reports_an_entry_that_cannot_be_judged(self):
+        self.assertIn("does not exist", self.flaw(requirement="REQ-VER-999"))
+        self.assertIn("0 times", self.flaw(right="class " + "Absent"))
+
+
+class Overlay(unittest.TestCase):
+    def test_changes_the_copy_alone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runfiles, copy = Path(folder) / "runfiles", Path(folder) / "copy"
+            sources = runfiles / wrong_versions.WORKSPACE / "src"
+            sources.mkdir(parents=True)
+            (sources / "lib.rt").write_bytes(b"right\r\n")
+            (sources / "other.rt").write_bytes(b"other")
+            (runfiles / "logic").mkdir()
+            wrong_versions.overlay(runfiles, copy, "src/lib.rt", b"wrong")
+            copied = copy / wrong_versions.WORKSPACE / "src"
+            self.assertEqual((copied / "lib.rt").read_bytes(), b"wrong")
+            self.assertEqual((copied / "other.rt").read_bytes(), b"other")
+            self.assertTrue((copy / "logic").is_dir())
+            self.assertEqual((sources / "lib.rt").read_bytes(), b"right\r\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

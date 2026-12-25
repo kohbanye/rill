@@ -36,8 +36,8 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py` and `tools/ci/policy.py` |
-| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler |
+| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and `tools/ci/wrong_versions_test.py` |
+| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
 `trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
@@ -50,6 +50,8 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
 | A library root without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in a library | REQ-VER-007 |
+
+`wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 
 ### The pinned compiler
 
