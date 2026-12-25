@@ -1,3 +1,4 @@
+use crate::hex::{bytea, unhex};
 use crate::login::is_text;
 use crate::query::Answer;
 use crate::replies::{Detail, Status};
@@ -13,14 +14,13 @@ pub enum Failure {
     RefusedBy(Vec<Detail>),
     /// The session is over, or the key or the text can't be sent.
     Unasked(QueryFailure),
-    /// The session couldn't read the answer back, by its server's `most`.
-    TooLong,
-    /// `rill_once` isn't the table that it should be, its row was not written by `finish`, or the key was just deleted.
+    /// `rill_once` isn't the table that it should be, its row is not as `finish` left it, or the key was just deleted.
     Odd,
 }
 
-/// The first request with its key, in the transaction in which it acts. It has to be finished or abandoned. Only what is asked
-/// here is undone if the transaction isn't committed: a mail that was sent is sent again when the request is repeated.
+/// The first request with its key, in the transaction in which it acts. It has to be finished or abandoned. What is asked
+/// here is undone if the transaction isn't committed, but for what the server never undoes, such as the next number of a sequence.
+/// Other things are not: a mail that was sent is sent again when the request is repeated.
 pub struct Claim {
     transaction: Transaction,
     key: String,
@@ -41,7 +41,8 @@ pub enum Finished {
     /// How the transaction ended, with all that the request did and its answer. Only after `Committed` is the answer the one to
     /// give. After `Unknown`, a repeated request finds out.
     Ended(Ending),
-    /// The answer could not be stored, so the transaction was rolled back, unless a query of the program's own has committed it.
+    /// The answer could not be stored, so the transaction was rolled back, unless a query of the program's own has committed it. If the
+    /// session is over, the server may hold the key until it is closed.
     NotStored(Failure),
 }
 
@@ -80,6 +81,18 @@ fn taken(told: Told) -> Taken
     }
 }
 
+fn answer_read(bytes: Option<Vec<u8>>) -> Found
+    ensures { result ≡ specs.answer_read bytes }
+{
+    let Some(bytes) = bytes else {
+        return Found::NotFound(Failure::Odd);
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => Found::Same(text),
+        Err(_) => Found::NotFound(Failure::Odd),
+    }
+}
+
 fn answer_of(row: Vec<Option<Vec<u8>>>, request: &str) -> Found
     ensures { result ≡ specs.found_in request.now (row ∷ []) }
 {
@@ -87,13 +100,10 @@ fn answer_of(row: Vec<Option<Vec<u8>>>, request: &str) -> Found
     let (Some(Some(first)), Some(Some(answer)), None) = (values.next(), values.next(), values.next()) else {
         return Found::NotFound(Failure::Odd);
     };
-    if !is_text(request.as_bytes(), first.as_slice()) {
-        return Found::Different;
-    }
-    match String::from_utf8(answer) {
-        Ok(text) => Found::Same(text),
-        Err(_) => Found::NotFound(Failure::Odd),
-    }
+    let Some(first) = unhex(first.as_slice()) else {
+        return Found::NotFound(Failure::Odd);
+    };
+    if is_text(request.as_bytes(), first.as_slice()) { answer_read(unhex(answer.as_slice())) } else { Found::Different }
 }
 
 fn found(told: Told, request: &str) -> Found
@@ -113,26 +123,14 @@ fn found(told: Told, request: &str) -> Found
     }
 }
 
-fn not_stored(told: Told) -> Option<Failure>
-    ensures { result ≡ specs.not_stored told }
+fn not_stored(told: Told, request: &str, answer: &str) -> Option<Failure>
+    ensures { result ≡ specs.not_stored request.now answer.now told }
 {
-    match told {
-        Ok((Answer::Table(table), Status::Open)) => {
-            if is_text(b"UPDATE 1", table.tag.as_slice()) { None } else { Some(Failure::Odd) }
-        }
-        Ok((Answer::Rejected(details, _), _)) => Some(Failure::RefusedBy(details)),
-        Ok(_) => Some(Failure::Odd),
-        Err(reason) => Some(Failure::Unasked(reason)),
+    match found(told, request) {
+        Found::Same(text) => if is_text(answer.as_bytes(), text.as_bytes()) { None } else { Some(Failure::Odd) },
+        Found::Different => Some(Failure::Odd),
+        Found::NotFound(failure) => Some(failure),
     }
-}
-
-fn is_storable(most: usize, request: &str, answer: &str) -> bool
-    ensures { result ≡ specs.is_storable most request.now answer.now }
-{
-    if most < 57 || request.len() > most - 14 {
-        return false;
-    }
-    answer.len() <= most - 14 - request.len()
 }
 
 impl Transaction {
@@ -146,7 +144,10 @@ impl Transaction {
     /// `wait`, which ends the session, or than a `lock_timeout` of the database, or if the other one commits and this
     /// transaction is not at `ReadCommitted`. Then the whole transaction can be tried again.
     ///
-    /// The database has a table `rill_once` with the columns `key text PRIMARY KEY`, `request text NOT NULL` and `answer text`.
+    /// The database has this table, which is not `UNLOGGED`, since a crash empties such a one, and which no trigger or rule changes:
+    ///
+    /// `CREATE TABLE rill_once (key bytea PRIMARY KEY, request bytea NOT NULL, answer bytea)`
+    ///
     /// Every session has to find the same one by its `search_path`, and a request must not change that. Only these functions
     /// write to it, but old keys can be deleted when their requests are not repeated any more.
     /// @req REQ-DB-007
@@ -158,16 +159,16 @@ impl Transaction {
     {
         let mut transaction = self;
         let mut arguments = Vec::new();
-        arguments.push(Some(key.clone()));
-        arguments.push(Some(String::from(request)));
+        arguments.push(Some(bytea(key.as_str())));
+        arguments.push(Some(bytea(request)));
         let told = transaction.ask("INSERT INTO \"rill_once\" (\"key\", \"request\") VALUES ($1, $2) ON CONFLICT (\"key\") DO NOTHING", arguments.as_slice(), 0);
         match taken(told) {
             Taken::New => Claimed::First(Claim { transaction, key, request: String::from(request) }),
             Taken::NotTaken(failure) => Claimed::NotClaimed(transaction, failure),
             Taken::Held => {
                 let mut arguments = Vec::new();
-                arguments.push(Some(key));
-                let told = transaction.ask("SELECT \"request\", \"answer\" FROM \"rill_once\" WHERE \"key\" OPERATOR(pg_catalog.=) $1", arguments.as_slice(), 0);
+                arguments.push(Some(bytea(key.as_str())));
+                let told = transaction.ask("SELECT pg_catalog.encode(\"request\", 'hex') AS \"request\", pg_catalog.encode(\"answer\", 'hex') AS \"answer\" FROM \"rill_once\" WHERE \"key\" OPERATOR(pg_catalog.=) $1", arguments.as_slice(), 0);
                 match found(told, request) {
                     Found::Same(answer) => Claimed::Again(transaction, answer),
                     Found::Different => Claimed::OtherRequest(transaction),
@@ -195,8 +196,8 @@ impl Claim {
         self.transaction.ask(text, arguments, limit)
     }
 
-    /// Stores the answer with the key and commits. If the answer can't be stored, the transaction is rolled back. Sessions that
-    /// claim keys need the same `most`, since an answer has to fit the one that reads it again.
+    /// Stores the answer with the key and commits, if the server shows that it has it. An answer whose hexadecimal digits are
+    /// more than the server's `most` takes ends the session before the commit. Sessions that claim keys need the same `most`.
     /// @req REQ-DB-007
     #[partial]
     #[never_panics]
@@ -205,15 +206,12 @@ impl Claim {
         ensures io { specs.FinishesClaim self answer io.old io.new result }
     {
         let Claim { transaction, key, request } = self;
-        if !is_storable(transaction.most(), request.as_str(), answer.as_str()) {
-            return (transaction.rollback(), Finished::NotStored(Failure::TooLong));
-        }
         let mut transaction = transaction;
         let mut arguments = Vec::new();
-        arguments.push(Some(answer));
-        arguments.push(Some(key));
-        let told = transaction.ask("UPDATE \"rill_once\" SET \"answer\" = $1 WHERE \"key\" OPERATOR(pg_catalog.=) $2 AND \"answer\" IS NULL", arguments.as_slice(), 0);
-        match not_stored(told) {
+        arguments.push(Some(bytea(answer.as_str())));
+        arguments.push(Some(bytea(key.as_str())));
+        let told = transaction.ask("UPDATE \"rill_once\" SET \"answer\" = $1 WHERE \"key\" OPERATOR(pg_catalog.=) $2 AND \"answer\" IS NULL RETURNING pg_catalog.encode(\"request\", 'hex') AS \"request\", pg_catalog.encode(\"answer\", 'hex') AS \"answer\"", arguments.as_slice(), 0);
+        match not_stored(told, request.as_str(), answer.as_str()) {
             None => {
                 let (session, ending) = transaction.commit();
                 (session, Finished::Ended(ending))
@@ -223,6 +221,7 @@ impl Claim {
     }
 
     /// Rolls back, so the next request with this key is the first one, unless a query of the program's own has committed.
+    /// If the session that comes back is over, the server may hold the key until it is closed.
     /// @req REQ-DB-007
     #[partial]
     #[never_panics]
@@ -268,21 +267,20 @@ fn tells_a_new_key_from_one_that_is_held()
 fn finds_the_answer_of_the_same_request()
     panics_only_if { ⊤ }
 {
-    let Found::Same(answer) = found(told(b"SELECT 1", &[&[Some("r"), Some("one")]], Status::Open), "r") else { panic!() };
+    let Found::Same(answer) = found(told(b"SELECT 1", &[&[Some("72"), Some("6f6e65")]], Status::Open), "r") else { panic!() };
     assert!(answer.as_str() == "one");
-    assert!(matches!(found(told(b"SELECT 1", &[&[Some("r"), Some("one")]], Status::Open), "s"), Found::Different));
-    assert!(matches!(found(told(b"SELECT 1", &[&[Some("r"), None]], Status::Open), "r"), Found::NotFound(Failure::Odd)));
+    assert!(matches!(found(told(b"SELECT 1", &[&[Some("72"), Some("6f6e65")]], Status::Open), "s"), Found::Different));
+    assert!(matches!(found(told(b"SELECT 1", &[&[Some("72"), None]], Status::Open), "r"), Found::NotFound(Failure::Odd)));
     assert!(matches!(found(told(b"SELECT 0", &[], Status::Open), "r"), Found::NotFound(Failure::Odd)));
 }
 
 /// @req REQ-DB-007
 #[test]
-fn stores_only_what_can_be_read_again()
+fn notices_an_answer_that_was_not_stored_as_it_is()
     panics_only_if { ⊤ }
 {
-    assert!(is_storable(57, "r", "0123456789012345678901234567890123456789ab"));
-    assert!(!is_storable(57, "r", "0123456789012345678901234567890123456789abc"));
-    assert!(!is_storable(56, "", ""));
-    assert!(not_stored(told(b"UPDATE 1", &[], Status::Open)).is_none());
-    assert!(matches!(not_stored(told(b"UPDATE 0", &[], Status::Open)), Some(Failure::Odd)));
+    assert!(not_stored(told(b"UPDATE 1", &[&[Some("72"), Some("6f6e65")]], Status::Open), "r", "one").is_none());
+    assert!(not_stored(told(b"UPDATE 1", &[&[Some("72"), Some("6f6e66")]], Status::Open), "r", "one").is_some());
+    assert!(not_stored(told(b"UPDATE 1", &[&[Some("73"), Some("6f6e65")]], Status::Open), "r", "one").is_some());
+    assert!(not_stored(told(b"UPDATE 0", &[], Status::Open), "r", "one").is_some());
 }
