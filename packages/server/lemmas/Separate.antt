@@ -1,0 +1,494 @@
+-- A new client gets a descriptor that the server doesn't use for anything else, as long as the kernel gives no number that
+-- is still open.
+from Prim.Native.Nat use suc, ℕ
+from Prim.Native.String use String
+from RattleGenerated.Prelude use Err, None, Ok, Some
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLinuxDescriptors.Table use fills_two, is_among, may_remove, returns_one
+from RattleReordering.Proofs.Claims use named
+from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, on, reads_clock, same
+from Rattle.rill_server.specs.Lemmas.Turning use inside, set-here, set-others
+from Rattle.rill_server.specs.Lemmas.Waking use at-timed, at-woken, peers-none
+from Rattle.rill_server.specs.Loop use
+  Peer, Server, Stage, Steps, about, and_done, and_made, accepts, after_accept, after_clock, after_peer, after_wait, after_waking, all_read_time, all_woken, begun, bound, closing,
+  created, fresh, is_broken, is_descriptor, is_zero, listening, makes, next, new_server, opening, peer_at, peer_next, polling, read_time, reads, reported, reusing, serve_next, serving,
+  stepped, stopping, turning_away, waited, waits, waking, watches, without, woken, writes_some
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use GivesNew, closes, gives, is_open, stays_open
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_or, length, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+both : (first second : Bool) → first && second ≡ true → (first ≡ true) × (second ≡ true)
+both true true _ = (refl, refl)
+both true false wrong = absurd (cc (wrong))
+both false _ wrong = absurd (cc (wrong))
+
+taken : {A : Type 0} (test : Bool) (it later : A) → cond test (Some it) None ≡ Some later → (test ≡ true) × (it ≡ later)
+taken true _ _ is = (refl, cc (is))
+taken false _ _ is = absurd (cc (is))
+
+apart-back : (one two : ℕ) → eqb one two ≡ false → eqb two one ≡ false
+apart-back one two apart = grind (apart)
+
+-- ---- What a call does to the open descriptors
+
+after_one : (held : Bool) (file : ℕ) (calls : List Exchange) (call : Exchange)
+    → stays_open held file (calls ++ [ call ]) ≡ cond (gives file call) true (cond (closes file call) false (stays_open held file calls))
+after_one _ _ [] _ = refl
+after_one held file (first ∷ rest) call = after_one (cond (gives file first) true (cond (closes file first) false held)) file rest call
+
+abbrev Quiet : Exchange → Type 0
+Quiet call = (file : ℕ) → (gives file call ≡ false) × (closes file call ≡ false)
+
+quiet_named : (name : String) (call : Exchange) → call.request.name ≡ name
+    → returns_one (record call.request { name = name }) ≡ false → fills_two (record call.request { name = name }) ≡ false
+    → is_among (record call.request { name = name }) [ "dup2", "dup3" ] ≡ false → is_among (record call.request { name = name }) [ "close" ] ≡ false
+    → Quiet call
+quiet_named name call is one two copies shuts file = (by call.result refl, rw (is, shuts) refl)
+  where
+    by : (result : ℤ) → call.result ≡ result → gives file call ≡ false
+    by (pos _) given = rw (given, is, one, copies, two) refl
+    by (negsuc _) given = rw given refl
+
+still_open : (file : ℕ) (calls : List Exchange) (call : Exchange) → closes file call ≡ false → is_open file calls ≡ true → is_open file (calls ++ [ call ]) ≡ true
+still_open file calls call keeps held = after_one false file calls call ∙ by (gives file call)
+  where
+    by : (new : Bool) → cond new true (cond (closes file call) false (is_open file calls)) ≡ true
+    by true = refl
+    by false = rw (keeps, held) refl
+
+-- ---- What the server holds
+
+pub record Holds (server : Server) (calls : List Exchange) : Type 0 where
+  pub listener_open : is_open server.listener calls ≡ true
+  pub poller_open : is_open server.poller calls ≡ true
+  pub two : eqb server.listener server.poller ≡ false
+  pub not_listener : peer_at server server.listener ≡ None
+  pub not_poller : peer_at server server.poller ≡ None
+  pub peers_open : (file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → is_open file calls ≡ true
+
+abbrev Fits : Stage → List Exchange → Type 0
+Fits (opening _) _ = Unit {0}
+Fits (created _ listener) calls = is_open listener calls ≡ true
+Fits (reusing _ listener) calls = is_open listener calls ≡ true
+Fits (bound listener) calls = is_open listener calls ≡ true
+Fits (listening listener) calls = is_open listener calls ≡ true
+Fits (polling listener poller) calls = (is_open listener calls ≡ true) × (is_open poller calls ≡ true) × (eqb listener poller ≡ false)
+Fits (waking server) calls = Holds server calls
+Fits (serving server) calls = Holds server calls
+Fits (turning_away server file) calls =
+  Holds server calls × (eqb server.listener file ≡ false) × (eqb server.poller file ≡ false) × (peer_at server file ≡ None)
+Fits (closing _) _ = Unit {0}
+
+held-before : (server : Server) (file : ℕ) → (it : Option Peer) → peer_at server file ≡ it → (peer : Peer) → (it ≡ None → ⊥)
+    → (before : Peer) × (peer_at server file ≡ Some before)
+held-before _ _ None _ _ some = absurd (some refl)
+held-before _ _ (Some before) is _ _ = (before, is)
+
+-- The server closes at most `gone`, which is free afterwards, and gets no new client.
+holds-on : (server after : Server) (calls : List Exchange) (call : Exchange) → after.listener ≡ server.listener → after.poller ≡ server.poller
+    → ((file : ℕ) → peer_at server file ≡ None → peer_at after file ≡ None)
+    → closes server.listener call ≡ false → closes server.poller call ≡ false
+    → ((file : ℕ) (peer : Peer) → peer_at after file ≡ Some peer → closes file call ≡ false)
+    → Holds server calls → Holds after (calls ++ [ call ])
+holds-on server after calls call same_listener same_poller fewer listener_kept poller_kept peers_kept holds = record {
+  listener_open = rw same_listener (still_open server.listener calls call listener_kept holds.listener_open);
+  poller_open = rw same_poller (still_open server.poller calls call poller_kept holds.poller_open);
+  two = rw (same_listener, same_poller) holds.two;
+  not_listener = rw same_listener (fewer server.listener holds.not_listener);
+  not_poller = rw same_poller (fewer server.poller holds.not_poller);
+  peers_open = λ file peer there.
+    let (before, was) = held-before server file (peer_at server file) refl peer (λ none. absurd (cc (fewer file none, there))) in
+    still_open file calls call (peers_kept file peer there) (holds.peers_open file before was);
+}
+
+holds-quietly : (server after : Server) (calls : List Exchange) (call : Exchange) → after.listener ≡ server.listener → after.poller ≡ server.poller
+    → ((file : ℕ) → peer_at server file ≡ None → peer_at after file ≡ None) → Quiet call → Holds server calls → Holds after (calls ++ [ call ])
+holds-quietly server after calls call same_listener same_poller fewer quiet =
+    holds-on server after calls call same_listener same_poller fewer (quiet server.listener).1 (quiet server.poller).1 (λ file _ _. (quiet file).1)
+
+-- ---- New descriptors
+
+earlier-new : (calls : List Exchange) (call : Exchange) → GivesNew (calls ++ [ call ]) → GivesNew calls
+earlier-new calls call new earlier one later is =
+    new earlier one (later ++ [ call ]) (sym (append_assoc earlier (one ∷ later) [ call ]) ∙ ap (◌++ [ call ]) is)
+
+pub is_new : (calls : List Exchange) (call : Exchange) (file : ℕ) → GivesNew (calls ++ [ call ]) → gives file call ≡ true
+    → may_remove call.request file ≡ false → is_open file calls ≡ false
+is_new calls call file new = new calls call [] refl file
+
+apart-new : (calls : List Exchange) (old it : ℕ) → is_open old calls ≡ true → is_open it calls ≡ false → eqb old it ≡ false
+apart-new calls old it held free = by (eqb old it) refl
+  where
+    by : (same : Bool) → eqb old it ≡ same → same ≡ false
+    by false _ = refl
+    by true is = absurd (cc (held, free, ap (λ file. is_open file calls) ((eqb-eq-true_iff old it).0 is)))
+
+mod _ (name : String) (call : Exchange) (is : call.request.name ≡ name) (it : ℕ) (given : call.result ≡ pos it)
+    (one : returns_one (record call.request { name = name }) ≡ true) (copies : is_among (record call.request { name = name }) [ "dup2", "dup3" ] ≡ false)
+    (shuts : is_among (record call.request { name = name }) [ "close" ] ≡ false) where
+  shuts_none : (file : ℕ) → closes file call ≡ false
+  shuts_none file = rw (is, shuts) refl
+
+  gives_it : gives it call ≡ true
+  gives_it = rw (given, is, one, (eqb-eq-true_iff it it).1 refl) refl
+
+  is_free : (calls : List Exchange) → GivesNew (calls ++ [ call ]) → is_open it calls ≡ false
+  is_free calls new = is_new calls call it new gives_it (rw (is, shuts, copies) refl)
+
+  is_open_now : (calls : List Exchange) → is_open it (calls ++ [ call ]) ≡ true
+  is_open_now calls = after_one false it calls call ∙ rw gives_it refl
+
+-- ---- One connection
+
+data OnPeer (call : Exchange) (later : Option Peer) : Type 0 where
+  goes_on : Quiet call → OnPeer call later
+  goes : call.request.name ≡ "close" → later ≡ None → OnPeer call later
+
+branch : {A : Type 0} (test : Bool) (yes no : Option A) (later : A) → cond test yes no ≡ Some later
+    → ((test ≡ true) × (yes ≡ Some later)) ⊎ ((test ≡ false) × (no ≡ Some later))
+branch true _ _ _ is = inl (refl, is)
+branch false _ _ _ is = inr (refl, is)
+
+name_of : (name : String) (call : Exchange) (rest : Bool) → is_named name call.request.name && rest ≡ true → call.request.name ≡ name
+name_of name call rest holds = sym (named name call.request.name (both (is_named name call.request.name) rest holds).0)
+
+watch_name : (name : String) (call : Exchange) (some more : Bool) → is_named name call.request.name && some && more ≡ true → call.request.name ≡ name
+watch_name name call some more holds = name_of name call some (both (is_named name call.request.name && some) more holds).0
+
+on_peer : (config : Config) (poller file : ℕ) (peer : Peer) (call : Exchange) (later : Option Peer)
+    → peer_next config poller file peer call ≡ Some later → OnPeer call later
+on_peer config poller file peer call later is =
+    elim (branch (reads call) _ _ later is) [
+    | inl (read, _) ↦ goes_on (quiet_named "read" call (name_of "read" call _ read) refl refl refl refl)
+    | inr (_, is) ↦ elim (branch (writes_some call) _ _ later is) [
+      | inl (written, _) ↦ goes_on (quiet_named "write" call (name_of "write" call _ written) refl refl refl refl)
+      | inr (_, is) ↦ elim (branch (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) _ _ later is) [
+        | inl (adds, _) ↦
+            goes_on (quiet_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ (both (not peer.is_watched) _ adds).1) refl refl refl refl)
+        | inr (_, is) ↦ elim (branch (peer.is_watched && not peer.writes && watches "epoll_ctl_mod" 3 poller file true call) _ _ later is) [
+          | inl (turns, _) ↦
+              goes_on (quiet_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (both (peer.is_watched && not peer.writes) _ turns).1) refl refl refl refl)
+          | inr (_, is) ↦ elim (branch (peer.is_watched && peer.writes && watches "epoll_ctl_mod" 3 poller file false call) _ _ later is) [
+            | inl (turns, _) ↦
+                goes_on (quiet_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (both (peer.is_watched && peer.writes) _ turns).1) refl refl refl refl)
+            | inr (_, is) ↦
+                let (closes, gone) = taken (is_named "close" call.request.name) None later is in
+                goes (sym (named "close" call.request.name closes)) (sym gone)
+            ]
+          ]
+        ]
+      ]
+    ]
+
+none_not_some : {it : Option Peer} {peer : Peer} → it ≡ None → it ≡ Some peer → ⊥
+none_not_some none some = absurd (cc (none, some))
+
+not_the_peer : (server : Server) (file other : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → peer_at server other ≡ None → eqb other file ≡ false
+not_the_peer server file other peer here none = by (eqb other file) refl
+  where
+    by : (same : Bool) → eqb other file ≡ same → same ≡ false
+    by false _ = refl
+    by true is = absurd (cc (here, none, ap (peer_at server) ((eqb-eq-true_iff other file).0 is)))
+
+closes_about : (call : Exchange) (file : ℕ) → call.request.name ≡ "close" → closes file call ≡ eqb (about call) file
+closes_about call file is = by call.request.arguments refl
+  where
+    by : (arguments : List ℕ) → call.request.arguments ≡ arguments → closes file call ≡ eqb (about call) file
+    by [] args = rw (is, args) refl
+    by (_ ∷ _) args = rw (is, args) refl
+
+peer_step : (server : Server) (calls : List Exchange) (call : Exchange) (peer : Peer) (later : Option Peer) → peer_at server (about call) ≡ Some peer
+    → OnPeer call later → Holds server calls → Fits (after_peer server (about call) later call) (calls ++ [ call ])
+peer_step server calls call peer later here kind holds = by kind
+  where
+    fewer : (file : ℕ) → peer_at server file ≡ None → get_or (set server.peers (about call) later) file None ≡ None
+    fewer file none = set-others server.peers (about call) file later None (not_the_peer server (about call) file peer here none) ∙ none
+
+    after : Server
+    after = record server {
+      now = None; peers = set server.peers (about call) later;
+      ready = cond (is_named "epoll_ctl_add" call.request.name || is_named "epoll_ctl_mod" call.request.name) server.ready
+        (without server.ready (about call))
+    }
+
+    by : OnPeer call later → Holds after (calls ++ [ call ])
+    by (goes_on quiet) = holds-quietly server after calls call refl refl fewer quiet holds
+    by (goes is gone) =
+        let spared : (other : ℕ) → eqb other (about call) ≡ false → closes other call ≡ false =
+              λ other apart. closes_about call other is ∙ apart-back other (about call) apart in
+        let now_free : get_or (set server.peers (about call) later) (about call) None ≡ None =
+              set-here server.peers (about call) later None (inside server.peers (about call) peer here) ∙ gone in
+        holds-on server after calls call refl refl fewer (spared server.listener (not_the_peer server (about call) server.listener peer here holds.not_listener))
+          (spared server.poller (not_the_peer server (about call) server.poller peer here holds.not_poller))
+          (λ file other there. spared file (apart-back (about call) file (not_the_peer after file (about call) other there now_free))) holds
+
+-- ---- A server that serves
+
+accept_step : (config : Config) (made : ℕ) (server : Server) (calls : List Exchange) (call : Exchange) → accepts server.listener call ≡ true
+    → GivesNew (calls ++ [ call ]) → Holds server calls → Fits (after_accept made server call) (calls ++ [ call ])
+accept_step config made server calls call accepting new holds = by call.result refl
+  where
+    named_so : call.request.name ≡ "accept4"
+    named_so = watch_name "accept4" call _ _ accepting
+
+    Then : Stage → Type 0
+    Then stage = Fits stage (calls ++ [ call ])
+
+    turned : Server
+    turned = record server { now = None; ready = without server.ready server.listener }
+
+    by : (result : ℤ) → call.result ≡ result → Fits (after_accept made server call) (calls ++ [ call ])
+    by (negsuc errno) given = 
+        subst Then (sym same_stage) (by_kind (is_broken (suc errno)))
+      where
+        still : Holds turned (calls ++ [ call ])
+        still = holds-on server turned calls call refl refl (λ _ none. none) (rw (named_so) refl) (rw (named_so) refl) (λ _ _ _. rw (named_so) refl) holds
+
+        same_stage : after_accept made server call ≡ cond (is_broken (suc errno)) (stopping server) (serving turned)
+        same_stage = rw given refl
+
+        by_kind : (broken : Bool) → Then (cond broken (stopping server) (serving turned))
+        by_kind true = tt
+        by_kind false = still
+    by (pos it) given = 
+        subst Then (sym same_stage) (by_place (ltb it (length server.peers)) refl)
+      where
+        keeps : (file : ℕ) → closes file call ≡ false
+        keeps = shuts_none "accept4" call named_so it given refl refl refl
+
+        free : is_open it calls ≡ false
+        free = is_free "accept4" call named_so it given refl refl refl calls new
+
+        still : Holds turned (calls ++ [ call ])
+        still = holds-on server turned calls call refl refl (λ _ none. none) (keeps server.listener) (keeps server.poller) (λ file _ _. keeps file) holds
+
+        not_one : (old : ℕ) → is_open old calls ≡ true → eqb old it ≡ false
+        not_one old held = apart-new calls old it held free
+
+        grown : Server
+        grown = record turned { peers = set server.peers it (Some (fresh (suc made))); ready = without turned.ready it }
+
+        same_stage : after_accept made server call
+            ≡ cond (ltb it (length server.peers)) (serving grown) (cond (is_descriptor it) (turning_away turned it) (stopping server))
+        same_stage = rw given refl
+
+        by_place : (has_place : Bool) → ltb it (length server.peers) ≡ has_place
+            → Then (cond has_place (serving grown) (cond (is_descriptor it) (turning_away turned it) (stopping server)))
+        by_place true room = record {
+          listener_open = still.listener_open; poller_open = still.poller_open; two = holds.two;
+          not_listener = set-others server.peers it server.listener (Some (fresh (suc made))) None (not_one server.listener holds.listener_open) ∙ holds.not_listener;
+          not_poller = set-others server.peers it server.poller (Some (fresh (suc made))) None (not_one server.poller holds.poller_open) ∙ holds.not_poller;
+          peers_open = λ file peer there. at file peer there (eqb file it) refl;
+        }
+          where
+            at : (file : ℕ) (peer : Peer) → peer_at grown file ≡ Some peer → (same : Bool) → eqb file it ≡ same → is_open file (calls ++ [ call ]) ≡ true
+            at file peer there true is =
+                subst (λ file. is_open file (calls ++ [ call ]) ≡ true) (sym ((eqb-eq-true_iff file it).0 is))
+                  (is_open_now "accept4" call named_so it given refl refl refl calls)
+            at file peer there false is =
+                still.peers_open file peer (sym (set-others server.peers it file (Some (fresh (suc made))) None is) ∙ there)
+        by_place false room = by_number (is_descriptor it)
+          where
+            by_number : (fits : Bool) → Then (cond fits (turning_away turned it) (stopping server))
+            by_number true =
+                (still, not_one server.listener holds.listener_open, not_one server.poller holds.poller_open, vacant (peer_at server it) refl)
+              where
+                vacant : (there : Option Peer) → peer_at server it ≡ there → peer_at server it ≡ None
+                vacant None is = is
+                vacant (Some peer) is = absurd (cc (holds.peers_open it peer is, free))
+            by_number false = tt
+
+clock_step : (server : Server) (calls : List Exchange) (call : Exchange) → reads_clock call ≡ true → Holds server calls
+    → Fits (after_clock server call) (calls ++ [ call ])
+clock_step server calls call reading holds = by (clock_answer call) refl
+  where
+    quiet : Quiet call
+    quiet = quiet_named "clock_gettime" call (name_of "clock_gettime" call _ reading) refl refl refl refl
+
+    by : (answer : _) → clock_answer call ≡ answer → Fits (after_clock server call) (calls ++ [ call ])
+    by (Ok now) is = rw is
+        (holds-quietly server (record server { now = Some now; peers = all_read_time now server.peers }) calls call refl refl
+          (λ file none. at-timed now server.peers file ∙ ap (read_time now) none) quiet holds)
+    by (Err _) is = rw is tt
+
+wait_step : (server : Server) (calls : List Exchange) (call : Exchange) → waits server.poller call ≡ true → Holds server calls
+    → Fits (after_wait server call) (calls ++ [ call ])
+wait_step server calls call waiting holds = by call.result refl
+  where
+    quiet : Quiet call
+    quiet = quiet_named "epoll_wait" call (watch_name "epoll_wait" call _ _ waiting) refl refl refl refl
+
+    still : (ready : List ℕ) → Holds (waited server ready) (calls ++ [ call ])
+    still ready = holds-quietly server (waited server ready) calls call refl refl (λ _ none. none) quiet holds
+
+    by_errno : (stopped : Bool) → Fits (cond stopped (waking (waited server [])) (stopping server)) (calls ++ [ call ])
+    by_errno true = still []
+    by_errno false = tt
+
+    by : (result : ℤ) → call.result ≡ result → Fits (after_wait server call) (calls ++ [ call ])
+    by (pos count) is = 
+        let same_stage : after_wait server call ≡ waking (waited server (reported count (get_or call.received 0 []))) = rw is refl in
+        subst (λ stage. Fits stage (calls ++ [ call ])) (sym same_stage) (still (reported count (get_or call.received 0 [])))
+    by (negsuc errno) is = 
+        let same_stage : after_wait server call ≡ cond (eqb errno 3) (waking (waited server [])) (stopping server) = rw is refl in
+        subst (λ stage. Fits stage (calls ++ [ call ])) (sym same_stage) (by_errno (eqb errno 3))
+
+waking_step : (config : Config) (server : Server) (calls : List Exchange) (call : Exchange) → reads_clock call ≡ true → Holds server calls
+    → Fits (after_waking config server call) (calls ++ [ call ])
+waking_step config server calls call reading holds = by (clock_answer call) refl
+  where
+    by : (answer : _) → clock_answer call ≡ answer → Fits (after_waking config server call) (calls ++ [ call ])
+    by (Ok now) is = rw is
+        (holds-quietly server (record server { peers = all_woken config now server.peers }) calls call refl refl
+          (λ file none. at-woken config now server.peers file ∙ ap (woken config now) none)
+          (quiet_named "clock_gettime" call (name_of "clock_gettime" call _ reading) refl refl refl refl) holds)
+    by (Err _) is = rw is tt
+
+serving_step : (config : Config) (made : ℕ) (server : Server) (later : Stage) (calls : List Exchange) (call : Exchange)
+    → serve_next config made server call ≡ Some later → GivesNew (calls ++ [ call ]) → Holds server calls → Fits later (calls ++ [ call ])
+serving_step config made server later calls call is new holds =
+    elim (branch (reads_clock call) _ _ later is) [
+    | inl (reading, here) ↦ to here (clock_step server calls call reading holds)
+    | inr (_, is) ↦ elim (branch (waits server.poller call) _ _ later is) [
+      | inl (waiting, here) ↦ to here (wait_step server calls call waiting holds)
+      | inr (_, is) ↦ elim (branch (accepts server.listener call) _ _ later is) [
+        | inl (accepting, here) ↦ to here (accept_step config made server calls call accepting new holds)
+        | inr (_, is) ↦ by_peer (peer_at server (about call)) refl is
+        ]
+      ]
+    ]
+  where
+    to : {stage : Stage} → Some stage ≡ Some later → Fits stage (calls ++ [ call ]) → Fits later (calls ++ [ call ])
+    to {stage} here fits = subst (λ stage. Fits stage (calls ++ [ call ])) (cc (here)) fits
+
+    by_later : (peer : Peer) → peer_at server (about call) ≡ Some peer → (turned : Option (Option Peer))
+        → peer_next config server.poller (about call) peer call ≡ turned
+        → (elim turned as (λ _. Option Stage) [ None ↦ None | Some left ↦ Some (after_peer server (about call) left call) ]) ≡ Some later
+        → Fits later (calls ++ [ call ])
+    by_later _ _ None _ is = absurd (cc (is))
+    by_later peer here (Some left) turns is =
+        to is (peer_step server calls call peer left here (on_peer config server.poller (about call) peer call left turns) holds)
+
+    by_peer : (there : Option Peer) → peer_at server (about call) ≡ there
+        → (elim there as (λ _. Option Stage) [
+            None ↦ None
+          | Some peer ↦ elim (peer_next config server.poller (about call) peer call) [
+              None ↦ None
+            | Some left ↦ Some (after_peer server (about call) left call)
+            ]
+          ]) ≡ Some later
+        → Fits later (calls ++ [ call ])
+    by_peer None _ is = absurd (cc (is))
+    by_peer (Some peer) here is = by_later peer here (peer_next config server.poller (about call) peer call) refl is
+
+-- ---- Every stage
+
+mod _ (calls : List Exchange) (call : Exchange) (new : GivesNew (calls ++ [ call ])) where
+  into : {stage later : Stage} → stage ≡ later → Fits stage (calls ++ [ call ]) → Fits later (calls ++ [ call ])
+  into is fits = subst (λ stage. Fits stage (calls ++ [ call ])) is fits
+
+  done : (given : Stage) (failed : List ℕ) → Fits given (calls ++ [ call ]) → Fits (and_done given failed call) (calls ++ [ call ])
+  done given failed fits = by (is_zero call)
+    where
+      by : (zero_given : Bool) → Fits (cond zero_given given (closing failed)) (calls ++ [ call ])
+      by true = fits
+      by false = tt
+
+  made_one : (given : ℕ → Stage) (failed : List ℕ) → ((it : ℕ) → call.result ≡ pos it → Fits (given it) (calls ++ [ call ]))
+      → Fits (and_made given failed call) (calls ++ [ call ])
+  made_one given failed fits = by call.result refl
+    where
+      by : (result : ℤ) → call.result ≡ result → Fits (and_made given failed call) (calls ++ [ call ])
+      by (negsuc _) is =
+          let same_stage : and_made given failed call ≡ closing failed = rw is refl in
+          into (sym same_stage) tt
+      by (pos it) is =
+          let same_stage : and_made given failed call ≡ cond (is_descriptor it) (given it) (closing failed) = rw is refl in
+          into (sym same_stage) (by_number (is_descriptor it))
+        where
+          by_number : (small : Bool) → Fits (cond small (given it) (closing failed)) (calls ++ [ call ])
+          by_number true = fits it is
+          by_number false = tt
+
+  quietly : (name : String) (arguments : List ℕ) (sent : List Bytes) → makes name arguments sent call ≡ true → call.request.name ≡ name
+  quietly name arguments sent holds = watch_name name call _ _ holds
+
+  step : (config : Config) (stage later : Stage) → next config (length calls) stage call ≡ Some later → Fits stage calls → Fits later (calls ++ [ call ])
+  step config (opening address) later is _ =
+      let (makes_it, here) = taken (makes "socket" [ 2, 526337, 0 ] [] call) _ later is in
+      into here (made_one (created address) [] (λ it given. is_open_now "socket" call (quietly "socket" _ _ makes_it) it given refl refl refl calls))
+  step config (created address listener) later is held =
+      let (makes_it, here) = taken (makes "setsockopt_reuseaddr" [ listener, 1, 2, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call) _ later is in
+      into here (done (reusing address listener) [ listener ]
+        (still_open listener calls call (quiet_named "setsockopt_reuseaddr" call (quietly "setsockopt_reuseaddr" _ _ makes_it) refl refl refl refl listener).1 held))
+  step config (reusing address listener) later is held =
+      let (makes_it, here) = taken (makes "bind" [ listener, 1, 16 ] [ address ] call) _ later is in
+      into here (done (bound listener) [ listener ]
+        (still_open listener calls call (quiet_named "bind" call (quietly "bind" _ _ makes_it) refl refl refl refl listener).1 held))
+  step config (bound listener) later is held =
+      let (makes_it, here) = taken (makes "listen" [ listener, 1024 ] [] call) _ later is in
+      into here (done (listening listener) [ listener ]
+        (still_open listener calls call (quiet_named "listen" call (quietly "listen" _ _ makes_it) refl refl refl refl listener).1 held))
+  step config (listening listener) later is held =
+      let (makes_it, here) = taken (makes "epoll_create1" [ 524288 ] [] call) _ later is in
+      let named_so = quietly "epoll_create1" _ _ makes_it in
+      into here (made_one (polling listener) [ listener ]
+        (λ it given.
+          ( still_open listener calls call (shuts_none "epoll_create1" call named_so it given refl refl refl listener) held,
+            is_open_now "epoll_create1" call named_so it given refl refl refl calls,
+            apart-new calls listener it held (is_free "epoll_create1" call named_so it given refl refl refl calls new) )))
+  step config (polling listener poller) later is (listens, polls, two) =
+      let (makes_it, here) = taken (watches "epoll_ctl_add" 1 poller listener false call) _ later is in
+      let quiet = quiet_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ makes_it) refl refl refl refl in
+      into here (done (waking (new_server config listener poller)) [ poller, listener ]
+        (record {
+          listener_open = still_open listener calls call (quiet listener).1 listens;
+          poller_open = still_open poller calls call (quiet poller).1 polls;
+          two = two;
+          not_listener = peers-none config.places listener;
+          not_poller = peers-none config.places poller;
+          peers_open = λ file peer there. absurd (none_not_some (peers-none config.places file) there);
+        }))
+  step config (waking server) later is holds =
+      let (reading, here) = taken (reads_clock call) _ later is in
+      into here (waking_step config server calls call reading holds)
+  step config (serving server) later is holds = serving_step config (length calls) server later calls call is new holds
+  step config (turning_away server file) later is (holds, not_listener, not_poller, free) =
+      let (closes_it, here) = taken (on "close" file call) _ later is in
+      let named_so = name_of "close" call _ closes_it in
+      let about_it : about call ≡ file = rw named_so ((eqb-eq-true_iff _ file).0 (both (is_named "close" call.request.name) _ closes_it).1) in
+      let spared : (other : ℕ) → eqb other file ≡ false → closes other call ≡ false =
+            λ other apart. closes_about call other named_so ∙ ap (λ it. eqb it other) about_it ∙ apart-back other file apart in
+      into here (holds-on server server calls call refl refl (λ _ none. none) (spared server.listener not_listener) (spared server.poller not_poller)
+        (λ other peer there. spared other (apart-back file other (not_the_peer server other file peer there free))) holds)
+  step config (closing []) later is _ = absurd (cc (is))
+  step config (closing (file ∷ rest)) later is _ = into (taken (on "close" file call) _ later is).1 tt
+
+fits : {service : Service} {address : Bytes} {before calls : List Exchange} {stage : Stage} → Steps service (opening address) before calls stage
+    → GivesNew calls → Fits stage calls
+fits begun _ = tt
+fits {service} (stepped calls stage later call steps is _) new =
+    step calls call new service.config stage later is (fits steps (earlier-new calls call new))
+
+-- @req REQ-VER-005, REQ-HTTP-025
+-- `after_accept` puts the new client in place of nobody, and it is neither the listener nor the poller.
+pub a_new_client_replaces_nothing : {service : Service} {address : Bytes} {before calls : List Exchange} {server : Server} (call : Exchange) (it : ℕ)
+    → Steps service (opening address) before calls (serving server) → accepts server.listener call ≡ true → call.result ≡ pos it
+    → GivesNew (calls ++ [ call ])
+    → (peer_at server it ≡ None) × (eqb server.listener it ≡ false) × (eqb server.poller it ≡ false)
+a_new_client_replaces_nothing {calls} {server} call it steps accepting given new =
+    let holds : Holds server calls = fits steps (earlier-new calls call new) in
+    let free = is_free "accept4" call (watch_name "accept4" call _ _ accepting) it given refl refl refl calls new in
+    (vacant holds free (peer_at server it) refl, apart-new calls server.listener it holds.listener_open free, apart-new calls server.poller it holds.poller_open free)
+  where
+    vacant : Holds server calls → is_open it calls ≡ false → (there : Option Peer) → peer_at server it ≡ there → peer_at server it ≡ None
+    vacant _ _ None is = is
+    vacant holds free (Some peer) is = absurd (cc (holds.peers_open it peer is, free))
