@@ -11,9 +11,10 @@ from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, o
 from Rattle.rill_server.specs.Lemmas.Turning use inside, set-here, set-others
 from Rattle.rill_server.specs.Lemmas.Waking use at-timed, at-woken, peers-none
 from Rattle.rill_server.specs.Loop use
-  Peer, Server, Stage, Steps, about, and_done, and_made, accepts, after_accept, after_clock, after_peer, after_wait, after_waking, all_read_time, all_woken, begun, bound, closing,
-  created, fresh, is_broken, is_descriptor, is_zero, listening, makes, next, new_server, opening, peer_at, peer_next, polling, read_time, reads, reported, reusing, serve_next, serving,
-  stepped, stopping, turning_away, waited, waits, waking, watches, without, woken, writes_some
+  Peer, Server, Stage, Steps, about, accepts, after_accept, after_clock, after_peer, after_wait, after_waking, all_read_time, all_woken, and_done, and_made,
+  begun, bound, closing, created, fresh, ignores, is_broken, is_descriptor, is_passing, is_zero, listening, makes, new_server, next, opening, pausing, peer_at,
+  peer_next, polling, read_time, reads, reported, resting, resuming, reusing, serve_next, serving, stepped, stopping, turning_away, waited, waits, waking,
+  watches, without, woken, writes_some
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_spec.specs.Descriptors use GivesNew, closes, gives, is_open, stays_open
 from Rattle.std.specs.System.Io use Exchange
@@ -83,6 +84,8 @@ Fits (listening listener) calls = is_open listener calls ≡ true
 Fits (polling listener poller) calls = (is_open listener calls ≡ true) × (is_open poller calls ≡ true) × (eqb listener poller ≡ false)
 Fits (waking server) calls = Holds server calls
 Fits (serving server) calls = Holds server calls
+Fits (resuming server) calls = Holds server calls
+Fits (pausing server) calls = Holds server calls
 Fits (turning_away server file) calls =
   Holds server calls × (eqb server.listener file ≡ false) × (eqb server.poller file ≡ false) × (peer_at server file ≡ None)
 Fits (closing _) _ = Unit {0}
@@ -247,17 +250,18 @@ accept_step config made server calls call accepting new holds = by call.result r
 
     by : (result : ℤ) → call.result ≡ result → Fits (after_accept made server call) (calls ++ [ call ])
     by (negsuc errno) given = 
-        subst Then (sym same_stage) (by_kind (is_broken (suc errno)))
+        subst Then (sym same_stage) (by_kind (is_broken (suc errno)) (is_passing (suc errno)))
       where
         still : Holds turned (calls ++ [ call ])
         still = holds-on server turned calls call refl refl (λ _ none. none) (rw (named_so) refl) (rw (named_so) refl) (λ _ _ _. rw (named_so) refl) holds
 
-        same_stage : after_accept made server call ≡ cond (is_broken (suc errno)) (stopping server) (serving turned)
+        same_stage : after_accept made server call ≡ cond (is_broken (suc errno)) (stopping server) (cond (is_passing (suc errno)) (serving turned) (pausing turned))
         same_stage = rw given refl
 
-        by_kind : (broken : Bool) → Then (cond broken (stopping server) (serving turned))
-        by_kind true = tt
-        by_kind false = still
+        by_kind : (broken passing : Bool) → Then (cond broken (stopping server) (cond passing (serving turned) (pausing turned)))
+        by_kind true _ = tt
+        by_kind false true = still
+        by_kind false false = still
     by (pos it) given = 
         subst Then (sym same_stage) (by_place (ltb it (length server.peers)) refl)
       where
@@ -346,10 +350,20 @@ waking_step : (config : Config) (server : Server) (calls : List Exchange) (call 
 waking_step config server calls call reading holds = by (clock_answer call) refl
   where
     by : (answer : _) → clock_answer call ≡ answer → Fits (after_waking config server call) (calls ++ [ call ])
-    by (Ok now) is = rw is
-        (holds-quietly server (record server { peers = all_woken config now server.peers }) calls call refl refl
-          (λ file none. at-woken config now server.peers file ∙ ap (woken config now) none)
-          (quiet_named "clock_gettime" call (name_of "clock_gettime" call _ reading) refl refl refl refl) holds)
+    by (Ok now) is = rw is (by_rest server.rests)
+      where
+        roused : Server
+        roused = record server { peers = all_woken config now server.peers }
+
+        still : Holds roused (calls ++ [ call ])
+        still =
+            holds-quietly server roused calls call refl refl
+              (λ file none. at-woken config now server.peers file ∙ ap (woken config now) none)
+              (quiet_named "clock_gettime" call (name_of "clock_gettime" call _ reading) refl refl refl refl) holds
+
+        by_rest : (rests : Bool) → Fits (cond rests (resuming roused) (serving roused)) (calls ++ [ call ])
+        by_rest true = still
+        by_rest false = still
     by (Err _) is = rw is tt
 
 serving_step : (config : Config) (made : ℕ) (server : Server) (later : Stage) (calls : List Exchange) (call : Exchange)
@@ -461,6 +475,14 @@ mod _ (calls : List Exchange) (call : Exchange) (new : GivesNew (calls ++ [ call
       let (reading, here) = taken (reads_clock call) _ later is in
       into here (waking_step config server calls call reading holds)
   step config (serving server) later is holds = serving_step config (length calls) server later calls call is new holds
+  step config (resuming server) later is holds =
+      let (watching, here) = taken (watches "epoll_ctl_mod" 3 server.poller server.listener false call) _ later is in
+      into here (holds-quietly server (resting server (not (is_zero call))) calls call refl refl (λ _ none. none)
+        (quiet_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ watching) refl refl refl refl) holds)
+  step config (pausing server) later is holds =
+      let (ignoring, here) = taken (ignores server.poller server.listener call) _ later is in
+      into here (holds-quietly server (resting server (is_zero call)) calls call refl refl (λ _ none. none)
+        (quiet_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ ignoring) refl refl refl refl) holds)
   step config (turning_away server file) later is (holds, not_listener, not_poller, free) =
       let (closes_it, here) = taken (on "close" file call) _ later is in
       let named_so = name_of "close" call _ closes_it in
