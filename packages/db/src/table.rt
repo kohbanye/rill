@@ -1,0 +1,199 @@
+use crate::row::{Field, Row};
+use crate::value::Plain;
+
+/// A table whose rows are the values of a type. That the database has this table, with just these columns, is up to the
+/// application. The session's `search_path` says which schema it is found in. Every column is written, so none may be
+/// `GENERATED ALWAYS`, and defaults are never used.
+/// @req REQ-DB-003
+pub trait Table: Row {
+    ghost name: { List ℕ };
+
+    fn name() -> &'static str
+        ensures { result.now ≡ Self-Table.name }
+        ensures sound { specs.is_table Self-Table.name Self-Row.columns ≡ true };
+}
+
+/// What a session is asked: a text, and an argument for each of its `$1`, `$2` and so on. Only a schema gives one.
+/// @req REQ-DB-002
+#[derive(Drop)]
+pub struct Statement {
+    text: String,
+    arguments: Vec<Option<String>>,
+}
+
+impl Statement {
+    pub fn text(&self) -> &str
+        ensures { result.now ≡ self.now.text }
+    {
+        self.text.as_str()
+    }
+
+    pub fn arguments(&self) -> &[Option<String>]
+        ensures { result.now ≡ self.now.arguments }
+    {
+        self.arguments.as_slice()
+    }
+}
+
+fn push_quoted(out: &mut String, name: &str)
+    ensures { out.new ≡ out.old ++ specs.quoted name.now }
+{
+    out.push_str("\"");
+    out.push_str(name);
+    out.push_str("\"");
+}
+
+fn push_place(out: &mut String, number: usize)
+    ensures { out.new ≡ out.old ++ specs.place number }
+{
+    out.push_str("$");
+    out.push_str(number.to_string().as_str());
+}
+
+fn push_equation(out: &mut String, name: &str, number: usize)
+    ensures { out.new ≡ out.old ++ specs.equation name.now number }
+{
+    push_quoted(out, name);
+    out.push_str(" = ");
+    push_place(out, number);
+}
+
+fn push_condition(out: &mut String, name: &str, number: usize)
+    ensures { out.new ≡ out.old ++ specs.condition name.now number }
+{
+    out.push_str(" WHERE ");
+    push_equation(out, name, number);
+}
+
+fn push_separator(out: &mut String, is_first: bool)
+    ensures { out.new ≡ out.old ++ specs.separator is_first }
+{
+    if !is_first {
+        out.push_str(", ");
+    }
+}
+
+fn push_names(out: &mut String, fields: &[Field])
+    ensures { out.new ≡ out.old ++ specs.names true fields.now }
+{
+    let mut is_first = true;
+    for field in fields {
+        push_separator(out, is_first);
+        push_quoted(out, field.name.as_str());
+        is_first = false;
+    }
+}
+
+fn push_places(out: &mut String, fields: &[Field])
+    requires { length fields.now ≤ 1600 }
+    ensures { out.new ≡ out.old ++ specs.places true 1 fields.now }
+{
+    let mut is_first = true;
+    let mut number = 1;
+    for _field in fields {
+        push_separator(out, is_first);
+        push_place(out, number);
+        is_first = false;
+        number += 1;
+    }
+}
+
+fn push_equations(out: &mut String, fields: &[Field])
+    requires { length fields.now ≤ 1600 }
+    ensures { out.new ≡ out.old ++ specs.equations true 1 fields.now }
+{
+    let mut is_first = true;
+    let mut number = 1;
+    for field in fields {
+        push_separator(out, is_first);
+        push_equation(out, field.name.as_str(), number);
+        is_first = false;
+        number += 1;
+    }
+}
+
+fn select_text<T: Table>() -> String
+    ensures { result ≡ specs.select_text T-Table.name T-Row.columns }
+{
+    let mut text = String::from("SELECT ");
+    push_names(&mut text, T::columns().as_slice());
+    text.push_str(" FROM ");
+    push_quoted(&mut text, T::name());
+    text
+}
+
+/// Adds a row.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn insert<T: Table>(row: T) -> Statement
+    ensures { result ≡ specs.statement (specs.insert_text T-Table.name T-Row.columns) (T-Row.written row) }
+{
+    let name = T::name();
+    let columns = T::columns();
+    let mut text = String::from("INSERT INTO ");
+    push_quoted(&mut text, name);
+    text.push_str(" (");
+    push_names(&mut text, columns.as_slice());
+    text.push_str(") VALUES (");
+    push_places(&mut text, columns.as_slice());
+    text.push_str(")");
+    Statement { text, arguments: row.to_values() }
+}
+
+/// Gets all rows. `typed` reads the answer.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn select<T: Table>() -> Statement
+    ensures { result ≡ specs.statement (specs.select_text T-Table.name T-Row.columns) [] }
+{
+    Statement { text: select_text::<T>(), arguments: Vec::new() }
+}
+
+/// Gets the rows that have this value in this column. `typed` reads the answer.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn select_by<T: Table, K: Plain>(column: &str, value: K) -> Statement
+    requires { specs.has_column T-Row.columns column.now K-Plain.kind ≡ true }
+    ensures {
+        result
+            ≡ specs.statement (specs.select_text T-Table.name T-Row.columns ++ specs.condition column.now 1) (Some (K-Plain.written value) ∷ [])
+    }
+{
+    let mut text = select_text::<T>();
+    push_condition(&mut text, column, 1);
+    let mut arguments = Vec::new();
+    arguments.push(Some(value.to_text()));
+    Statement { text, arguments }
+}
+
+/// Puts this row in the place of every row that has this value in this column, also in tables that inherit from this one.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn update_by<T: Table, K: Plain>(column: &str, value: K, row: T) -> Statement
+    requires { specs.has_column T-Row.columns column.now K-Plain.kind ≡ true }
+    ensures {
+        result
+            ≡ specs.statement (specs.update_text T-Table.name T-Row.columns column.now) (T-Row.written row ++ Some (K-Plain.written value) ∷ [])
+    }
+{
+    let name = T::name();
+    let columns = T::columns();
+    let mut text = String::from("UPDATE ");
+    push_quoted(&mut text, name);
+    text.push_str(" SET ");
+    push_equations(&mut text, columns.as_slice());
+    push_condition(&mut text, column, columns.len() + 1);
+    let mut arguments = row.to_values();
+    arguments.push(Some(value.to_text()));
+    Statement { text, arguments }
+}
+
+/// Removes every row that has this value in this column, also in tables that inherit from this one.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn delete_by<T: Table, K: Plain>(column: &str, value: K) -> Statement
+    requires { specs.has_column T-Row.columns column.now K-Plain.kind ≡ true }
+    ensures { result ≡ specs.statement (specs.delete_text T-Table.name column.now) (Some (K-Plain.written value) ∷ []) }
+{
+    let mut text = String::from("DELETE FROM ");
+    push_quoted(&mut text, T::name());
+    push_condition(&mut text, column, 1);
+    let mut arguments = Vec::new();
+    arguments.push(Some(value.to_text()));
+    Statement { text, arguments }
+}
