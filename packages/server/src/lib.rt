@@ -128,6 +128,51 @@ fn is_broken(errno: isize) -> bool
     errno == 9 || errno == 14 || errno == 22 || errno == 88
 }
 
+/// Bytes yet to be written. Those that are written stay in memory until all are, so that a write moves no others.
+#[derive(Drop)]
+struct Outgoing {
+    bytes: Vec<u8>,
+    written: usize,
+}
+
+impl Model for Outgoing {
+    ghost Value = { List ℕ };
+    ghost Outgoing = { λ bytes written. drop written bytes };
+}
+
+impl Outgoing {
+    fn of(bytes: Vec<u8>) -> Outgoing
+        ensures { result ≡ bytes }
+    {
+        Outgoing { bytes, written: 0 }
+    }
+
+    fn as_slice(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        if self.written < self.bytes.len() { self.bytes.as_slice().split_at(self.written).1 } else { &[] }
+    }
+
+    fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.as_slice().len()
+    }
+
+    fn skip(&mut self, count: usize)
+        requires { count ≤ length self.old }
+        ensures { self.new ≡ drop count self.old }
+    {
+        let left = self.len();
+        if count < left {
+            self.written = self.bytes.len() - (left - count);
+        } else {
+            self.bytes = Vec::new();
+            self.written = 0;
+        }
+    }
+}
+
 /// What the server keeps for a connection that it has open.
 #[derive(Drop)]
 struct Connection {
@@ -139,7 +184,7 @@ struct Connection {
     /// `buffer` holds the head of a request, whose body is awaited.
     in_body: bool,
     /// The bytes yet to be written.
-    out: Vec<u8>,
+    out: Outgoing,
     /// The connection ends once `out` is written.
     is_ending: bool,
     /// epoll watches for room to write, and not for input.
@@ -165,7 +210,7 @@ impl Connection {
             continued: false,
             decoder: Decoder::fresh(),
             in_body: false,
-            out: Vec::new(),
+            out: Outgoing::of(Vec::new()),
             is_ending: false,
             writes: false,
             since: None,
@@ -265,7 +310,7 @@ fn write_out(file: u32, connection: &mut Connection) -> bool
           → specs.MayWrite (specs.service_from config served) peer connection.old.out
           → (after : specs.Server)
             × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
-            × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
+            × specs.Left server after file peer result (λ later. specs.HasWritten config served later connection.new)
                 (specs.MayEnd config served)
     }
 {
@@ -273,7 +318,7 @@ fn write_out(file: u32, connection: &mut Connection) -> bool
     match io::write(file, connection.out.as_slice()) {
         Ok(0) => false,
         Ok(written) => {
-            connection.out = connection.out.split_off(written);
+            connection.out.skip(written);
             connection.since = None;
             connection.still_since = None;
             connection.is_over = false;
@@ -293,12 +338,14 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
         specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
           → specs.Relates config served peer connection.old
+          → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
           → specs.Goes config served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
           → specs.Relates config served peer connection.old
+          → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
           → (after : specs.Server)
             × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
@@ -386,10 +433,12 @@ fn take_input<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, f
     connection.is_still = false;
     connection.buffer.extend_from_slice(chunk.split_at(count).0);
     let mut waits_for_body = false;
+    let mut out = Vec::new();
     let progress = converse(
         &config.limits, &config.body_limits, handler, journal, connection.buffer.as_slice(), connection.continued,
-        &mut connection.decoder, &mut waits_for_body, &mut connection.out,
+        &mut connection.decoder, &mut waits_for_body, &mut out,
     );
+    connection.out = Outgoing::of(out);
     match progress {
         Progress::Closed => {
             connection.is_ending = true;
@@ -437,7 +486,9 @@ fn give_up(poller: u32, file: u32, connection: &mut Connection) -> bool
     if connection.writes || !begins(connection.buffer.as_slice()) {
         return false;
     }
-    refuse(&Refusal::TimedOut, &mut connection.out);
+    let mut answer = Vec::new();
+    refuse(&Refusal::TimedOut, &mut answer);
+    connection.out = Outgoing::of(answer);
     connection.is_ending = true;
     connection.since = None;
     connection.still_since = None;
