@@ -1,0 +1,284 @@
+-- @req REQ-DB-007
+-- Whatever requests come with one key, one after the other while it is not deleted: one at most acts, and all that are told an answer are told the same.
+-- This is said of what `claim` and `finish` promise, and of what is assumed of the server in `specs/Once.antt`.
+from RattleGenerated.Prelude use
+  [], Bool, cond, eqb, Err, false, inl, inr, List, ltb, None, Ok, Option, refl, Some, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.specs.Hex use are_bytes, hex, hex_digit, hex_digit_value, unhex
+from Rattle.rill_db.specs.Lemmas.Rows use same_text
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Once use
+  Acted, ClaimedBy, Claims, EndsClaim, FinishesClaim, FinishesClaimIn, Follows, GivesClaim, History_of, KeyRow, Left_by, LooksUp, Repeated, Replied, TellsClaim, TellsEnd, TellsFound, TellsStop,
+  TellsInsert, TellsRow, Turn_of, Unanswered_row, Untold, acted, acts, all_told, claimed_with, found, found_for, found_in, in_transaction, is_row, not_stored,
+  replied, shown, taken
+from Rattle.rill_db.specs.Scram use rest_after
+from Rattle.rill_db.specs.Transaction use Told
+from Rattle.rill_db.types use
+  Again, Committed, Different, Ended, Failed, First, Held, Idle, New, NotClaimed, NotFound, NotStored, NotTaken, Nothing, Odd, Open, OtherRequest,
+  Rejected, RolledBack, Same, Table, Unknown, once-Claim as Claim, once-Claimed as Claimed, once-Failure as Failure, once-Finished as Finished,
+  once-Taken as Taken, session-Session as Session, transaction-Transaction as Transaction
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.Path use ap, subst, sym, ◌∙◌
+
+digit_back : (n : ℕ) → n < 16 → hex_digit_value (hex_digit n) ≡ Some n
+digit_back n small = grind
+
+-- @req REQ-DB-007
+pub hex_back : (bytes : Bytes) → are_bytes bytes ≡ true → unhex (hex bytes) ≡ Some bytes
+hex_back [] _ = refl
+hex_back (byte ∷ bytes) are =
+  let whole : byte / 16 * 16 + byte % 16 ≡ byte = omega in
+  let small : byte < 256 = grind in
+  let more : are_bytes bytes ≡ true = grind in
+  rw (digit_back (byte / 16) omega, digit_back (byte % 16) omega, hex_back bytes more, whole) refl
+
+text_is : (wanted text : Bytes) → is_text wanted text ≡ true → wanted ≡ text
+text_is [] [] _ = refl
+text_is [] (_ ∷ _) is = absurd (cc is)
+text_is (_ ∷ _) [] is = absurd (cc is)
+text_is (one ∷ wanted) (other ∷ text) is = go (text_is wanted text) (eqb one other) refl is
+  where
+    go : (is_text wanted text ≡ true → wanted ≡ text) → (test : Bool) → eqb one other ≡ test
+      → elim (cond test (rest_after wanted text) None) [ Some [] ↦ true | Some (_ ∷ _) ↦ false | None ↦ false ] ≡ true
+      → one ∷ wanted ≡ other ∷ text
+    go more true same rest = let first : one ≡ other = grind in rw (first, more rest) refl
+    go _ false _ wrong = absurd (cc wrong)
+
+found_kept : (request first answer : Bytes) → are_bytes first && are_bytes answer ≡ true
+    → found_in request ((Some (hex first) ∷ Some (hex answer) ∷ []) ∷ []) ≡ found_for request (Some first) (Some answer)
+found_kept request first answer are = rw (hex_back first grind, hex_back answer grind) refl
+
+gives_found : (transaction : Transaction) (row : Bytes × Option Bytes) (key request : Bytes)
+    → is_row row ≡ true → GivesClaim (Some row) key request (claimed_with transaction (found_in request ((Some (hex row.0) ∷ shown row.1 ∷ []) ∷ [])))
+gives_found _ (_, None) _ _ _ = tt
+gives_found transaction (first, Some answer) key request are =
+  subst (λ found. GivesClaim (Some (first, Some answer)) key request (claimed_with transaction found)) (sym (found_kept request first answer are))
+    (go (is_text request first) refl (is_utf8 answer))
+  where
+    go : (test : Bool) → is_text request first ≡ test → (valid : Bool)
+      → GivesClaim (Some (first, Some answer)) key request
+          (claimed_with transaction (cond test (elim (cond valid (Some answer) None) [ None ↦ NotFound Odd | Some text ↦ Same text ]) Different))
+    go true is true = ap (λ text. Some (text, Some answer)) (sym (text_is request first is))
+    go true _ false = tt
+    go false is _ = ((first, Some answer), refl, is)
+
+gives_told : (transaction : Transaction) (row : KeyRow) (key request : Bytes) (told : Told) → TellsRow row told
+    → GivesClaim row key request (claimed_with transaction (found request told))
+gives_told _ None _ _ _ tells = absurd tells
+gives_told transaction (Some row) key request (Ok (Table table, Open)) tells =
+  subst (λ rows. GivesClaim (Some row) key request (claimed_with transaction (found_in request rows))) (sym tells.0)
+    (gives_found transaction row key request tells.1)
+gives_told _ (Some _) _ _ (Ok (Table _, Idle)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Table _, Failed)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Nothing, _)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Rejected _ _, _)) _ = tt
+gives_told _ (Some _) _ _ (Err _) _ = tt
+
+is_new : (row : KeyRow) (told : Told) → TellsInsert row told → taken told ≡ New → row ≡ None
+is_new None _ _ _ = refl
+is_new (Some _) _ tells new = absurd (tells new)
+
+-- If the server is as it is assumed to be, `claim` gives what the row for the key says.
+-- @req REQ-DB-007
+pub claims_rightly : {old : Session} {key request : Bytes} {before after : List Exchange} (row : KeyRow) (out : Claimed)
+    (claims : Claims old key request before after out) → TellsClaim row claims → GivesClaim row key request out
+claims_rightly {key = key} {request = request} {after = after} row out claims tells =
+  go (taken claims.2) refl claims.4 tells.1
+  where
+    go : (it : Taken) → taken claims.2 ≡ it → (claimed : ClaimedBy claims.1 key request claims.0 after it out) → TellsFound row it claimed
+      → GivesClaim row key request out
+    go New is claimed _ = subst (GivesClaim row key request) (sym claimed.1) (is_new row claims.2 tells.0 is, refl, refl)
+    go Held _ claimed found_row =
+      subst (GivesClaim row key request) (sym claimed.3) (gives_told (in_transaction claimed.0) row key request claimed.1 found_row)
+    go (NotTaken _) _ claimed _ = subst (GivesClaim row key request) (sym claimed.1) tt
+
+-- An answer that was stored is found again, if it is text.
+-- @req REQ-DB-007
+pub finds_again : (request answer : Bytes) → are_bytes request && are_bytes answer ≡ true → is_utf8 answer ≡ true
+    → found_in request ((Some (hex request) ∷ Some (hex answer) ∷ []) ∷ []) ≡ Same answer
+finds_again request answer are valid = found_kept request request answer are ∙ rw (same_text request, valid) refl
+
+-- A request that comes again is given the answer, if the server tells of the row at all.
+-- @req REQ-DB-007
+pub gives_again : {old : Session} {key request : Bytes} {before after : List Exchange} (answer : Bytes) (out : Claimed)
+    (claims : Claims old key request before after out) → is_utf8 answer ≡ true → TellsClaim (Some (request, Some answer)) claims
+    → LooksUp (taken claims.2) claims.4 → (transaction : Transaction) × (out ≡ Again transaction answer)
+gives_again {key = key} {request = request} {after = after} answer out claims valid tells looks = go (taken claims.2) claims.4 tells.1 looks
+  where
+    go : (it : Taken) (claimed : ClaimedBy claims.1 key request claims.0 after it out) → TellsFound (Some (request, Some answer)) it claimed
+      → LooksUp it claimed → (transaction : Transaction) × (out ≡ Again transaction answer)
+    go New _ _ none = absurd none
+    go (NotTaken _) _ _ none = absurd none
+    go Held (now, told, _, is) row (table, found_table) =
+      let rows : TellsRow (Some (request, Some answer)) (Ok (Table table, Open)) = subst (TellsRow (Some (request, Some answer))) found_table row in
+      let same : found request told ≡ Same answer =
+        ap (found request) found_table ∙ ap (found_in request) rows.0 ∙ finds_again request answer rows.1 valid in
+      (in_transaction now, is ∙ ap (claimed_with (in_transaction now)) same)
+
+-- If `finish` goes on to commit, the row is the request with its answer.
+-- @req REQ-DB-007
+pub stores_rightly : (request answer : Bytes) (row : KeyRow) (told : Told) → not_stored request answer told ≡ None → TellsRow row told
+    → row ≡ Some (request, Some answer)
+stores_rightly _ _ None _ _ tells = absurd tells
+stores_rightly request answer (Some (first, None)) (Ok (Table table, Open)) is tells = absurd (cc (rw tells.0 at is))
+stores_rightly request answer (Some (first, Some kept)) (Ok (Table table, Open)) is tells =
+  go (is_text request first) refl (is_utf8 kept) (is_text answer kept) refl
+    (rw (tells.0, found_kept request first kept tells.1) at is)
+  where
+    go : (same : Bool) → is_text request first ≡ same → (valid : Bool) → (as_sent : Bool) → is_text answer kept ≡ as_sent
+      → elim (cond same (elim (cond valid (Some kept) None) [ None ↦ NotFound Odd | Some text ↦ Same text ]) Different)
+          [ Same text ↦ cond (is_text answer text) None (Some Odd) | Different ↦ Some Odd | NotFound failure ↦ Some failure ] ≡ None
+      → ◌≡◌ {A = KeyRow} (Some (first, Some kept)) (Some (request, Some answer))
+    go true same true true sent _ = rw (text_is request first same, text_is answer kept sent) refl
+    go true _ true false sent stored = absurd (cc (sent, stored))
+    go true _ false _ _ stored = absurd (cc stored)
+    go false _ _ _ _ stored = absurd (cc stored)
+stores_rightly _ _ (Some _) (Ok (Table _, Idle)) is _ = absurd (cc is)
+stores_rightly _ _ (Some _) (Ok (Table _, Failed)) is _ = absurd (cc is)
+stores_rightly _ _ (Some _) (Ok (Nothing, _)) is _ = absurd (cc is)
+stores_rightly _ _ (Some _) (Ok (Rejected _ _, _)) is _ = absurd (cc is)
+stores_rightly _ _ (Some _) (Err _) is _ = absurd (cc is)
+
+ends_stored : (session : Session) (before after : List Exchange) (failure : Option Failure) (ended : Session × Finished) (how : _)
+    → EndsClaim session before after failure ended → ended.1 ≡ Ended how → failure ≡ None
+ends_stored _ _ _ None _ _ _ _ = refl
+ends_stored _ _ _ (Some _) _ _ (_, _, _, is) ends = absurd (cc (ap (λ it. it.1) is, ends))
+
+-- What a turn leaves when the key had no row: none still, or one that holds the answer that was told, if one was.
+abbrev Begun : KeyRow → Replied → Type 0
+Begun next reply =
+  ((next ≡ None) × (reply ≡ Untold))
+    ⊎ ((kept : Bytes × Option Bytes) × (next ≡ Some kept) × ((reply ≡ Untold) ⊎ ((answer : Bytes) × (reply ≡ Acted answer) × (kept.1 ≡ Some answer))))
+
+unanswered : (request : Bytes) (next : KeyRow) (reply : Replied) → Unanswered_row request next → reply ≡ Untold → Begun next reply
+unanswered _ _ _ (inl none) untold = inl (none, untold)
+unanswered request _ _ (inr left) untold = inr ((request, None), left, inl untold)
+
+some_row : (next : KeyRow) (reply : Replied) (told : Told) → TellsRow next told → reply ≡ Untold → Begun next reply
+some_row None _ _ tells _ = absurd tells
+some_row (Some kept) _ _ _ untold = inr (kept, refl, inl untold)
+
+finished : (claim : Claim) (answer : Bytes) (before after : List Exchange) (out : Session × Finished) (finishes : FinishesClaim claim answer before after out)
+    (next : KeyRow) (reply : Replied) → TellsEnd claim.request next finishes.2 out.1 → reply ≡ replied answer out.1 → Begun next reply
+finished claim answer before after out finishes next reply = go out.1 refl
+  where
+    go : (how : Finished) → out.1 ≡ how → TellsEnd claim.request next finishes.2 how → reply ≡ replied answer how → Begun next reply
+    go (Ended Committed) is tells acted =
+      inr ((claim.request, Some answer),
+        stores_rightly claim.request answer next finishes.2
+          (ends_stored finishes.1 finishes.0 after (not_stored claim.request answer finishes.2) out Committed finishes.4 is) tells,
+        inr (answer, acted, refl))
+    go (Ended (RolledBack _)) _ none untold = inl (none, untold)
+    go (Ended (Unknown _)) _ (inl none) untold = inl (none, untold)
+    go (Ended (Unknown _)) _ (inr tells) untold = some_row next reply finishes.2 tells untold
+    go (NotStored _) _ left untold = unanswered claim.request next reply left untold
+
+stopped : (claim : Claim) (answer : Bytes) {before after : List Exchange} (stops : FinishesClaimIn claim answer before after) (next : KeyRow) (reply : Replied)
+    → TellsStop claim next stops → reply ≡ Untold → Begun next reply
+stopped claim _ (inl _) next reply left untold = unanswered claim.request next reply left untold
+stopped claim answer (inr (_, _, told, _, _)) next reply left untold = go (not_stored claim.request answer told) left
+  where
+    go : (out : Option Failure) → Left_by claim.request next told out → Begun next reply
+    go None (inl none) = inl (none, untold)
+    go None (inr tells) = some_row next reply told tells untold
+    go (Some _) left = unanswered claim.request next reply left untold
+
+begins : (key : Bytes) (next : KeyRow) (reply : Replied) → Turn_of key None next reply → Begun next reply
+begins key next reply (old, request, before, after, out, claims, tells, follows) = go out (claims_rightly None out claims tells) follows
+  where
+    go : (out : Claimed) → GivesClaim None key request out → Follows None next out reply → Begun next reply
+    go (First claim) _ (inl (later, answer, from_here, to_there, ended, _, _, finishes, ends, is)) =
+      finished later answer from_here to_there ended finishes next reply ends is
+    go (First claim) _ (inr (inl (left, untold))) = unanswered claim.request next reply left untold
+    go (First claim) _ (inr (inr (later, answer, _, _, _, _, stops, left, untold))) = stopped later answer stops next reply left untold
+    go (Again _ _) is _ = absurd (cc is)
+    go (OtherRequest _) (_, is, _) _ = absurd (cc is)
+    go (NotClaimed _ _) _ (same, untold) = inl (same, untold)
+
+abbrev Goes_on : (row : Bytes × Option Bytes) → KeyRow → Replied → Type 0
+Goes_on row next reply = (next ≡ Some row) × ((reply ≡ Untold) ⊎ ((answer : Bytes) × (reply ≡ Repeated answer) × (row.1 ≡ Some answer)))
+
+goes_on : (key : Bytes) (row : Bytes × Option Bytes) (next : KeyRow) (reply : Replied) → Turn_of key (Some row) next reply → Goes_on row next reply
+goes_on key row next reply (old, request, before, after, out, claims, tells, follows) = go out (claims_rightly (Some row) out claims tells) follows
+  where
+    go : (out : Claimed) → GivesClaim (Some row) key request out → Follows (Some row) next out reply → Goes_on row next reply
+    go (First _) (none, _, _) _ = absurd (cc none)
+    go (Again _ answer) is (same, repeated) = (same, inr (answer, repeated, cc is))
+    go (OtherRequest _) _ (same, untold) = (same, inl untold)
+    go (NotClaimed _ _) _ (same, untold) = (same, inl untold)
+
+none_acted : (key : Bytes) (row : Bytes × Option Bytes) (next : KeyRow) (reply : Replied) (turn : Turn_of key (Some row) next reply) → acted turn.4 next ≡ 0
+none_acted key row next reply (old, request, before, after, out, claims, tells, follows) = go out (claims_rightly (Some row) out claims tells)
+  where
+    go : (out : Claimed) → GivesClaim (Some row) key request out → acted out next ≡ 0
+    go (First _) (none, _, _) = absurd (cc none)
+    go (Again _ _) _ = refl
+    go (OtherRequest _) _ = refl
+    go (NotClaimed _ _) _ = refl
+
+-- Once the key has a row, whether or not its request was told so, no other request with this key acts.
+-- @req REQ-DB-007
+pub none_acts_after : (key : Bytes) (row : Bytes × Option Bytes) (replies : List Replied) (history : History_of key (Some row) replies)
+    → acts key (Some row) replies history ≡ 0
+none_acts_after _ _ [] _ = refl
+none_acts_after key row (reply ∷ _) (None, turn, _) = absurd (cc (goes_on key row None reply turn).0)
+none_acts_after key row (reply ∷ replies) (Some held, turn, more) =
+  omega (none_acted key row (Some held) reply turn, none_acts_after key held replies more)
+
+all_kept : (key : Bytes) (row : Bytes × Option Bytes) (answer : Bytes) (replies : List Replied) → ((told : Bytes) → row.1 ≡ Some told → told ≡ answer)
+    → History_of key (Some row) replies → all_told answer replies
+all_kept _ _ _ [] _ _ = tt
+all_kept key row answer (reply ∷ replies) same (next, turn, more) =
+  let on = goes_on key row next reply turn in
+  go on.1 (all_kept key row answer replies same (subst (λ row. History_of key row replies) on.0 more))
+  where
+    go : (reply ≡ Untold) ⊎ ((told : Bytes) × (reply ≡ Repeated told) × (row.1 ≡ Some told)) → all_told answer replies → all_told answer (reply ∷ replies)
+    go (inl is) rest = rw is rest
+    go (inr (told, is, kept)) rest = rw is (same told kept, rest)
+
+one_acted : (out : Claimed) (next : KeyRow) → acted out next ≤ 1
+one_acted (First _) (Some _) = omega
+one_acted (First _) None = omega
+one_acted (Again _ _) _ = omega
+one_acted (OtherRequest _) _ = omega
+one_acted (NotClaimed _ _) _ = omega
+
+none_left : (out : Claimed) → acted out None ≡ 0
+none_left (First _) = refl
+none_left (Again _ _) = refl
+none_left (OtherRequest _) = refl
+none_left (NotClaimed _ _) = refl
+
+-- @req REQ-DB-007
+pub acts_once : (key : Bytes) (replies : List Replied) (history : History_of key None replies) → acts key None replies history ≤ 1
+acts_once _ [] _ = omega
+acts_once key (_ ∷ replies) (None, turn, more) = omega (none_left turn.4, acts_once key replies more)
+acts_once key (_ ∷ replies) (Some row, turn, more) = omega (one_acted turn.4 (Some row), none_acts_after key row replies more)
+
+-- Once an answer is committed, all are told that one, also if the reply to its commit was lost.
+-- @req REQ-DB-007
+pub told_what_is_kept : (key request answer : Bytes) (replies : List Replied) → History_of key (Some (request, Some answer)) replies → all_told answer replies
+told_what_is_kept key request answer replies history = all_kept key (request, Some answer) answer replies (λ _ same. cc same) history
+
+kept_answer : Option Bytes → Bytes
+kept_answer None = []
+kept_answer (Some answer) = answer
+
+is_kept_answer : (kept : Option Bytes) (told : Bytes) → kept ≡ Some told → told ≡ kept_answer kept
+unfolding kept_answer
+is_kept_answer None _ is = absurd (cc is)
+is_kept_answer (Some _) _ is = cc is
+
+-- @req REQ-DB-007
+pub told_the_same : (key : Bytes) (replies : List Replied) → History_of key None replies → (answer : Bytes) × all_told answer replies
+told_the_same _ [] _ = ([], tt)
+told_the_same key (reply ∷ replies) (next, turn, more) =
+  go (begins key next reply turn) (λ is. told_the_same key replies (subst (λ row. History_of key row replies) is more))
+  where
+    go : Begun next reply → (next ≡ None → (answer : Bytes) × all_told answer replies) → (answer : Bytes) × all_told answer (reply ∷ replies)
+    go (inl (none, is)) rest = let (answer, told) = rest none in (answer, rw is told)
+    go (inr (kept, held, said)) _ =
+      let others = all_kept key kept (kept_answer kept.1) replies (is_kept_answer kept.1) (subst (λ row. History_of key row replies) held more) in
+      (kept_answer kept.1,
+        elim said [ inl is ↦ rw is others | inr (told, is, same) ↦ rw is (is_kept_answer kept.1 told same, others) ])
