@@ -1,7 +1,8 @@
 -- The turns of an application, as the server's calls and what it read place them.
 from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use None, Some
-from native.List use drop, drop-drop
+from native.List use drop, drop-drop, length, length-append
+from std.Bool use false
 from std.List use [], List, append_assoc, append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -12,12 +13,12 @@ from Rattle.rill_http.specs.Lemmas.Conversing use head-within
 from Rattle.rill_http.specs.Lemmas.Extends use answered-then
 from Rattle.rill_http.specs.Lemmas.Turns use answered-more, moved-turns, moved_by-append, newest-turn, old_or_newest, turns-grow, turns_start_early
 from Rattle.rill_http.specs.Parsing use Limits
-from Rattle.rill_http.specs.Turns use Acts, Asked, Begins, Takes, Turn, from_turns, moved_by, none_taken, taken
-from Rattle.rill_server.specs.Accounts use Dealings, IsNext, Runs, Served, ServedBelow, asks_next, from_served, served_on, serves_next
-from Rattle.rill_server.specs.Answering use IsAsking, confined
+from Rattle.rill_http.specs.Turns use Acts, Begins, Takes, Turn, from_turns, moved_by, none_taken, taken
+from Rattle.rill_server.specs.Accounts use Dealings, IsNext, Runs, Served, ServedBelow, asks_next, from_served, most_unsent, served_on, serves_next
+from Rattle.rill_server.specs.Answering use AskedInTime, IsAsking, confined
 from Rattle.rill_server.specs.Conversations use Config
 from Rattle.rill_server.specs.Holding use HasRun
-from Rattle.rill_server.specs.Loop use Peer, Server, Stage, asking, peer_at, serving
+from Rattle.rill_server.specs.Loop use Peer, Server, Stage, asking, is_out, peer_at, serving
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 
@@ -38,7 +39,7 @@ served-turns _ [] found = absurd found
 served-turns accepted_at (_ ∷ _) (inl here) = inl (ap (λ t. record { accepted_at = accepted_at; turn = t }) here)
 served-turns accepted_at (_ ∷ later) (inr there) = inr (served-turns accepted_at later there)
 
-served_on-append : (accepted_at : ℕ) (turns more : List Turn)
+pub served_on-append : (accepted_at : ℕ) (turns more : List Turn)
     → served_on accepted_at (turns ++ more) ≡ served_on accepted_at turns ++ served_on accepted_at more
 served_on-append _ [] _ = refl
 served_on-append accepted_at (turn ∷ later) more =
@@ -82,11 +83,32 @@ answered-narrow limits body_limits replies narrower
       (answered-narrow limits body_limits replies narrower earlier (λ start request reply early. narrow start request reply (omega (early))))
       parsed accepted read stays given (narrow consumed _ given (omega (sized)) allowed.0, allowed.1, allowed.2)
 
+pub asked_in_time-next : (limits : Limits) (body_limits : BodyLimits) (sent : ℕ) (input : Bytes) (turns : List Turn) (turn : Turn) (written : Bytes)
+    → AskedInTime limits body_limits sent input turns → Answered limits body_limits (from_turns turns) input turn.start written
+    → length written < sent + most_unsent → Begins limits body_limits input turn.start turn.request
+    → AskedInTime limits body_limits sent input (turns ++ [ turn ])
+asked_in_time-next limits body_limits sent input turns turn written asked answered few begins start request reply found =
+    let widen : (start : ℕ) (request : Request) (reply : Reply) → from_turns turns start request reply → from_turns (turns ++ [ turn ]) start request reply =
+          λ _ _ _. turns-grow turns turn in
+    elim (old_or_newest turns turn found) [
+    | inl old ↦
+        let (earlier, before, begun, short) = asked start request reply old in
+        (earlier, answered-more limits body_limits (from_turns turns) (from_turns (turns ++ [ turn ])) widen before, begun, short)
+    | inr newest ↦
+        subst (λ t. (written : Bytes) × Answered limits body_limits (from_turns (turns ++ [ turn ])) input t.start written
+            × Begins limits body_limits input t.start t.request × (length written < sent + most_unsent)) newest
+          (written, answered-more limits body_limits (from_turns turns) (from_turns (turns ++ [ turn ])) widen answered, begins, few)
+    ]
+
 mod _ {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : Stage) (before : List Exchange) (first : Journal)
     (served : List Served) (calls : List Exchange) (server : Server) (file : ℕ) (peer : Peer) (unread : server.now ≡ None)
     (here : peer_at server file ≡ Some peer) (skipped : ℕ) (written : Bytes)
     (below : ServedBelow served peer.accepted_at skipped)
-    (answered : Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input skipped written) where
+    (answered : Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input skipped written)
+    (usable : peer.is_spent ≡ false) (sent : ℕ) (owed : length written + sent ≤ length peer.output)
+    (in_time : (replies : PlacedReplies) (at : ℕ) (written : Bytes) (request : Request)
+      → Answered config.limits config.body_limits replies peer.input (skipped + at) written
+      → Begins config.limits config.body_limits peer.input (skipped + at) request → is_out peer ≡ false) where
   abbrev pub with_turns : List Turn → List Served
   with_turns turns = served ++ served_on peer.accepted_at (moved_by skipped turns)
 
@@ -105,8 +127,8 @@ mod _ {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : St
   -- The request after `turns` that the application comes to next.
   is-next : {first last : Journal × List Exchange} (turns : List Turn) {bound : ℕ} (at : ℕ) (request : Request) (so_far : Bytes) → Takes Turned first turns bound last
       → bound ≤ at → Answered config.limits config.body_limits (from_turns turns) (drop skipped peer.input) at so_far
-      → Begins config.limits config.body_limits (drop skipped peer.input) at request → IsNext config (with_turns turns) peer (skipped + at) request
-  is-next turns {bound} at request so_far takes ordered reached begins =
+      → length so_far < sent + most_unsent → Begins config.limits config.body_limits (drop skipped peer.input) at request → IsNext config (with_turns turns) peer (skipped + at) request
+  is-next turns {bound} at request so_far takes ordered reached few begins =
       let known = with_turns turns in
       let replies = from_served known peer.accepted_at in
       let widen : (start : ℕ) (request : Request) (reply : Reply) → from_turns turns start request reply → replies (skipped + start) request reply =
@@ -118,21 +140,22 @@ mod _ {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : St
               (answered-more config.limits config.body_limits (from_turns turns) (skipping skipped replies) widen reached) in
       let rest : drop at (drop skipped peer.input) ≡ drop (skipped + at) peer.input = drop-drop at skipped peer.input in
       let begun : Begins config.limits config.body_limits peer.input (skipped + at) request = rw (← rest) begins in
-      ( below-more served _ peer.accepted_at (skipped + at)
+      ( usable, in_time replies at (written ++ so_far) request whole begun,
+        below-more served _ peer.accepted_at (skipped + at)
           (below-later served peer.accepted_at skipped (skipped + at) omega below)
           (below-later _ peer.accepted_at (skipped + bound) (skipped + at) (omega (ordered)) (turns-below peer.accepted_at skipped takes)),
-        (written ++ so_far, whole), begun )
+        (written ++ so_far, whole, omega (length-append written so_far, few, owed)), begun )
 
   -- `converse` took `turns` for what comes after the first `skipped` bytes.
   pub runs-turns : {between last : Journal × List Exchange} {turns : List Turn} {bound : ℕ} → Takes Turned between turns bound last
-      → Asked config.limits config.body_limits (drop skipped peer.input) turns
+      → AskedInTime config.limits config.body_limits sent (drop skipped peer.input) turns
       → Runs config acts start before first served between.0 between.1 (serving server)
       → Runs config acts start before first (with_turns turns) last.0 last.1 (serving server)
   runs-turns {between} none_taken _ runs =
       subst (λ served. Runs config acts start before first served between.0 between.1 (serving server)) (sym (append-nil served)) runs
   runs-turns {last} (taken turns bound middle _ turn takes ordered gives) asked runs =
       let known = with_turns turns in
-      let (so_far, reached, begins) = asked turn.start turn.request turn.reply (newest-turn turns turn) in
+      let (so_far, reached, begins, few) = asked turn.start turn.request turn.reply (newest-turn turns turn) in
       let narrow : (start : ℕ) (request : Request) (reply : Reply) → start < turn.start → from_turns (turns ++ [ turn ]) start request reply
               → from_turns turns start request reply =
             λ start request reply early found.
@@ -141,25 +164,25 @@ mod _ {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : St
               | inr newest ↦ let same = ap (λ t. t.start) newest in absurd (omega (early, same))
               ] in
       let sooner = answered-narrow config.limits config.body_limits (from_turns (turns ++ [ turn ])) (from_turns turns) reached narrow in
-      let earlier : Asked config.limits config.body_limits (drop skipped peer.input) turns =
+      let earlier : AskedInTime config.limits config.body_limits sent (drop skipped peer.input) turns =
             λ start request reply found.
-              let (written, reached, begins) = asked start request reply (turns-grow turns turn found) in
+              let (written, reached, begins, few) = asked start request reply (turns-grow turns turn found) in
               let early = turns_start_early takes found in
               ( written,
                 answered-narrow config.limits config.body_limits (from_turns (turns ++ [ turn ])) (from_turns turns) reached
                   (λ other request reply before found. narrow other request reply (omega (before, early, ordered)) found),
-                begins ) in
+                begins, few ) in
       subst (λ served. Runs config acts start before first served last.0 last.1 (serving server)) (one-more turns turn)
         (serves_next known middle.0 last.0 middle.1 last.1 server file peer (record turn { start = skipped + turn.start })
           (runs-turns takes earlier runs) unread here
-          (is-next turns turn.start turn.request so_far takes ordered sooner begins) (gives.0.0, gives.1, gives.2) gives.0.1)
+          (is-next turns turn.start turn.request so_far takes ordered sooner few begins) (gives.0.0, gives.1, gives.2) gives.0.1)
 
   -- `converse` is in the middle of a request.
   pub runs-asking : {between : Journal × List Exchange} {calls : List Exchange}
-      → IsAsking config.limits config.body_limits acts config.database (drop skipped peer.input) between calls
+      → IsAsking config.limits config.body_limits acts config.database sent (drop skipped peer.input) between calls
       → Runs config acts start before first served between.0 between.1 (serving server)
       → (last : Journal) × HasRun config acts start before calls first last
-  runs-asking {calls} (turns, bound, middle, takes, asked, at, ordered, so_far, reached, request, begins, asks, address, is, made) runs =
+  runs-asking {calls} (turns, bound, middle, takes, asked, at, ordered, so_far, reached, few, request, begins, asks, address, is, made) runs =
       ( middle.0, ( with_turns turns, asking server,
         asks_next (with_turns turns) middle.0 middle.1 calls server file peer (skipped + at) request address (runs-turns takes asked runs) unread here
-          (is-next turns at request so_far takes ordered reached begins) asks is made ) )
+          (is-next turns at request so_far takes ordered reached few begins) asks is made ) )
