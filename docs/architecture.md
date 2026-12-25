@@ -165,7 +165,7 @@ A PostgreSQL v3 protocol machine and driver, using only the extended query proto
 
 ### rill-server
 
-`Settings::from_environment` reads a server's limits, times and port from the environment that its program starts with, such as `RILL_PORT` and `RILL_MAX_BODY`. It opens no file. Its contract gives the result as a function of the environment. A variable that is left out keeps its default. A value that is no number or out of its range is an error that names the variable, and so are one that is there twice and any other name that starts with `RILL_`. The settings it returns are ones that `run_with` takes.
+`Settings::from_environment` reads a server's limits, times and port from the environment that its program starts with, such as `RILL_PORT` and `RILL_MAX_BODY`. It opens no file. Its contract gives the result as a function of the environment. A variable that is left out keeps its default. A value that is no number or out of its range is an error that names the variable, and so are one that is there twice and any other name that starts with `RILL_`. The settings it returns are ones that `run_with` takes. `Fault::message` is a line for the operator. In `examples/configured`, the contract of `main` says that the program serves with just the settings that its environment gives, or tells of the fault on standard error and opens no socket.
 
 ### rill-spec, rill-verify, rill-cli
 

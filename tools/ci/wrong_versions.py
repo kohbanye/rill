@@ -37,8 +37,8 @@ REFUSED = 1
 
 
 def script_of(source):
-    package = source.split("/")[1]
-    return "packages/{0}/rill_{0}.dev".format(package)
+    folder, crate = source.split("/")[:2]
+    return "{}/{}/{}{}.dev".format(folder, crate, "rill_" if folder == "packages" else "", crate)
 
 
 def overlay(runfiles, copy, source, text):
