@@ -1,0 +1,118 @@
+-- What calls on one connection leave of a server, and how runs go on.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleGenerated.Prelude use None, Option, Some
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or, length, set
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], List, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from Rattle.rill_server.specs.Conversations use Service
+from Rattle.rill_server.specs.Holding use Changes, Left
+from Rattle.rill_server.specs.Loop use Peer, Server, Stage, Steps, begun, holds_file, peer_at, stepped, without
+
+pub steps-then : {service : Service} {start stage : Stage} {before calls after : List Exchange} {later : Stage}
+    → Steps service start before calls stage → Steps service stage calls after later → Steps service start before after later
+steps-then steps begun = steps
+steps-then steps (stepped calls stage later call more next_is may) = stepped calls stage later call (steps-then steps more) next_is may
+
+pub eqb-self : (it : ℕ) → eqb it it ≡ true
+eqb-self it = (eqb-eq-true_iff it it).1 refl
+
+pub length-set : {A : Type 0} (list : List A) (place : ℕ) (it : A) → length (set list place it) ≡ length list
+length-set [] zero _ = refl
+length-set [] (suc _) _ = refl
+length-set (_ ∷ _) zero _ = refl
+length-set (_ ∷ rest) (suc place) it = ap suc (length-set rest place it)
+
+pub set-here : {A : Type 0} (list : List A) (place : ℕ) (it none : A) → place < length list → get_or (set list place it) place none ≡ it
+set-here [] _ _ _ never = absurd (omega (never))
+set-here (_ ∷ _) zero _ _ _ = refl
+set-here (_ ∷ rest) (suc place) it none inside = set-here rest place it none (omega (inside))
+
+pub set-others : {A : Type 0} (list : List A) (place other : ℕ) (it none : A) → eqb other place ≡ false
+    → get_or (set list place it) other none ≡ get_or list other none
+set-others [] zero _ _ _ _ = refl
+set-others [] (suc _) _ _ _ _ = refl
+set-others (_ ∷ _) zero zero _ _ same = absurd (grind (same))
+set-others (_ ∷ _) zero (suc _) _ _ _ = refl
+set-others (_ ∷ _) (suc _) zero _ _ _ = refl
+set-others (_ ∷ rest) (suc place) (suc other) it none apart = set-others rest place other it none (grind (apart))
+
+pub inside : (places : List (Option Peer)) (place : ℕ) (peer : Peer) → get_or places place None ≡ Some peer → place < length places
+inside [] zero _ never = absurd (cc (never))
+inside [] (suc _) _ never = absurd (cc (never))
+inside (_ ∷ _) zero _ _ = omega
+inside (_ ∷ rest) (suc place) peer is = omega (inside rest place peer is)
+
+pub without-here : (files : List ℕ) (file : ℕ) → holds_file (without files file) file ≡ false
+without-here [] _ = refl
+without-here (one ∷ rest) file = by (without-here rest file) (eqb one file) refl
+  where
+    by : holds_file (without rest file) file ≡ false → (same : Bool) → eqb one file ≡ same → holds_file (without (one ∷ rest) file) file ≡ false
+    by gone true is = rw is gone
+    by gone false is = rw (is, is) gone
+
+pub without-others : (files : List ℕ) (file other : ℕ) → eqb other file ≡ false → holds_file (without files file) other ≡ holds_file files other
+without-others [] _ _ _ = refl
+without-others (one ∷ rest) file other apart = by (without-others rest file other apart) (eqb one file) refl
+  where
+    by : holds_file (without rest file) other ≡ holds_file rest other → (same : Bool) → eqb one file ≡ same → holds_file (without (one ∷ rest) file) other ≡ holds_file (one ∷ rest) other
+    by same true is =
+        let gone : eqb one other ≡ false = grind (is, apart) in
+        rw (is, gone) same
+    by same false is = rw is (ap (eqb one other ||◌) same)
+
+-- The server after a call on the connection at `file`, which leaves `later` there. A call other than of `epoll_ctl`
+-- deals with what epoll reported.
+abbrev pub after_turn : Server → (file : ℕ) → Option Peer → Server
+after_turn server file later = record server { now = None; peers = set server.peers file later; ready = without server.ready file }
+
+abbrev pub after_watch : Server → (file : ℕ) → Option Peer → Server
+after_watch server file later = record server { now = None; peers = set server.peers file later }
+
+mod _ (server : Server) (file : ℕ) (peer : Peer) (here : peer_at server file ≡ Some peer) (later : Option Peer) where
+  pub turn-changes : Changes server (after_turn server file later) file later
+  turn-changes = record {
+    same_listener = refl; same_poller = refl; same_size = length-set server.peers file later;
+    others = λ other apart. set-others server.peers file other later None apart;
+    here = set-here server.peers file later None (inside server.peers file peer here);
+    others_ready = λ other apart. without-others server.ready file other apart;
+    still_ready = λ ready. absurd (cc (without-here server.ready file, ready));
+  }
+
+  pub watch-changes : Changes server (after_watch server file later) file later
+  watch-changes = record {
+    same_listener = refl; same_poller = refl; same_size = length-set server.peers file later;
+    others = λ other apart. set-others server.peers file other later None apart;
+    here = set-here server.peers file later None (inside server.peers file peer here);
+    others_ready = λ _ _. refl; still_ready = λ ready. ready;
+  }
+
+pub changes-then : {server middle after : Server} {file : ℕ} {between later : Option Peer}
+    → Changes server middle file between → Changes middle after file later → Changes server after file later
+changes-then first second = record {
+  same_listener = second.same_listener ∙ first.same_listener; same_poller = second.same_poller ∙ first.same_poller;
+  same_size = second.same_size ∙ first.same_size;
+  others = λ other apart. second.others other apart ∙ first.others other apart;
+  here = second.here;
+  others_ready = λ other apart. second.others_ready other apart ∙ first.others_ready other apart;
+  still_ready = λ ready. first.still_ready (second.still_ready ready);
+}
+
+pub left-ends : {server after : Server} {file : ℕ} (peer : Peer) {goes_on : Bool} {MayGoOn MayGoOnToo MayEnd : Peer → Type 0}
+    → goes_on ≡ false → Left server after file peer goes_on MayGoOn MayEnd → Left server after file peer goes_on MayGoOnToo MayEnd
+left-ends _ stops (later, changes, now, place, ready, _, ends) =
+    (later, changes, now, place, ready, λ goes. absurd (cc (stops, goes)), ends)
+
+pub left-then : {server middle after : Server} {file : ℕ} (peer : Peer) {first last : Bool} {Between MayGoOn EndsFirst MayEnd : Peer → Type 0}
+    → (it : Left server middle file peer first Between EndsFirst) → Left middle after file it.0 last MayGoOn MayEnd
+    → Left server after file peer last MayGoOn MayEnd
+left-then _ (_, changes, _, place, _, _, _) (later, more, now, still, ready, goes, ends) =
+    (later, changes-then changes more, now, still ∙ place, ready, goes, ends)
+
+pub left-stops : {server after : Server} {file : ℕ} (peer : Peer) {Between MayGoOn EndsFirst MayEnd : Peer → Type 0}
+    → Left server after file peer true Between EndsFirst → ((later : Peer) → Between later → MayEnd later)
+    → Left server after file peer false MayGoOn MayEnd
+left-stops _ (later, changes, now, place, ready, goes, _) end =
+    (later, changes, now, place, ready, λ never. absurd (cc (never)), λ _. end later (goes refl))

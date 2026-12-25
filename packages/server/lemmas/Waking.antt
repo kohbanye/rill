@@ -1,0 +1,391 @@
+-- The server before and after it waits: the clock moves on for every connection, and epoll reports some of them.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some
+from RattleIntegers.Integer use ℤ, negsuc, pos, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, drop-drop, get_or, length, length-drop, length-replicate, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rill_server.specs.Accounts use Served, service_from
+from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first_reading, time_for
+from Rattle.rill_server.specs.Holding use
+  AllInTime, AllSound, AllTurned, IsSound, Paired, Relates, ServedUpTo, Table, TriedAreTurned, all_awake, all_timed, answers, awake, both_free, both_taken,
+  ends, file_of, files_before, gives_up, in_each, is_too_long, is_too_still, nowhere, shortest, time_left, time_of, time_read
+from Rattle.rill_server.specs.Lemmas.Places use length-in_each, timely-read
+from Rattle.rill_server.specs.Lemmas.Tables use served_up-later
+from Rattle.std.specs.System.Fs.Control use clock
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from Rattle.rill_server.specs.Lemmas.Turning use eqb-self
+from Rattle.rill_server.specs.Lemmas.Saying use matches
+from Rattle.rill_server.specs.Loop use
+  Matches, MayWait, Peer, Permits, Server, after_clock, after_wait, after_waking, all_read_time, all_woken, is_ready, new_server, next, number_from, patience, peer_at, read_time, reported, serving, stopping, too_long, too_still, wait_for, waited, waking, woken
+from Rattle.rill_server.types use Connection
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+mod _ (config : Config) (served : List Served) (now : ℕ) (peer : Peer) (connection : Connection) (related : Relates config served peer connection) where
+  abbrev timed : Peer
+  timed = record peer { since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now) }
+
+  since-same : Some (first_reading peer.since now) ≡ Some (first_reading connection.since now)
+  since-same = ap (λ since. Some (first_reading since now)) related.3
+
+  still-same : Some (first_reading peer.still_since now) ≡ Some (first_reading connection.still_since now)
+  still-same = ap (λ since. Some (first_reading since now)) related.4
+
+  pub relates-timed : Relates config served timed (time_read now connection)
+  relates-timed =
+      ( related.0, related.1, related.2, since-same, still-same, related.5, related.6, related.7,
+        elim related.8 [
+        | answers a b c d e f ↦ answers a b c d e f
+        | ends a b c ↦ ends a b c
+        | gives_up a b ↦ gives_up a b
+        ], related.9 )
+
+  mod _ (sound : IsSound config connection) where
+    -- While the server waits to read, it waits for the head or body that the program noted.
+    same-time : connection.writes ≡ false → time_for config peer.input ≡ time_of config connection
+    same-time quiet =
+        elim related.8 [
+        | answers _ _ body _ _ _ ↦ ap (λ in_body. cond in_body config.body_time config.head_time) body
+        | ends stops _ _ ↦ absurd (cc (stops, sound.0.2 quiet))
+        | gives_up stops _ ↦ absurd (cc (stops, sound.0.2 quiet))
+        ]
+
+    still-too : too_still config peer now ≡ is_too_still config connection now
+    still-too =
+        ap (λ since. not (leb (first_reading since now) now && ltb now (first_reading since now + config.max_wait * 10 ^ 9))) related.4
+
+    long-too : too_long config peer now ≡ is_too_long config connection now
+    long-too = by connection.writes refl
+      where
+        by : (writes : Bool) → connection.writes ≡ writes → too_long config peer now ≡ is_too_long config connection now
+        by true is = rw (related.2, is) refl
+        by false is = rw (related.2, is, related.3, same-time is) refl
+
+    pub relates-woken : Relates config served
+        (record peer {
+          since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now); has_read = false; has_written = false;
+          is_still = too_still config peer now; is_over = too_long config peer now
+        })
+        (awake config now connection)
+    relates-woken =
+        ( related.0, related.1, related.2, since-same, still-same, still-too, long-too, refl,
+          elim related.8 [
+          | answers a b c d e f ↦ answers a b c d e f
+          | ends a b c ↦ ends a b c
+          | gives_up a b ↦ gives_up a b
+          ], related.9 )
+
+    pub patience-same : patience config timed now ≡ time_left config connection now
+    patience-same = by connection.writes refl
+      where
+        by : (writes : Bool) → connection.writes ≡ writes → patience config timed now ≡ time_left config connection now
+        by true is = rw (related.2, is, related.4) refl
+        by false is = rw (related.2, is, related.3, related.4, same-time is) refl
+
+pub sound-timed : (config : Config) (now : ℕ) (connection : Connection) → now < 2 ^ 64 * 10 ^ 9 → IsSound config connection
+    → IsSound config (time_read now connection)
+sound-timed config now connection small ((timely, said, quiet, heard), in_time) = ((timely-read now connection timely small, said, quiet, heard), in_time)
+
+pub sound-woken : (config : Config) (now : ℕ) (connection : Connection) → now < 2 ^ 64 * 10 ^ 9 → IsSound config connection
+    → IsSound config (awake config now connection)
+sound-woken config now connection small ((timely, said, quiet, heard), _) =
+    ((timely-read now connection timely small, said, quiet, heard), λ never. absurd (cc (never)))
+
+abbrev pub changed : {A : Type 0} → (A → A) → Option A → Option A
+changed _ None = None
+changed change (Some it) = Some (change it)
+
+pub at-each : (change : Connection → Connection) (places : List (Option Connection)) (file : ℕ)
+    → get_or (in_each change places) file None ≡ changed change (get_or places file None)
+at-each _ [] zero = refl
+at-each _ [] (suc _) = refl
+at-each _ (None ∷ _) zero = refl
+at-each _ (Some _ ∷ _) zero = refl
+at-each change (None ∷ rest) (suc file) = at-each change rest file
+at-each change (Some _ ∷ rest) (suc file) = at-each change rest file
+
+pub at-timed : (now : ℕ) (peers : List (Option Peer)) (file : ℕ) → get_or (all_read_time now peers) file None ≡ read_time now (get_or peers file None)
+at-timed _ [] zero = refl
+at-timed _ [] (suc _) = refl
+at-timed _ (_ ∷ _) zero = refl
+at-timed now (_ ∷ rest) (suc file) = at-timed now rest file
+
+pub at-woken : (config : Config) (now : ℕ) (peers : List (Option Peer)) (file : ℕ)
+    → get_or (all_woken config now peers) file None ≡ woken config now (get_or peers file None)
+at-woken _ _ [] zero = refl
+at-woken _ _ [] (suc _) = refl
+at-woken _ _ (_ ∷ _) zero = refl
+at-woken config now (_ ∷ rest) (suc file) = at-woken config now rest file
+
+pub length-timed : (now : ℕ) (peers : List (Option Peer)) → length (all_read_time now peers) ≡ length peers
+length-timed _ [] = refl
+length-timed now (_ ∷ rest) = ap suc (length-timed now rest)
+
+pub length-woken : (config : Config) (now : ℕ) (peers : List (Option Peer)) → length (all_woken config now peers) ≡ length peers
+length-woken _ _ [] = refl
+length-woken config now (_ ∷ rest) = ap suc (length-woken config now rest)
+
+pub sound-each : (config : Config) (change : Connection → Connection) (places : List (Option Connection)) → AllSound config places
+    → ((connection : Connection) → IsSound config connection → IsSound config (change connection)) → AllSound config (in_each change places)
+sound-each config change places sound keeps file connection is =
+    by (get_or places file None) refl (sym (at-each change places file) ∙ is)
+  where
+    by : (it : Option Connection) → get_or places file None ≡ it → changed change it ≡ Some connection → IsSound config connection
+    by None _ never = absurd (cc (never))
+    by (Some before) was same = let same : change before ≡ connection = cc (same) in subst (IsSound config) same (keeps before (sound file before was))
+
+table-each : {config : Config} {served : List Served} {server after : Server} {places left : List (Option Connection)} {made total : ℕ}
+    (move : Option Peer → Option Peer) → Table config served server places nowhere made → length after.peers ≡ length server.peers
+    → length left ≡ length places → ((file : ℕ) → peer_at after file ≡ move (peer_at server file))
+    → ((it : Option Peer) (later : Peer) → move it ≡ Some later → (before : Peer) × (it ≡ Some before) × (before.accepted_at ≡ later.accepted_at))
+    → ((file : ℕ) → Paired config served (peer_at after file) (get_or left file None)) → made ≤ total → Table config served after left nowhere total
+table-each {config} {served} {server} {after} {places} {left} {made} {total} move table sized left_sized at from paired grew = record {
+  sized = sized ∙ table.sized ∙ sym left_sized;
+  paired = λ file _. paired file;
+  apart = λ one other a b at_one at_other matches.
+    let (a_before, a_was, a_same) = earlier one a at_one in
+    let (b_before, b_was, b_same) = earlier other b at_other in
+    table.apart one other a_before b_before a_was b_was (a_same ∙ matches ∙ sym b_same);
+  numbered = λ file peer is. let (before, was, same) = earlier file peer is in omega only (table.numbered file before was, same, grew);
+  served_earlier = served_up-later served made total grew table.served_earlier;
+}
+  where
+    earlier : (file : ℕ) (peer : Peer) → peer_at after file ≡ Some peer
+        → (before : Peer) × (peer_at server file ≡ Some before) × (before.accepted_at ≡ peer.accepted_at)
+    earlier file peer is = from (peer_at server file) peer (sym (at file) ∙ is)
+
+pub table-timed : {config : Config} {served : List Served} {server : Server} {places : List (Option Connection)} {made total : ℕ} (now : ℕ)
+    → Table config served server places nowhere made → made ≤ total
+    → Table config served (all_timed server now) (in_each (time_read now) places) nowhere total
+table-timed {config} {served} {server} {places} now table grew =
+    table-each (read_time now) table (length-timed now server.peers) (length-in_each (time_read now) places) (at-timed now server.peers) from
+      (λ file. subst (λ it. Paired config served it (get_or (in_each (time_read now) places) file None)) (sym (at-timed now server.peers file))
+        (subst (Paired config served (read_time now (peer_at server file))) (sym (at-each (time_read now) places file)) (moved (table.paired file refl))))
+      grew
+  where
+    from : (it : Option Peer) (later : Peer) → read_time now it ≡ Some later → (before : Peer) × (it ≡ Some before) × (before.accepted_at ≡ later.accepted_at)
+    from None _ never = absurd (cc (never))
+    from (Some before) later is =
+        let same : record before { since = Some (first_reading before.since now); still_since = Some (first_reading before.still_since now) } ≡ later = cc (is) in
+        (before, refl, ap (λ (it : Peer). it.accepted_at) same)
+    moved : {peer : Option Peer} {place : Option Connection} → Paired config served peer place
+        → Paired config served (read_time now peer) (changed (time_read now) place)
+    moved both_free = both_free
+    moved (both_taken peer connection related) = both_taken _ _ (relates-timed config served now peer connection related)
+
+pub table-woken : {config : Config} {served : List Served} {server : Server} {places : List (Option Connection)} {made total : ℕ} (now : ℕ)
+    → AllSound config places → Table config served server places nowhere made → made ≤ total
+    → Table config served (all_awake config server now) (in_each (awake config now) places) nowhere total
+table-woken {config} {served} {server} {places} now sound table grew =
+    table-each (woken config now) table (length-woken config now server.peers) (length-in_each (awake config now) places) (at-woken config now server.peers) from
+      (λ file. subst (λ it. Paired config served it (get_or (in_each (awake config now) places) file None)) (sym (at-woken config now server.peers file))
+        (subst (Paired config served (woken config now (peer_at server file))) (sym (at-each (awake config now) places file))
+          (moved (table.paired file refl) (sound file))))
+      grew
+  where
+    from : (it : Option Peer) (later : Peer) → woken config now it ≡ Some later → (before : Peer) × (it ≡ Some before) × (before.accepted_at ≡ later.accepted_at)
+    from None _ never = absurd (cc (never))
+    from (Some before) later is = (before, refl, ap (accepted before.accepted_at) is)
+      where
+        accepted : ℕ → Option Peer → ℕ
+        accepted none None = none
+        accepted _ (Some it) = it.accepted_at
+    moved : {peer : Option Peer} {place : Option Connection} → Paired config served peer place
+        → ((connection : Connection) → place ≡ Some connection → IsSound config connection)
+        → Paired config served (woken config now peer) (changed (awake config now) place)
+    moved both_free _ = both_free
+    moved (both_taken peer connection related) sound =
+        both_taken _ _ (relates-woken config served now peer connection related (sound connection refl))
+
+pub woken-tried : (config : Config) (server : Server) (now : ℕ) → TriedAreTurned (all_awake config server now)
+woken-tried config server now file later is tried = by (peer_at server file) (sym (at-woken config now server.peers file) ∙ is)
+  where
+    by : (it : Option Peer) → woken config now it ≡ Some later → is_ready (all_awake config server now) file ≡ false
+    by None never = absurd (cc (never))
+    by (Some _) same = absurd (cc (sym (ap untried same), tried))
+      where
+        untried : Option Peer → Bool
+        untried None = false
+        untried (Some it) = it.has_read || it.has_written
+
+pub wait-same : {config : Config} {served : List Served} (now : ℕ) (peers : List (Option Peer)) (places : List (Option Connection))
+    → length peers ≡ length places → ((file : ℕ) → Paired config served (get_or peers file None) (get_or places file None)) → AllSound config places
+    → wait_for config now (all_read_time now peers) ≡ shortest config now places
+wait-same _ [] [] _ _ _ = refl
+wait-same _ [] (_ ∷ _) never _ _ = absurd (omega (never))
+wait-same _ (_ ∷ _) [] never _ _ = absurd (omega (never))
+wait-same {config} {served} now (peer ∷ peers) (place ∷ places) sized paired sound =
+    by (paired zero) (sound zero) (wait-same now peers places (omega (sized)) (λ file. paired (suc file)) (λ file. sound (suc file)))
+  where
+    by : {peer : Option Peer} {place : Option Connection} → Paired config served peer place
+        → ((connection : Connection) → place ≡ Some connection → IsSound config connection)
+        → wait_for config now (all_read_time now peers) ≡ shortest config now places
+        → wait_for config now (read_time now peer ∷ all_read_time now peers) ≡ shortest config now (place ∷ places)
+    by both_free _ same = same
+    by (both_taken peer connection related) sound same =
+        ap (λ left. min left (wait_for config now (all_read_time now peers))) (patience-same config served now peer connection related (sound connection refl))
+          ∙ ap (min (time_left config connection now)) same
+
+pub may-wait : {config : Config} {served : List Served} {server : Server} {places : List (Option Connection)} {made : ℕ} (now poller wait : ℕ) (call : Exchange)
+    → Table config served server places nowhere made → AllSound config places → AllInTime places → AllTurned server → server.poller ≡ poller
+    → wait ≡ shortest config now places → call.request.arguments ≡ [ poller, 64, wait ] → MayWait (service_from config served) (all_timed server now) call
+may-wait {config} {served} {server} {places} now poller wait call table sound in_time turned same wait_is given =
+    ( now, refl,
+      given ∙ ap (λ poller. [ poller, 64, wait ]) (sym same)
+        ∙ ap (λ wait. [ server.poller, 64, wait ])
+          (wait_is ∙ sym (wait-same now server.peers places table.sized (λ file. table.paired file refl) sound)),
+      λ file ready.
+        let (not_listener, free) = turned file ready in
+        (not_listener, at-timed now server.peers file ∙ ap (read_time now) free),
+      λ file later is. waits (table.paired file refl) (sound file) (in_time file) later (sym (at-timed now server.peers file) ∙ is) )
+  where
+    waits : {peer : Option Peer} {place : Option Connection} → Paired config served peer place
+        → ((connection : Connection) → place ≡ Some connection → IsSound config connection)
+        → ((connection : Connection) → place ≡ Some connection → connection.is_still || connection.is_over ≡ false)
+        → (later : Peer) → read_time now peer ≡ Some later
+        → (later.is_spent ≡ false) × (later.is_watched ≡ true) × (later.is_still || later.is_over ≡ false)
+          × Matches (service_from config served) later later.writes
+    waits both_free _ _ _ never = absurd (cc (never))
+    waits (both_taken peer connection related) sound in_time later is =
+        let timed_peer : Peer = record peer { since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now) } in
+        let timed = relates-timed config served now peer connection related in
+        let said = (sound connection refl).0 in
+        let same : timed_peer ≡ later = cc (is) in
+        subst (λ (later : Peer). (later.is_spent ≡ false) × (later.is_watched ≡ true) × (later.is_still || later.is_over ≡ false)
+            × Matches (service_from config served) later later.writes) same
+          ( related.1, related.0, ap (λ it. it || peer.is_over) related.5 ∙ ap (connection.is_still ||◌) related.6 ∙ in_time connection refl,
+            subst (Matches (service_from config served) timed_peer) (sym related.2)
+              (matches config served timed_peer (time_read now connection) timed connection.writes said.1
+                (λ none. said.2 (quiet connection.writes (sym said.1 ∙ none)))) )
+      where
+        quiet : (writes : Bool) → not writes ≡ true → writes ≡ false
+        quiet true never = absurd (cc (never))
+        quiet false _ = refl
+
+-- ---- What epoll reported
+
+prefix : (count at size : ℕ) (bytes : Bytes) → at + count ≤ size → take count (drop at (take size bytes)) ≡ take count (drop at bytes)
+prefix zero _ _ _ _ = refl
+prefix (suc _) _ zero _ never = absurd (omega (never))
+prefix (suc _) zero (suc _) [] _ = refl
+prefix (suc _) (suc _) (suc _) [] _ = refl
+prefix (suc count) zero (suc size) (byte ∷ rest) short = ap (byte ∷◌) (prefix count zero size rest (omega (short)))
+prefix (suc count) (suc at) (suc size) (_ ∷ rest) short = prefix (suc count) at size rest (omega (short))
+
+file_of-later : (events : Bytes) (index : ℕ) → file_of (drop 12 events) index ≡ file_of events (suc index)
+file_of-later events index =
+    let same : 12 + (index * 12 + 4) ≡ suc index * 12 + 4 = omega in
+    ap (λ bytes. number_from (take 4 bytes)) (drop-drop (index * 12 + 4) 12 events ∙ ap (λ count. drop count events) same)
+
+reported-last : (events : Bytes) (count : ℕ) → suc count * 12 ≤ length events → reported (suc count) events ≡ reported count events ++ [ file_of events count ]
+reported-last events zero enough = let whole : leb 12 (length events) ≡ true = grind only (enough) in rw whole refl
+reported-last events (suc count) enough =
+    let whole : leb 12 (length events) ≡ true = grind only (enough) in
+    let rest : suc count * 12 ≤ length (drop 12 events) = omega only (enough, length-drop 12 events) in
+    rw whole (ap (number_from (take 4 (drop 4 events)) ∷◌)
+      (reported-last (drop 12 events) count rest ∙ ap (λ file. reported count (drop 12 events) ++ [ file ]) (file_of-later events count)))
+
+pub reported-is : (got events : Bytes) (count : ℕ) → take (length got) events ≡ got → count * 12 ≤ length got → reported count got ≡ files_before events count
+reported-is _ _ zero _ _ = refl
+reported-is got events (suc count) same enough =
+    reported-last got count enough
+      ∙ ap (◌++ [ file_of got count ]) (reported-is got events count same (omega (enough)))
+      ∙ ap (λ file. files_before events count ++ [ file ])
+        (ap (λ bytes. number_from (take 4 bytes)) (ap (drop (count * 12 + 4)) (sym same))
+          ∙ ap number_from (prefix 4 (count * 12 + 4) (length got) events (omega (enough))))
+
+-- ---- The calls between two waits
+
+-- The descriptors that `epoll_wait` reported, none if a signal came.
+abbrev pub ready_of : Exchange → List ℕ
+ready_of call = elim call.result [ pos count ↦ reported count (get_or call.received 0 []) | negsuc _ ↦ [] ]
+
+mod _ (service : Service) (server : Server) (call : Exchange) where
+  mod _ (asked : call.request ≡ clock true) where
+    pub clock-next : (made : ℕ) → next service.config made (serving server) call ≡ Some (after_clock server call)
+    clock-next _ = rw asked refl
+
+    pub clock-permits : server.now ≡ None → Permits service (serving server) call
+    clock-permits unread =
+        (λ _. unread, λ never. absurd (cc (rw asked at never)), λ never. absurd (cc (rw asked at never)), λ _ _ never. absurd (cc (rw asked at never)))
+
+    pub waking-next : (made : ℕ) → next service.config made (waking server) call ≡ Some (after_waking service.config server call)
+    waking-next _ = rw asked refl
+
+  mod _ (wait : ℕ) (asked : call.request ≡ request "epoll_wait" [ server.poller, 64, wait ] []) where
+    pub waiting-next : (made : ℕ) → next service.config made (serving server) call ≡ Some (after_wait server call)
+    waiting-next _ = rw (asked, eqb-self server.poller) refl
+
+    pub waiting-permits : MayWait service server call → Permits service (serving server) call
+    waiting-permits may =
+        ( λ never. absurd (cc (rw asked at never)), λ never. absurd (cc (rw asked at never)), λ _. may,
+          λ _ _ never. absurd (cc (rw (asked, eqb-self server.poller) at never)) )
+
+pub waited-on : (server : Server) (call : Exchange) (result : ℤ) → result ≡ call.result → (pos 0 ≤ℤ result) ⊎ (result ≡ negsuc 3)
+    → after_wait server call ≡ waking (waited server (ready_of call))
+waited-on server call (pos count) is _ = rw (sym is) refl
+waited-on server call (negsuc _) is (inl never) = absurd omega
+waited-on server call (negsuc errno) is (inr four) = let same : errno ≡ 3 = cc (four) in rw (sym is, same) refl
+
+pub waited-stops : (server : Server) (call : Exchange) (result : ℤ) → result ≡ call.result → result <ℤ pos 0 → (result ≡ negsuc 3 → ⊥)
+    → after_wait server call ≡ stopping server
+waited-stops server call (pos _) _ never _ = absurd omega
+waited-stops server call (negsuc errno) is _ other =
+    let apart : eqb errno 3 ≡ false = grind only (λ (same : errno ≡ 3). other (ap (λ n. negsuc n) same)) in rw (sym is, apart) refl
+
+pub table-ready : {config : Config} {served : List Served} {server : Server} {places : List (Option Connection)} {made total : ℕ} (now : Option ℕ) (ready : List ℕ)
+    → Table config served server places nowhere made → made ≤ total → Table config served (record server { now = now; ready = ready }) places nowhere total
+table-ready {served} {made} {total} _ _ table grew = record {
+  sized = table.sized; paired = table.paired; apart = table.apart; numbered = λ file peer is. omega only (table.numbered file peer is, grew);
+  served_earlier = served_up-later served made total grew table.served_earlier;
+}
+
+pub clock-read : (server : Server) (call : Exchange) (now : ℕ) → clock_answer call ≡ Ok now → after_clock server call ≡ serving (all_timed server now)
+clock-read _ _ _ is = rw is refl
+
+pub clock-fails : (server : Server) (call : Exchange) {errno : ℕ} → clock_answer call ≡ Err errno → after_clock server call ≡ stopping server
+clock-fails _ _ is = rw is refl
+
+pub woke-at : (config : Config) (server : Server) (call : Exchange) (now : ℕ) → clock_answer call ≡ Ok now
+    → after_waking config server call ≡ serving (all_awake config server now)
+woke-at _ _ _ _ is = rw is refl
+
+pub waking-fails : (config : Config) (server : Server) (call : Exchange) {errno : ℕ} → clock_answer call ≡ Err errno
+    → after_waking config server call ≡ stopping server
+waking-fails _ _ _ is = rw is refl
+
+-- An empty table.
+pub places-none : (count file : ℕ) → get_or (replicate {A = Option Connection} count None) file None ≡ None
+unfolding replicate
+places-none zero zero = refl
+places-none zero (suc _) = refl
+places-none (suc _) zero = refl
+places-none (suc count) (suc file) = places-none count file
+
+peers-none : (count file : ℕ) → get_or (replicate {A = Option Peer} count None) file None ≡ None
+unfolding replicate
+peers-none zero zero = refl
+peers-none zero (suc _) = refl
+peers-none (suc _) zero = refl
+peers-none (suc count) (suc file) = peers-none count file
+
+pub each-none : (change : Connection → Connection) (count : ℕ) → in_each change (replicate count None) ≡ replicate count None
+unfolding replicate
+each-none _ zero = refl
+each-none change (suc count) = ap (None ∷◌) (each-none change count)
+
+pub table-none : (config : Config) (served : List Served) (listener poller made : ℕ) → ServedUpTo served made
+    → Table config served (new_server config listener poller) (replicate config.places None) nowhere made
+table-none config served listener poller made up_to = record {
+  sized = length-replicate config.places None ∙ sym (length-replicate config.places None);
+  paired = λ file _.
+    subst (λ peer. Paired config served peer (get_or (replicate config.places None) file None)) (sym (peers-none config.places file))
+      (subst (Paired config served None) (sym (places-none config.places file)) both_free);
+  apart = λ one _ _ _ is. absurd (cc (is, peers-none config.places one));
+  numbered = λ file _ is. absurd (cc (is, peers-none config.places file));
+  served_earlier = up_to;
+}

@@ -2,24 +2,36 @@
 #![never_panics]
 
 use rill_http::{BodyLimits, Decoder, Limits, Progress, Refusal, Respond, converse, refuse};
-use std::io::{self, Errno};
+use std::io;
 use std::marker::Model;
 use std::os::linux;
+
+ghost { from native.List use get_or, replicate };
+ghost { from Rattle.rill_http.specs.Turns use Turn };
+ghost { from Rattle.std.specs.System.Io use Exchange };
 
 mod settings;
 pub use settings::{Fault, Settings};
 
-const READ_SIZE: usize = 4096;
+const READ_SIZE: usize = 16384;
+const EVENTS: usize = 64;
+const EVENT_SIZE: usize = 12;
 const AF_INET: u32 = 2;
 const SOCK_STREAM: u32 = 1;
+const SOCK_NONBLOCK: u32 = 0x800;
 const SOCK_CLOEXEC: u32 = 0x80000;
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
-const SO_RCVTIMEO: u32 = 20;
-const SO_SNDTIMEO: u32 = 21;
-const BACKLOG: u32 = 128;
+const BACKLOG: u32 = 1024;
+const EPOLL_CLOEXEC: u32 = 0x80000;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_MOD: u32 = 3;
+const EPOLLIN: u8 = 1;
+const EPOLLOUT: u8 = 4;
+const LONGEST_WAIT: u32 = 0x7fff_ffff;
 const CLOCK_MONOTONIC: u32 = 1;
 const LATEST: u128 = 18446744073709551616 * 1000000000 - 1;
+const SECOND: u128 = 1000000000;
 
 /// The largest requests that a server takes, and how long it waits for a client. Larger requests are refused with 413,
 /// 414 or 431, and a `Content-Length` of 2^63 or more with 400.
@@ -32,13 +44,16 @@ const LATEST: u128 = 18446744073709551616 * 1000000000 - 1;
 /// - `max_body` counts the bytes of a body once decoded, and is less than 2^59.
 /// - `max_chunked` counts a chunked body as sent, with its sizes, extensions and trailers, and is at least 5. A body
 ///   sent in chunks has to meet both limits, so raise this one along with `max_body` to take larger ones.
-/// - `max_wait` is how many seconds one read or write may wait for the client, at least 1 and less than 2^31. If no
-///   bytes moved in that time, the server closes the connection, as when the time below is up. A client that keeps reading a little at a time can
-///   take longer in all.
+/// - `max_wait` is how many seconds the server waits for a client while no bytes move on its connection, at least 1 and
+///   less than 2^31. Then it closes the connection, as when the time below is up. A client that keeps reading a little at
+///   a time can take longer in all.
 /// - `head_time` is how many seconds a client has to send a head, from when the server begins to wait for it, and
 ///   `body_time` how many it then has for the body, however it splits the bytes. Both are at least 1 and less than 2^31.
 ///   Once the time is up, the server reads no more and closes the connection, after a 408 if part of a request came.
-/// @req REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
+/// - `places` is how many connections the server can hold, at least 6 and at most 2^20. A connection takes the place that
+///   its descriptor numbers, so other descriptors of the program take places as well. The server closes a connection at
+///   once if there is no place for it. Keep it below the limit on descriptors (`ulimit -n`), so that there are some left.
+/// @req REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025
 #[derive(Drop)]
 pub struct Config {
     pub limits: Limits,
@@ -46,11 +61,15 @@ pub struct Config {
     pub max_wait: u32,
     pub head_time: u32,
     pub body_time: u32,
+    pub places: u32,
 }
 
 impl Model for Config {
     ghost Value = { specs.Config };
-    ghost Config = { λ limits body_limits max_wait head_time body_time. specs.config limits body_limits max_wait head_time body_time };
+    ghost Config = {
+        λ limits body_limits max_wait head_time body_time places.
+          specs.config limits body_limits max_wait head_time body_time places
+    };
 }
 
 impl Config {
@@ -64,61 +83,13 @@ impl Config {
             max_wait: 60,
             head_time: 60,
             body_time: 300,
+            places: 1000,
         }
     }
 }
 
 const EINTR: u16 = 4;
-const EIO: u16 = 5;
 const EAGAIN: u16 = 11;
-
-/// A write may take only some of the bytes, or be interrupted by a signal before it takes any.
-fn write_all(config: &Config, connection: u32, mut bytes: &[u8]) -> Result<(), Errno>
-    requires io {
-        (served : List specs.Served) × specs.Sends (specs.service_from config.now served) connection io.old bytes.now
-    }
-    always io {
-        specs.Own (λ calls. (served : List specs.Served)
-          → let service = specs.service_from config.now served in
-            specs.Sends service connection io.old bytes.now
-          → specs.Serving service calls × specs.Talks service connection io.old calls
-            × (specs.received connection calls ≡ specs.received connection io.old)
-            × (specs.opened_at connection calls ≡ specs.opened_at connection io.old)) io.log
-    }
-    ensures io {
-        (served : List specs.Served)
-          → let service = specs.service_from config.now served in
-            specs.Sends service connection io.old bytes.now
-          → specs.Serving service io.new
-            × ((unsent : List ℕ) × (result ≡ Ok tt → unsent ≡ [])
-              × (specs.sent connection io.new ++ unsent ≡ specs.sent connection io.old ++ bytes.now)
-              × (specs.received connection io.new ≡ specs.received connection io.old)
-              × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old))
-            × specs.Talks service connection io.old io.new
-            × ((result ≡ Ok tt) ⊎ specs.Broke connection io.new)
-            × (result ≡ Ok tt → specs.Rests config.now connection io.new)
-            × (result ≡ Ok tt
-              → specs.since_of config.now connection io.new
-                ≡ cond (eqb (length bytes.now) 0) (specs.since_of config.now connection io.old) None)
-    }
-{
-    while bytes.len() > 0 {
-        let written = match io::write(connection, bytes) {
-            Ok(written) => written,
-            Err(error) => {
-                if error.0 == EINTR {
-                    continue;
-                }
-                return Err(error);
-            }
-        };
-        if written == 0 {
-            return Err(Errno(EIO));
-        }
-        bytes = bytes.split_at(written).1;
-    }
-    Ok(())
-}
 
 /// Whether `bytes`, which follow the last complete request, begin another.
 fn begins(bytes: &[u8]) -> bool
@@ -130,124 +101,6 @@ fn begins(bytes: &[u8]) -> bool
         }
     }
     false
-}
-
-/// Ends the conversation with a client whose time ran out: answers the request that it was sending, if it had begun one.
-/// @req REQ-HTTP-024
-fn time_out(config: &Config, connection: u32, begun: bool) -> Result<(), Errno>
-    requires io {
-        (served : List specs.Served) × specs.Serving (specs.service_from config.now served) io.old
-          × specs.IsLate (specs.service_from config.now served) connection io.old begun
-    }
-    always io {
-        specs.Own (λ calls. (served : List specs.Served)
-          → let service = specs.service_from config.now served in
-            specs.Serving service io.old → specs.IsLate service connection io.old begun
-          → specs.Serving service calls × specs.Talks service connection io.old calls
-            × (specs.received connection calls ≡ specs.received connection io.old)
-            × (specs.opened_at connection calls ≡ specs.opened_at connection io.old)) io.log
-    }
-    ensures io {
-        (served : List specs.Served)
-          → let service = specs.service_from config.now served in
-            specs.Serving service io.old → specs.IsLate service connection io.old begun
-          → specs.Serving service io.new × specs.Talks service connection io.old io.new
-            × (specs.received connection io.new ≡ specs.received connection io.old)
-            × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old)
-            × specs.Ended service connection io.new
-    }
-{
-    if !begun {
-        return Ok(());
-    }
-    let mut out = Vec::new();
-    refuse(&Refusal::TimedOut, &mut out);
-    write_all(config, connection, out.as_slice())
-}
-
-/// Answers the requests on `connection` until it ends, runs out of time, is refused, or asks to close.
-fn answer<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, connection: u32) -> Result<(), Errno>
-    requires valid { specs.is_config config.now ≡ true }
-    requires io {
-        (served : List specs.Served) × specs.Fresh (specs.service_from config.now served) connection io.old
-    }
-    always io {
-        specs.Own (λ calls. (served : List specs.Served)
-          → specs.Fresh (specs.service_from config.now served) connection io.old
-          → (last : J) × specs.Adds config.now (H-Respond.acts handler.now) journal.old last served
-              connection io.old calls
-              (λ service. specs.Serving service calls × specs.Talks service connection io.old calls)) io.log
-    }
-    ensures io {
-        (served : List specs.Served)
-          → specs.Fresh (specs.service_from config.now served) connection io.old
-          → specs.Adds config.now (H-Respond.acts handler.now) journal.old journal.new served
-              connection io.old io.new
-              (λ service. specs.Serving service io.new × specs.Talks service connection io.old io.new
-                × specs.Ended service connection io.new)
-    }
-{
-    let mut buffer: Vec<u8> = Vec::new();
-    let mut continued = false;
-    let mut decoder = Decoder::fresh();
-    let mut chunk = [0; READ_SIZE];
-    let mut in_body = false;
-    let mut since: Option<u128> = None;
-    'reading: loop {
-        if !keep_time(config, connection, in_body, &mut since) {
-            return time_out(config, connection, begins(buffer.as_slice()));
-        }
-        let count = match io::read(connection, &mut chunk) {
-            Ok(count) => count,
-            Err(error) => {
-                if error.0 == EINTR {
-                    continue 'reading;
-                }
-                if error.0 == EAGAIN {
-                    return time_out(config, connection, begins(buffer.as_slice()));
-                }
-                return Err(error);
-            }
-        };
-        if count == 0 {
-            return Ok(());
-        }
-        buffer.extend_from_slice(chunk.split_at(count).0);
-        let mut out = Vec::new();
-        let input = buffer.as_slice();
-        let mut waits_for_body = false;
-        let progress = converse(
-            &config.limits, &config.body_limits, handler, journal, input, continued, &mut decoder, &mut waits_for_body, &mut out,
-        );
-        write_all(config, connection, out.as_slice())?;
-        match progress {
-            Progress::Closed => return Ok(()),
-            Progress::Open { consumed, continued: next } => {
-                if consumed > 0 {
-                    buffer = buffer.split_off(consumed);
-                }
-                continued = next;
-                if out.len() > 0 || consumed > 0 || waits_for_body != in_body {
-                    since = None;
-                }
-                in_body = waits_for_body;
-            }
-        }
-    }
-}
-
-fn timeval(microseconds: u64) -> [u8; 16]
-    requires { microseconds < 2 ^ 32 * 1000000 }
-    ensures { result ≡ specs.timeval microseconds }
-{
-    let seconds = microseconds / 1000000;
-    let rest = microseconds % 1000000;
-    [
-        (seconds % 256) as u8, (seconds / 256 % 256) as u8, (seconds / 65536 % 256) as u8, (seconds / 16777216 % 256) as u8,
-        0, 0, 0, 0,
-        (rest % 256) as u8, (rest / 256 % 256) as u8, (rest / 65536 % 256) as u8, (rest / 16777216 % 256) as u8,
-        0, 0, 0, 0,
-    ]
 }
 
 /// The nanoseconds since the earliest time that the clock can give, or `None` if it cannot be read.
@@ -267,149 +120,695 @@ fn read_clock() -> Option<u128>
     Some(if time < LATEST { time } else { LATEST })
 }
 
-/// Gets the next read of `connection` ready: reads the clock, and limits the read to the time left. `since` is the first
-/// reading since the server began to wait for a head, or for a body if `in_body`. Returns whether the read may follow.
-/// If not, the time has run out, or could not be kept.
-/// @req REQ-HTTP-023
-fn keep_time(config: &Config, connection: u32, in_body: bool, since: &mut Option<u128>) -> bool
-    requires io {
-        (served : List specs.Served) × specs.Serving (specs.service_from config.now served) io.old
-          × specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
-    }
-    requires before_the_end { (start : ℕ) → since.old ≡ Some start → start < 2 ^ 64 * 10 ^ 9 }
-    always io {
-        specs.Own (λ calls. (served : List specs.Served)
-          → specs.Serving (specs.service_from config.now served) io.old
-          → specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
-          → specs.KeepsTime (specs.service_from config.now served) connection io.old calls) io.log
-    }
-    ensures before_the_end { (start : ℕ) → since.new ≡ Some start → start < 2 ^ 64 * 10 ^ 9 }
-    ensures io {
-        (served : List specs.Served)
-          → specs.Serving (specs.service_from config.now served) io.old
-          → specs.Awaits (specs.service_from config.now served) connection io.old in_body since.old
-          → specs.KeepsTime (specs.service_from config.now served) connection io.old io.new
-            × (result ≡ true
-              → specs.Ready (specs.service_from config.now served) connection io.new in_body since.new
-                × (specs.in_time config.now connection io.new ≡ true))
-            × (result ≡ false
-              → (specs.is_over connection io.new ≡ false) × (specs.ran_out config.now connection io.new ≡ true))
-    }
+/// Whether `accept4` failed because the listener itself is of no use. Any other error belongs to one connection or may
+/// pass, and the other clients need the server.
+fn is_broken(errno: isize) -> bool
+    ensures { (number : ℕ) → errno ≡ pos number → result ≡ specs.is_broken number }
 {
-    let now = match read_clock() {
-        Some(now) => now,
-        None => return false,
-    };
-    let start = match *since {
-        Some(start) => start,
-        None => now,
-    };
-    *since = Some(start);
-    let time = if in_body { config.body_time } else { config.head_time };
-    let deadline = start + time as u128 * 1000000000;
-    if now < start || deadline <= now {
-        return false;
-    }
-    let left = (deadline - now + 999) / 1000;
-    let most = config.max_wait as u128 * 1000000;
-    let wait = timeval(if left < most { left } else { most } as u64);
-    linux::setsockopt_rcvtimeo(connection, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) == 0
+    errno == 9 || errno == 14 || errno == 22 || errno == 88
 }
 
-/// Limits how long each read and write of `connection` may wait. Returns whether both limits are set.
+/// What the server keeps for a connection that it has open.
+#[derive(Drop)]
+struct Connection {
+    /// The bytes read that no answer was given to.
+    buffer: Vec<u8>,
+    /// `100 Continue` is sent for the request in `buffer`.
+    continued: bool,
+    decoder: Decoder,
+    /// `buffer` holds the head of a request, whose body is awaited.
+    in_body: bool,
+    /// The bytes yet to be written.
+    out: Vec<u8>,
+    /// The connection ends once `out` is written.
+    is_ending: bool,
+    /// epoll watches for room to write, and not for input.
+    writes: bool,
+    /// Readings of the clock: the first since the server began to wait for what it waits for now or last sent something,
+    /// and the first since bytes last moved.
+    since: Option<u128>,
+    still_since: Option<u128>,
+    /// When the server last woke, no bytes had moved for too long, or the time for the head or body was over; and since
+    /// then none have moved, or the server still waits for the same.
+    is_still: bool,
+    is_over: bool,
+    /// The server has read from the connection, or written to it, since it woke.
+    has_tried: bool,
+}
+
+impl Connection {
+    fn fresh() -> Connection
+        ensures { result ≡ specs.no_connection }
+    {
+        Connection {
+            buffer: Vec::new(),
+            continued: false,
+            decoder: Decoder::fresh(),
+            in_body: false,
+            out: Vec::new(),
+            is_ending: false,
+            writes: false,
+            since: None,
+            still_since: None,
+            is_still: false,
+            is_over: false,
+            has_tried: false,
+        }
+    }
+
+    fn is_late(&self) -> bool
+        ensures { result ≡ self.now.is_still || self.now.is_over }
+    {
+        self.is_still || self.is_over
+    }
+
+    fn read_time(&mut self, now: u128)
+        ensures { self.new ≡ specs.time_read now self.old }
+    {
+        if self.since.is_none() {
+            self.since = Some(now);
+        }
+        if self.still_since.is_none() {
+            self.still_since = Some(now);
+        }
+    }
+}
+
+fn is_between(since: u128, now: u128, seconds: u32) -> bool
+    requires { since < 2 ^ 64 * 10 ^ 9 }
+    ensures { result ≡ leb since now && ltb now (since + seconds * 10 ^ 9) }
+{
+    since <= now && now < since + seconds as u128 * SECOND
+}
+
+/// Whether no bytes have moved for too long.
 /// @req REQ-HTTP-022
-fn limit_waits(config: &Config, connection: u32) -> bool
-    requires io {
-        (served : List specs.Served) × specs.Fresh (specs.service_from config.now served) connection io.old
-    }
-    always io {
-        specs.Own (λ calls. (served : List specs.Served)
-          → specs.Fresh (specs.service_from config.now served) connection io.old
-          → specs.Serving (specs.service_from config.now served) calls
-            × ((listener : ℕ)
-              → specs.Follows (specs.service_from config.now served) (specs.accepted listener connection) io.old calls)) io.log
-    }
-    ensures io {
-        (served : List specs.Served)
-          → specs.Fresh (specs.service_from config.now served) connection io.old
-          → specs.Fresh (specs.service_from config.now served) connection io.new
-            × (specs.opened_at connection io.new ≡ specs.opened_at connection io.old)
-            × ((listener : ℕ)
-              → specs.Steps (specs.service_from config.now served) (specs.accepted listener connection) io.old io.new
-                  (cond result (specs.talking listener connection) (specs.leaving listener connection)))
+fn is_too_still(config: &Config, connection: &Connection, now: u128) -> bool
+    requires { specs.IsTimely connection.now }
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    ensures { result ≡ specs.is_too_still config.now connection.now now }
+    ensures in_time { result ≡ false → now < specs.first_reading connection.now.still_since now + config.now.max_wait * 10 ^ 9 }
+{
+    !is_between(connection.still_since.unwrap_or(now), now, config.max_wait)
+}
+
+/// Whether the time for the head or body that the server waits for is over.
+/// @req REQ-HTTP-023
+fn is_too_long(config: &Config, connection: &Connection, now: u128) -> bool
+    requires { specs.IsTimely connection.now }
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    ensures { result ≡ specs.is_too_long config.now connection.now now }
+    ensures in_time {
+        result ≡ false → connection.now.writes ≡ false
+          → now < specs.first_reading connection.now.since now
+              + (cond connection.now.in_body config.now.body_time config.now.head_time) * 10 ^ 9
     }
 {
-    let wait = timeval(config.max_wait as u64 * 1000000);
-    if linux::setsockopt_rcvtimeo(connection, SOL_SOCKET, SO_RCVTIMEO, Some(&wait), 16) != 0 {
+    let time = if connection.in_body { config.body_time } else { config.head_time };
+    !connection.writes && !is_between(connection.since.unwrap_or(now), now, time)
+}
+
+/// An `epoll_event` for `file`, whose data is the descriptor.
+fn event(writes: bool, file: u32) -> [u8; 12]
+    ensures { result ≡ specs.event (specs.interest writes) file }
+{
+    let interest = if writes { EPOLLOUT } else { EPOLLIN };
+    [
+        interest, 0, 0, 0, (file % 256) as u8, (file / 256 % 256) as u8, (file / 65536 % 256) as u8,
+        (file / 16777216 % 256) as u8, 0, 0, 0, 0,
+    ]
+}
+
+fn file_of(events: &[u8], index: usize) -> u32
+    requires { index * 12 + 12 ≤ length events.now }
+    ensures { result ≡ specs.file_of events.now index }
+{
+    let at = index * EVENT_SIZE + 4;
+    u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]])
+}
+
+/// Writes as much of `out` as the client takes. Returns whether the connection goes on.
+fn write_out(file: u32, connection: &mut Connection) -> bool
+    requires { 0 < length connection.old.out }
+    ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → specs.IsUsable config connection.new }
+    ensures tried { connection.new.has_tried ≡ true }
+    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.TurnsTo server file peer → specs.Relates config served (specs.in_farewell peer) connection.old
+          → specs.MayWrite (specs.service_from config served) peer connection.old.out
+          → specs.Goes config served server io.old calls) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.TurnsTo server file peer → specs.Relates config served (specs.in_farewell peer) connection.old
+          → specs.MayWrite (specs.service_from config served) peer connection.old.out
+          → (after : specs.Server)
+            × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
+                (specs.MayEnd config served)
+    }
+{
+    connection.has_tried = true;
+    match io::write(file, connection.out.as_slice()) {
+        Ok(0) => false,
+        Ok(written) => {
+            connection.out = connection.out.split_off(written);
+            connection.since = None;
+            connection.still_since = None;
+            connection.is_over = false;
+            connection.is_still = false;
+            true
+        }
+        Err(error) => error.0 == EINTR || error.0 == EAGAIN,
+    }
+}
+
+/// Has epoll watch for room to write if `out` holds bytes, and for input if not. Returns whether it does.
+fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
+    requires { specs.is_empty connection.old.out ≡ true → connection.old.is_ending ≡ false }
+    ensures { connection.new ≡ record connection.old { writes = connection.new.writes } }
+    ensures watches { result ≡ true → connection.new.writes ≡ not (specs.is_empty connection.old.out) }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → specs.Relates config served peer connection.old
+          → specs.Goes config served server io.old calls) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → specs.Relates config served peer connection.old
+          → (after : specs.Server)
+            × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
+                (specs.MayEnd config served)
+    }
+{
+    let writes = connection.out.len() > 0;
+    if writes != connection.writes {
+        if linux::epoll_ctl_mod(poller, EPOLL_CTL_MOD, file, Some(&event(writes, file))) != 0 {
+            return false;
+        }
+        connection.writes = writes;
+    }
+    true
+}
+
+/// Writes as much of `out` as the client takes, and has epoll watch for what the server waits for next. Returns whether
+/// the connection goes on.
+fn flush(poller: u32, file: u32, connection: &mut Connection) -> bool
+    ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → result ≡ true → specs.IsSaid config connection.new }
+    ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
+    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures quiet { connection.old.out ≡ [] → connection.new.has_tried ≡ connection.old.has_tried }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → server.poller ≡ poller → specs.TurnsTo server file peer
+          → specs.MaySay config served server file peer connection.old
+          → specs.Goes config served server io.old calls) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → server.poller ≡ poller → specs.TurnsTo server file peer
+          → specs.MaySay config served server file peer connection.old
+          → (after : specs.Server)
+            × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
+                (specs.MayEnd config served)
+    }
+{
+    if connection.out.len() > 0 && !write_out(file, connection) {
         return false;
     }
-    linux::setsockopt_sndtimeo(connection, SOL_SOCKET, SO_SNDTIMEO, Some(&wait), 16) == 0
+    if connection.out.len() == 0 && connection.is_ending {
+        return false;
+    }
+    watch(poller, file, connection)
 }
 
-/// Whether `accept4` failed for the connection it was taking, and the listener can go on: accept(2) passes on
-/// network errors of the new connection, and a signal may interrupt it. Running out of descriptors or memory is not
-/// among them, nor is `EPERM`, since retrying at once may only spin.
-fn is_transient(errno: isize) -> bool
-    ensures { result ≡ specs.transient errno }
-{
-    errno == 4
-        || errno == 64
-        || errno == 71
-        || errno == 92
-        || errno == 95
-        || errno == 100
-        || errno == 101
-        || errno == 103
-        || errno == 110
-        || errno == 112
-        || errno == 113
-}
-
-/// Serves each connection that `listener` accepts, one at a time, answering requests with `handler`, which takes
-/// `journal` from one request to the next. `listener` is a blocking socket: `accept4` waits for the next connection.
-/// Returns 1 when `accept4` fails for good, leaving `listener` for the caller to close.
-/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
-/// @req REQ-HTTP-024, REQ-IO-004, REQ-WEB-008
-pub fn serve<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32) -> u8
+/// Reads what the client sent, and answers the requests that it completes. Returns whether the connection goes on.
+/// @req REQ-WEB-008
+fn take_input<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, file: u32, connection: &mut Connection) -> bool
     requires valid { specs.is_config config.now ≡ true }
-    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
-    ensures { result ≡ 1 }
-    ensures io {
-        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) io.new journal.old
-              journal.new
-          (λ service. specs.Serving service io.new
-            × specs.Steps service (specs.listening listener) io.old io.new (specs.closing listener))
-    }
+    requires sound { specs.IsSound config.now connection.old }
+    requires { (connection.old.writes ≡ false) × (connection.old.has_tried ≡ false) }
+    ensures usable { result ≡ true → specs.IsUsable config.now connection.new }
+    ensures tried { result ≡ true → connection.new.has_tried ≡ true }
     always io {
-        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → (last : J)
-            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) calls journal.old
-                last
-              (λ service. specs.Serves service listener io.old calls)) io.log
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+            (peer : specs.Peer)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.TurnsTo server file peer → specs.Relates config.now served peer connection.old
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.TurnsTo server file peer → specs.Relates config.now served peer connection.old
+          → (turns : List Turn) × (after : specs.Server)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first (served ++ specs.served_on peer.accepted_at turns) journal.new
+                io.new (specs.serving after)
+            × specs.Left server after file peer result
+                (λ later. specs.MaySay config.now (served ++ specs.served_on peer.accepted_at turns) after file later connection.new)
+                (specs.MayEnd config.now (served ++ specs.served_on peer.accepted_at turns))
+            × (length io.old ≤ length io.new)
     }
 {
-    'accepting: loop {
-        let mut address = [0; 128];
-        let mut size = [128, 0, 0, 0];
-        let accepted = linux::accept4(listener, &mut address, &mut size, SOCK_CLOEXEC);
-        if accepted < 0 && is_transient(-accepted) {
-            continue 'accepting;
+    connection.has_tried = true;
+    let mut chunk = [0; READ_SIZE];
+    let count = match io::read(file, &mut chunk) {
+        Ok(0) => return false,
+        Ok(count) => count,
+        Err(error) => return error.0 == EINTR || error.0 == EAGAIN,
+    };
+    connection.still_since = None;
+    connection.is_still = false;
+    connection.buffer.extend_from_slice(chunk.split_at(count).0);
+    let mut waits_for_body = false;
+    let progress = converse(
+        &config.limits, &config.body_limits, handler, journal, connection.buffer.as_slice(), connection.continued,
+        &mut connection.decoder, &mut waits_for_body, &mut connection.out,
+    );
+    match progress {
+        Progress::Closed => {
+            connection.is_ending = true;
+            connection.since = None;
+            connection.is_over = false;
         }
-        if accepted < 0 || accepted > 0x7fff_ffff {
-            return 1;
+        Progress::Open { consumed, continued } => {
+            if consumed > 0 || waits_for_body != connection.in_body {
+                connection.since = None;
+                connection.is_over = false;
+            }
+            if consumed > 0 {
+                connection.buffer = connection.buffer.split_off(consumed);
+            }
+            connection.continued = continued;
+            connection.in_body = waits_for_body;
         }
-        let connection = accepted as u32;
-        if connection == listener {
-            continue 'accepting;
-        }
-        if !limit_waits(config, connection) {
-            unsafe { linux::close(connection) };
-            continue 'accepting;
-        }
-        let _ = answer(config, handler, journal, connection);
-        unsafe { linux::close(connection) };
     }
+    true
+}
+
+/// Ends the conversation with a client whose time is up: answers the request that it was sending, if it had begun one.
+/// Returns whether the connection goes on, to send the rest of that answer.
+/// @req REQ-HTTP-022, REQ-HTTP-024
+fn give_up(poller: u32, file: u32, connection: &mut Connection) -> bool
+    requires { (connection.old.is_still || connection.old.is_over ≡ true) × (connection.old.has_tried ≡ true) }
+    ensures sound { (config : specs.Config) → specs.IsSaid config connection.old → result ≡ true → specs.IsSound config connection.new }
+    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.IsSaid config connection.old → server.poller ≡ poller → specs.TurnsTo server file peer
+          → specs.is_ready server file ≡ false → specs.Relates config served peer connection.old
+          → specs.Goes config served server io.old calls) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.IsSaid config connection.old → server.poller ≡ poller → specs.TurnsTo server file peer
+          → specs.is_ready server file ≡ false → specs.Relates config served peer connection.old
+          → (after : specs.Server)
+            × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Left server after file peer result (λ later. specs.Relates config served later connection.new)
+                (specs.MayEnd config served)
+    }
+{
+    if connection.writes || !begins(connection.buffer.as_slice()) {
+        return false;
+    }
+    refuse(&Refusal::TimedOut, &mut connection.out);
+    connection.is_ending = true;
+    connection.since = None;
+    connection.still_since = None;
+    connection.is_over = false;
+    connection.is_still = false;
+    flush(poller, file, connection)
+}
+
+/// Turns to a connection: reads from it or writes to it once, and gives up if its client's time is up even so. Returns
+/// whether the connection goes on.
+/// @req REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-WEB-008
+fn attend<J, H: Respond<J>>(
+    config: &Config, handler: &H, journal: &mut J, poller: u32, file: u32, connection: &mut Connection,
+) -> bool
+    requires valid { specs.is_config config.now ≡ true }
+    requires sound { specs.IsSound config.now connection.old }
+    requires { connection.old.has_tried ≡ false }
+    ensures sound { result ≡ true → specs.IsSound config.now connection.new }
+    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    always io {
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+            (peer : specs.Peer)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.Relates config.now served peer connection.old
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.Relates config.now served peer connection.old
+          → (turns : List Turn) × (after : specs.Server)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first (served ++ specs.served_on peer.accepted_at turns) journal.new
+                io.new (specs.serving after)
+            × specs.Left server after file peer result
+                (λ later. specs.Relates config.now (served ++ specs.served_on peer.accepted_at turns) later connection.new)
+                (specs.MayEnd config.now (served ++ specs.served_on peer.accepted_at turns))
+            × (length io.old ≤ length io.new)
+    }
+{
+    if !connection.writes && !take_input(config, handler, journal, file, connection) {
+        return false;
+    }
+    if !flush(poller, file, connection) {
+        return false;
+    }
+    !connection.is_late() || give_up(poller, file, connection)
+}
+
+/// Accepts a connection, if there is one. Returns whether the server can go on.
+/// @req REQ-HTTP-025, REQ-IO-004
+fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>) -> bool
+    requires many { length places.old ≤ 2 ^ 20 }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server)
+          → specs.is_config config ≡ true → specs.Table config served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
+          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true
+          → specs.Goes config served server io.old calls) io.log
+    }
+    ensures sound { (config : specs.Config) → specs.is_config config ≡ true → specs.AllSound config places.old → specs.AllSound config places.new }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server)
+          → specs.is_config config ≡ true → specs.Table config served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
+          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true
+          → (result ≡ true
+              → (after : specs.Server)
+                × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
+                × specs.Table config served after places.new specs.nowhere (length io.new) × specs.SameFiles server after
+                × (specs.TurnedToClients server → specs.AllTurned after)
+                × (specs.TriedAreTurned server → specs.TriedAreTurned after))
+            × (result ≡ false
+              → specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new
+                  (specs.closing (specs.all_files listener poller places.new)))
+    }
+{
+    let mut address = [0; 128];
+    let mut size = [128, 0, 0, 0];
+    let accepted = linux::accept4(listener, &mut address, &mut size, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if accepted < 0 {
+        return !is_broken(-accepted);
+    }
+    if accepted > 0x7fff_ffff {
+        return false;
+    }
+    let file = accepted as u32;
+    if file as usize >= places.len() {
+        unsafe { linux::close(file) };
+    } else if linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, file, Some(&event(false, file))) != 0 {
+        places[file as usize] = None;
+        unsafe { linux::close(file) };
+    } else {
+        places[file as usize] = Some(Connection::fresh());
+    }
+    true
+}
+
+/// Turns to the connection at `file`, if there is one that the server has not turned to since it woke.
+fn turn_to<J, H: Respond<J>>(
+    config: &Config, handler: &H, journal: &mut J, poller: u32, places: &mut Vec<Option<Connection>>, file: u32,
+)
+    requires valid { specs.is_config config.now ≡ true }
+    requires { file < length places.old }
+    requires sound { specs.AllSound config.now places.old }
+    ensures others { (other : ℕ) → eqb other file ≡ false → get_or places.new other None ≡ get_or places.old other None }
+    ensures in_time { specs.InTime (get_or places.new file None) }
+    always io {
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → server.poller ≡ poller → server.now ≡ None → specs.TriedAreTurned server
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures sound { specs.AllSound config.now places.new }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → server.poller ≡ poller → server.now ≡ None → specs.TriedAreTurned server
+          → (all_served : List specs.Served) × (after : specs.Server)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first all_served journal.new io.new (specs.serving after)
+            × specs.Table config.now all_served after places.new specs.nowhere (length io.new) × specs.SameFiles server after
+            × specs.TriedAreTurned after × specs.Changes server after file (specs.peer_at after file)
+            × (specs.is_ready after file ≡ true → specs.peer_at after file ≡ None)
+    }
+{
+    let index = file as usize;
+    let Some(mut connection) = places[index].take() else { return };
+    if connection.has_tried || attend(config, handler, journal, poller, file, &mut connection) {
+        places[index] = Some(connection);
+    } else {
+        unsafe { linux::close(file) };
+    }
+}
+
+/// Turns to the connections whose client's time is up, though epoll did not report them.
+/// @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
+fn attend_late<J, H: Respond<J>>(
+    config: &Config, handler: &H, journal: &mut J, poller: u32, places: &mut Vec<Option<Connection>>,
+)
+    requires valid { specs.is_config config.now ≡ true }
+    requires many { length places.old ≤ 2 ^ 20 }
+    requires sound { specs.AllSound config.now places.old }
+    ensures in_time { specs.AllInTime places.new }
+    always io {
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → server.poller ≡ poller → server.now ≡ None → specs.TriedAreTurned server → specs.AllTurned server
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures sound { specs.AllSound config.now places.new }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → server.poller ≡ poller → server.now ≡ None → specs.TriedAreTurned server → specs.AllTurned server
+          → (all_served : List specs.Served) × (after : specs.Server)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first all_served journal.new io.new (specs.serving after)
+            × specs.Table config.now all_served after places.new specs.nowhere (length io.new) × specs.SameFiles server after
+            × specs.AllTurned after
+    }
+{
+    let mut file: u32 = 0;
+    while (file as usize) < places.len() {
+        let is_late = match &places[file as usize] {
+            Some(connection) => connection.is_late(),
+            None => false,
+        };
+        if is_late {
+            turn_to(config, handler, journal, poller, places, file);
+        }
+        file += 1;
+    }
+}
+
+/// How many milliseconds are left until the client's time is up, rounded up.
+fn patience(config: &Config, connection: &Connection, now: u128) -> u128
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires { specs.IsTimely connection.now }
+    ensures { result ≡ specs.time_left config.now connection.now now }
+{
+    if is_too_still(config, connection, now) || is_too_long(config, connection, now) {
+        return 0;
+    }
+    let mut latest = connection.still_since.unwrap_or(now) + config.max_wait as u128 * SECOND;
+    if !connection.writes {
+        let time = if connection.in_body { config.body_time } else { config.head_time };
+        let deadline = connection.since.unwrap_or(now) + time as u128 * SECOND;
+        if deadline < latest {
+            latest = deadline;
+        }
+    }
+    (latest - now + 999999) / 1000000
+}
+
+/// How long the server waits, in milliseconds. `now` is the first reading for each connection that has none yet.
+/// @req REQ-HTTP-023
+fn wait_for(config: &Config, places: &mut Vec<Option<Connection>>, now: u128) -> u32
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires sound { specs.AllSound config.now places.old }
+    ensures { places.new ≡ specs.in_each (specs.time_read now) places.old }
+    ensures wait { result ≡ specs.shortest config.now now places.old }
+{
+    let mut wait = LONGEST_WAIT as u128;
+    let mut place = 0;
+    while place < places.len() {
+        if let Some(connection) = &mut places[place] {
+            connection.read_time(now);
+            let left = patience(config, connection, now);
+            if left < wait {
+                wait = left;
+            }
+        }
+        place += 1;
+    }
+    wait as u32
+}
+
+/// Notes which clients' time is up. The server woke at `now`.
+/// @req REQ-HTTP-022, REQ-HTTP-023
+fn wake(config: &Config, places: &mut Vec<Option<Connection>>, now: u128)
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires sound { specs.AllSound config.now places.old }
+    ensures { places.new ≡ specs.in_each (specs.awake config.now now) places.old }
+{
+    let mut place = 0;
+    while place < places.len() {
+        if let Some(connection) = &mut places[place] {
+            connection.read_time(now);
+            connection.is_still = is_too_still(config, connection, now);
+            connection.is_over = is_too_long(config, connection, now);
+            connection.has_tried = false;
+        }
+        place += 1;
+    }
+}
+
+/// Turns to each connection in the first `count` events. Returns whether the listener is among them.
+/// @req REQ-HTTP-025
+fn attend_ready<J, H: Respond<J>>(
+    config: &Config, handler: &H, journal: &mut J, poller: u32, listener: u32, places: &mut Vec<Option<Connection>>,
+    events: &[u8], count: usize,
+) -> bool
+    requires valid { specs.is_config config.now ≡ true }
+    requires { count * 12 ≤ length events.now }
+    requires sound { specs.AllSound config.now places.old }
+    always io {
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → specs.IsServer server listener poller → specs.TriedAreTurned server
+          → ((file : ℕ) → specs.is_ready server file ≡ specs.holds_file (specs.files_before events.now count) file)
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures sound { specs.AllSound config.now places.new }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served) (server : specs.Server)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old (specs.serving server)
+          → specs.Table config.now served server places.old specs.nowhere (length io.old)
+          → specs.IsServer server listener poller → specs.TriedAreTurned server
+          → ((file : ℕ) → specs.is_ready server file ≡ specs.holds_file (specs.files_before events.now count) file)
+          → (all_served : List specs.Served) × (after : specs.Server)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first all_served journal.new io.new (specs.serving after)
+            × specs.Table config.now all_served after places.new specs.nowhere (length io.new) × specs.SameFiles server after
+            × specs.TriedAreTurned after × specs.TurnedToClients after × (specs.is_ready after listener ≡ result)
+    }
+{
+    let mut has_new = false;
+    let mut index = 0;
+    while index < count {
+        let file = file_of(events, index);
+        if file == listener {
+            has_new = true;
+        } else if (file as usize) < places.len() {
+            turn_to(config, handler, journal, poller, places, file);
+        } else {
+            prove! { length places.old ≤ file };
+        }
+        index += 1;
+    }
+    has_new
+}
+
+/// How many events `epoll_wait` gave: it gives no more than there is room for.
+fn events_in(answer: isize) -> usize
+    ensures none { answer <ℤ pos 0 → result ≡ 0 }
+    ensures some { pos 0 ≤ℤ answer → answer ≤ℤ pos 64 → answer ≡ pos result }
+{
+    if answer < 0 {
+        0
+    } else if answer < EVENTS as isize {
+        answer as usize
+    } else {
+        EVENTS
+    }
+}
+
+/// Serves the connections of `listener`, all at once, until the server can't go on.
+/// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
+/// @req REQ-HTTP-024, REQ-HTTP-025, REQ-IO-004, REQ-WEB-008
+fn serve<J, H: Respond<J>>(
+    config: &Config, handler: &H, journal: &mut J, listener: u32, poller: u32, places: &mut Vec<Option<Connection>>,
+)
+    requires valid { specs.is_config config.now ≡ true }
+    requires free { places.old ≡ replicate config.now.places None }
+    always io {
+        specs.Own (λ calls. (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old
+              (specs.waking (specs.new_server config.now listener poller))
+          → specs.ServedUpTo served (length io.old)
+          → (last : J) × specs.HasRun config.now (H-Respond.acts handler.now) start before calls first last) io.log
+    }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (start : specs.Stage) (before : List Exchange) (first : J) (served : List specs.Served)
+          → specs.Runs config.now (H-Respond.acts handler.now) start before first served journal.old io.old
+              (specs.waking (specs.new_server config.now listener poller))
+          → specs.ServedUpTo served (length io.old)
+          → (all_served : List specs.Served)
+            × specs.Runs config.now (H-Respond.acts handler.now) start before first all_served journal.new io.new
+                (specs.closing (specs.all_files listener poller places.new))
+    }
+{
+    let mut events = [0; EVENTS * EVENT_SIZE];
+    if read_clock().is_none() {
+        return;
+    }
+    'serving: loop {
+        let Some(now) = read_clock() else { return };
+        let answer = linux::epoll_wait(poller, &mut events, EVENTS as u32, wait_for(config, places, now));
+        if answer < 0 && answer != -4 {
+            return;
+        }
+        let Some(woke) = read_clock() else { return };
+        wake(config, places, woke);
+        let count = events_in(answer);
+        if attend_ready(config, handler, journal, poller, listener, places, &events, count) {
+            if !accept_one(poller, listener, places) {
+                return;
+            }
+        }
+        attend_late(config, handler, journal, poller, places);
+    }
+}
+
+fn close_all(poller: u32, listener: u32, places: &[Option<Connection>])
+    requires many { length places.now ≤ 2 ^ 20 }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served)
+          → (stage : specs.Stage)
+            × specs.Steps (specs.service_from config served) (specs.closing (specs.all_files listener poller places.now)) io.old calls stage)
+          io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served)
+          → specs.Steps (specs.service_from config served) (specs.closing (specs.all_files listener poller places.now)) io.old io.new
+              specs.done
+    }
+{
+    let mut file = 0;
+    while file < places.len() {
+        if places[file].is_some() {
+            unsafe { linux::close(file as u32) };
+        }
+        file += 1;
+    }
+    unsafe { linux::close(poller) };
+    unsafe { linux::close(listener) };
 }
 
 fn loopback(port: u16) -> [u8; 16]
@@ -418,96 +817,93 @@ fn loopback(port: u16) -> [u8; 16]
     [2, 0, (port / 256) as u8, (port % 256) as u8, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-/// Sets `listener` up to listen on 127.0.0.1:`port`, and serves its connections with `handler`. Returns 1 if it cannot,
-/// or when `serve` does, leaving `listener` for the caller to close.
-/// @req REQ-WEB-008
-fn listen_on<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, listener: u32, port: u16) -> u8
-    requires valid { specs.is_config config.now ≡ true }
-    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
-    ensures { result ≡ 1 }
-    ensures io {
-        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) io.new journal.old
-              journal.new
-          (λ service. specs.Serving service io.new
-            × specs.Steps service (specs.created (specs.loopback port) listener) io.old io.new (specs.closing listener))
-    }
+/// Sets `listener` up to listen on 127.0.0.1:`port`. Returns the descriptor of the epoll that watches it.
+fn listen_on(listener: u32, port: u16) -> Option<u32>
     always io {
-        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → (last : J)
-            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) calls journal.old
-                last
-              (λ service. specs.Serving service calls
-                × specs.Follows service (specs.created (specs.loopback port) listener) io.old calls)) io.log
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served)
+          → (stage : specs.Stage) × specs.Steps (specs.service_from config served) (specs.created (specs.loopback port) listener) io.old calls stage) io.log
+    }
+    ensures small { (poller : ℕ) → result ≡ Some poller → poller < 2 ^ 31 }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served)
+          → (result ≡ None → specs.Steps (specs.service_from config served) (specs.created (specs.loopback port) listener) io.old io.new (specs.closing [ listener ]))
+            × ((poller : ℕ) → result ≡ Some poller
+              → specs.Steps (specs.service_from config served) (specs.created (specs.loopback port) listener) io.old io.new (specs.polling listener poller))
     }
 {
     let reuse = [1, 0, 0, 0];
     if linux::setsockopt_reuseaddr(listener, SOL_SOCKET, SO_REUSEADDR, Some(&reuse), 4) != 0 {
-        return 1;
+        return None;
     }
     if linux::bind(listener, Some(&loopback(port)), 16) != 0 {
-        return 1;
+        return None;
     }
     if linux::listen(listener, BACKLOG) != 0 {
-        return 1;
+        return None;
     }
-    serve(config, handler, journal, listener)
+    let made = linux::epoll_create1(EPOLL_CLOEXEC);
+    if made < 0 || made > 0x7fff_ffff {
+        return None;
+    }
+    Some(made as u32)
 }
 
-/// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the limits of `config`.
-/// Returns 1 if it cannot listen, or when `serve` does, after closing the listener. What it promises is what
-/// it needs, so a program may call it again with the same `config`.
+fn no_places(count: usize) -> Vec<Option<Connection>>
+    ensures { result ≡ replicate count None }
+{
+    let mut places = Vec::new();
+    while places.len() < count {
+        places.push(None);
+    }
+    places
+}
+
+/// Listens on 127.0.0.1:`port` and serves its connections with `handler`, within the limits of `config`. Returns 1 if it
+/// can't listen, or once the listener or epoll is of no more use, after closing all that it opened.
 /// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
-/// @req REQ-HTTP-024, REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-024, REQ-HTTP-025, REQ-IO-004, REQ-WEB-008
 pub fn run_with<J, H: Respond<J>>(config: &Config, handler: &H, journal: &mut J, port: u16) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from config.now prior) io.old }
+    always io {
+        specs.Own (λ calls. (last : J)
+          × specs.HasRun config.now (H-Respond.acts handler.now) (specs.opening (specs.loopback port)) io.old calls journal.old last) io.log
+    }
     ensures { result ≡ 1 }
     ensures io {
-        (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) io.new journal.old
-              journal.new
-          (λ service. specs.Serving service io.new
-            × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done)
-    }
-    always io {
-        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from config.now prior) io.old
-          → (last : J)
-            × specs.Accounted config.now (H-Respond.acts handler.now) prior (length io.old) calls journal.old
-                last
-              (λ service. specs.Starts service (specs.loopback port) io.old calls)) io.log
+        specs.Accounted config.now (H-Respond.acts handler.now) (specs.opening (specs.loopback port)) io.old io.new journal.old journal.new
+          specs.done
     }
 {
-    let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if opened < 0 || opened > 0x7fff_ffff {
         return 1;
     }
     let listener = opened as u32;
-    let status = listen_on(config, handler, journal, listener, port);
-    unsafe { linux::close(listener) };
-    status
+    let Some(poller) = listen_on(listener, port) else {
+        unsafe { linux::close(listener) };
+        return 1;
+    };
+    let mut places = Vec::new();
+    if linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, listener, Some(&event(false, listener))) == 0 {
+        places = no_places(config.places as usize);
+        serve(config, handler, journal, listener, poller, &mut places);
+    }
+    close_all(poller, listener, places.as_slice());
+    1
 }
 
-/// Listens on 127.0.0.1:`port` and serves each connection with `handler`, within the default limits. Returns 1 if it
-/// cannot listen, or when `serve` does, after closing the listener.
+/// `run_with` the default limits.
 /// @req REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
-/// @req REQ-IO-004, REQ-WEB-008
+/// @req REQ-HTTP-025, REQ-IO-004, REQ-WEB-008
 pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
-    requires io { (prior : List specs.Served) × specs.Serving (specs.service_from specs.default_config prior) io.old }
+    always io {
+        specs.Own (λ calls. (last : J)
+          × specs.HasRun specs.default_config (H-Respond.acts handler.now) (specs.opening (specs.loopback port)) io.old calls journal.old last) io.log
+    }
     ensures { result ≡ 1 }
     ensures io {
-        (prior : List specs.Served) → specs.Serving (specs.service_from specs.default_config prior) io.old
-          → specs.Accounted specs.default_config (H-Respond.acts handler.now) prior (length io.old) io.new journal.old
-              journal.new
-          (λ service. specs.Serving service io.new
-            × specs.Steps service (specs.opening (specs.loopback port)) io.old io.new specs.done)
-    }
-    always io {
-        specs.Own (λ calls. (prior : List specs.Served) → specs.Serving (specs.service_from specs.default_config prior) io.old
-          → (last : J)
-            × specs.Accounted specs.default_config (H-Respond.acts handler.now) prior (length io.old) calls journal.old
-                last
-              (λ service. specs.Starts service (specs.loopback port) io.old calls)) io.log
+        specs.Accounted specs.default_config (H-Respond.acts handler.now) (specs.opening (specs.loopback port)) io.old io.new journal.old
+          journal.new specs.done
     }
 {
     run_with(&Config::defaults(), handler, journal, port)
@@ -518,9 +914,9 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits, max_wait, head_time, body_time } = Config::defaults();
+    let Config { limits, body_limits, max_wait, head_time, body_time, places } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
-    assert!(max_wait == 60 && head_time == 60 && body_time == 300);
+    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && places == 1000);
 }

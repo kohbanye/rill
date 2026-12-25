@@ -1,38 +1,20 @@
-from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌≤◌
-from native.List use length
-from RattleGenerated.Prelude use Bool, None
-from RattleGuarantees.Calls use is_named
-from std.Bool use false, true
-from Rattle.std.specs.System.Io use Exchange
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleGenerated.Prelude use None, Some, ⊤
+from Rattle.rill_http.specs.Connection use Answered, PlacedReplies
+from Rattle.rill_http.specs.Turns use Acts, Begins, Gives, Turn
+from Rattle.rill_server.specs.Conversations use Config, Service
+from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, next, peer_at, serving
 from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.List use length
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
-from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Reply, Request
-from Rattle.rill_http.specs.Turns use Acts, Asked, Begins, Gives, Takes, Turn
-from Rattle.rill_server.specs.Conversations use
-  since_of,
-  Answering, Config, Owes, Service, Serving, Rests, Settled, TimesOut, is_begun, is_over, ran_out, timeout_answer, gave, opened_at, received
 
 -- A turn of the application, for a request on the connection that was accepted at call `accepted_at`.
 pub record Served : Type 0 where
   pub accepted_at : ℕ
   pub turn : Turn
-
--- @req REQ-WEB-008
--- `Keeps acts opened first served latest bound last`: the application served these requests one after another, each with
--- the journal that the one before it left, and its journal went from `first` to `last`. The requests are in the order
--- in which their connections were opened, and those of one connection in the order in which it sent them, so none is
--- served twice. The last was on the connection accepted at call `latest`, and started before its byte `bound`. All the
--- connections were accepted after call `opened`.
-pub data Keeps {Journal : Type 0} (acts : Acts Journal) (opened : ℕ) (first : Journal) : List Served → ℕ → ℕ → Journal → Type 0 where
-  none_served : Keeps acts opened first [] 0 0 first
-  served_next : (served : List Served) (latest bound : ℕ) (before after : Journal) (next : Served)
-    → Keeps acts opened first served latest bound before
-    → opened < next.accepted_at
-    → (latest < next.accepted_at) ⊎ ((latest ≡ next.accepted_at) × (bound ≤ next.turn.start))
-    → Gives acts before next.turn.request next.turn.reply after
-    → Keeps acts opened first (served ++ [ next ]) next.accepted_at (suc next.turn.start) after
 
 -- @req REQ-WEB-008
 -- The only reply that a request may get is the one that the application served it with.
@@ -45,68 +27,46 @@ from_served (served ∷ later) accepted_at start request reply =
 abbrev pub service_from : Config → List Served → Service
 service_from config served = record { config = config; replies = from_served served }
 
--- Call `accepted_at` of `calls` accepted a connection, which got the descriptor `connection`.
-abbrev pub AcceptedAt : (accepted_at connection : ℕ) → List Exchange → Type 0
-AcceptedAt accepted_at connection calls =
-  (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (earlier ++ (call ∷ later) ≡ calls)
-    × (suc (length earlier) ≡ accepted_at) × (is_named "accept4" call.request.name ≡ true) × (gave call.result connection ≡ true)
+-- Every request served so far on the connection accepted at call `accepted_at` starts before byte `start` of its input.
+abbrev pub ServedBelow : List Served → (accepted_at start : ℕ) → Type 0
+ServedBelow [] _ _ = ⊤
+ServedBelow (one ∷ rest) accepted_at start = (one.accepted_at ≡ accepted_at → one.turn.start < start) × ServedBelow rest accepted_at start
 
 -- @req REQ-WEB-008
--- Clients sent every request that was served. By some moment in `calls`, the server had read the request at its place on
--- a connection that it had accepted at the call that the account names, after requests that were all served as well.
-abbrev pub Heard : Config → (calls : List Exchange) → List Served → Type 0
-Heard config calls served =
-  (accepted_at start : ℕ) (request : Request) (reply : Reply) → from_served served accepted_at start request reply
-    → (connection : ℕ) × (heard later : List Exchange) × (heard ++ later ≡ calls) × AcceptedAt accepted_at connection heard
-      × (opened_at connection heard ≡ accepted_at)
-      × (written : Bytes)
-      × Answered config.limits config.body_limits (from_served served accepted_at) (received connection heard) start written
-      × Begins config.limits config.body_limits (received connection heard) start request
+-- The next request on the connection of `peer`, which the application serves with `turn`: the server has read it there,
+-- after requests that the application all served as well.
+abbrev pub IsNext : Config → List Served → Peer → Turn → Type 0
+IsNext config served peer turn =
+  ServedBelow served peer.accepted_at turn.start
+    × ((written : Bytes) × Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input turn.start written)
+    × Begins config.limits config.body_limits peer.input turn.start turn.request
 
--- @req REQ-WEB-008
--- A server that had an account of `prior` when it had made `opened` calls has one of what the application served in
--- `calls`, which took its journal from `first` to `last`. `claim` holds of a server that gives the replies of the
--- two. Every connection in it is numbered by a call made in between, so the account of a later run has none of these
--- connections, and every request in it was sent by a client.
-abbrev pub Accounted : {Journal : Type 0} → Config → Acts Journal → (prior : List Served) → (opened : ℕ)
-  → (calls : List Exchange) → (first last : Journal) → (Service → Type 0) → Type 0
-Accounted config acts prior opened calls first last claim =
-  (served : List Served) × (latest bound : ℕ) × Keeps acts opened first served latest bound last × (latest ≤ length calls)
-    × claim (service_from config (prior ++ served)) × Heard config calls served
+-- @req REQ-WEB-008, REQ-WEB-012, REQ-HTTP-025
+-- The calls since `before` took a server from `start` to `stage`. In between, one at a time, the application served
+-- the requests `served` in this order, each with the journal that the one before it left, and its journal went from
+-- `first` to `last`. A call can give a client only the reply of a request that was served before the call, so a client
+-- that sends a request once it has the reply to another is served after that other, whatever their connections. The
+-- application may take long, so the server reads the clock after it and before it waits.
+pub data Runs {Journal : Type 0} (config : Config) (acts : Acts Journal) (start : Stage) (before : List Exchange) (first : Journal)
+    : List Served → (last : Journal) → (calls : List Exchange) → Stage → Type 0 where
+  not_begun : Runs config acts start before first [] first before start
+  calls_next : (served : List Served) (last : Journal) (calls : List Exchange) (stage later : Stage) (call : Exchange)
+    → Runs config acts start before first served last calls stage → next config (length calls) stage call ≡ Some later
+    → Permits (service_from config served) stage call
+    → Runs config acts start before first served last (calls ++ [ call ]) later
+  serves_next : (served : List Served) (between last : Journal) (calls : List Exchange) (server : Server)
+    (file : ℕ) (peer : Peer) (turn : Turn)
+    → Runs config acts start before first served between calls (serving server) → server.now ≡ None → peer_at server file ≡ Some peer
+    → IsNext config served peer turn → Gives acts between turn.request turn.reply last
+    → Runs config acts start before first (served ++ [ record { accepted_at = peer.accepted_at; turn = turn } ]) last calls
+        (serving server)
+
+abbrev pub Accounted : {Journal : Type 0} → Config → Acts Journal → (start : Stage) → (before calls : List Exchange)
+  → (first last : Journal) → Stage → Type 0
+Accounted config acts start before calls first last stage =
+  (served : List Served) × Runs config acts start before first served last calls stage
 
 -- The turns taken on the connection that was accepted at call `accepted_at`.
 abbrev pub served_on : (accepted_at : ℕ) → List Turn → List Served
 served_on _ [] = []
 served_on accepted_at (turn ∷ later) = record { accepted_at = accepted_at; turn = turn } ∷ served_on accepted_at later
-
--- The client's time ran out on a connection that can still be used, while it was sending a request if `begun`.
-abbrev pub IsLate : Service → ℕ → List Exchange → (begun : Bool) → Type 0
-IsLate service connection calls begun =
-  (is_over connection calls ≡ false) × (ran_out service.config connection calls ≡ true)
-    × (is_begun service.config connection calls ≡ begun) × Settled service connection calls
-
--- The connection is not over and its time has not run out, or it has, and `bytes` is a 408.
-abbrev pub MaySend : Service → ℕ → List Exchange → Bytes → Type 0
-MaySend service connection calls bytes =
-  Rests service.config connection calls ⊎ (TimesOut service connection calls × (bytes ≡ timeout_answer))
-
--- The server has yet to write `bytes` on `connection`, and may.
-abbrev pub Sends : Service → ℕ → List Exchange → Bytes → Type 0
-Sends service connection calls bytes =
-  Serving service calls × Owes service connection calls bytes × MaySend service connection calls bytes
-
--- The server has read nothing on `connection` yet, and not begun to count the time.
-abbrev pub Fresh : Service → ℕ → List Exchange → Type 0
-Fresh service connection calls =
-  Serving service calls × Answering service connection calls 0 false [] × Rests service.config connection calls
-    × (since_of service.config connection calls ≡ None)
-
--- `claim` holds of a server that had an account of `served` after `before`, and to which the application added its turns
--- on `connection`. They took its journal from `first` to `last`, and `calls` has read their requests there.
-abbrev pub Adds : {Journal : Type 0} → Config → Acts Journal → (first last : Journal) → List Served → (connection : ℕ)
-  → (before calls : List Exchange) → (Service → Type 0) → Type 0
-Adds config acts first last served connection before calls claim =
-  (turns : List Turn) × (bound : ℕ) × Takes acts first turns bound last
-    × claim (service_from config (served ++ served_on (opened_at connection before) turns))
-    × Asked config.limits config.body_limits (received connection calls) turns
-    × (opened_at connection calls ≡ opened_at connection before)

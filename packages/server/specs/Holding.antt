@@ -1,0 +1,241 @@
+-- How what the server's program keeps stands for the state of `Loop`.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some, cond, ⊤
+from Rattle.rill_http.specs.Awaiting use awaits, is_unfinished
+from Rattle.rill_http.specs.Connection use Converses, PlacedReplies, Progresses, Resumes, continues_first, stays_open
+from Rattle.rill_http.specs.Dechunking use fresh as fresh_decoder
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_server.specs.Accounts use Runs, Served, ServedBelow, from_served, service_from
+from Rattle.rill_server.specs.Conversations use Config, first_reading, is_empty
+from Rattle.rill_server.specs.Loop use
+  MayClose, MayWrite, Peer, Server, Stage, Steps, all_read_time, all_woken, in_farewell, is_ready, number_from, peer_at, serving
+from Rattle.rill_server.types use Connection
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Every reading of the clock is below this.
+abbrev pub Timely : Option ℕ → Type 0
+Timely since = (time : ℕ) → since ≡ Some time → time < 2 ^ 64 * 10 ^ 9
+
+abbrev pub IsTimely : Connection → Type 0
+IsTimely connection = Timely connection.since × Timely connection.still_since
+
+-- A connection of which nothing has been heard.
+abbrev pub no_connection : Connection
+no_connection =
+  record {
+    buffer = []; continued = false; decoder = fresh_decoder; in_body = false; out = []; is_ending = false; writes = false; since = None;
+    still_since = None; is_still = false; is_over = false; has_tried = false
+  }
+
+-- What the program works out from a connection, as `Loop` does from a peer.
+abbrev pub time_of : Config → Connection → ℕ
+time_of config connection = cond connection.in_body config.body_time config.head_time
+
+abbrev pub is_too_still : Config → Connection → (now : ℕ) → Bool
+is_too_still config connection now =
+  let since = first_reading connection.still_since now in
+  not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
+
+abbrev pub is_too_long : Config → Connection → (now : ℕ) → Bool
+is_too_long config connection now =
+  let since = first_reading connection.since now in
+  not connection.writes && not (leb since now && ltb now (since + time_of config connection * 10 ^ 9))
+
+abbrev pub time_left : Config → Connection → (now : ℕ) → ℕ
+time_left config connection now =
+  let still = first_reading connection.still_since now + config.max_wait * 10 ^ 9 in
+  let latest = cond connection.writes still (min still (first_reading connection.since now + time_of config connection * 10 ^ 9)) in
+  cond (is_too_still config connection now || is_too_long config connection now) 0 ((latest - now + 999999) / 1000000)
+
+abbrev pub time_read : (now : ℕ) → Connection → Connection
+time_read now connection =
+  record connection { since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now) }
+
+abbrev pub awake : Config → (now : ℕ) → Connection → Connection
+awake config now connection =
+  record connection {
+    since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now);
+    is_still = is_too_still config connection now; is_over = is_too_long config connection now; has_tried = false
+  }
+
+abbrev pub in_each : (Connection → Connection) → List (Option Connection) → List (Option Connection)
+in_each _ [] = []
+in_each change (None ∷ rest) = None ∷ in_each change rest
+in_each change (Some connection ∷ rest) = Some (change connection) ∷ in_each change rest
+
+abbrev pub shortest : Config → (now : ℕ) → List (Option Connection) → ℕ
+shortest _ _ [] = 2147483647
+shortest config now (None ∷ rest) = shortest config now rest
+shortest config now (Some connection ∷ rest) = min (time_left config connection now) (shortest config now rest)
+
+-- The program can go on hearing the request in the buffer.
+abbrev pub Hearable : Config → Connection → Type 0
+Hearable config connection =
+  Resumes config.limits config.body_limits connection.buffer connection.decoder
+    × (connection.continued ≡ true → continues_first config.limits config.body_limits connection.buffer ≡ true)
+    × (connection.in_body ≡ true
+      → (more : Bytes) → connection.continued ≡ continues_first config.limits config.body_limits (connection.buffer ++ more))
+    × (is_unfinished config.limits config.body_limits connection.buffer ≡ true)
+
+-- The program has written what it could.
+abbrev pub IsSaid : Config → Connection → Type 0
+IsSaid config connection =
+  IsTimely connection × (is_empty connection.out ≡ not connection.writes) × (connection.writes ≡ false → connection.is_ending ≡ false)
+    × (connection.is_ending ≡ false → Hearable config connection)
+
+-- How the program leaves a connection until epoll reports it, or the client's time is up.
+abbrev pub IsSound : Config → Connection → Type 0
+IsSound config connection =
+  IsSaid config connection × (connection.has_tried ≡ true → connection.is_still || connection.is_over ≡ false)
+
+abbrev pub AllSound : Config → List (Option Connection) → Type 0
+AllSound config places = (file : ℕ) (connection : Connection) → get_or places file None ≡ Some connection → IsSound config connection
+
+-- `connection.out` is what is left to write to `peer`: answers, after which the server waits for the rest of the request
+-- in the buffer; answers, after which it closes; or a 408.
+pub data Says (config : Config) (replies : PlacedReplies) (peer : Peer) (connection : Connection) : Type 0 where
+  answers : connection.is_ending ≡ false → peer.farewell ≡ None
+    → (awaits config.limits config.body_limits peer.input).in_body ≡ connection.in_body
+    → connection.buffer ≡ drop (awaits config.limits config.body_limits peer.input).start peer.input
+    → Progresses config.limits config.body_limits replies peer.input (peer.output ++ connection.out)
+        (stays_open (awaits config.limits config.body_limits peer.input).start connection.continued)
+    → Converses config.limits config.body_limits replies peer.input (peer.output ++ connection.out) false
+    → Says config replies peer connection
+  ends : connection.is_ending ≡ true → peer.farewell ≡ None
+    → Converses config.limits config.body_limits replies peer.input (peer.output ++ connection.out) true
+    → Says config replies peer connection
+  gives_up : connection.is_ending ≡ true → peer.farewell ≡ Some connection.out → Says config replies peer connection
+
+abbrev pub Relates : Config → List Served → Peer → Connection → Type 0
+Relates config served peer connection =
+  (peer.is_watched ≡ true) × (peer.is_spent ≡ false) × (peer.writes ≡ connection.writes) × (peer.since ≡ connection.since)
+    × (peer.still_since ≡ connection.still_since) × (peer.is_still ≡ connection.is_still) × (peer.is_over ≡ connection.is_over)
+    × (peer.has_read || peer.has_written ≡ connection.has_tried) × Says config (from_served served peer.accepted_at) peer connection
+    × (connection.is_ending ≡ false → ServedBelow served peer.accepted_at (awaits config.limits config.body_limits peer.input).start)
+
+-- What calls on the connection at `file` changed: `later` is there now, and only they may have dealt with what epoll
+-- reported there.
+pub record Changes (server after : Server) (file : ℕ) (later : Option Peer) : Type 0 where
+  pub same_listener : after.listener ≡ server.listener
+  pub same_poller : after.poller ≡ server.poller
+  pub same_size : length after.peers ≡ length server.peers
+  pub others : (other : ℕ) → eqb other file ≡ false → peer_at after other ≡ peer_at server other
+  pub here : peer_at after file ≡ later
+  pub others_ready : (other : ℕ) → eqb other file ≡ false → is_ready after other ≡ is_ready server other
+  pub still_ready : is_ready after file ≡ true → is_ready server file ≡ true
+
+abbrev pub Goes : Config → List Served → Server → (before calls : List Exchange) → Type 0
+Goes config served server before calls = (stage : Stage) × Steps (service_from config served) (serving server) before calls stage
+
+-- The program may write what is left in `connection.out`.
+abbrev pub MaySay : Config → List Served → Server → (file : ℕ) → Peer → Connection → Type 0
+MaySay config served server file peer connection =
+  ((connection.out ≡ []) × (is_ready server file ≡ false) × Relates config served peer connection)
+    ⊎ ((is_empty connection.out ≡ false)
+      × Relates config served (in_farewell peer) connection
+      × MayWrite (service_from config served) peer connection.out)
+
+abbrev pub MayEnd : Config → List Served → Peer → Type 0
+MayEnd config served peer = MayClose (service_from config served) peer
+
+-- The descriptor in event `index`.
+abbrev pub file_of : Bytes → (index : ℕ) → ℕ
+file_of events index = number_from (take 4 (drop (index * 12 + 4) events))
+
+abbrev pub files_before : Bytes → (index : ℕ) → List ℕ
+files_before _ zero = []
+files_before events (suc index) = files_before events index ++ [ file_of events index ]
+
+-- ---- The table
+
+pub data Paired (config : Config) (served : List Served) : Option Peer → Option Connection → Type 0 where
+  both_free : Paired config served None None
+  both_taken : (peer : Peer) (connection : Connection) → Relates config served peer connection
+    → Paired config served (Some peer) (Some connection)
+
+abbrev pub ServedUpTo : List Served → (made : ℕ) → Type 0
+ServedUpTo [] _ = ⊤
+ServedUpTo (one ∷ rest) made = (one.accepted_at ≤ made) × ServedUpTo rest made
+
+-- `places` stands for the connections of `server`, but for the one at `besides`, after `made` calls.
+pub record Table (config : Config) (served : List Served) (server : Server) (places : List (Option Connection))
+    (besides : ℕ → Bool) (made : ℕ) : Type 0 where
+  pub sized : length server.peers ≡ length places
+  pub paired : (file : ℕ) → besides file ≡ false → Paired config served (peer_at server file) (get_or places file None)
+  pub apart : (one other : ℕ) (peer another : Peer) → peer_at server one ≡ Some peer → peer_at server other ≡ Some another
+    → peer.accepted_at ≡ another.accepted_at → one ≡ other
+  pub numbered : (file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → peer.accepted_at ≤ made
+  pub served_earlier : ServedUpTo served made
+
+abbrev pub nowhere : ℕ → Bool
+nowhere _ = false
+
+-- The server has turned to all that epoll reported.
+abbrev pub AllTurned : Server → Type 0
+AllTurned server =
+  (file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false) × (peer_at server file ≡ None)
+
+-- Where the program closes what it has open: the connections in the order of `places`, epoll and the listener.
+abbrev pub open_files : (from : ℕ) → List (Option Connection) → List ℕ
+open_files _ [] = []
+open_files from (None ∷ rest) = open_files (suc from) rest
+open_files from (Some _ ∷ rest) = from ∷ open_files (suc from) rest
+
+-- ---- What the functions of the program promise each other
+
+abbrev pub HasRun : {Journal : Type 0} → Config → Acts Journal → (start : Stage) → (before calls : List Exchange) → (first last : Journal) → Type 0
+HasRun config acts start before calls first last =
+  (served : List Served) × (stage : Stage) × Runs config acts start before first served last calls stage
+
+-- The program may go on with a connection while it can hear or answer its client.
+abbrev pub IsUsable : Config → Connection → Type 0
+IsUsable config connection = IsTimely connection × (connection.is_ending ≡ false → Hearable config connection)
+
+-- How a server was left after calls on the connection of `peer` at `file`, where the program says whether it `goes_on`.
+abbrev pub Left : (server after : Server) → (file : ℕ) → Peer → (goes_on : Bool) → (may_go_on may_end : Peer → Type 0) → Type 0
+Left server after file peer goes_on may_go_on may_end =
+  (later : Peer) × Changes server after file (Some later) × (after.now ≡ None) × (later.accepted_at ≡ peer.accepted_at)
+    × (is_ready after file ≡ false) × (goes_on ≡ true → may_go_on later) × (goes_on ≡ false → may_end later)
+
+abbrev pub TurnsTo : Server → (file : ℕ) → Peer → Type 0
+TurnsTo server file peer = (server.now ≡ None) × (peer_at server file ≡ Some peer)
+
+abbrev pub SameFiles : (server after : Server) → Type 0
+SameFiles server after = (after.listener ≡ server.listener) × (after.poller ≡ server.poller) × (after.now ≡ None)
+
+-- The server has turned to all that epoll reported, but for its listener.
+abbrev pub TurnedToClients : Server → Type 0
+TurnedToClients server = (file : ℕ) → is_ready server file ≡ true → eqb file server.listener ≡ false → peer_at server file ≡ None
+
+abbrev pub all_files : (listener poller : ℕ) → List (Option Connection) → List ℕ
+all_files listener poller places = open_files 0 places ++ [ poller, listener ]
+
+-- No client's time is up.
+abbrev pub InTime : Option Connection → Type 0
+InTime place = (connection : Connection) → place ≡ Some connection → connection.is_still || connection.is_over ≡ false
+
+abbrev pub AllInTime : List (Option Connection) → Type 0
+AllInTime places =
+  (file : ℕ) → InTime (get_or places file None)
+
+abbrev pub all_timed : Server → (now : ℕ) → Server
+all_timed server now = record server { now = Some now; peers = all_read_time now server.peers }
+
+-- What `after_waking` does.
+abbrev pub all_awake : Config → Server → (now : ℕ) → Server
+all_awake config server now = record server { peers = all_woken config now server.peers }
+
+-- The server turned to every connection that it has read from or written to since it woke.
+abbrev pub TriedAreTurned : Server → Type 0
+TriedAreTurned server =
+  (file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → peer.has_read || peer.has_written ≡ true → is_ready server file ≡ false
+
+abbrev pub IsServer : Server → (listener poller : ℕ) → Type 0
+IsServer server listener poller = (server.listener ≡ listener) × (server.poller ≡ poller) × (server.now ≡ None)

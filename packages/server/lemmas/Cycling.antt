@@ -1,0 +1,237 @@
+-- One round of the server: it reads the clock, waits, reads the clock again, and turns to its connections.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, ⊤
+from RattleIntegers.Integer use ℤ, negsuc, pos, ◌<ℤ◌, ◌≤ℤ◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from native.Bool use eqb
+from native.List use length, length-append, replicate
+from std.Bool use Bool, false, true
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_server.specs.Accounts use Runs, Served, service_from
+from Rattle.rill_server.specs.Conversations use Config, ReadsClock, clock_answer
+from Rattle.rill_server.specs.Holding use
+  AllInTime, AllSound, AllTurned, HasRun, IsServer, SameFiles, ServedUpTo, Table, TriedAreTurned, TurnedToClients, all_awake, all_files, all_timed, awake, in_each,
+  nowhere, shortest, time_read
+from Rattle.rill_server.specs.Lemmas.Accepting use stopping-is
+from Rattle.rill_server.specs.Lemmas.Attending use runs-steps
+from Rattle.rill_server.specs.Lemmas.Passing use one-step
+from Rattle.rill_server.specs.Lemmas.Tables use here_or_else
+from Rattle.rill_server.specs.Lemmas.Waking use
+  clock-fails, clock-next, clock-permits, clock-read, may-wait, ready_of, table-none, table-ready, table-timed, table-woken, waited-on, waited-stops,
+  waiting-next, waiting-permits, waking-fails, waking-next, woke-at, woken-tried
+from Rattle.rill_server.specs.Loop use
+  Server, Stage, Steps, after_clock, after_wait, after_waking, closing, holds_file, is_ready, new_server, serving, stopping, waking
+from Rattle.rill_server.types use Connection
+
+pub one-more : {before after : List Exchange} (call : Exchange) → before ++ [ call ] ≡ after → length after ≡ suc (length before)
+one-more {before} call is = sym (ap length is) ∙ length-append before [ call ] ∙ omega
+
+-- A server at a stage of its round, whose table `places` stands for.
+abbrev pub Standing : {Journal : Type 0} → Config → Acts Journal → (listener poller : ℕ) → (start : Stage) → (before : List Exchange)
+  → (first last : Journal) → (places : List (Option Connection)) → (calls : List Exchange) → (at : Server → Stage) → (Kept : Server → Type 0) → Type 0
+Standing config acts listener poller start before first last places calls at Kept =
+  (served : List Served) × (server : Server) × Runs config acts start before first served last calls (at server)
+    × Table config served server places nowhere (length calls) × (server.listener ≡ listener) × (server.poller ≡ poller) × Kept server
+
+abbrev pub Idle : Server → Type 0
+Idle server = (server.now ≡ None) × AllTurned server
+
+abbrev pub Roused : (ready : List ℕ) → Server → Type 0
+Roused ready server = (server.now ≡ None) × TriedAreTurned server × (server.ready ≡ ready)
+
+-- Once the server has turned to its clients: whether a new one is there to accept.
+abbrev pub Attended : (listener : ℕ) → (has_new : Bool) → Server → Type 0
+Attended listener has_new server =
+  (server.now ≡ None) × TriedAreTurned server × TurnedToClients server × (is_ready server listener ≡ has_new)
+
+abbrev pub Settled : Server → Type 0
+Settled server = (server.now ≡ None) × TriedAreTurned server × AllTurned server
+
+abbrev pub wakes : (ready : List ℕ) → Server → Stage
+wakes ready server = waking (record server { now = None; ready = ready })
+
+abbrev pub Stopped : {Journal : Type 0} → Config → Acts Journal → (listener poller : ℕ) → (start : Stage) → (before : List Exchange)
+  → (first last : Journal) → (places : List (Option Connection)) → (calls : List Exchange) → Type 0
+Stopped config acts listener poller start before first last places calls =
+  (served : List Served) × Runs config acts start before first served last calls (closing (all_files listener poller places))
+
+mod _ {Journal : Type 0} {config : Config} {acts : Acts Journal} {listener poller : ℕ} {start : Stage} {before : List Exchange} {first : Journal} where
+  mod _ {last : Journal} {places : List (Option Connection)} {calls after : List Exchange} where
+    abbrev At : (Server → Stage) → (Server → Type 0) → Type 0
+    At = Standing config acts listener poller start before first last places calls
+
+    ends-at : {served : List Served} {server : Server} {stage : Stage} → Runs config acts start before first served last after stage
+        → stage ≡ stopping server → Table config served server places nowhere (length calls) → server.listener ≡ listener → server.poller ≡ poller
+        → Stopped config acts listener poller start before first last places after
+    ends-at {served} runs is table same_listener same_poller =
+        (served, subst (Runs config acts start before first served last after) (is ∙ stopping-is table same_listener same_poller) runs)
+
+    mod _ (it : ReadsClock calls after) where
+      grew : length calls ≤ length after
+      grew = omega only (one-more it.call it.is_next)
+
+      timing : (served : List Served) (server : Server) → server.now ≡ None
+          → Steps (service_from config served) (serving server) calls after (after_clock server it.call)
+      timing served server unread =
+          let service = service_from config served in
+          one-step service (serving server) (after_clock server it.call) it.call (clock-next service server it.call it.is_call.0 (length calls))
+            (clock-permits service server it.call it.is_call.0 unread) it.is_next
+
+      pub timing-any : At serving Idle → HasRun config acts start before after first last
+      timing-any (served, server, runs, _, _, _, (unread, _)) = (served, after_clock server it.call, runs-steps runs (timing served server unread))
+
+      pub timing-stops : {errno : ℕ} → clock_answer it.call ≡ Err errno → At serving Idle → Stopped config acts listener poller start before first last places after
+      timing-stops is (served, server, runs, table, same_listener, same_poller, (unread, _)) =
+          ends-at (runs-steps runs (timing served server unread)) (clock-fails server it.call is) table same_listener same_poller
+
+      pub timing-goes : (now : ℕ) → clock_answer it.call ≡ Ok now → At serving Idle
+          → Standing config acts listener poller start before first last places after (λ server. serving (all_timed server now)) AllTurned
+      timing-goes now is (served, server, runs, table, same_listener, same_poller, (unread, turned)) =
+          ( served, server,
+            subst (Runs config acts start before first served last after) (clock-read server it.call now is) (runs-steps runs (timing served server unread)),
+            table-ready server.now server.ready table grew, same_listener, same_poller, turned )
+
+      mod _ (ready : List ℕ) where
+        rousing : (served : List Served) (server : Server)
+            → Steps (service_from config served) (wakes ready server) calls after (after_waking config (record server { now = None; ready = ready }) it.call)
+        rousing served server =
+            let service = service_from config served in
+            let woken = record server { now = None; ready = ready } in
+            one-step service (waking woken) (after_waking config woken it.call) it.call (waking-next service woken it.call it.is_call.0 (length calls)) tt it.is_next
+
+        pub rousing-any : At (wakes ready) (λ _. ⊤) → HasRun config acts start before after first last
+        rousing-any (served, server, runs, _, _, _, _) = (served, _, runs-steps runs (rousing served server))
+
+        pub rousing-stops : {errno : ℕ} → clock_answer it.call ≡ Err errno → At (wakes ready) (λ _. ⊤) → Stopped config acts listener poller start before first last places after
+        rousing-stops is (served, server, runs, table, same_listener, same_poller, _) =
+            let woken = record server { now = None; ready = ready } in
+            ends-at (runs-steps runs (rousing served server)) (waking-fails config woken it.call is) (table-ready None ready table omega) same_listener same_poller
+
+        pub rousing-goes : (now : ℕ) → clock_answer it.call ≡ Ok now → AllSound config places → At (wakes ready) (λ _. ⊤)
+            → Standing config acts listener poller start before first last (in_each (awake config now) places) after serving (Roused ready)
+        rousing-goes now is sound (served, server, runs, table, same_listener, same_poller, _) =
+            let woken = record server { now = None; ready = ready } in
+            ( served, all_awake config woken now,
+              subst (Runs config acts start before first served last after) (woke-at config woken it.call now is) (runs-steps runs (rousing served server)),
+              table-woken now sound (table-ready None ready table grew) omega, same_listener, same_poller, (refl, woken-tried config woken now, refl) )
+
+    mod _ (now wait : ℕ) (it : Appends (request "epoll_wait" [ poller, 64, wait ] []) calls after) (wait_is : wait ≡ shortest config now places)
+        (sound : AllSound config places) (in_time : AllInTime places) where
+      abbrev Timed : Type 0
+      Timed = At (λ server. serving (all_timed server now)) AllTurned
+
+      waiting : (served : List Served) (server : Server) → Table config served server places nowhere (length calls) → server.poller ≡ poller
+          → AllTurned server → Steps (service_from config served) (serving (all_timed server now)) calls after (after_wait (all_timed server now) it.call)
+      waiting served server table same turned =
+          let service = service_from config served in
+          let timed = all_timed server now in
+          let asked : it.call.request ≡ request "epoll_wait" [ server.poller, 64, wait ] [] =
+                it.is_call.0 ∙ ap (λ poller. request "epoll_wait" [ poller, 64, wait ] []) (sym same) in
+          one-step service (serving timed) (after_wait timed it.call) it.call (waiting-next service timed it.call wait asked (length calls))
+            (waiting-permits service timed it.call wait asked
+              (may-wait now poller wait it.call table sound in_time turned same wait_is (ap (λ (it : _). it.arguments) it.is_call.0)))
+            it.is_next
+
+      pub waiting-any : Timed → HasRun config acts start before after first last
+      waiting-any (served, server, runs, table, _, same, turned) =
+          (served, after_wait (all_timed server now) it.call, runs-steps runs (waiting served server table same turned))
+
+      pub waiting-stops : (result : ℤ) → result ≡ it.call.result → result <ℤ pos 0 → (result ≡ negsuc 3 → ⊥) → Timed
+          → Stopped config acts listener poller start before first last (in_each (time_read now) places) after
+      waiting-stops result gave negative other (served, server, runs, table, same_listener, same, turned) =
+          let timed = all_timed server now in
+          ( served,
+            subst (Runs config acts start before first served last after)
+              (waited-stops timed it.call result gave negative other ∙ stopping-is {made = length after} (table-timed now table (omega only (one-more it.call it.is_next))) same_listener same)
+              (runs-steps runs (waiting served server table same turned)) )
+
+      pub waiting-goes : (result : ℤ) → result ≡ it.call.result → (pos 0 ≤ℤ result) ⊎ (result ≡ negsuc 3) → Timed
+          → Standing config acts listener poller start before first last (in_each (time_read now) places) after (wakes (ready_of it.call)) (λ _. ⊤)
+      waiting-goes result gave goes (served, server, runs, table, same_listener, same, turned) =
+          let timed = all_timed server now in
+          ( served, timed,
+            subst (Runs config acts start before first served last after) (waited-on timed it.call result gave goes)
+              (runs-steps runs (waiting served server table same turned)),
+            table-timed now table (omega only (one-more it.call it.is_next)), same_listener, same, tt )
+
+  -- The program starts with an empty table.
+  pub empty-table : {last : Journal} {calls : List Exchange} {served : List Served}
+      → Runs config acts start before first served last calls (waking (new_server config listener poller)) → ServedUpTo served (length calls)
+      → Standing config acts listener poller start before first last (replicate config.places None) calls (wakes []) (λ _. ⊤)
+  empty-table {calls} {served} runs up_to =
+      (served, new_server config listener poller, runs, table-none config served listener poller (length calls) up_to, refl, refl, tt)
+
+  abbrev pub AttendsReady : (last further : Journal) → (places left : List (Option Connection)) → (calls after : List Exchange) → (ready : List ℕ)
+    → (has_new : Bool) → Type 0
+  AttendsReady last further places left calls after ready has_new =
+    (start : Stage) (before : List Exchange) (first : Journal) (served : List Served) (server : Server)
+      → Runs config acts start before first served last calls (serving server) → Table config served server places nowhere (length calls)
+      → IsServer server listener poller → TriedAreTurned server → ((file : ℕ) → is_ready server file ≡ holds_file ready file)
+      → (all_served : List Served) × (later : Server) × Runs config acts start before first all_served further after (serving later)
+        × Table config all_served later left nowhere (length after) × SameFiles server later × TriedAreTurned later × TurnedToClients later
+        × (is_ready later listener ≡ has_new)
+
+  abbrev pub Accepts : (places left : List (Option Connection)) → (calls after : List Exchange) → Type 0
+  Accepts places left calls after =
+    (served : List Served) (server : Server) → Table config served server places nowhere (length calls) → server.listener ≡ listener
+      → server.poller ≡ poller → server.now ≡ None → is_ready server listener ≡ true
+      → (later : Server) × Steps (service_from config served) (serving server) calls after (serving later)
+        × Table config served later left nowhere (length after) × SameFiles server later × (TurnedToClients server → AllTurned later)
+        × (TriedAreTurned server → TriedAreTurned later)
+
+  abbrev pub AttendsLate : (last further : Journal) → (places left : List (Option Connection)) → (calls after : List Exchange) → Type 0
+  AttendsLate last further places left calls after =
+    (start : Stage) (before : List Exchange) (first : Journal) (served : List Served) (server : Server)
+      → Runs config acts start before first served last calls (serving server) → Table config served server places nowhere (length calls)
+      → server.poller ≡ poller → server.now ≡ None → TriedAreTurned server → AllTurned server
+      → (all_served : List Served) × (later : Server) × Runs config acts start before first all_served further after (serving later)
+        × Table config all_served later left nowhere (length after) × SameFiles server later × AllTurned later
+
+  mod _ {last further : Journal} {places left : List (Option Connection)} {calls after : List Exchange} where
+    pub attending-ready : {ready files : List ℕ} {has_new : Bool} → AttendsReady last further places left calls after files has_new → ready ≡ files
+        → Standing config acts listener poller start before first last places calls serving (Roused ready)
+        → Standing config acts listener poller start before first further left after serving (Attended listener has_new)
+    attending-ready attends same (served, server, runs, table, same_listener, same_poller, (unread, tried, ready_is)) =
+        let (all, later, reached, sorted, files, tried_too, turned, new) =
+              attends start before first served server runs table (same_listener, same_poller, unread) tried
+                (λ file. ap (λ ready. is_ready (record server { ready = ready }) file) (ready_is ∙ same)) in
+        (all, later, reached, sorted, files.0 ∙ same_listener, files.1 ∙ same_poller, (files.2, tried_too, turned, new))
+
+    pub attending-late : AttendsLate last further places left calls after
+        → Standing config acts listener poller start before first last places calls serving Settled
+        → Standing config acts listener poller start before first further left after serving Idle
+    attending-late attends (served, server, runs, table, same_listener, same_poller, (unread, tried, turned)) =
+        let (all, later, reached, sorted, files, turned_too) =
+              attends start before first served server runs table same_poller unread tried turned in
+        (all, later, reached, sorted, files.0 ∙ same_listener, files.1 ∙ same_poller, (files.2, turned_too))
+
+  mod _ {last : Journal} {places left : List (Option Connection)} {calls after : List Exchange} where
+    pub accepting-one : Accepts places left calls after
+        → Standing config acts listener poller start before first last places calls serving (Attended listener true)
+        → Standing config acts listener poller start before first last left after serving Settled
+    accepting-one accepts (served, server, runs, table, same_listener, same_poller, (unread, tried, turned, new)) =
+        let (later, steps, sorted, files, turned_too, tried_too) = accepts served server table same_listener same_poller unread new in
+        ( served, later, runs-steps runs steps, sorted, files.0 ∙ same_listener, files.1 ∙ same_poller,
+          (files.2, tried_too tried, turned_too turned) )
+
+  mod _ {last : Journal} {places : List (Option Connection)} {calls : List Exchange} where
+    pub first-idle : Standing config acts listener poller start before first last places calls serving (Roused [])
+        → Standing config acts listener poller start before first last places calls serving Idle
+    first-idle (served, server, runs, table, same_listener, same_poller, (unread, _, none)) =
+        ( served, server, runs, table, same_listener, same_poller,
+          (unread, λ file ready. absurd (cc (sym (ap (λ ready. is_ready (record server { ready = ready }) file) none) ∙ ready))) )
+
+    pub none-new : Standing config acts listener poller start before first last places calls serving (Attended listener false)
+        → Standing config acts listener poller start before first last places calls serving Settled
+    none-new (served, server, runs, table, same_listener, same_poller, (unread, tried, turned, none)) =
+        ( served, server, runs, table, same_listener, same_poller, (unread, tried,
+          λ file ready. here_or_else file server.listener
+            (λ at. absurd (cc (ready, none, ap (is_ready server) (sym same_listener ∙ at))))
+            (λ apart. let apart_too = flipped file server.listener apart in (apart_too, turned file ready apart_too))) )
+      where
+        flipped : (one other : ℕ) → eqb other one ≡ false → eqb one other ≡ false
+        flipped one other apart = grind only (apart)
