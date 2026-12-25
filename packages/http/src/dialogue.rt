@@ -1,0 +1,155 @@
+use crate::connection::{Reply, Request};
+#[cfg(test)]
+use crate::machine::RequestHead;
+#[cfg(test)]
+use crate::response::ResponseHead;
+
+/// What a handler does next: it asks, and keeps what it needs to go on, or it replies.
+#[derive(Drop)]
+pub enum Step<Question, Waiting> {
+    Asks(Question, Waiting),
+    Replies(Reply),
+}
+
+/// A handler that needs answers from elsewhere, such as from a database. It is not to wait by itself, though no contract
+/// keeps an impl from it. It gives its question to whoever runs it, and is called again with what they were told.
+///
+/// `moves` is its contract. It says what the handler may do next, given its questions so far and what it was told. `waits`
+/// says what the handler keeps while a question is open.
+/// The contract knows nothing of what the types of a question, an answer or a `Waiting` rule out. So let `moves` and `waits`
+/// repeat it wherever a claim needs it, `waits` also for `resume`, which learns of what came before from nowhere else.
+/// @req REQ-WEB-004, REQ-WEB-008
+pub trait Consult: Drop {
+    type Question: Drop;
+    type Told: Drop;
+    type Waiting: Drop;
+
+    ghost moves: { Self → specs.Moves Self-Question Self-Told };
+    ghost waits: { Self → specs.Awaits Self-Question Self-Told Self-Waiting };
+
+    fn begin(&self, request: &Request) -> Step<Self::Question, Self::Waiting>
+        ensures { specs.Goes_on (Self-Consult.moves self.now) (Self-Consult.waits self.now) request.now [] result };
+
+    fn resume(&self, waiting: Self::Waiting, told: Self::Told) -> Step<Self::Question, Self::Waiting>
+        requires {
+            (request : specs.Request) × (before : List (Self-Question × Self-Told)) × (question : Self-Question)
+              × Self-Consult.waits self.now waiting request before question
+        }
+        ensures {
+            (request : specs.Request) (before : List (Self-Question × Self-Told)) (question : Self-Question)
+              → Self-Consult.waits self.now waiting request before question
+              → specs.Goes_on (Self-Consult.moves self.now) (Self-Consult.waits self.now) request
+                  (before ++ [ (question, told) ]) result
+        };
+}
+
+/// What answers a handler's questions at once, such as in a test of the handler. `tells` says what it may tell, and what it is
+/// afterwards. It doesn't say whether an impl does input or output, which one for a test should not.
+/// The states in between exist only in the contract. So let `tells` repeat what a type's invariant says of them, wherever a claim
+/// needs it.
+/// @req REQ-WEB-008
+pub trait Source<Question, Told> {
+    ghost tells: { specs.Tells Self Question Told };
+
+    fn tell(&mut self, question: Question) -> Told
+        ensures { Self-Source.tells self.old question result self.new };
+}
+
+/// Runs a handler for one request. `None` if it asks more than `most` questions. The contract says that the outcome is that of
+/// a dialogue of the handler with the source, which takes the source to where it is left. It doesn't count the calls: one that
+/// changes nothing that a contract can see could come on top.
+/// @req REQ-WEB-004, REQ-WEB-008
+pub fn consult<H: Consult, S: Source<H::Question, H::Told>>(handler: &H, request: &Request, source: &mut S, most: usize) -> Option<Reply>
+    ensures {
+        (reply : specs.Reply) → result ≡ Some reply
+          → (turns : List (H-Question × H-Told)) × (length turns ≤ most)
+            × specs.Concludes (H-Consult.moves handler.now) (H-Consult.waits handler.now) request.now turns reply
+            × specs.Told_by S-Source.tells source.old source.new turns
+    }
+    ensures given_up {
+        result ≡ None
+          → (turns : List (H-Question × H-Told)) × (length turns ≡ most)
+            × specs.Asked_on (H-Consult.moves handler.now) (H-Consult.waits handler.now) request.now [] turns
+            × specs.Told_by S-Source.tells source.old source.new turns
+            × (question : H-Question)
+            × specs.Asks_after (H-Consult.moves handler.now) (H-Consult.waits handler.now) request.now turns question
+    }
+{
+    let mut step = handler.begin(request);
+    let mut left = most;
+    loop {
+        match step {
+            Step::Replies(reply) => return Some(reply),
+            Step::Asks(question, waiting) => {
+                if left == 0 {
+                    return None;
+                }
+                left -= 1;
+                step = handler.resume(waiting, source.tell(question));
+            }
+        }
+    }
+}
+
+/// Asks for 1, then for what it was told, and replies with the second answer.
+#[cfg(test)]
+#[derive(Drop)]
+struct Follows;
+
+#[cfg(test)]
+impl Consult for Follows {
+    type Question = u8;
+    type Told = u8;
+    type Waiting = bool;
+
+    ghost moves = {
+        λ _ _ turns move.
+          elim turns [
+            [] ↦ move ≡ specs.asks 1
+          | first ∷ [] ↦ move ≡ specs.asks first.1
+          | _ ∷ second ∷ _ ↦ (reply : specs.Reply) × (move ≡ specs.replies reply) × (reply.body ≡ [ second.1 ])
+          ]
+    };
+    ghost waits = { λ _ is_second _ before _. elim before [ [] ↦ is_second ≡ false | _ ∷ [] ↦ is_second ≡ true | _ ∷ _ ∷ _ ↦ ⊥ ] };
+
+    fn begin(&self, request: &Request) -> Step<u8, bool> {
+        Step::Asks(1, false)
+    }
+
+    fn resume(&self, is_second: bool, told: u8) -> Step<u8, bool> {
+        if !is_second {
+            return Step::Asks(told, true);
+        }
+        let mut body = Vec::new();
+        body.push(told);
+        Step::Replies(Reply { head: ResponseHead { status: 200, reason: Vec::new(), fields: Vec::new() }, body })
+    }
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Links;
+
+#[cfg(test)]
+impl Source<u8, u8> for Links {
+    ghost tells = { λ _ question told _. told ≡ cond (ltb question 100) (question * 2 + 5) 0 };
+
+    fn tell(&mut self, question: u8) -> u8 {
+        if question < 100 { question * 2 + 5 } else { 0 }
+    }
+}
+
+#[cfg(test)]
+fn followed(most: usize) -> Option<Reply> {
+    let head = RequestHead { method: Vec::new(), target: Vec::new(), major: 1, minor: 1, fields: Vec::new() };
+    consult(&Follows, &Request { head, body: Vec::new() }, &mut Links, most)
+}
+
+/// @req REQ-WEB-004, REQ-WEB-008
+#[test]
+fn asks_until_it_can_reply()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(followed(2), Some(reply) if reply.body.as_slice() == [19]));
+    assert!(followed(1).is_none());
+}
