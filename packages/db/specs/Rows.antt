@@ -1,0 +1,152 @@
+-- @req REQ-DB-003
+-- What the columns of a table hold, and which values of the server stand for a typed row.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  [], Bool, cond, drop, eqb, Err, false, leb, List, None, Ok, Option, Result, Some, take, true, ℕ, ℤ, ⊤, ◌&&◌, ◌-◌, ◌^◌, ◌≡◌, ◌≤ℤ◌, ◌||◌, ◌∷◌
+from RattleIntegers.Integer use negsuc, pos
+from Rattle.core.specs.Numbers.Decimal use of_integer
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.types use
+  Boolean, Integer, OtherColumns, OtherValue, replies-Column as Column, row-Field as Field, row-Misfit as Misfit, Text, value-Kind as Kind
+from Rattle.rill_spec.specs.Bytes use all, Bytes, decimal, is_digit, non_empty
+
+-- The types that a column of each kind may have, by their numbers in `pg_type.dat`: `bigint`, `smallint` and `integer`, or
+-- `text` and `character varying`, or `boolean`. A narrower integer type refuses what is out of its range, and
+-- `character varying(n)` refuses a longer text, or cuts it if only spaces are over (PostgreSQL 19, §8.1.1 and §8.3). So a value
+-- that such a column takes may come back without some of its last spaces.
+abbrev pub holds_kind : Kind → (type_id : ℕ) → Bool
+holds_kind Integer type_id = eqb type_id 20 || eqb type_id 21 || eqb type_id 23
+holds_kind Text type_id = eqb type_id 25 || eqb type_id 1043
+holds_kind Boolean type_id = eqb type_id 16
+
+-- A column's name as it is spelled in code, without the `r#` that lets a keyword be one. The server cuts a longer
+-- name to 63 bytes, so no column has it.
+abbrev pub column_name : Bytes → Bytes
+column_name spelled = cond (is_text [ 114, 35 ] (take 2 spelled)) (drop 2 spelled) spelled
+
+abbrev pub column : (name : Bytes) → Kind → (may_be_null : Bool) → Field
+column name kind may_be_null = record { name = name; kind = kind; may_be_null = may_be_null }
+
+-- The same names in the same order, each with a type of its kind. Whether a column may be NULL is not told with a result.
+abbrev pub are_columns : List Field → List Column → Bool
+are_columns [] [] = true
+are_columns (field ∷ fields) (column ∷ columns) =
+  is_text field.name column.name && holds_kind field.kind column.type_id && are_columns fields columns
+are_columns _ _ = false
+
+abbrev pub all_read : {A : Type 0} → (List (Option Bytes) → Option A) → List (List (Option Bytes)) → Option (List A)
+all_read _ [] = Some []
+all_read read (row ∷ rows) =
+  elim (read row) [ None ↦ None | Some one ↦ elim (all_read read rows) [ None ↦ None | Some more ↦ Some (one ∷ more) ] ]
+
+abbrev pub typed : {A : Type 0} → List Field → (List (Option Bytes) → Option A) → List Column → List (List (Option Bytes))
+  → Result (List A) Misfit
+typed fields read columns rows =
+  cond (are_columns fields columns) (elim (all_read read rows) [ None ↦ Err OtherValue | Some values ↦ Ok values ]) (Err OtherColumns)
+
+-- What the next of the values that are left gives for a type.
+abbrev pub next_read : {A : Type 0} → (Option Bytes → Option A) → (before : List (Option Bytes)) → Option A → (after : List (Option Bytes)) → Type 0
+next_read _ [] result after = (result ≡ None) × (after ≡ [])
+next_read read (value ∷ more) result after = (result ≡ read value) × (after ≡ more)
+
+abbrev pub not_null : {A : Type 0} → (Bytes → Option A) → Option Bytes → Option A
+not_null _ None = None
+not_null read (Some text) = read text
+
+-- NULL is no value of a type that a column which refuses NULL has.
+abbrev pub maybe_null : {A : Type 0} → (Bytes → Option A) → Option Bytes → Option (Option A)
+maybe_null _ None = Some None
+maybe_null read (Some text) = elim (read text) [ None ↦ None | Some value ↦ Some (Some value) ]
+
+abbrev pub maybe_written : {A : Type 0} → (A → Bytes) → Option A → Option Bytes
+maybe_written _ None = None
+maybe_written written (Some value) = Some (written value)
+
+abbrev pub text_read : Bytes → Option Bytes
+text_read text = cond (is_utf8 text) (Some text) None
+
+-- The server writes `t` or `f` (PostgreSQL 19, §8.6).
+abbrev pub boolean_read : Bytes → Option Bool
+boolean_read text = cond (is_text [ 116 ] text) (Some true) (cond (is_text [ 102 ] text) (Some false) None)
+
+abbrev pub boolean_written : Bool → Bytes
+boolean_written true = [ 116 ]
+boolean_written false = [ 102 ]
+
+abbrev pub numeral_read : (most : ℕ) → Bytes → Option ℕ
+numeral_read most text = cond (non_empty text && all is_digit text && leb (decimal text) most) (Some (decimal text)) None
+
+abbrev pub negative : ℕ → ℤ
+negative zero = pos 0
+negative (suc less) = negsuc less
+
+abbrev pub negated : Option ℕ → Option ℤ
+negated None = None
+negated (Some number) = Some (negative number)
+
+abbrev pub not_negated : Option ℕ → Option ℤ
+not_negated None = None
+not_negated (Some number) = Some (pos number)
+
+abbrev pub integer_parsed : Bytes → Option ℤ
+integer_parsed [] = None
+integer_parsed (first ∷ more) = cond (eqb first 45) (negated (numeral_read (2 ^ 63) more)) (not_negated (numeral_read (2 ^ 63 - 1) (first ∷ more)))
+
+abbrev pub integer_written : ℤ → Bytes
+integer_written = of_integer
+
+-- From -2^63 to 2^63 - 1, as `bigint` is (§8.1.1), and only as the server writes it: it takes `007`, but gives `7`.
+abbrev pub integer_read : Bytes → Option ℤ
+integer_read text =
+  elim (integer_parsed text) [ None ↦ None | Some number ↦ cond (is_text (integer_written number) text) (Some number) None ]
+
+abbrev pub is_integer : ℤ → Type 0
+is_integer number = (negsuc (2 ^ 63 - 1) ≤ℤ number) × (number ≤ℤ pos (2 ^ 63 - 1))
+
+-- Whether a text is one that the server gives back as it is. It takes `true` too, but gives `t`. A text with a zero byte is one
+-- that `ask` refuses. A database whose own encoding isn't UTF-8 converts texts, and may give back another character that looks
+-- alike (§23.3.3).
+abbrev pub is_canonical : Kind → Bytes → Bool
+is_canonical Integer text = elim (integer_read text) [ None ↦ false | Some _ ↦ true ]
+is_canonical Text text = is_utf8 text
+is_canonical Boolean text = is_text [ 116 ] text || is_text [ 102 ] text
+
+abbrev pub is_fitting : Kind → (may_be_null : Bool) → Option Bytes → Bool
+is_fitting _ may_be_null None = may_be_null
+is_fitting kind _ (Some text) = is_canonical kind text
+
+-- One value for each column, each of its kind, and NULL only where it may be.
+abbrev pub are_fitting : List Field → List (Option Bytes) → Bool
+are_fitting [] [] = true
+are_fitting (field ∷ fields) (value ∷ values) = is_fitting field.kind field.may_be_null value && are_fitting fields values
+are_fitting _ _ = false
+
+-- Reading loses nothing: whatever is read is a text of its kind, and is written as the same text again.
+abbrev pub keeps_text : {A : Type 0} → (A → Bytes) → Kind → Bytes → Option A → Type 0
+keeps_text _ _ _ None = ⊤
+keeps_text written kind text (Some value) = (is_canonical kind text ≡ true) × (written value ≡ text)
+
+abbrev pub keeps_value : {A : Type 0} → (A → Option Bytes) → Kind → (may_be_null : Bool) → Option Bytes → Option A → Type 0
+keeps_value _ _ _ _ None = ⊤
+keeps_value written kind may_be_null value (Some read) = (is_fitting kind may_be_null value ≡ true) × (written read ≡ value)
+
+abbrev pub keeps_row : {A : Type 0} → (A → List (Option Bytes)) → List Field → List (Option Bytes) → Option A → Type 0
+keeps_row _ _ _ None = ⊤
+keeps_row written fields values (Some row) = (are_fitting fields values ≡ true) × (written row ≡ values)
+
+abbrev pub keeps_next : {A : Type 0} → (A → Option Bytes) → Kind → (may_be_null : Bool) → (before : List (Option Bytes)) → Option A → Type 0
+keeps_next _ _ _ [] _ = ⊤
+keeps_next written kind may_be_null (value ∷ _) result = keeps_value written kind may_be_null value result
+
+abbrev pub keeps_rows : {A : Type 0} → (A → List (Option Bytes)) → List Field → List (List (Option Bytes)) → List A → Type 0
+keeps_rows _ _ [] [] = ⊤
+keeps_rows written fields (values ∷ rows) (row ∷ more) = keeps_row written fields values (Some row) × keeps_rows written fields rows more
+keeps_rows _ _ _ _ = ⊥
+
+-- A type means the same whether its column may be NULL or not.
+abbrev pub is_lifted : {A : Type 0} → (kind value_kind : Kind) → (may_be_null : Bool) → (Bytes → Option A) → (Option Bytes → Option A)
+  → (A → Bytes) → (A → Option Bytes) → Type 0
+is_lifted {A} kind value_kind may_be_null read value_read written value_written =
+  (value_kind ≡ kind) × (may_be_null ≡ false) × (value_read None ≡ None) × ((text : Bytes) → value_read (Some text) ≡ read text)
+    × ((value : A) → value_written value ≡ Some (written value))
