@@ -1,0 +1,161 @@
+use core::marker::Model;
+use rill_http::{path_of, push_decimal, Field, Reply, Request, Respond, ResponseHead};
+
+use crate::reply::no_store;
+use crate::router::{owned, refused, same};
+
+/// How many replies there were, by the first digit of their status. A count that has reached `u64::MAX` stays there.
+/// @req REQ-NFR-004
+#[derive(Clone, Copy, Drop)]
+pub struct Tally {
+    pub successes: u64,
+    pub redirections: u64,
+    pub client_errors: u64,
+    pub server_errors: u64,
+}
+
+impl Model for Tally {
+    ghost Value = { specs.Tally };
+    ghost Tally = {
+        λ successes redirections client_errors server_errors.
+          specs.tally successes redirections client_errors server_errors
+    };
+}
+
+/// The journal of a `Metered` service: the numbers, and the journal of the service that it wraps.
+/// @req REQ-NFR-004
+#[derive(Drop)]
+pub struct Metrics<J: Drop> {
+    pub tally: Tally,
+    pub journal: J,
+}
+
+impl<J: Drop> Model for Metrics<J> {
+    ghost Value = { specs.Metrics J };
+    ghost Metrics = { λ tally journal. specs.metrics tally journal };
+}
+
+impl<J: Drop> Metrics<J> {
+    /// @req REQ-NFR-004
+    pub fn new(journal: J) -> Metrics<J>
+        ensures { result ≡ specs.metrics specs.nothing_counted journal }
+    {
+        Metrics { tally: Tally { successes: 0, redirections: 0, client_errors: 0, server_errors: 0 }, journal }
+    }
+}
+
+/// A service that counts the replies of the one that it wraps, and answers GET and HEAD for `/metrics` with the numbers
+/// as Prometheus reads them. It answers other methods for that path as well, so a route for it in the wrapped service is
+/// never called. A request for `/metrics` isn't counted, nor is one that never reaches the service, such as one that the
+/// server refuses with a 400 or a 408. Whoever can send requests to the server can read the numbers.
+///
+/// The numbers are those of one `Metrics`, which `rill_server::run` keeps for all connections.
+///
+/// `rill_server::run` serves one connection at a time, and Prometheus keeps its connection open between two scrapes. If
+/// it scrapes more often than the server's time limit, no other client is served. Until the server can serve several
+/// connections at once, let Prometheus ask through a proxy that closes its connection to the server after each request.
+/// @req REQ-NFR-004
+#[derive(Drop)]
+pub struct Metered<S: Drop>(pub S);
+
+impl<S: Drop> Model for Metered<S> {
+    ghost Value = { S };
+    ghost Metered = { λ inner. inner };
+}
+
+impl<J: Drop, S: Respond<J> + Drop> Respond<Metrics<J>> for Metered<S> {
+    ghost acts = { λ inner. specs.metered (S-Respond.acts inner) };
+
+    fn respond(&self, metrics: &mut Metrics<J>, request: &Request) -> Reply {
+        if asks_metrics(request) {
+            return metrics_answer(request.head.method.as_slice(), &metrics.tally);
+        }
+        let reply = self.0.respond(&mut metrics.journal, request);
+        metrics.tally.count(reply.head.status);
+        reply
+    }
+}
+
+fn add_one(count: &mut u64)
+    ensures { count.new ≡ specs.one_more count.old }
+{
+    if *count < u64::MAX {
+        *count += 1;
+    }
+}
+
+impl Tally {
+    fn count(&mut self, status: u16)
+        ensures { self.new ≡ specs.counted status self.old }
+    {
+        match status / 100 {
+            2 => add_one(&mut self.successes),
+            3 => add_one(&mut self.redirections),
+            4 => add_one(&mut self.client_errors),
+            5 => add_one(&mut self.server_errors),
+            _ => {}
+        }
+    }
+}
+
+fn asks_metrics(request: &Request) -> bool
+    ensures { result ≡ specs.asks_metrics request.now }
+{
+    match path_of(request.head.target.as_slice()) {
+        None => false,
+        Some(path) => match path.as_slice() {
+            [segment] => same(segment, b"metrics"),
+            _ => false,
+        },
+    }
+}
+
+fn append(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    out.extend_from_slice(bytes);
+}
+
+fn push_sample(digit: u8, count: u64, out: &mut Vec<u8>)
+    requires { digit ≤ 9 }
+    ensures { out.new ≡ out.old ++ specs.sample digit count }
+{
+    append(b"rill_http_responses_total{code=\"", out);
+    out.push(b'0' + digit);
+    append(b"xx\"} ", out);
+    push_decimal(count, out);
+    out.push(b'\n');
+}
+
+fn exposition(tally: &Tally) -> Vec<u8>
+    ensures { result ≡ specs.exposition tally.now }
+{
+    let mut out = owned(b"# HELP rill_http_responses_total The replies that the application gave, by the first digit of their status.\n# TYPE rill_http_responses_total counter\n");
+    push_sample(2, tally.successes, &mut out);
+    push_sample(3, tally.redirections, &mut out);
+    push_sample(4, tally.client_errors, &mut out);
+    push_sample(5, tally.server_errors, &mut out);
+    out
+}
+
+fn metrics_answer(method: &[u8], tally: &Tally) -> Reply
+    ensures { result ≡ specs.metrics_answer method.now tally.now }
+    ensures framed { specs.frames result ≡ true }
+{
+    if same(method, b"GET") || same(method, b"HEAD") {
+        return metrics_reply(tally);
+    }
+    let mut methods = Vec::new();
+    methods.push(owned(b"GET"));
+    methods.push(owned(b"HEAD"));
+    refused(method, methods)
+}
+
+fn metrics_reply(tally: &Tally) -> Reply
+    ensures { result ≡ specs.metrics_reply tally.now }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(b"Content-Type"), value: owned(b"text/plain; version=0.0.4; charset=utf-8") });
+    fields.push(no_store());
+    Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields }, body: exposition(tally) }
+}
