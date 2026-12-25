@@ -28,7 +28,7 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
-MENTIONED = re.compile(r"(?<= at )(\d+):(\d+)\b")
+MENTIONED = re.compile(r"(?<= at )(\d+):(\d+)\b(?:–(\d+):(\d+)\b)?")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
 DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
@@ -80,6 +80,12 @@ def place_of(path, line_number):
     return "+ {}".format(line_number)
 
 
+def mention_of(path, mention):
+    line, column, last_line, last_column = mention.groups()
+    start = "{}, column {}".format(place_of(path, int(line)), column)
+    return start if last_line is None else "{} to {}, column {}".format(start, place_of(path, int(last_line)), last_column)
+
+
 def reason_in(error, folder):
     """The error without its line numbers, and an open goal without the list of what is known there."""
     if OPEN_GOALS.match(error):
@@ -88,7 +94,7 @@ def reason_in(error, folder):
     if arrow:
         path = folder / arrow.group(1)
         error = GOAL_LINE.sub(lambda m: place_of(path, int(m.group(1))), error)
-        error = MENTIONED.sub(lambda m: "{}, column {}".format(place_of(path, int(m.group(1))), m.group(2)), error)
+        error = MENTIONED.sub(lambda m: mention_of(path, m), error)
     for place in (ARROW, NOTED):
         error = place.sub(
             lambda m: "{}, {}, column {}".format(m.group(1), place_of(folder / m.group(1), int(m.group(2))), m.group(3)), error
