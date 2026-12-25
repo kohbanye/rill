@@ -1,0 +1,276 @@
+//! What a program is told of its database by the environment variables that it starts with.
+use crate::login::is_text;
+use crate::pool::Pool;
+use crate::requests::is_name;
+use crate::scram::{is_password, Rounds};
+use crate::session::Server;
+use crate::value::{numeral_read, Plain};
+use std::env;
+use std::marker::Model;
+
+ghost { from Rattle.std.specs.System.Env use environment, variables };
+ghost { from Rattle.core.specs.Text.Str use is_utf8 };
+
+/// What a pool of connections is made from. No file is read.
+///
+/// | Variable | Sets | Values |
+/// |---|---|---|
+/// | `RILL_DB_ADDRESS` | the server's address | an IPv4 address such as `10.0.0.7`, not a name, and none that starts with 0; left out, it is `127.0.0.1` |
+/// | `RILL_DB_PORT` | its port | 1 to 65535; left out, it is 5432 |
+/// | `RILL_DB_USER` | who logs in | 1 to 63 ASCII characters; it can't be left out |
+/// | `RILL_DB_DATABASE` | the database | 1 to 63 ASCII characters; left out, it is the user's name |
+/// | `RILL_DB_PASSWORD` | the password | 1 or more printable ASCII characters; left out, only a server that asks for none is accepted |
+/// | `RILL_DB_WAIT_SECONDS` | how long connecting, and each read and write, may wait | 1 to 2^31 - 1; left out, it is 10 |
+/// | `RILL_DB_CONNECTIONS` | how many connections a pool may have | 1 to 65535; left out, it is 8 |
+///
+/// A variable that is there but empty is a fault. Any other name that starts with `RILL_DB_` is one too, since it may be a
+/// misspelled one, and so is a name that is there twice. The variables of PostgreSQL's own programs, such as `PGHOST`,
+/// are not read.
+///
+/// If there is a password, the server has to use SCRAM-SHA-256 and answer with the signature that belongs to the
+/// password, as `login::Login` describes: one that asks for no password is refused. So is one that asks for fewer than 4096 or more than 1000000 rounds, and any message longer than
+/// 16 MiB. On some systems other users can see the environment of a program, and so the password. The connection is not encrypted, so the server should be one that only a trusted network leads to.
+/// @req REQ-NFR-007
+#[derive(Drop)]
+pub struct Settings {
+    pub server: Server,
+    pub user: Vec<u8>,
+    pub database: Vec<u8>,
+    pub password: Option<String>,
+    pub rounds: Rounds,
+    pub connections: usize,
+}
+
+impl Model for Settings {
+    ghost Value = { specs.Settings };
+    ghost Settings = { λ server user database password rounds connections. specs.settings server user database password rounds connections };
+}
+
+/// Why the environment holds no settings, with the name of the variable at fault. It never holds what is after a `=`,
+/// which may be a password. After `RILL_DB_PASSWORD`, `...` stands for the rest of an unknown name, since that may be a
+/// password whose `=` was forgotten.
+/// @req REQ-NFR-007
+#[derive(Drop)]
+pub enum Fault {
+    Unknown(Vec<u8>),
+    Repeated(Vec<u8>),
+    Missing(Vec<u8>),
+    Unusable(Vec<u8>),
+}
+
+impl Model for Fault {
+    ghost Value = { specs.Fault };
+    ghost Unknown = { λ name. specs.unknown name };
+    ghost Repeated = { λ name. specs.repeated name };
+    ghost Missing = { λ name. specs.missing name };
+    ghost Unusable = { λ name. specs.unusable name };
+}
+
+impl Fault {
+    /// A line for an operator, which names the variable. An unknown name is given as it is, so it may hold control
+    /// characters or line feeds.
+    /// @req REQ-NFR-007
+    pub fn message(&self) -> Vec<u8>
+        ensures { result ≡ specs.fault_line self.now }
+    {
+        match self {
+            Fault::Unknown(name) => about(b"no such setting: ", name),
+            Fault::Repeated(name) => about(b"set more than once: ", name),
+            Fault::Missing(name) => about(b"not set: ", name),
+            Fault::Unusable(name) => about(b"not a value that it can have: ", name),
+        }
+    }
+}
+
+fn about(what: &[u8], name: &[u8]) -> Vec<u8>
+    ensures { result ≡ what.now ++ name.now ++ [ 10 ] }
+{
+    let mut line = what.to_vec();
+    line.extend_from_slice(name);
+    line.push(b'\n');
+    line
+}
+
+fn is_variable(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_variable name.now }
+{
+    is_text(b"RILL_DB_ADDRESS", name)
+        || is_text(b"RILL_DB_PORT", name)
+        || is_text(b"RILL_DB_USER", name)
+        || is_text(b"RILL_DB_DATABASE", name)
+        || is_text(b"RILL_DB_PASSWORD", name)
+        || is_text(b"RILL_DB_WAIT_SECONDS", name)
+        || is_text(b"RILL_DB_CONNECTIONS", name)
+}
+
+fn is_of_database(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_of_database name.now }
+{
+    is_text(b"RILL_DB_", if name.len() < 8 { name } else { name.split_at(8).0 })
+}
+
+fn without_password(name: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.without_password name }
+{
+    if name.len() >= 16 && is_text(b"RILL_DB_PASSWORD", name.split_at(16).0) {
+        b"RILL_DB_PASSWORD...".to_vec()
+    } else {
+        name
+    }
+}
+
+fn is_seen(name: &[u8], names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.is_seen name.now names.now }
+{
+    for other in names {
+        if is_text(other, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn misnamed() -> Option<Fault>
+    ensures { result ≡ specs.misnamed [] (variables (environment this-call.ends)) }
+{
+    let mut seen = Vec::new();
+    for (name, _) in env::vars_os() {
+        let name = name.into_encoded_bytes();
+        if is_of_database(&name) {
+            if !is_variable(&name) {
+                return Some(Fault::Unknown(without_password(name)));
+            }
+            if is_seen(&name, &seen) {
+                return Some(Fault::Repeated(name));
+            }
+            seen.push(name);
+        }
+    }
+    None
+}
+
+fn parts(text: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.parts [] text.now }
+{
+    let mut before = Vec::new();
+    let mut part = Vec::new();
+    for &byte in text {
+        if byte == b'.' {
+            before.push(part);
+            part = Vec::new();
+        } else {
+            part.push(byte);
+        }
+    }
+    before.push(part);
+    before
+}
+
+fn octet(part: &[u8]) -> Option<u8>
+    ensures { result ≡ specs.octet part.now }
+{
+    let (first, more) = part.split_first()?;
+    if *first == b'0' && more.len() >= 1 {
+        return None;
+    }
+    Some(numeral_read(part, 255)? as u8)
+}
+
+fn address_in(text: &[u8]) -> Option<[u8; 4]>
+    ensures { result ≡ specs.address_in text.now }
+{
+    let parts = parts(text);
+    let [first, second, third, last] = parts.as_slice() else {
+        return None;
+    };
+    let address = [octet(first)?, octet(second)?, octet(third)?, octet(last)?];
+    if address[0] == 0 { None } else { Some(address) }
+}
+
+fn address() -> Result<[u8; 4], Fault>
+    ensures { result ≡ specs.told (environment this-call.ends) specs.address_variable specs.address_in (Ok [ 127, 0, 0, 1 ]) }
+{
+    match env::var_bytes(b"RILL_DB_ADDRESS") {
+        None => Ok([127, 0, 0, 1]),
+        Some(text) => match address_in(text) {
+            None => Err(Fault::Unusable(b"RILL_DB_ADDRESS".to_vec())),
+            Some(address) => Ok(address),
+        },
+    }
+}
+
+fn number(name: &[u8], low: u64, high: u64, other: u64) -> Result<u64, Fault>
+    ensures { result ≡ specs.told (environment this-call.ends) name.now (specs.number_from low high) (Ok other) }
+{
+    match env::var_bytes(name) {
+        None => Ok(other),
+        Some(text) => match numeral_read(text, high) {
+            Some(number) if low <= number => Ok(number),
+            _ => Err(Fault::Unusable(name.to_vec())),
+        },
+    }
+}
+
+fn name(variable: &[u8], other: Result<Vec<u8>, Fault>) -> Result<Vec<u8>, Fault>
+    ensures { result ≡ specs.told (environment this-call.ends) variable.now (specs.when specs.is_name) other }
+{
+    match env::var_bytes(variable) {
+        None => other,
+        Some(text) => if is_name(text) { Ok(text.to_vec()) } else { Err(Fault::Unusable(variable.to_vec())) },
+    }
+}
+
+fn password() -> Result<Option<String>, Fault>
+    ensures {
+        result ≡ specs.told (environment this-call.ends) specs.password_variable
+          (specs.if_told (specs.when (λ text. is_utf8 text && specs.is_password text))) (Ok None)
+    }
+{
+    match env::var_bytes(b"RILL_DB_PASSWORD") {
+        None => Ok(None),
+        Some(text) => match <String as Plain>::from_text(text.to_vec()) {
+            None => Err(Fault::Unusable(b"RILL_DB_PASSWORD".to_vec())),
+            Some(password) => {
+                if is_password(password.as_bytes()) { Ok(Some(password)) } else { Err(Fault::Unusable(b"RILL_DB_PASSWORD".to_vec())) }
+            }
+        },
+    }
+}
+
+impl Settings {
+    /// @req REQ-NFR-007
+    pub fn from_environment() -> Result<Settings, Fault>
+        ensures { result ≡ specs.settings_in (environment this-call.ends) }
+        ensures usable { (settings : specs.Settings) → result ≡ Ok settings → (0 < settings.server.wait) × (0 < settings.connections) }
+    {
+        if let Some(fault) = misnamed() {
+            return Err(fault);
+        }
+        let address = address()?;
+        let port = number(b"RILL_DB_PORT", 1, 65535, 5432)?;
+        let user = name(b"RILL_DB_USER", Err(Fault::Missing(b"RILL_DB_USER".to_vec())))?;
+        let database = name(b"RILL_DB_DATABASE", Ok(user.clone()))?;
+        let password = password()?;
+        let wait = number(b"RILL_DB_WAIT_SECONDS", 1, (1 << 31) - 1, 10)?;
+        let connections = number(b"RILL_DB_CONNECTIONS", 1, 65535, 8)?;
+        Ok(Settings {
+            server: Server { address, port: port as u16, wait: wait as u32, most: 1 << 24 },
+            user,
+            database,
+            password,
+            rounds: Rounds { least: 4096, most: 1000000 },
+            connections: connections as usize,
+        })
+    }
+
+    /// A pool that has opened no connection yet.
+    /// @req REQ-NFR-007, REQ-DB-004
+    pub fn pool(self) -> Pool
+        requires { 0 < self.server.wait }
+        ensures { specs.Offers result self.server self.user self.database self.password self.rounds self.connections }
+        ensures empty { (result.spare ≡ []) × (result.lent ≡ 0) }
+    {
+        let Settings { server, user, database, password, rounds, connections } = self;
+        Pool::new(server, user, database, password, rounds, connections)
+    }
+}
