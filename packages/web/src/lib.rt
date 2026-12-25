@@ -2,6 +2,7 @@
 #![targets("x86_64-linux")]
 
 mod access;
+pub mod asking;
 mod extract;
 mod form;
 mod header;
@@ -32,7 +33,7 @@ pub use state::{Client, History, Machine, Shared};
 #[cfg(test)]
 use core::marker::Model;
 #[cfg(test)]
-use rill_http::{Field, Reply, Request, RequestHead, Respond, ResponseHead};
+use rill_http::{consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, Source};
 
 ghost { from Rattle.rill_http.specs use leaving_journal };
 ghost { from Rattle.rill_codec.types use Boolean, Number };
@@ -859,4 +860,72 @@ fn replies_with_json()
     assert!(reply.head.status == 200 && reply.body.as_slice() == b"[7,42]");
     assert!(reply.head.fields[0].name.as_slice() == b"Content-Type");
     assert!(reply.head.fields[0].value.as_slice() == b"application/json");
+}
+
+/// Asks for the double of its argument, and replies with what it was told.
+#[cfg(test)]
+#[derive(Drop)]
+struct Double;
+
+#[cfg(test)]
+impl<J> asking::Ask<J, u64, u64> for Double {
+    type Input = Number;
+    type Output = Vec<u8>;
+    type Waiting = ();
+
+    ghost poses = { λ _ n _ turns before question after. (turns ≡ []) × (question ≡ n) × (after ≡ before) };
+    ghost outputs = {
+        λ _ _ _ turns before body after. elim turns [ [] ↦ ⊥ | turn ∷ _ ↦ (body ≡ [ turn.1 % 256 ]) × (after ≡ before) ]
+    };
+    ghost waits = { λ _ _ _ _ before _. before ≡ [] };
+
+    fn begin(&self, journal: &mut J, input: Number, request: &Request) -> asking::Turn<u64, (), Vec<u8>> {
+        let Number(n) = input;
+        asking::Turn::Poses(n, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> asking::Turn<u64, (), Vec<u8>> {
+        let mut body = Vec::new();
+        body.push((told % 256) as u8);
+        asking::Turn::Gives(body)
+    }
+}
+
+/// Doubles numbers, and counts how often it was asked.
+#[cfg(test)]
+#[derive(Drop)]
+struct Doubling(u64);
+
+#[cfg(test)]
+impl Source<u64, u64> for Doubling {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: u64) -> u64 {
+        self.0 = self.0.wrapping_add(1);
+        question.wrapping_mul(2)
+    }
+}
+
+/// @req REQ-WEB-003, REQ-WEB-004, REQ-WEB-005
+#[test]
+fn asks_before_it_replies()
+    panics_only_if { ⊤ }
+{
+    let plain = asking::Route::get(b"/health", asking::AtOnce(With(Health)), End);
+    let router = asking::Router::new(asking::Route::get(b"/double/{n}", asking::Asking(Double), plain));
+    let mut source = Doubling(0);
+    let reply = consult(&router, &mut (), &request(b"GET", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200 && reply.body.as_slice() == &[42]));
+    let reply = consult(&router, &mut (), &request(b"HEAD", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200));
+    assert!(source.0 == 2);
+    let reply = consult(&router, &mut (), &request(b"GET", b"/double/x"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 400));
+    let reply = consult(&router, &mut (), &request(b"GET", b"/health"), &mut source, 0);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200));
+    let reply = consult(&router, &mut (), &request(b"PUT", b"/double/21"), &mut source, 0);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 405 && reply.head.fields[0].value.as_slice() == b"GET, HEAD, OPTIONS"));
+    let reply = consult(&router, &mut (), &request(b"GET", b"/missing"), &mut source, 0);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 404));
+    assert!(source.0 == 2);
 }

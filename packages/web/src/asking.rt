@@ -1,0 +1,461 @@
+//! A router whose handlers may ask questions, such as of a database, before they reply. Its parts are named as those of the
+//! router whose handlers reply at once, and `End` is the same.
+
+use core::marker::{Model, PhantomData};
+use rill_http::{Consult, Reply, Request, Step};
+
+use crate::extract::Extract;
+use crate::openapi::{Endpoint, openapi};
+use crate::reply::IntoReply;
+use crate::router::{
+    asked_path, capture_into, copy_pattern, matches, missed, owned, pattern, same, split_captures, with_bytes, End, Segment,
+};
+
+ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Goes_on, Moves };
+
+/// What a handler may do, from the segments that its pattern captured, as `rill_http::Consult` has it for one that is given
+/// every request. A handler is given exactly `reads` captures, the first that its route captured. `resume` is given none: a
+/// handler keeps what it needs of them in `Waiting`, and `waits` says so.
+/// @req REQ-WEB-003, REQ-WEB-004, REQ-WEB-008, REQ-WEB-009
+pub trait Handle<J, Question, Told>: Drop {
+    type Waiting: Drop;
+
+    ghost moves: { Self → List (List ℕ) → Moves J Question Told };
+    ghost waits: { Self → List (List ℕ) → Awaits Question Told Self-Waiting };
+    ghost reads: { ℕ };
+
+    fn reads() -> usize
+        ensures { result ≡ specs.taken_count Self-Handle.reads };
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, Self::Waiting>
+        requires captures { length captures.now ≡ Self-Handle.reads }
+        ensures {
+            specs.Steps_on (Self-Handle.moves self.now captures.now) (Self-Handle.waits self.now captures.now) request.now []
+              result journal.old journal.new
+        };
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
+        requires {
+            (captures : List (List ℕ)) × (request : specs.Request) × (before : List (Question × Told)) × (question : Question)
+              × Self-Handle.waits self.now captures waiting request before question
+        }
+        ensures {
+            (captures : List (List ℕ)) (request : specs.Request) (before : List (Question × Told)) (question : Question)
+              → Self-Handle.waits self.now captures waiting request before question
+              → specs.Steps_on (Self-Handle.moves self.now captures) (Self-Handle.waits self.now captures) request
+                  (before ++ [ (question, told) ]) result journal.old journal.new
+        };
+}
+
+/// A table of routes, tried in order, as `rill_web::Routes`. `waits` says what the table keeps while a question is open, given
+/// the method and the path with which it was called.
+/// @req REQ-WEB-002, REQ-WEB-003, REQ-WEB-008, REQ-WEB-009
+pub trait Routes<J, Question, Told>: Drop {
+    type Waiting: Drop;
+
+    ghost table: { Self → specs.MovesTable J Question Told };
+    ghost waits: { Self → (method : List ℕ) → (path : List (List ℕ)) → Awaits Question Told Self-Waiting };
+
+    fn begin(
+        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>>
+        requires { specs.accepted (specs.routes_of (Self-Routes.table self.now)) ≡ true }
+        requires going { specs.Looked_up (Self-Routes.table self.now) request.now method.now path.now }
+        ensures {
+            specs.Finds (Self-Routes.table self.now) (Self-Routes.waits self.now method.now path.now) method.now path.now
+              request.now [] result journal.old journal.new
+        };
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
+        requires {
+            (method : List ℕ) × (path : List (List ℕ)) × (request : specs.Request) × (before : List (Question × Told))
+              × (question : Question) × Self-Routes.waits self.now method path waiting request before question
+        }
+        ensures {
+            (method : List ℕ) (path : List (List ℕ)) (request : specs.Request) (before : List (Question × Told))
+              (question : Question) → Self-Routes.waits self.now method path waiting request before question
+              → specs.Finds (Self-Routes.table self.now) (Self-Routes.waits self.now method path) method path request
+                  (before ++ [ (question, told) ]) (Some result) journal.old journal.new
+        };
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
+        ensures { out.new ≡ out.old ++ specs.methods_for (Self-Routes.table self.now) path.now };
+
+    /// @req REQ-WEB-015
+    fn describe(&self, out: &mut Vec<Endpoint>)
+        ensures { out.new ≡ out.old ++ specs.routes_of (Self-Routes.table self.now) };
+}
+
+impl<J, Question, Told> Routes<J, Question, Told> for End {
+    type Waiting = ();
+
+    ghost table = { λ _. [] };
+    ghost waits = { λ _ _ _ _ _ _ _. ⊥ };
+
+    fn begin(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Step<Question, ()>> {
+        None
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
+        unreachable!()
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {}
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {}
+}
+
+/// Which route's handler waits for an answer: `Here` for the first route of a table, `Later` for one of the others.
+#[derive(Drop)]
+pub enum Place<Here, Later> {
+    Here(Here),
+    Later(Later),
+}
+
+#[derive_where(Drop)]
+#[keyed_by(Handle)]
+pub struct Route<J, Question, Told, H: Handle<J, Question, Told>, Next: Drop> {
+    method: Vec<u8>,
+    pattern: Vec<Segment>,
+    handler: H,
+    next: Next,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost captures: { H-Handle.reads ≤ specs.captures_in pattern },
+}
+
+impl<J, Question, Told, H: Handle<J, Question, Told>, Next: Drop> Model for Route<J, Question, Told, H, Next> {
+    ghost Value = { List ℕ × specs.Pattern × H × Next };
+    ghost Route = { λ method pattern handler next dialogue. (method, pattern, handler, next) };
+}
+
+impl<J, Question, Told, H: Handle<J, Question, Told>, Next: Routes<J, Question, Told>> Route<J, Question, Told, H, Next> {
+    /// As `rill_web::Route::new`.
+    /// @req REQ-WEB-001, REQ-WEB-005
+    pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires captures { H-Handle.reads ≤ specs.captures_in pattern }
+        ensures { result ≡ (method, pattern, handler, next) }
+    {
+        Route { method, pattern, handler, next, dialogue: PhantomData }
+    }
+
+    /// As `rill_web::Route::get`.
+    /// @req REQ-WEB-001
+    pub fn get(path: &[u8], handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Handle.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 71, 69, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Route::new(owned(b"GET"), pattern(path), handler, next)
+    }
+
+    /// @req REQ-WEB-001
+    pub fn post(path: &[u8], handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Handle.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 79, 83, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Route::new(owned(b"POST"), pattern(path), handler, next)
+    }
+
+    /// @req REQ-WEB-001
+    pub fn put(path: &[u8], handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Handle.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 85, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Route::new(owned(b"PUT"), pattern(path), handler, next)
+    }
+
+    /// @req REQ-WEB-001
+    pub fn patch(path: &[u8], handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Handle.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 65, 84, 67, 72 ], specs.pattern_in path.now, handler, next) }
+    {
+        Route::new(owned(b"PATCH"), pattern(path), handler, next)
+    }
+
+    /// @req REQ-WEB-001
+    pub fn delete(path: &[u8], handler: H, next: Next) -> Route<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Handle.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 68, 69, 76, 69, 84, 69 ], specs.pattern_in path.now, handler, next) }
+    {
+        Route::new(owned(b"DELETE"), pattern(path), handler, next)
+    }
+}
+
+impl<J, Question, Told, H: Handle<J, Question, Told>, Next: Routes<J, Question, Told>> Routes<J, Question, Told>
+    for Route<J, Question, Told, H, Next>
+{
+    type Waiting = Place<H::Waiting, Next::Waiting>;
+
+    ghost table = {
+        λ route.
+          (record { method = route.0; pattern = route.1 },
+            λ captures. H-Handle.moves route.2 (take (specs.taken_count H-Handle.reads) captures))
+            ∷ Next-Routes.table route.3
+    };
+    ghost waits = {
+        λ route method path. specs.placed (specs.same route.0 method && specs.matches route.1 path)
+          (H-Handle.waits route.2 (take (specs.taken_count H-Handle.reads) (specs.captured route.1 path)))
+          (Next-Routes.waits route.3 method path)
+    };
+
+    fn begin(
+        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>> {
+        if same(self.method.as_slice(), method) && matches(self.pattern.as_slice(), path) {
+            let mut captures = Vec::new();
+            capture_into(self.pattern.as_slice(), path, &mut captures);
+            let (read, _) = split_captures(captures.as_slice(), H::reads());
+            return Some(here(self.handler.begin(journal, read, request)));
+        }
+        match self.next.begin(journal, method, path, request) {
+            None => None,
+            Some(step) => Some(later(step)),
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting> {
+        match waiting {
+            Place::Here(waiting) => here(self.handler.resume(journal, waiting, told)),
+            Place::Later(waiting) => later(self.next.resume(journal, waiting, told)),
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        if matches(self.pattern.as_slice(), path) {
+            out.push(owned(self.method.as_slice()));
+        }
+        self.next.methods(path, out);
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        out.push(Endpoint { method: owned(self.method.as_slice()), pattern: copy_pattern(self.pattern.as_slice()) });
+        self.next.describe(out);
+    }
+}
+
+fn here<Question, Here, Later>(step: Step<Question, Here>) -> Step<Question, Place<Here, Later>>
+    ensures { result ≡ specs.here step }
+    ensures held { specs.is_held result }
+{
+    match step {
+        Step::Asks(question, waiting) => Step::Asks(question, Place::Here(waiting)),
+        Step::Replies(reply) => Step::Replies(with_bytes(reply)),
+    }
+}
+
+fn later<Question, Here, Later>(step: Step<Question, Later>) -> Step<Question, Place<Here, Later>>
+    ensures { result ≡ specs.later step }
+{
+    match step {
+        Step::Asks(question, waiting) => Step::Asks(question, Place::Later(waiting)),
+        Step::Replies(reply) => Step::Replies(reply),
+    }
+}
+
+/// Answers each request from a table of routes that the build has checked for conflicts, as `rill_web::Router`. A route's handler
+/// may ask questions first.
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-004, REQ-WEB-009
+#[derive_where(Drop)]
+#[keyed_by(Routes)]
+pub struct Router<J, Question, Told, T: Routes<J, Question, Told>> {
+    routes: T,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost accepted: { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true },
+}
+
+impl<J, Question, Told, T: Routes<J, Question, Told>> Model for Router<J, Question, Told, T> {
+    ghost Value = { T };
+    ghost Router = { λ routes dialogue. routes };
+}
+
+impl<J, Question, Told, T: Routes<J, Question, Told>> Router<J, Question, Told, T> {
+    /// @req REQ-WEB-002
+    pub fn new(routes: T) -> Router<J, Question, Told, T>
+        requires { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true }
+        ensures { result ≡ routes }
+    {
+        Router { routes, dialogue: PhantomData }
+    }
+
+    /// As `rill_web::Router::openapi`.
+    /// @req REQ-WEB-015
+    pub fn openapi(&self, title: &[u8], version: &[u8]) -> Vec<u8>
+        requires title { specs.is_json_text title.now ≡ true }
+        requires version { specs.is_json_text version.now ≡ true }
+        ensures { result ≡ specs.openapi title.now version.now (specs.routes_of (T-Routes.table self.now)) }
+    {
+        let mut endpoints = Vec::new();
+        self.routes.describe(&mut endpoints);
+        openapi(title, version, endpoints.as_slice())
+    }
+
+    fn begin_at(&self, journal: &mut J, path: &[Vec<u8>], request: &Request) -> Step<Question, T::Waiting>
+        requires { specs.asked_path request.now ≡ Ok path.now }
+        ensures {
+            Goes_on (specs.routes_moves (T-Routes.table self.now))
+              (specs.routes_waits (T-Routes.table self.now) (T-Routes.waits self.now)) request.now [] result journal.old journal.new
+        }
+    {
+        let method = request.head.method.as_slice();
+        match self.routes.begin(journal, method, path, request) {
+            Some(step) => return step,
+            None => {}
+        }
+        if same(method, b"HEAD") {
+            match self.routes.begin(journal, b"GET", path, request) {
+                Some(step) => return step,
+                None => {}
+            }
+        }
+        let mut methods = Vec::new();
+        self.routes.methods(path, &mut methods);
+        Step::Replies(missed(method, methods))
+    }
+}
+
+/// @req REQ-WEB-003, REQ-WEB-004, REQ-WEB-008, REQ-WEB-009
+impl<J, Question, Told, T: Routes<J, Question, Told>> Consult<J, Question, Told> for Router<J, Question, Told, T> {
+    type Waiting = T::Waiting;
+
+    ghost moves = { λ router. specs.routes_moves (T-Routes.table router) };
+    ghost waits = { λ router. specs.routes_waits (T-Routes.table router) (T-Routes.waits router) };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, T::Waiting> {
+        match asked_path(request) {
+            Err(reply) => Step::Replies(reply),
+            Ok(path) => self.begin_at(journal, path.as_slice(), request),
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: T::Waiting, told: Told) -> Step<Question, T::Waiting> {
+        self.routes.resume(journal, waiting, told)
+    }
+}
+
+/// A handler of the router that replies at once, as one that has no questions.
+/// @req REQ-WEB-003, REQ-WEB-009
+#[derive(Drop)]
+pub struct AtOnce<H>(pub H);
+
+impl<H> Model for AtOnce<H> {
+    ghost Value = { H };
+    ghost AtOnce = { λ handler. handler };
+}
+
+impl<J, Question, Told, H: crate::router::Handle<J>> Handle<J, Question, Told> for AtOnce<H> {
+    type Waiting = ();
+
+    ghost moves = { λ handler captures. specs.at_once (H-Handle.acts handler captures) };
+    ghost waits = { λ _ _ _ _ _ _. ⊥ };
+    ghost reads = { H-Handle.reads };
+
+    fn reads() -> usize {
+        H::reads()
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, ()> {
+        Step::Replies(self.0.handle(journal, captures, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
+        unreachable!()
+    }
+}
+
+/// What a handler with typed arguments does next: it asks, and keeps what it needs to go on, or it gives its output.
+#[derive(Drop)]
+pub enum Turn<Question, Waiting, Output> {
+    Poses(Question, Waiting),
+    Gives(Output),
+}
+
+/// A handler that is called with what its input extracts, as a `Track` is, and may ask questions before it gives its output.
+/// `poses` says which question it may ask and `outputs` what it may give, for its input and the request, after the questions
+/// that it has asked so far and what it was told. `waits` says what it keeps while a question is open.
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007, REQ-WEB-008
+pub trait Ask<J, Question, Told>: Drop {
+    type Input: Extract;
+    type Output: IntoReply;
+    type Waiting: Drop;
+
+    ghost poses: {
+        Self → Self-Input → specs.Request → List (Question × Told) → (before : J) → Question → (after : J) → Type 0
+    };
+    ghost outputs: {
+        Self → Self-Input → specs.Request → List (Question × Told) → (before : J) → Self-Output → (after : J) → Type 0
+    };
+    ghost waits: { Self → Self-Input → Awaits Question Told Self-Waiting };
+
+    fn begin(&self, journal: &mut J, input: Self::Input, request: &Request) -> Turn<Question, Self::Waiting, Self::Output>
+        ensures {
+            specs.Turns_on (Self-Ask.poses self.now input request.now) (Self-Ask.outputs self.now input request.now)
+              (Self-Ask.waits self.now input) request.now [] result journal.old journal.new
+        }
+        ensures ready { Self-Output-IntoReply.ready };
+
+    fn resume(
+        &self, journal: &mut J, waiting: Self::Waiting, told: Told,
+    ) -> Turn<Question, Self::Waiting, Self::Output>
+        requires {
+            (input : Self-Input) × (request : specs.Request) × (before : List (Question × Told)) × (question : Question)
+              × Self-Ask.waits self.now input waiting request before question
+        }
+        ensures {
+            (input : Self-Input) (request : specs.Request) (before : List (Question × Told)) (question : Question)
+              → Self-Ask.waits self.now input waiting request before question
+              → specs.Turns_on (Self-Ask.poses self.now input request) (Self-Ask.outputs self.now input request)
+                  (Self-Ask.waits self.now input) request (before ++ [ (question, told) ]) result journal.old journal.new
+        }
+        ensures ready { Self-Output-IntoReply.ready };
+}
+
+#[derive(Drop)]
+pub struct Asking<H>(pub H);
+
+impl<H> Model for Asking<H> {
+    ghost Value = { H };
+    ghost Asking = { λ handler. handler };
+}
+
+impl<J, Question, Told, H: Ask<J, Question, Told>> Handle<J, Question, Told> for Asking<H> {
+    type Waiting = H::Waiting;
+
+    ghost reads = { H-Input-Extract.taken };
+    ghost moves = {
+        λ handler. specs.asking_moves H-Input-Extract.taken H-Input-Extract.extracts H-Output-IntoReply.exists
+          H-Output-IntoReply.reply_of (H-Ask.poses handler) (H-Ask.outputs handler)
+    };
+    ghost waits = {
+        λ handler. specs.asking_waits H-Input-Extract.taken H-Input-Extract.extracts (H-Ask.waits handler)
+    };
+
+    fn reads() -> usize {
+        H::Input::taken()
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, H::Waiting> {
+        let (own, _) = split_captures(captures, H::Input::taken());
+        match H::Input::extract(own, request) {
+            Err(rejection) => Step::Replies(rejection),
+            Ok(input) => step(self.0.begin(journal, input, request)),
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Told) -> Step<Question, H::Waiting> {
+        step(self.0.resume(journal, waiting, told))
+    }
+}
+
+fn step<Question, Waiting, Output: IntoReply>(turn: Turn<Question, Waiting, Output>) -> Step<Question, Waiting>
+    requires { Output-IntoReply.ready }
+    ensures { specs.Written Output-IntoReply.exists Output-IntoReply.reply_of turn result }
+{
+    match turn {
+        Turn::Poses(question, waiting) => Step::Asks(question, waiting),
+        Turn::Gives(output) => Step::Replies(output.into_reply()),
+    }
+}
