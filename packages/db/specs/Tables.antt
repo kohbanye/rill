@@ -1,0 +1,116 @@
+-- @req REQ-DB-002, REQ-DB-003
+-- The queries that a table's schema gives. Only names from the schema are written into their texts, always in double quotes,
+-- and every value is an argument.
+from RattleGenerated.Prelude use [], Bool, cond, eqb, false, leb, length, List, not, None, Option, Some, take, true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Requests use is_name
+from Rattle.rill_db.types use Boolean, Integer, row-Field as Field, table-Statement as Statement, Text, value-Kind as Kind
+from Rattle.rill_spec.specs.Bytes use all, Bytes
+
+-- PostgreSQL 19, §4.1.1: in double quotes a name keeps its case and may be a key word. One that has a double quote itself is
+-- refused, though it could be written twice.
+abbrev pub is_quotable : Bytes → Bool
+is_quotable name = is_name name && all (λ byte. not (eqb byte 34)) name
+
+-- The columns that every table has already (§5.6): `tableoid`, `xmin`, `cmin`, `xmax`, `cmax`, `ctid`.
+abbrev pub is_system : Bytes → Bool
+is_system name =
+  is_text [ 116, 97, 98, 108, 101, 111, 105, 100 ] name
+    || is_text [ 120, 109, 105, 110 ] name
+    || is_text [ 99, 109, 105, 110 ] name
+    || is_text [ 120, 109, 97, 120 ] name
+    || is_text [ 99, 109, 97, 120 ] name
+    || is_text [ 99, 116, 105, 100 ] name
+
+abbrev pub has_name : List Field → Bytes → Bool
+has_name [] _ = false
+has_name (field ∷ fields) name = is_text field.name name || has_name fields name
+
+abbrev pub are_table_columns : List Field → Bool
+are_table_columns [] = true
+are_table_columns (field ∷ fields) =
+  is_quotable field.name && not (is_system field.name) && not (has_name fields field.name) && are_table_columns fields
+
+-- A table has 1,600 columns at most (appendix K), and `INSERT` names one at least. The server looks for a name that has no
+-- schema among its own tables first, which begin with `pg_` (§5.11.5). A name with a schema can't be written.
+abbrev pub is_table : (name : Bytes) → List Field → Bool
+is_table name fields =
+  is_quotable name && not (is_text [ 112, 103, 95 ] (take 3 name)) && not (eqb (length fields) 0) && leb (length fields) 1600 && are_table_columns fields
+
+abbrev pub same_kind : Kind → Kind → Bool
+same_kind Integer Integer = true
+same_kind Text Text = true
+same_kind Boolean Boolean = true
+same_kind _ _ = false
+
+abbrev pub has_column : List Field → (name : Bytes) → Kind → Bool
+has_column [] _ _ = false
+has_column (field ∷ fields) name kind = (is_text field.name name && same_kind field.kind kind) || has_column fields name kind
+
+abbrev pub quoted : Bytes → Bytes
+quoted name = 34 ∷ name ++ [ 34 ]
+
+abbrev pub place : (number : ℕ) → Bytes
+place number = 36 ∷ of_natural number
+
+abbrev pub separator : (is_first : Bool) → Bytes
+separator is_first = cond is_first [] [ 44, 32 ]
+
+abbrev pub names : (is_first : Bool) → List Field → Bytes
+names _ [] = []
+names is_first (field ∷ fields) = separator is_first ++ quoted field.name ++ names false fields
+
+abbrev pub places : (is_first : Bool) (number : ℕ) → List Field → Bytes
+places _ _ [] = []
+places is_first number (_ ∷ fields) = separator is_first ++ place number ++ places false (number + 1) fields
+
+-- `"name" = $1`
+abbrev pub equation : (name : Bytes) (number : ℕ) → Bytes
+equation name number = quoted name ++ [ 32, 61, 32 ] ++ place number
+
+abbrev pub equations : (is_first : Bool) (number : ℕ) → List Field → Bytes
+equations _ _ [] = []
+equations is_first number (field ∷ fields) = separator is_first ++ equation field.name number ++ equations false (number + 1) fields
+
+-- ` WHERE "name" OPERATOR(pg_catalog.=) $1`. A database can have an `=` of its own, for a `varchar` for one, that a plain `=`
+-- would mean (§10.2). Whether two texts are equal is still up to the column's collation (§23.2).
+abbrev pub condition : (name : Bytes) (number : ℕ) → Bytes
+condition name number =
+  [ 32, 87, 72, 69, 82, 69, 32 ] ++ quoted name ++ [ 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32 ] ++ place number
+
+-- `INSERT INTO "table" ("a", "b") VALUES ($1, $2)`
+abbrev pub insert_text : (table : Bytes) → List Field → Bytes
+insert_text table fields =
+  [ 73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32 ] ++ quoted table ++ [ 32, 40 ] ++ names true fields
+    ++ [ 41, 32, 86, 65, 76, 85, 69, 83, 32, 40 ] ++ places true 1 fields ++ [ 41 ]
+
+-- `SELECT "a", "b" FROM "table"`
+abbrev pub select_text : (table : Bytes) → List Field → Bytes
+select_text table fields = [ 83, 69, 76, 69, 67, 84, 32 ] ++ names true fields ++ [ 32, 70, 82, 79, 77, 32 ] ++ quoted table
+
+-- `UPDATE "table" SET "a" = $1, "b" = $2 WHERE "a" OPERATOR(pg_catalog.=) $3`
+abbrev pub update_text : (table : Bytes) → List Field → (column : Bytes) → Bytes
+update_text table fields column =
+  [ 85, 80, 68, 65, 84, 69, 32 ] ++ quoted table ++ [ 32, 83, 69, 84, 32 ] ++ equations true 1 fields
+    ++ condition column (length fields + 1)
+
+-- `DELETE FROM "table" WHERE "a" OPERATOR(pg_catalog.=) $1`
+abbrev pub delete_text : (table column : Bytes) → Bytes
+delete_text table column = [ 68, 69, 76, 69, 84, 69, 32, 70, 82, 79, 77, 32 ] ++ quoted table ++ condition column 1
+
+abbrev pub statement : (text : Bytes) → List (Option Bytes) → Statement
+statement text arguments = record { text = text; arguments = arguments }
+
+-- What the server reads after a first double quote (§4.1.1): the name up to the next one, where two of them stand for one that
+-- is in the name, and what comes after it.
+abbrev pub unquoted_from : (name text : Bytes) → Option (Bytes × Bytes)
+unquoted_from _ [] = None
+unquoted_from name (byte ∷ []) = cond (eqb byte 34) (Some (name, [])) None
+unquoted_from name (byte ∷ next ∷ more) =
+  cond (eqb byte 34) (cond (eqb next 34) (unquoted_from (name ++ [ 34 ]) more) (Some (name, next ∷ more)))
+    (unquoted_from (name ++ [ byte ]) (next ∷ more))
+
+abbrev pub begins_with_quote : Bytes → Bool
+begins_with_quote [] = false
+begins_with_quote (byte ∷ _) = eqb byte 34
