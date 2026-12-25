@@ -1,9 +1,10 @@
 from Prim.Native.Nat use ℕ, ◌<◌
 from RattleGenerated.Prelude use None, Some, ⊤
-from Rattle.rill_http.specs.Connection use Answered, PlacedReplies
+from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Request
 from Rattle.rill_http.specs.Turns use Acts, Begins, Gives, Turn
+from Rattle.rill_server.specs.Asides use AsidesOf, OnlyAsides
 from Rattle.rill_server.specs.Conversations use Config, Service
-from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, next, peer_at, serving
+from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, next, peer_at, serving
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 from native.List use length
@@ -24,8 +25,9 @@ from_served (served ∷ later) accepted_at start request reply =
   (served ≡ record { accepted_at = accepted_at; turn = record { start = start; request = request; reply = reply } })
     ⊎ from_served later accepted_at start request reply
 
+-- What the server itself does: none of its calls are of the application.
 abbrev pub service_from : Config → List Served → Service
-service_from config served = record { config = config; replies = from_served served }
+service_from config served = record { config = config; replies = from_served served; database = None }
 
 -- Every request served so far on the connection accepted at call `accepted_at` starts before byte `start` of its input.
 abbrev pub ServedBelow : List Served → (accepted_at start : ℕ) → Type 0
@@ -33,35 +35,56 @@ ServedBelow [] _ _ = ⊤
 ServedBelow (one ∷ rest) accepted_at start = (one.accepted_at ≡ accepted_at → one.turn.start < start) × ServedBelow rest accepted_at start
 
 -- @req REQ-WEB-008
--- The next request on the connection of `peer`, which the application serves with `turn`: the server has read it there,
+-- The next request on the connection of `peer`, and byte `start` of its input is where it starts: the server has read it there,
 -- after requests that the application all served as well.
-abbrev pub IsNext : Config → List Served → Peer → Turn → Type 0
-IsNext config served peer turn =
-  ServedBelow served peer.accepted_at turn.start
-    × ((written : Bytes) × Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input turn.start written)
-    × Begins config.limits config.body_limits peer.input turn.start turn.request
+abbrev pub IsNext : Config → List Served → Peer → (start : ℕ) → Request → Type 0
+IsNext config served peer start request =
+  ServedBelow served peer.accepted_at start
+    × ((written : Bytes) × Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input start written)
+    × Begins config.limits config.body_limits peer.input start request
+
+-- What an application does while it serves a request, on the journal and the calls that were there before. `deals` says how
+-- it may give a reply, and `asks` which calls it may have made for a request to which it has not given one yet.
+pub record Dealings (Journal : Type 0) : Type 1 where
+  pub deals : Acts (Journal × List Exchange)
+  pub asks : (before : Journal × List Exchange) → Request → (calls : List Exchange) → Type 0
+
+-- An application that makes no calls.
+abbrev pub at_once : {Journal : Type 0} → Acts Journal → Dealings Journal
+at_once acts = record {
+  deals = λ before request reply after. acts before.0 request reply after.0 × (after.1 ≡ before.1);
+  asks = λ _ _ _. ⊥;
+}
 
 -- @req REQ-WEB-008, REQ-WEB-012, REQ-HTTP-025
 -- The calls since `before` took a server from `start` to `stage`. In between, one at a time, the application served
 -- the requests `served` in this order, each with the journal that the one before it left, and its journal went from
 -- `first` to `last`. A call can give a client only the reply of a request that was served before the call, so a client
 -- that sends a request once it has the reply to another is served after that other, whatever their connections. The
--- application may take long, so the server reads the clock after it and before it waits.
-pub data Runs {Journal : Type 0} (config : Config) (acts : Acts Journal) (start : Stage) (before : List Exchange) (first : Journal)
+-- application may take long, so the server reads the clock after it and before it waits. The calls of the application
+-- itself, if it makes any, come in between.
+pub data Runs {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : Stage) (before : List Exchange) (first : Journal)
     : List Served → (last : Journal) → (calls : List Exchange) → Stage → Type 0 where
   not_begun : Runs config acts start before first [] first before start
   calls_next : (served : List Served) (last : Journal) (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Runs config acts start before first served last calls stage → next config (length calls) stage call ≡ Some later
     → Permits (service_from config served) stage call
     → Runs config acts start before first served last (calls ++ [ call ]) later
-  serves_next : (served : List Served) (between last : Journal) (calls : List Exchange) (server : Server)
+  serves_next : (served : List Served) (between last : Journal) (calls later : List Exchange) (server : Server)
     (file : ℕ) (peer : Peer) (turn : Turn)
     → Runs config acts start before first served between calls (serving server) → server.now ≡ None → peer_at server file ≡ Some peer
-    → IsNext config served peer turn → Gives acts between turn.request turn.reply last
-    → Runs config acts start before first (served ++ [ record { accepted_at = peer.accepted_at; turn = turn } ]) last calls
+    → IsNext config served peer turn.start turn.request → Gives acts.deals (between, calls) turn.request turn.reply (last, later)
+    → AsidesOf config.database calls later
+    → Runs config acts start before first (served ++ [ record { accepted_at = peer.accepted_at; turn = turn } ]) last later
         (serving server)
+  asks_next : (served : List Served) (last : Journal) (calls later : List Exchange) (server : Server)
+    (file : ℕ) (peer : Peer) (at : ℕ) (request : Request) (address : Bytes)
+    → Runs config acts start before first served last calls (serving server) → server.now ≡ None → peer_at server file ≡ Some peer
+    → IsNext config served peer at request → acts.asks (last, calls) request later → config.database ≡ Some address
+    → OnlyAsides address calls later
+    → Runs config acts start before first served last later (asking server)
 
-abbrev pub Accounted : {Journal : Type 0} → Config → Acts Journal → (start : Stage) → (before calls : List Exchange)
+abbrev pub Accounted : {Journal : Type 0} → Config → Dealings Journal → (start : Stage) → (before calls : List Exchange)
   → (first last : Journal) → Stage → Type 0
 Accounted config acts start before calls first last stage =
   (served : List Served) × Runs config acts start before first served last calls stage

@@ -1,0 +1,127 @@
+//! Answers every request on 127.0.0.1 with the notes in the table `note` of a PostgreSQL database, a line for each, or with
+//! `503 Service Unavailable` if the database doesn't give them. If there are more than 1000, it gives 1000 of them and doesn't
+//! say that there are more. The table is made by `CREATE TABLE note (text text NOT NULL)`.
+//! The port, which is 8080 by default, the limits and the database come from the environment, as `rill_server::Settings` and
+//! `rill_db::settings::Settings` say. If a setting is wrong, it says so on standard error and ends with status 2.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use rill_db::{select, typed, Table};
+use rill_db::query::Answer;
+use rill_http::{Consult, Reply, Request, ResponseHead, Step};
+use rill_server::{run_asking, Config, Link, Question, Settings, Told};
+use std::io;
+
+ghost { from Rattle.rill_http.specs.Dialogue use asks, replies };
+ghost { from Rattle.rill_server.specs use Own, all_calls, settings_in };
+
+const PORT: u16 = 8080;
+const MOST_NOTES: u32 = 1000;
+const STANDARD_ERROR: u32 = 2;
+
+/// @req REQ-DB-003
+#[derive(Drop, rill_db::Row)]
+struct Note {
+    text: String,
+}
+
+impl Table for Note {
+    ghost name = { specs.note_table };
+    ghost sound = { refl };
+
+    fn name() -> &'static str {
+        "note"
+    }
+}
+
+fn lines(notes: Vec<Note>) -> Vec<u8>
+    ensures { result ≡ specs.lines notes }
+{
+    let mut lines = Vec::new();
+    for note in notes {
+        lines.extend_from_slice(note.text.as_bytes());
+        lines.push(b'\n');
+    }
+    lines
+}
+
+fn reply(told: Told) -> Reply
+    ensures { result ≡ specs.reply told }
+{
+    if let Ok((Answer::Table(rows), _)) = told {
+        if let Ok(notes) = typed::<Note>(rows.columns.as_slice(), rows.rows) {
+            return Reply { head: ResponseHead { status: 200, reason: b"OK".to_vec(), fields: Vec::new() }, body: lines(notes) };
+        }
+    }
+    Reply {
+        head: ResponseHead { status: 503, reason: b"Service Unavailable".to_vec(), fields: Vec::new() },
+        body: b"The notes are not available.\n".to_vec(),
+    }
+}
+
+#[derive(Drop)]
+struct Notes;
+
+/// @req REQ-WEB-004, REQ-WEB-008
+impl<J> Consult<J, Question, Told> for Notes {
+    type Waiting = ();
+
+    ghost moves = { λ _. specs.moves };
+    ghost waits = { λ _. specs.waits };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
+        Step::Asks(Question { statement: select::<Note>(), limit: MOST_NOTES }, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
+        Step::Replies(reply(told))
+    }
+}
+
+#[never_panics]
+fn refuse(message: &[u8]) -> u8
+    ensures { result ≡ 2 }
+    ensures io { specs.HasSaid message.now io.old io.new }
+    always io { Own (specs.Says message.now io.old) io.log }
+{
+    let _ = io::write_all(STANDARD_ERROR, message);
+    2
+}
+
+#[never_panics]
+fn serve(mut config: Config, port: u16, link: Link) -> u8
+    requires { (specs.is_config config ≡ true) × (link.session ≡ None) }
+    ensures { result ≡ 1 }
+    ensures io { specs.HasServed config port link io.old io.new }
+    always io { Own (specs.Serves config port link io.old) io.log }
+{
+    config.database = Some(link.address());
+    let mut link = Some(link);
+    let code = run_asking(&config, &Notes, &mut (), &mut link, port);
+    if let Some(link) = link {
+        link.close();
+    }
+    code
+}
+
+/// @req REQ-APP-002, REQ-APP-003, REQ-APP-004, REQ-NFR-007
+#[never_panics]
+fn main() -> u8
+    ensures io {
+        specs.Ends (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment) result
+          (all_calls io.log)
+    }
+    always io {
+        Own (specs.Runs (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment)) io.log
+    }
+{
+    let Settings { config, port } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(fault) => return refuse(&fault.message()),
+    };
+    match rill_db::settings::Settings::from_environment() {
+        Ok(settings) => serve(config, port, Link::of(settings)),
+        Err(fault) => refuse(&fault.message()),
+    }
+}

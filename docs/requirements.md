@@ -180,7 +180,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | ID | Requirement | Method | Target |
 |---|---|---|---|
 | REQ-APP-001 | A Rill server has no undefined behaviour. | Proof | v1 |
-| REQ-APP-002 | A Rill server only reads and writes its accepted connections, its log output and the runtime's own descriptors. It opens no other files and starts no processes. | Proof | v1 |
+| REQ-APP-002 | A Rill server only reads and writes its accepted connections, its log output, the runtime's own descriptors and its connections to the configured database. It opens no other files and starts no processes. | Proof | v1 |
 | REQ-APP-003 | A Rill server's `main` has a contract stating REQ-HTTP-007 for the application's specification. | Proof | v1 |
 | REQ-APP-004 | A Rill server's `main` never panics. | Proof | v1 |
 

@@ -1,0 +1,137 @@
+use rill_http::{BodyLimits, Consult, Decoder, Heard, Limits, Progress, Reply, Request, Respond, Step, hear, write_answer};
+
+ghost { from Rattle.rill_http.specs.Awaiting use is_unfinished };
+ghost { from Rattle.rill_http.specs.Connection use Resumes, Settles, continues_first, Reply, is_framed, sent_before, stays_open };
+ghost { from Rattle.rill_http.specs.Dialogue use replies };
+ghost { from Rattle.rill_http.specs.Turns use Asked, Takes, Turn, from_turns };
+ghost { from Rattle.rill_http.specs.Awaiting use has_head };
+
+use crate::link::{AskFailure, Link, Question, Told};
+
+/// A handler that has no questions, and replies at once.
+#[derive(Drop)]
+pub struct AtOnce<'a, H>(pub &'a H);
+
+impl<J, H: Respond<J>> Consult<J, Question, Told> for AtOnce<'_, H> {
+    type Waiting = ();
+
+    ghost moves = { λ self before request _ move after. (reply : Reply) × (move ≡ replies reply) × H-Respond.acts self.field-0.now before request reply after };
+    ghost waits = { λ _ _ _ _ _. ⊥ };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
+        Step::Replies(self.0.respond(journal, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
+        unreachable!()
+    }
+}
+
+/// Asks the database, if there is one, and waits for its answer.
+/// @req REQ-WEB-004
+fn ask(link: &mut Option<Link>, question: &Question) -> Told
+    always io {
+        specs.Own (λ calls. specs.HasLinkIn link.old io.old
+          → (one : types.link-Link) × (link.old ≡ Some one) × specs.IsAnswering one question.now io.old calls
+              × specs.OnlyAsides (specs.address_of one) io.old calls) io.log
+    }
+    ensures io { specs.AnswersIn link.old link.new io.old io.new question.now result }
+{
+    match link {
+        Some(link) => link.ask(question),
+        None => Err(AskFailure::NoDatabase),
+    }
+}
+
+/// Has `handler` answer one request, and asks the database what it wants to know meanwhile. Other clients wait as well.
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-APP-002
+fn reply_to<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, link: &mut Option<Link>, request: &Request) -> Reply
+    always io {
+        specs.Own (λ calls. specs.HasLinkIn link.old io.old
+          → (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)).asks ((journal.old, link.old), io.old) request.now calls
+            × (address : List ℕ) × (specs.address_in link.old ≡ Some address) × specs.OnlyAsides address io.old calls) io.log
+    }
+    ensures framed { is_framed result ≡ true }
+    ensures io {
+        (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)).deals ((journal.old, link.old), io.old) request.now result
+          ((journal.new, link.new), io.new)
+    }
+{
+    let mut step = handler.begin(journal, request);
+    loop {
+        match step {
+            Step::Replies(reply) => return reply,
+            Step::Asks(question, waiting) => {
+                let told = ask(link, &question);
+                step = handler.resume(journal, waiting, told);
+            }
+        }
+    }
+}
+
+/// Carries on the conversation of a connection with `input`, the bytes that its client sent after the last request that was
+/// answered: answers each request in it, in order, and appends the answers to `out`. `continued` says that `100 Continue` is sent for
+/// the first one, and `decoder` holds what is decoded of its body. Sets `in_body` to whether the head of the request that is
+/// not whole yet is.
+/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-WEB-004, REQ-WEB-008
+pub fn converse<J, H: Consult<J, Question, Told>>(
+    limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, link: &mut Option<Link>, input: &[u8], continued: bool,
+    decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>,
+) -> Progress
+    requires { body_limits.now.max_body < 2 ^ 59 }
+    requires resumes { Resumes limits.now body_limits.now input.now decoder.old }
+    requires sent { continued ≡ true → continues_first limits.now body_limits.now input.now ≡ true }
+    always io {
+        specs.Own (λ calls. (database : Option (List ℕ)) → specs.IsConfigured link.old database → specs.HasLinkIn link.old io.old
+          → specs.IsAsking limits.now body_limits.now (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now))
+              database input.now ((journal.old, link.old), io.old) calls) io.log
+    }
+    ensures within { (consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept → consumed ≤ length input.now }
+    ensures resumes {
+        (consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept
+          → Resumes limits.now body_limits.now (drop consumed input.now) decoder.new
+    }
+    ensures sent {
+        (consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept → kept ≡ true
+          → continues_first limits.now body_limits.now (drop consumed input.now) ≡ true
+    }
+    ensures unfinished {
+        (consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept
+          → (is_unfinished limits.now body_limits.now (drop consumed input.now) ≡ true) × (in_body.new ≡ has_head limits.now (drop consumed input.now))
+    }
+    ensures continues {
+        (consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept → in_body.new ≡ true
+          → kept ≡ continues_first limits.now body_limits.now (drop consumed input.now)
+    }
+    ensures io {
+        (database : Option (List ℕ)) → specs.IsConfigured link.old database → specs.HasLinkIn link.old io.old
+          → (turns : List Turn) × (bound : ℕ)
+            × Takes (specs.confined database (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)).deals)
+                ((journal.old, link.old), io.old) turns bound ((journal.new, link.new), io.new)
+            × ((consumed : ℕ) (kept : Bool) → result ≡ stays_open consumed kept → bound ≤ consumed)
+            × (written : List ℕ) × (out.new ≡ out.old ++ written)
+            × Settles limits.now body_limits.now (from_turns turns) input.now (sent_before continued ++ written) result
+            × Asked limits.now body_limits.now input.now turns
+    }
+{
+    let mut offset: usize = 0;
+    let mut skip = continued;
+    loop {
+        match hear(limits, body_limits, &input[offset..], skip, decoder, out) {
+            Heard::Waits { in_body: waits_for_body, continued: still } => {
+                *in_body = waits_for_body;
+                return Progress::Open { consumed: offset, continued: still };
+            }
+            Heard::Refused => return Progress::Closed,
+            Heard::Asks(request, size) => {
+                let reply = reply_to(handler, journal, link, &request);
+                if write_answer(&request, &reply, out) {
+                    return Progress::Closed;
+                }
+                offset += size;
+                skip = false;
+                *decoder = Decoder::fresh();
+            }
+        }
+    }
+}
