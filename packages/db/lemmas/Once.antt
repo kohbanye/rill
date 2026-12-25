@@ -1,0 +1,115 @@
+-- @req REQ-DB-007
+-- Whatever requests come with one key, and in whatever order: one at most acts, and all that are told an answer are told the same.
+from Prim.Native.Nat use suc
+from RattleGenerated.Prelude use [], Bool, cond, Err, false, List, None, Ok, Option, refl, Some, true, ℕ, ◌∷◌, ◌≡◌, ◌≤◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.specs.Lemmas.Rows use same_text
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Once use
+  Acted, Attempted, ClaimedBy, Claims, Clashed, GivesClaim, KeyRow, Repeated, Replied, TellsClaim, TellsFound, TellsInsert, TellsRow, Undone, acts,
+  all_replied, all_told, claim_arguments, claimed_with, found, found_in, in_transaction, inserted_row, repeated, row_after, store_arguments, taken,
+  updated_row
+from Rattle.rill_db.specs.Transaction use Told
+from Rattle.rill_db.types use
+  Different, Failed, Held, Idle, New, NotFound, NotTaken, Nothing, Odd, Open, Rejected, Same, Table, once-Claimed as Claimed, once-Taken as Taken,
+  session-Session as Session, transaction-Transaction as Transaction
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.Path use subst, sym
+
+held_acts : (row : Bytes × Option Bytes) (turns : List Attempted) → acts (all_replied (Some row) turns) ≡ 0
+held_acts _ [] = refl
+held_acts row (turn ∷ turns) = go (is_text turn.request row.0) (held_acts row turns)
+  where
+    of_repeated : (answer : Option Bytes) (more : List Replied) → acts more ≡ 0 → acts (repeated answer ∷ more) ≡ 0
+    of_repeated None _ none = none
+    of_repeated (Some _) _ none = none
+
+    go : (test : Bool) → acts (all_replied (Some row) turns) ≡ 0 → acts (cond test (repeated row.1) Clashed ∷ all_replied (Some row) turns) ≡ 0
+    go true none = of_repeated row.1 (all_replied (Some row) turns) none
+    go false none = none
+
+held_told : (request answer : Bytes) (turns : List Attempted) → all_told answer (all_replied (Some (request, Some answer)) turns)
+held_told _ _ [] = tt
+held_told request answer (turn ∷ turns) = go (is_text turn.request request) (held_told request answer turns)
+  where
+    go : (test : Bool) → all_told answer (all_replied (Some (request, Some answer)) turns)
+      → all_told answer (cond test (Repeated answer) Clashed ∷ all_replied (Some (request, Some answer)) turns)
+    go true more = (refl, more)
+    go false more = more
+
+-- @req REQ-DB-007
+pub acts_once : (turns : List Attempted) → acts (all_replied None turns) ≤ 1
+acts_once [] = omega
+acts_once (turn ∷ turns) = go turn.commits (held_acts (turn.request, Some turn.answer) turns) (acts_once turns)
+  where
+    go : (commits : Bool) → acts (all_replied (Some (turn.request, Some turn.answer)) turns) ≡ 0 → acts (all_replied None turns) ≤ 1
+      → acts (cond commits (Acted turn.answer) Undone ∷ all_replied (cond commits (Some (turn.request, Some turn.answer)) None) turns) ≤ 1
+    go true none _ = omega (none)
+    go false _ more = more
+
+-- @req REQ-DB-007
+pub told_the_same : (turns : List Attempted) → (answer : Bytes) × all_told answer (all_replied None turns)
+told_the_same [] = ([], tt)
+told_the_same (turn ∷ turns) = go turn.commits (held_told turn.request turn.answer turns) (told_the_same turns)
+  where
+    go : (commits : Bool) → all_told turn.answer (all_replied (Some (turn.request, Some turn.answer)) turns) → (answer : Bytes) × all_told answer (all_replied None turns)
+      → (answer : Bytes) × all_told answer (cond commits (Acted turn.answer) Undone ∷ all_replied (cond commits (Some (turn.request, Some turn.answer)) None) turns)
+    go true held _ = (turn.answer, (refl, held))
+    go false _ more = more
+
+
+gives_found : (transaction : Transaction) (row : Bytes × Option Bytes) (key request : Bytes)
+    → GivesClaim (Some row) key request (claimed_with transaction (found_in request ((Some row.0 ∷ row.1 ∷ []) ∷ [])))
+gives_found _ (_, None) _ _ = tt
+gives_found transaction (first, Some answer) key request = go (is_text request first) refl (is_utf8 answer)
+  where
+    go : (test : Bool) → is_text request first ≡ test → (valid : Bool)
+      → GivesClaim (Some (first, Some answer)) key request
+          (claimed_with transaction (cond test (elim (cond valid (Some answer) None) [ None ↦ NotFound Odd | Some text ↦ Same text ]) Different))
+    go true is true = (first, refl, is)
+    go true _ false = tt
+    go false is _ = ((first, Some answer), refl, is)
+
+gives_told : (transaction : Transaction) (row : KeyRow) (key request : Bytes) (told : Told) → TellsRow row told
+    → GivesClaim row key request (claimed_with transaction (found request told))
+gives_told _ None _ _ _ tells = absurd tells
+gives_told transaction (Some row) key request (Ok (Table table, Open)) tells =
+  subst (λ rows. GivesClaim (Some row) key request (claimed_with transaction (found_in request rows))) (sym tells)
+    (gives_found transaction row key request)
+gives_told _ (Some _) _ _ (Ok (Table _, Idle)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Table _, Failed)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Nothing, _)) _ = tt
+gives_told _ (Some _) _ _ (Ok (Rejected _ _, _)) _ = tt
+gives_told _ (Some _) _ _ (Err _) _ = tt
+
+is_new : (row : KeyRow) (told : Told) → TellsInsert row told → taken told ≡ New → row ≡ None
+is_new None _ _ _ = refl
+is_new (Some _) _ tells new = absurd (tells new)
+
+-- If the server is as it is assumed to be, `claim` gives what the row for the key says.
+-- @req REQ-DB-007
+pub claims_rightly : {old : Session} {key request : Bytes} {before after : List Exchange} (row : KeyRow) (out : Claimed)
+    (claims : Claims old key request before after out) → TellsClaim row claims → GivesClaim row key request out
+claims_rightly {key = key} {request = request} {after = after} row out claims tells =
+  go (taken claims.2) refl claims.4 tells.1
+  where
+    go : (it : Taken) → taken claims.2 ≡ it → (claimed : ClaimedBy claims.1 key request claims.0 after it out) → TellsFound row it claimed
+      → GivesClaim row key request out
+    go New is claimed _ = subst (GivesClaim row key request) (sym claimed.1) (is_new row claims.2 tells.0 is, refl, refl)
+    go Held _ claimed found_row =
+      subst (GivesClaim row key request) (sym claimed.3) (gives_told (in_transaction claimed.0) row key request claimed.1 found_row)
+    go (NotTaken _) _ claimed _ = subst (GivesClaim row key request) (sym claimed.1) tt
+
+-- An answer that was stored is found again, if it is text.
+-- @req REQ-DB-007
+pub finds_again : (request answer : Bytes) → is_utf8 answer ≡ true
+    → found_in request ((Some request ∷ Some answer ∷ []) ∷ []) ≡ Same answer
+finds_again request answer valid = rw (same_text request, valid) refl
+
+-- What `claim` and `finish` send leaves the row that the model has after a turn that commits.
+-- @req REQ-DB-007
+pub leaves_row : (key request answer : Bytes)
+    → updated_row key (store_arguments key answer) (inserted_row key (claim_arguments key request) None)
+        ≡ row_after None (record { request = request; answer = answer; commits = true })
+leaves_row key request answer = rw (same_text key, same_text key) refl

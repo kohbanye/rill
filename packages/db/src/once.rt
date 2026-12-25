@@ -1,0 +1,288 @@
+use crate::login::is_text;
+use crate::query::Answer;
+use crate::replies::{Detail, Status};
+use crate::session::Session;
+use crate::transaction::{Ending, Transaction};
+use crate::wire::QueryFailure;
+#[cfg(test)]
+use crate::query::Rows;
+
+#[derive(Drop)]
+pub enum Failure {
+    /// The server's error.
+    RefusedBy(Vec<Detail>),
+    /// The session is over, or the key or the text can't be sent.
+    Unasked(QueryFailure),
+    /// The session couldn't read the answer back, by its server's `most`.
+    TooLong,
+    /// `rill_once` isn't the table that it should be, its row was not written by `finish`, or the key was just deleted.
+    Odd,
+}
+
+/// The first request with its key, in the transaction in which it acts. It has to be finished or abandoned. Only what is asked
+/// here is undone if the transaction isn't committed: a mail that was sent is sent again when the request is repeated.
+pub struct Claim {
+    transaction: Transaction,
+    key: String,
+    request: String,
+}
+
+pub enum Claimed {
+    First(Claim),
+    /// The answer that the first request with this key was finished with.
+    Again(Transaction, String),
+    /// The key was used for another request.
+    OtherRequest(Transaction),
+    NotClaimed(Transaction, Failure),
+}
+
+#[derive(Drop)]
+pub enum Finished {
+    /// How the transaction ended, with all that the request did and its answer. Only after `Committed` is the answer the one to
+    /// give. After `Unknown`, a repeated request finds out.
+    Ended(Ending),
+    /// The answer could not be stored, so the transaction was rolled back, unless a query of the program's own has committed it.
+    NotStored(Failure),
+}
+
+#[derive(Drop)]
+enum Taken {
+    New,
+    Held,
+    NotTaken(Failure),
+}
+
+#[derive(Drop)]
+enum Found {
+    Same(String),
+    Different,
+    NotFound(Failure),
+}
+
+type Told = Result<(Answer, Status), QueryFailure>;
+
+fn taken(told: Told) -> Taken
+    ensures { result ≡ specs.taken told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => {
+            if is_text(b"INSERT 0 1", table.tag.as_slice()) {
+                Taken::New
+            } else if is_text(b"INSERT 0 0", table.tag.as_slice()) {
+                Taken::Held
+            } else {
+                Taken::NotTaken(Failure::Odd)
+            }
+        }
+        Ok((Answer::Rejected(details, _), _)) => Taken::NotTaken(Failure::RefusedBy(details)),
+        Ok(_) => Taken::NotTaken(Failure::Odd),
+        Err(reason) => Taken::NotTaken(Failure::Unasked(reason)),
+    }
+}
+
+fn answer_of(row: Vec<Option<Vec<u8>>>, request: &str) -> Found
+    ensures { result ≡ specs.found_in request.now (row ∷ []) }
+{
+    let mut values = row.into_iter();
+    let (Some(Some(first)), Some(Some(answer)), None) = (values.next(), values.next(), values.next()) else {
+        return Found::NotFound(Failure::Odd);
+    };
+    if !is_text(request.as_bytes(), first.as_slice()) {
+        return Found::Different;
+    }
+    match String::from_utf8(answer) {
+        Ok(text) => Found::Same(text),
+        Err(_) => Found::NotFound(Failure::Odd),
+    }
+}
+
+fn found(told: Told, request: &str) -> Found
+    ensures { result ≡ specs.found request.now told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => {
+            let mut rows = table.rows.into_iter();
+            match (rows.next(), rows.next()) {
+                (Some(row), None) => answer_of(row, request),
+                _ => Found::NotFound(Failure::Odd),
+            }
+        }
+        Ok((Answer::Rejected(details, _), _)) => Found::NotFound(Failure::RefusedBy(details)),
+        Ok(_) => Found::NotFound(Failure::Odd),
+        Err(reason) => Found::NotFound(Failure::Unasked(reason)),
+    }
+}
+
+fn not_stored(told: Told) -> Option<Failure>
+    ensures { result ≡ specs.not_stored told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => {
+            if is_text(b"UPDATE 1", table.tag.as_slice()) { None } else { Some(Failure::Odd) }
+        }
+        Ok((Answer::Rejected(details, _), _)) => Some(Failure::RefusedBy(details)),
+        Ok(_) => Some(Failure::Odd),
+        Err(reason) => Some(Failure::Unasked(reason)),
+    }
+}
+
+fn is_storable(most: usize, request: &str, answer: &str) -> bool
+    ensures { result ≡ specs.is_storable most request.now answer.now }
+{
+    if most < 57 || request.len() > most - 14 {
+        return false;
+    }
+    answer.len() <= most - 14 - request.len()
+}
+
+impl Transaction {
+    /// Takes the key for a request, or gives the answer that the first request with this key was finished with. This is asked
+    /// first in a transaction: what was done before it is done again when a request is repeated.
+    ///
+    /// A client chooses its keys, so `key` has to say whose it is too: otherwise one client is told another's answer. `request`
+    /// tells requests apart that share a key, such as by a hash of all that matters in them.
+    ///
+    /// If another transaction has the key, this waits for its end. It is `NotClaimed` if that takes longer than the server's
+    /// `wait`, which ends the session, or than a `lock_timeout` of the database, or if the other one commits and this
+    /// transaction is not at `ReadCommitted`. Then the whole transaction can be tried again.
+    ///
+    /// The database has a table `rill_once` with the columns `key text PRIMARY KEY`, `request text NOT NULL` and `answer text`.
+    /// Every session has to find the same one by its `search_path`, and a request must not change that. Only these functions
+    /// write to it, but old keys can be deleted when their requests are not repeated any more.
+    /// @req REQ-DB-007
+    #[partial]
+    #[never_panics]
+    pub fn claim(self, key: String, request: &str) -> Claimed
+        always io { specs.Own (specs.ClaimsIn self.session key request.now io.old) io.log }
+        ensures io { specs.Claims self.session key request.now io.old io.new result }
+    {
+        let mut transaction = self;
+        let mut arguments = Vec::new();
+        arguments.push(Some(key.clone()));
+        arguments.push(Some(String::from(request)));
+        let told = transaction.ask("INSERT INTO \"rill_once\" (\"key\", \"request\") VALUES ($1, $2) ON CONFLICT (\"key\") DO NOTHING", arguments.as_slice(), 0);
+        match taken(told) {
+            Taken::New => Claimed::First(Claim { transaction, key, request: String::from(request) }),
+            Taken::NotTaken(failure) => Claimed::NotClaimed(transaction, failure),
+            Taken::Held => {
+                let mut arguments = Vec::new();
+                arguments.push(Some(key));
+                let told = transaction.ask("SELECT \"request\", \"answer\" FROM \"rill_once\" WHERE \"key\" OPERATOR(pg_catalog.=) $1", arguments.as_slice(), 0);
+                match found(told, request) {
+                    Found::Same(answer) => Claimed::Again(transaction, answer),
+                    Found::Different => Claimed::OtherRequest(transaction),
+                    Found::NotFound(failure) => Claimed::NotClaimed(transaction, failure),
+                }
+            }
+        }
+    }
+}
+
+impl Claim {
+    /// Asks one query of what the request does, as `Transaction::ask` does.
+    /// @req REQ-DB-007
+    #[partial]
+    #[never_panics]
+    pub fn ask(&mut self, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Answer, Status), QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old.transaction.session io.old calls (specs.ask text.now arguments.now limit)) io.log }
+        ensures io {
+            (heard : types.session-Session)
+                × specs.AnsweredIn self.old.transaction.session heard limit io.old io.new (specs.ask text.now arguments.now limit) result
+                × (self.new.transaction.session ≡ specs.kept heard result)
+        }
+        ensures same { (self.new.key ≡ self.old.key) × (self.new.request ≡ self.old.request) }
+    {
+        self.transaction.ask(text, arguments, limit)
+    }
+
+    /// Stores the answer with the key and commits. If the answer can't be stored, the transaction is rolled back. Sessions that
+    /// claim keys need the same `most`, since an answer has to fit the one that reads it again.
+    /// @req REQ-DB-007
+    #[partial]
+    #[never_panics]
+    pub fn finish(self, answer: String) -> (Session, Finished)
+        always io { specs.Own (specs.FinishesClaimIn self answer io.old) io.log }
+        ensures io { specs.FinishesClaim self answer io.old io.new result }
+    {
+        let Claim { transaction, key, request } = self;
+        if !is_storable(transaction.most(), request.as_str(), answer.as_str()) {
+            return (transaction.rollback(), Finished::NotStored(Failure::TooLong));
+        }
+        let mut transaction = transaction;
+        let mut arguments = Vec::new();
+        arguments.push(Some(answer));
+        arguments.push(Some(key));
+        let told = transaction.ask("UPDATE \"rill_once\" SET \"answer\" = $1 WHERE \"key\" OPERATOR(pg_catalog.=) $2 AND \"answer\" IS NULL", arguments.as_slice(), 0);
+        match not_stored(told) {
+            None => {
+                let (session, ending) = transaction.commit();
+                (session, Finished::Ended(ending))
+            }
+            Some(failure) => (transaction.rollback(), Finished::NotStored(failure)),
+        }
+    }
+
+    /// Rolls back, so the next request with this key is the first one, unless a query of the program's own has committed.
+    /// @req REQ-DB-007
+    #[partial]
+    #[never_panics]
+    pub fn abandon(self) -> Session
+        always io { specs.Own (λ calls. specs.AsksIn self.transaction.session io.old calls (specs.ask specs.rollback_text [] 0)) io.log }
+        ensures io { specs.AskedOnce self.transaction.session specs.rollback_text [] 0 specs.rolled_back io.old io.new result }
+    {
+        let Claim { transaction, key: _, request: _ } = self;
+        transaction.rollback()
+    }
+}
+
+#[cfg(test)]
+fn told(tag: &[u8], values: &[&[Option<&str>]], status: Status) -> Told {
+    let mut rows = Vec::new();
+    for given in values {
+        let mut row = Vec::new();
+        for value in *given {
+            row.push(match value {
+                None => None,
+                Some(text) => Some(String::from(*text).into_bytes()),
+            });
+        }
+        rows.push(row);
+    }
+    Ok((Answer::Table(Rows { columns: Vec::new(), rows, tag: tag.to_vec(), is_cut: false }), status))
+}
+
+/// @req REQ-DB-007
+#[test]
+fn tells_a_new_key_from_one_that_is_held()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(taken(told(b"INSERT 0 1", &[], Status::Open)), Taken::New));
+    assert!(matches!(taken(told(b"INSERT 0 0", &[], Status::Open)), Taken::Held));
+    assert!(matches!(taken(told(b"INSERT 0 1", &[], Status::Idle)), Taken::NotTaken(Failure::Odd)));
+    assert!(matches!(taken(told(b"INSERT 0 2", &[], Status::Open)), Taken::NotTaken(Failure::Odd)));
+    assert!(matches!(taken(Err(QueryFailure::Over)), Taken::NotTaken(Failure::Unasked(QueryFailure::Over))));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn finds_the_answer_of_the_same_request()
+    panics_only_if { ⊤ }
+{
+    let Found::Same(answer) = found(told(b"SELECT 1", &[&[Some("r"), Some("one")]], Status::Open), "r") else { panic!() };
+    assert!(answer.as_str() == "one");
+    assert!(matches!(found(told(b"SELECT 1", &[&[Some("r"), Some("one")]], Status::Open), "s"), Found::Different));
+    assert!(matches!(found(told(b"SELECT 1", &[&[Some("r"), None]], Status::Open), "r"), Found::NotFound(Failure::Odd)));
+    assert!(matches!(found(told(b"SELECT 0", &[], Status::Open), "r"), Found::NotFound(Failure::Odd)));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn stores_only_what_can_be_read_again()
+    panics_only_if { ⊤ }
+{
+    assert!(is_storable(57, "r", "0123456789012345678901234567890123456789ab"));
+    assert!(!is_storable(57, "r", "0123456789012345678901234567890123456789abc"));
+    assert!(!is_storable(56, "", ""));
+    assert!(not_stored(told(b"UPDATE 1", &[], Status::Open)).is_none());
+    assert!(matches!(not_stored(told(b"UPDATE 0", &[], Status::Open)), Some(Failure::Odd)));
+}

@@ -160,6 +160,8 @@ A PostgreSQL v3 protocol machine and driver, using only the extended query proto
 
 `Table` gives a `Row` the name of its table. `insert`, `select`, `select_by`, `update_by` and `delete_by` write the query for it as a `Statement`, a text and its arguments, which nothing else can make or change. Only names from the schema are in the text, in double quotes, and every value is an argument. Rows are looked for with the server's own equality, whatever `=` the database defines. The build refuses a schema whose names contain a double quote, aren't ones that the server keeps as they are, or stand for something of the server's own, and a query by a column that the table doesn't have or that holds something else. Every column is written, so none may be `GENERATED ALWAYS`.
 
+`Transaction::claim` takes an idempotency key in the transaction in which its request acts, and `Claim::finish` commits the answer with it. So a request that comes again is told the first one's answer, also if both come at once, and nothing is done twice in the database. The key is a primary key in the table `rill_once`, which the application makes. Lemmas prove this from what is assumed of the server: that transactions with one key take turns, and that the server tells what is committed. What is done outside the transaction, such as sending a mail, is not covered.
+
 ### rill-spec, rill-verify, rill-cli
 
 `rill-spec` holds the shared vocabulary: bytes, ABNF combinators, per-descriptor views of the system call log, `Serves` and `Conversation`. `rill-verify` and `rill-cli` are tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
