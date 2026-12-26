@@ -32,12 +32,12 @@ Response = namedtuple("Response", "status closes body")
 
 @contextlib.contextmanager
 def uninterrupted():
-    """Puts SIGINT and SIGTERM off to the end, so that they can't leave a cleanup half done."""
+    """Puts SIGINT, SIGTERM and SIGHUP off to the end, so that they can't leave a cleanup half done."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     came = []
-    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM)}
+    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
