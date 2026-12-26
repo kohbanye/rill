@@ -29,6 +29,10 @@ class BadResponse(Exception):
     pass
 
 
+class Reset(BadResponse):
+    """The server may leave input unread after a response that closes, and only then may a reset follow."""
+
+
 def is_date(value):
     try:
         return datetime.strptime(value, DATE).strftime(DATE) == value
@@ -97,7 +101,7 @@ class Connection:
             try:
                 some = self.socket.recv(65536)
             except ConnectionResetError:
-                raise BadResponse("reset after {!r}".format(bytes(self.received[:200])))
+                raise Reset("reset after {!r}".format(bytes(self.received[:200])))
             if not some:
                 if self.received:
                     raise BadResponse("cut off: {!r}".format(bytes(self.received[:200])))
@@ -128,7 +132,12 @@ class Connection:
                 except OSError as error:
                     if error.errno not in GONE:
                         raise
-            response = self.response(method)
+            try:
+                response = self.response(method)
+            except Reset:
+                if self.received or not found or not found[-1].closes:
+                    raise
+                return found
             if response is None:
                 return found
             if found and found[-1].closes:
