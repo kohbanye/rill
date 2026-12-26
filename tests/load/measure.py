@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Measures the throughput and latency of the servers in one checkout of this repository, or in two to compare them. In each,
+build //tests/live/echo_server and //examples/notes first. docs/development.md says how to read the results."""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import statistics
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from pathlib import Path
+
+from generator import COMPILE, Exchange, Generator, LoadFailure, echo, on_cores
+
+from client import ROOT, Server
+from postgres import Postgres, programs
+
+ECHO = "bazel-bin/tests/live/echo_server/echo_server"
+NOTES = "bazel-bin/examples/notes/notes"
+WARM_UP = 1
+SHARES_OF_MOST = (0.5, 0.8)
+KEEPS_UP = 0.98
+MOST_DRIFT = 0.05
+ENOUGH_REPEATS = 5
+NOTE = "x" * 100
+
+Case = namedtuple("Case", "name exchange connections rows", defaults=(None,))
+Cores = namedtuple("Cores", "server generator database")
+
+ECHOES = [Case("echo, GET", echo(0, b"GET"), connections) for connections in (1, 16, 128, 900)] + [
+    Case("echo, POST {} B".format(size), echo(size), connections)
+    for size, connections in ((1024, 128), (16384, 16), (65536, 16), (1000000, 16))
+]
+
+
+def get(path, body):
+    return Exchange(b"GET " + path + b" HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", body)
+
+
+def listed(rows):
+    return json.dumps([{"text": NOTE}] * rows, separators=(",", ":")).encode()
+
+
+NOTE_CASES = [Case("notes, no database", get(b"/health", b""), 128, 0)] + [
+    Case("notes, {} rows".format(rows), get(b"/notes", listed(rows)), connections, rows) for rows in (0, 10, 100) for connections in (1, 16, 128)
+]
+
+
+def physical_cores():
+    """One processor of each core that this process may use."""
+    allowed = os.sched_getaffinity(0)
+    siblings = {Path("/sys/devices/system/cpu/cpu{}/topology/thread_siblings_list".format(cpu)).read_text() for cpu in allowed}
+    return sorted(min(processors(group.strip()) & allowed) for group in siblings)
+
+
+def processors(text):
+    """The processors in a list such as 2,8-11."""
+    ranges = [part.split("-") for part in text.split(",")]
+    return {cpu for part in ranges for cpu in range(int(part[0]), int(part[-1]) + 1)}
+
+
+def chosen_cores(given):
+    if given:
+        return Cores(*(processors(group) & os.sched_getaffinity(0) for group in given))
+    free = physical_cores()
+    if len(free) < 3:
+        raise SystemExit("the server, the generator and the database need a core each; --cores can make them share")
+    return Cores({free[0]}, {free[1]}, set(free[2:6]))
+
+
+def seconds_run(process):
+    """How long the process, which has one thread, has been on a processor."""
+    return int(Path("/proc/{}/schedstat".format(process.pid)).read_text().split()[0]) / 1e9
+
+
+def output_of(*command):
+    return subprocess.run(command, capture_output=True, encoding="utf-8", check=True).stdout.strip()
+
+
+def line_of(path, pattern):
+    found = re.search(pattern, Path(path).read_text(), re.M) if Path(path).exists() else None
+    return found[1] if found else "unknown"
+
+
+class Checkout:
+    def __init__(self, folder):
+        self.folder = Path(folder).resolve()
+        self.commit = output_of("git", "-C", self.folder, "rev-parse", "HEAD")
+        self.name = self.commit[:9]
+
+    def record(self, used):
+        return {
+            "commit": self.commit,
+            "changed": output_of("git", "-C", self.folder, "status", "--porcelain", "--untracked-files=no").splitlines(),
+            "programs": {name: hashlib.sha256((self.folder / name).read_bytes()).hexdigest() for name in used},
+        }
+
+
+def conditions(options, cores, checkouts):
+    return {
+        "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "command": sys.argv,
+        "seconds": options.seconds,
+        "repeats": options.repeats,
+        "checkouts": [checkout.record([ECHO] * bool(options.echoes) + [NOTES] * bool(options.notes)) for checkout in checkouts],
+        "compiler": [output_of("cc", "--version").splitlines()[0], *COMPILE],
+        "processor": line_of("/proc/cpuinfo", r"^model name\s*: (.*)"),
+        "governor": line_of("/sys/devices/system/cpu/cpu{}/cpufreq/scaling_governor".format(min(cores.server)), r"(.*)"),
+        "kernel": platform.release(),
+        "cores": {name: sorted(value) for name, value in cores._asdict().items()},
+        "postgresql": output_of(programs() / "postgres", "--version") + ", tests/live/postgres.py" if options.notes else None,
+        "load_before": os.getloadavg(),
+    }
+
+
+class Bench:
+    def __init__(self, options, generator, cores):
+        self.options = options
+        self.generator = generator
+        self.cores = cores
+        self.runs = []
+
+    @contextlib.contextmanager
+    def serving(self, program, **settings):
+        with on_cores(self.cores.server):
+            server = Server(program, **settings)
+        try:
+            yield server
+        finally:
+            server.stop()
+
+    def run(self, name, server, case, rate):
+        before = seconds_run(server.process)
+        result = self.generator.run(server.port, case.exchange, case.connections, rate, self.options.seconds, WARM_UP)
+        result["busy"] = (seconds_run(server.process) - before) / (self.options.seconds + WARM_UP)
+        self.runs.append(dict(result, server=name, case=case.name, connections=case.connections, rate=rate))
+        return result
+
+    def rounds(self, servers, case, rate):
+        """The runs of each server. They take turns, and turns at being first, so that a slow spell of the machine meets all."""
+        results = {name: [] for name in servers}
+        for turn in range(self.options.repeats):
+            for name in list(servers)[:: -1 if turn % 2 else 1]:
+                results[name].append(self.run(name, servers[name], case, rate))
+        for name, runs in results.items():
+            print(row(name, case, rate, runs), flush=True)
+        if len(servers) == 2:
+            print(comparison(rate, *results.values()), flush=True)
+        return {name: statistics.median(run["per_second"] for run in runs) for name, runs in results.items()}
+
+    def measure(self, servers, case, reference=None):
+        limit = self.rounds({"reference": reference}, case, 0)["reference"] if reference else None
+        most = self.rounds(servers, case, 0)
+        if limit:
+            print("  " + ", ".join("{} does {:.0%} of the reference".format(name, value / limit) for name, value in most.items()))
+        for share in SHARES_OF_MOST:
+            self.rounds(servers, case, max(1, round(min(most.values()) * share)))
+
+    def check_reference(self, reference):
+        return self.rounds({"reference": reference}, ECHOES[2], 0)["reference"]
+
+
+def spread(runs, key):
+    values = [run[key] for run in runs]
+    return "{:.0f} ({:.0f}-{:.0f})".format(statistics.median(values), min(values), max(values))
+
+
+def row(name, case, rate, runs):
+    text = "{:11} {:20} {:4} conn. {:>9} | {:>24}/s | busy {:4.0%}".format(
+        name, case.name, case.connections, "{}/s".format(rate) if rate else "most", spread(runs, "per_second"),
+        statistics.median(run["busy"] for run in runs),
+    )
+    if not rate:
+        return text
+    if not keeps_up(rate, runs):
+        return text + " | does not keep up"
+    return text + " | " + ", ".join("{} {} us".format(title, spread(runs, key)) for title, key in (("p50", "p50"), ("p99", "p99"), ("p99.9", "p999")))
+
+
+def keeps_up(rate, runs):
+    return all(not run["unsent"] and run["per_second"] >= rate * KEEPS_UP for run in runs)
+
+
+def comparison(rate, first, second):
+    """Calls the servers different only if there are enough runs, and none of the one is within the range of the other's."""
+    if rate and not (keeps_up(rate, first) and keeps_up(rate, second)):
+        return "  second against first: not compared"
+    parts = []
+    for key in ("p50", "p99") if rate else ("per_second",):
+        before, after = [run[key] for run in first], [run[key] for run in second]
+        is_apart = len(first) >= ENOUGH_REPEATS and (max(before) < min(after) or max(after) < min(before))
+        change = statistics.median(after) / max(statistics.median(before), 0.1) - 1
+        parts.append("{} {:+.1%} {}".format(key, change, "(differs)" if is_apart else "(no difference shown)"))
+    return "  second against first: " + ", ".join(parts)
+
+
+def named(checkouts):
+    names = [checkout.name for checkout in checkouts]
+    return names if len(set(names)) == len(names) else ["{}#{}".format(name, i + 1) for i, name in enumerate(names)]
+
+
+def measure_echo(bench, checkouts, cases):
+    with contextlib.ExitStack() as stack:
+        reference = stack.enter_context(bench.serving(bench.generator.reference))
+        servers = {
+            name: stack.enter_context(bench.serving(checkout.folder / ECHO)) for name, checkout in zip(named(checkouts), checkouts)
+        }
+        for case in cases:
+            bench.measure(servers, case, reference)
+
+
+def measure_notes(bench, checkouts, cases):
+    with on_cores(bench.cores.database):
+        database = Postgres()
+    with contextlib.ExitStack() as stack:
+        stack.callback(database.remove)
+        password = secrets.token_hex(16)
+        database.ask(
+            "CREATE ROLE notes LOGIN PASSWORD '{}'".format(password), "CREATE TABLE note (text text NOT NULL)", "GRANT SELECT, INSERT ON note TO notes"
+        )
+        settings = dict(DB_PORT=database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=password)
+        servers = {
+            name: stack.enter_context(bench.serving(checkout.folder / NOTES, **settings)) for name, checkout in zip(named(checkouts), checkouts)
+        }
+        for case in cases:
+            database.ask(
+                "TRUNCATE note", "INSERT INTO note SELECT '{}' FROM generate_series(1, {})".format(NOTE, case.rows), "VACUUM ANALYZE note"
+            )
+            bench.measure(servers, case)
+
+
+def parsed(arguments):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("checkouts", nargs="*", default=[ROOT], help="one or two checkouts, by default this one")
+    parser.add_argument("--seconds", type=float, default=3, help="the length of a run, after a warm-up of {} s".format(WARM_UP))
+    parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
+    parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
+    parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
+    parser.add_argument("--output", type=Path, help="a new file for the conditions and all runs, as JSON")
+    options = parser.parse_args(arguments)
+    if len(options.checkouts) > 2 or options.repeats < 1 or options.seconds <= 0:
+        parser.error("it takes one or two checkouts, and at least one run of some length")
+    if options.output and options.output.exists():
+        parser.error("{} exists already".format(options.output))
+    options.echoes = [case for case in ECHOES if options.only in case.name]
+    options.notes = [case for case in NOTE_CASES if options.only in case.name]
+    if not options.echoes and not options.notes:
+        parser.error("no case has {!r} in its name".format(options.only))
+    return options
+
+
+def main(arguments=None):
+    options = parsed(arguments)
+    cores = chosen_cores(options.cores)
+    checkouts = [Checkout(folder) for folder in options.checkouts]
+    under = conditions(options, cores, checkouts)
+    for name, value in under.items():
+        print("{}: {}".format(name, json.dumps(value)), flush=True)
+    with Generator(cores.generator) as generator:
+        bench = Bench(options, generator, cores)
+        with bench.serving(generator.reference) as reference:
+            before = bench.check_reference(reference)
+            if options.echoes:
+                measure_echo(bench, checkouts, options.echoes)
+            if options.notes:
+                measure_notes(bench, checkouts, options.notes)
+            drift = bench.check_reference(reference) / before - 1
+    is_steady = abs(drift) <= MOST_DRIFT
+    under.update(load_after=os.getloadavg(), drift=drift, steady=is_steady)
+    if options.output:
+        options.output.write_text(json.dumps(dict(under, runs=bench.runs), indent=1))
+    print("the reference changed by {:+.1%} meanwhile{}".format(drift, "" if is_steady else ": the machine was not steady, so measure again"))
+    return 0 if is_steady else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except LoadFailure as failure:
+        sys.exit("error: {}".format(failure))
