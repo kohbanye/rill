@@ -178,6 +178,14 @@ class Server:
                 raise
             return False
 
+    def unsent_to(self, connection):
+        """How many bytes to a client the kernel holds because the client has no room for them."""
+        ports = ":{:04X}".format(self.port), ":{:04X}".format(connection.socket.getsockname()[1])
+        for row in map(str.split, Path("/proc/net/tcp").read_text().splitlines()[1:]):
+            if row[1].endswith(ports[0]) and row[2].endswith(ports[1]):
+                return int(row[4].split(":")[0], 16)
+        return 0
+
     def listens(self):
         """Whether the socket that listens on the port is the server's own."""
         rows = [row.split() for row in Path("/proc/net/tcp").read_text().splitlines()[1:]]

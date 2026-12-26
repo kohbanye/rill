@@ -245,25 +245,31 @@ class WithShortTimes(ServerTest):
                 return time.monotonic(), error.errno
             return time.monotonic(), None
 
-        with self.server.connect() as idle, self.server.connect() as other, ThreadPoolExecutor(1) as sender:
+        with self.server.connect() as idle, ThreadPoolExecutor(1) as sender:
             time.sleep(self.seconds / 2)
-            started, served = time.monotonic(), 0
+            started, served, served_meanwhile, longest = time.monotonic(), 0, 0, 0
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
             for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
                 idle.socket.setsockopt(socket.SOL_SOCKET, option, 4096)
             flooding = sender.submit(flood, idle, started + self.seconds + self.slack)
             self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
+            other = self.server.connect()
+            self.addCleanup(other.socket.close)
             while not flooding.done():
                 served += 1
+                was_stuck = self.server.unsent_to(idle) > 0
                 self.assert_answers_during_a_stall(other, b"/%d" % served)
                 with self.server.connect() as new:
                     self.assert_answers_during_a_stall(new, b"/new/%d" % served)
                     self.assertEqual(new.end(), [])
+                served_meanwhile = served_meanwhile + 1 if was_stuck and self.server.unsent_to(idle) > 0 else 0
+                longest = max(longest, served_meanwhile)
                 time.sleep(0.05)
             dropped, error = flooding.result()
             self.assertIn(error, GONE)
             self.assertGreaterEqual(dropped - started, self.seconds)
-            self.assertGreaterEqual(served, 10)
+            self.assertLess(dropped - started, self.seconds + self.slack)
+            self.assertGreaterEqual(longest, max(10, served / 2))
             self.assertEqual(other.end(), [])
 
 
