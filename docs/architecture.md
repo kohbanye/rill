@@ -1,10 +1,10 @@
 # Architecture
 
-Status: draft. Phase 0 experiments (see [roadmap.md](roadmap.md)) may change it. Code below is a sketch and has not been compiled.
+Status: draft. It describes the packages that exist, and the plan for the async runtime. What is marked as planned does not exist yet, and its code is a sketch that has not been compiled.
 
 ## The theorem
 
-A Rill application is a verified executable whose `main` carries one contract over the system calls it makes:
+A Rill application is a verified executable whose `main` carries one contract over the system calls it makes. This is an outline, whose names are not those of the code. `examples/users` has a real one.
 
 ```rattle
 #[never_panics]
@@ -36,27 +36,28 @@ data Conversation (app : AppSpec) : Bytes → Bytes → Type where
 
 ## Layers
 
-```
-application        handlers, their contracts, the application specification
-rill-web           router, handlers, extractors, responses, authentication, authorization
-rill-service       Service trait with a specification member, middleware
-rill-codec         JSON, forms, query strings
-rill-protocol      HTTP/1.1 state machine and connection driver
-rill-http          HTTP types and the RFC 9110 / 9112 models
-rill-db            PostgreSQL protocol, pool, transactions
-rill-runtime       per-core executor, timers, synchronization, scopes, shutdown
-rill-io            epoll reactor, non-blocking sockets, eventfd, signals
-rill-spec          shared AnTT vocabulary: bytes, ABNF, system call log views, Conversation
-Rattle             pinned in third_party/rattle
-```
+| Layer | Package | Contents |
+|---|---|---|
+| 4 | application | Handlers, their contracts, the application specification |
+| 3 | rill-web | Router, handlers, extractors, responses, middleware, authentication, authorization |
+| 3 | rill-server | The event loop: sockets, `epoll`, deadlines, settings, and questions to the database |
+| 2 | rill-http | HTTP types, the RFC 9110 and 9112 models, the HTTP/1.1 state machine, and `Respond`, which a service implements |
+| 2 | rill-codec | JSON, forms, query strings |
+| 2 | rill-db | PostgreSQL protocol, pool, transactions |
+| 1 | rill-spec | Shared AnTT vocabulary: bytes, comma-separated lists, and which descriptors the system calls left open |
+| 0 | Rattle | Pinned in `third_party/rattle` |
+
+Planned: rill-runtime, a per-core executor with timers, synchronization, scopes and shutdown, on rill-io, a reactor with non-blocking sockets, eventfd and signals.
 
 Dependencies only point down (REQ-NFR-010). An upper layer depends on a lower one's `specs/` and `lemmas/`, never on its proofs, so implementations can change without breaking proofs above them.
 
 ## Decisions
 
+The rows on the thread-per-core runtime, cancellation, `router!` and `Service::call` are plans, and so are linear sockets, join handles and responders. Of the linear handles only those for the database exist, in `rill-db` and as `rill_server::Link`. Today the server has one thread, routes are values that `Route::get` and its like put together, and a handler that waits for the database is written as its steps.
+
 | Decision | Why |
 |---|---|
-| **Pure state machines, thin drivers.** Parsers, serializers, routing and protocol state machines are `#[total]` code with no I/O. Only `rill-io` and the protocol driver make system calls. | Most proofs then need no reasoning about I/O. |
+| **Pure state machines, thin drivers.** Parsers, serializers, routing and protocol state machines are `#[total]` code with no I/O. Of the packages, only `rill-server` and `rill-db` make system calls. A program may make more, such as writing an error, and its `main` states them. | Most proofs then need no reasoning about I/O. |
 | **Readiness is a hint.** The reactor is correct whatever `epoll_wait` returns; spurious readiness ends in `EAGAIN`. | Rattle does not model what epoll means, and the theorem should not depend on the kernel being right about readiness. |
 | **epoll, not io_uring.** | With readiness, a system call completes inside `poll`, so cancelling a future loses no data. Rattle also has no io_uring or mmap. |
 | **Thread-per-core runtime.** Each core runs its own event loop, run queue and timers, with its own `SO_REUSEPORT` listener. | Task state needs no atomics, so its invariants are sequential proofs. Work stealing is left for later (REQ-RT-015). |
@@ -71,7 +72,7 @@ Dependencies only point down (REQ-NFR-010). An upper layer depends on a lower on
 
 ## Packages
 
-### rill-io
+### rill-io (planned)
 
 Owned descriptors (`TcpListener`, `TcpStream`, `EventFd`, `SignalFd`) built directly on Rattle's `os::linux` wrappers, with contracts over the system call log. `std::net` is not used because its sockets can only be used from unconfined code.
 
@@ -85,54 +86,34 @@ impl TcpStream {
 }
 ```
 
-### rill-runtime
+### rill-runtime (planned)
 
 Per-core executor with the task states `idle`, `scheduled`, `running`, `running_notified` and `done`. Its invariants are REQ-RT-003 to REQ-RT-005. A cross-core inbox is a mutex-protected queue plus an eventfd, and tasks are woken only after the lock is released, as Rattle's leveled locks require. Timers are a binary heap whose earliest deadline becomes the `epoll_wait` timeout. Shutdown starts from a signalfd, closes listeners, finishes in-flight requests with `Connection: close`, and closes what remains at the deadline.
 
-### rill-http and rill-protocol
+### rill-http
 
-`rill-http` has the types and, in `specs/`, the ABNF of RFC 9112 as inductive relations. `rill-protocol` has a sans-I/O HTTP/1.1 machine:
-
-```rattle
-pub fn feed(&mut self, input: &[u8]) -> Feed
-    ensures { specs.h1.FeedStep self.old input.now self.new result }
-```
-
-and a driver, `serve_connection`, that moves bytes between the machine and `rill-io` while keeping `Conversation`. Each request is handed to the service with a linear `Responder`.
-
-### rill-service and rill-web
+It has the types and, in `specs/`, what RFC 9112 asks of them. A head is specified by the texts that stand for it, a chunked body by a function that reads it byte by byte, and what a connection may send by an inductive relation, `ConversesFrom`. The state machine for a connection, in `connection.rt`, takes the bytes that arrived and gives those to send. It does no I/O, and hands each request to a service:
 
 ```rattle
-pub trait Service<Request> {
-    type Response;
-    type Future: Future<Output = Self::Response>;
+pub trait Respond<J> {
+    ghost acts: { Self → specs.Acts J };
 
-    ghost serves: { Self → Request → Self-Response → Type } = { λ _ _ _. ⊤ };
-
-    fn call(&self, request: Request) -> Self::Future
-        ensures { (response : Self-Response)
-                  → result-Future.reaches result result (Poll.Ready response)
-                  → serves self.now request response };
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply
+        ensures { Self-Respond.acts self.now journal.old request.now result journal.new }
+        ensures framed { specs.is_framed result ≡ true };
 }
 ```
 
-Applications declare routes with `router!` and write handlers as `async fn`s with contracts:
+### rill-web
+
+An application puts its routes together from handlers, each with its contract. This is from `examples/users`:
 
 ```rattle
-rill::router! {
-    pub AppRouter<AppState> {
-        GET  "/users/{id}" => users::get_user,
-        POST "/users"      => users::create_user,
-    }
-}
-
-pub async fn get_user(
-    State(state): State<AppState>,
-    Path(id): Path<UserId>,
-    session: &Session,
-) -> Result<Json<User>, AppError>
-    ensures { specs.users.GetUser state.model session id result }
+let routes = Route::get(b"/", Greeting, Route::get(b"/users/{id}", With(User), End));
+rill_server::run(&Router::new(routes), &mut (), PORT)
 ```
+
+Planned: handlers that are `async fn`s, behind a `Service` whose `call` returns a future with a ghost `serves` relation, and a `router!` macro.
 
 - **Authentication**: an application's `Access` authenticates a principal from the request head. A `Protected` handler names its access, and `handle` requires a proof that this access value authenticated the principal from the request.
 - **Authorization**: the same `Access` states the policy as one predicate over the principal, the handler's operation, its captures and the request. `handle` also requires a proof that the policy permits them. `Guard` checks both and otherwise answers 401 with a challenge or 403.
@@ -157,7 +138,7 @@ pub async fn get_user(
 
 ### rill-db
 
-A PostgreSQL v3 protocol machine and driver, using only the extended query protocol with bound parameters. Each event loop has a pool of its own, which lends at most a fixed number of connections and never waits for one to come back: a borrower that finds none is told so. A connection that has to be opened first holds up its event loop, within the time limit of each call. `Transaction` is linear and must be committed or rolled back. The schema is an AnTT specification, and typed rows and queries are generated from it. The generator is untrusted, because its output is verified.
+A PostgreSQL v3 protocol machine and driver, using only the extended query protocol with bound parameters. A pool belongs to one thread. It lends at most a fixed number of connections and never waits for one to come back: a borrower that finds none is told so. Opening a connection holds up the thread, within the time limit of each call. `rill-server` doesn't use the pool yet, and keeps one connection for all questions. `Transaction` is linear and must be committed or rolled back. The schema is an AnTT specification. The struct of a row is written by hand and proved to have the schema's columns. Planned: it is generated from the schema, by a generator that need not be trusted, because its output is verified.
 
 `Value` is a type that a column's values stand for: `i64`, `String`, `bool`, and an `Option` of such a type for a column that may be NULL. An application's own type can be a `Value` too, and has an `Option` if it is also a `Plain`, which has the law that both mean the same. Every value that is written is read back as the same value, so an `Option` of an `Option` is refused: there is only one NULL. It is also written just as the server itself writes it, since the server gives back `t` for `true`. The other way round, whatever is read is written back as it was, so putting back a row that was read changes nothing. A text that no column of the kind gives, such as `007` for an integer, is refused. Whether a number fits a narrower column, such as a `smallint`, is left to the server. "The same" is what contracts can see: a type whose state they can't see, such as a `Cell`, can lose it. It also takes the same impl for reading and writing, where a type has several named ones. `Row` is a struct for the rows of a table: its ghost member `columns` lists each column's name, whether it holds integers, texts or booleans, and whether it may be NULL. `#[derive(Row)]` writes the code, which gives the columns, reads a row and writes one as the arguments of a query. Whoever writes the code, its contract asks for one value for each column, and no NULL where the schema has none. The struct itself is written by hand: the application says in its `specs/Impls.antt` what the schema's columns are and what the values mean, and its build proves the derived code against that; `packages/db/tests/rows` is an example. `typed` takes a result only if its columns have the fields' names, in the same order, and types of their kinds. A value that its field's type has no place for, such as a NULL, refuses the whole result. All this is about what is sent and received: a database whose own encoding isn't UTF-8 may change a character that it stores. A result doesn't tell which columns may be NULL, so nothing compares that with the database.
 
@@ -177,9 +158,9 @@ A client may send many requests at once and read none of the answers. The server
 
 `run_asking` serves the same way, with a handler that may ask a PostgreSQL database before it replies. A `Question` is one `Statement`. All questions for one request go to one connection, so a handler can ask `transaction::begin`, read, decide, write and ask `transaction::commit`. If that connection fails or can't be opened, the other questions for the request fail too, and are not asked on a new one. A `BEGIN` in a transaction, and a `COMMIT` or `ROLLBACK` outside of one, are refused without asking, since the server of the database would answer them as if they had done something. If the answer to a question leaves the connection anywhere else than it should be, in the transaction or outside of it, or a `ROLLBACK` can't be sent, the connection is given up, as with a `Transaction`. After the reply the server closes a connection that is still in a transaction or has failed, so no transaction reaches the next request, and nothing asks to commit one that a handler left open. PostgreSQL rolls such a transaction back when its connection ends, but that is not part of the proof. If the answer to a `COMMIT` was lost, the transaction may be committed or not. The type system doesn't make a handler end its transaction, as the linear `Transaction` does. The program gives the server a `Link`, which is this one connection, opened for the first question and again for a request after one that lost it, and gets it back when the server stops. Its journal in the account then has the link beside the application's own, and a handler is only told what the database sent on that connection. The database's socket blocks, and all questions are asked in the server's one thread, so every client waits for each answer. The time limit of `rill-db` is for each read and write, not for a whole answer, and nothing limits how many questions a handler asks for a request. After the database has restarted, the questions of the first request fail, and the next request connects again. All questions share the connection, so what one changes for the session, such as `search_path`, holds for the next, also for another client's. `Config::database` is the only address that the application may connect to. The contract, which holds after every call, lets it send just what the question, a login and taking leave need, on the link's own connection. A socket counts as that only if it was connected to nothing but `Config::database` since it was made, so a number that was closed and given out again does not. The link has to be one that has not connected yet, since the contract can't tell what the program did with a connection before, such as putting another in its place with `dup2`. That the server and the application never have the same number open rests on a premise about the kernel: it gives out no number that is still open (E7 in the trust model). `examples/notes` gives the rows of a table as JSON, and adds one in a serializable transaction if there is room.
 
-### rill-spec, rill-verify, rill-cli
+### rill-spec, and the planned rill-verify and rill-cli
 
-`rill-spec` holds the shared vocabulary: bytes, ABNF combinators, per-descriptor views of the system call log, `Serves` and `Conversation`. `rill-verify` and `rill-cli` are tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
+`rill-spec` holds the shared vocabulary: bytes, comma-separated lists, and which descriptors the system calls left open. `rill-verify` and `rill-cli` are to be tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
 
 ## Repository layout
 
