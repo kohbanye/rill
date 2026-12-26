@@ -55,6 +55,12 @@ class ServerTest(unittest.TestCase):
         if not was_running:
             raise AssertionError("the server ended by itself")
 
+    def assert_answers(self, *pieces, answers, pause=0.0):
+        """The client keeps its side open until it has all answers, or until the server closes, if it has to."""
+        has_to_close = answers[-1].closes
+        found = self.server.exchange(*pieces, pause=pause, ends_after=None if has_to_close else len(answers))
+        self.assertEqual(found, answers)
+
 
 class ByDefault(ServerTest):
     def test_keeps_a_connection_for_the_next_request(self):
@@ -73,23 +79,23 @@ class ByDefault(ServerTest):
             self.assertEqual(connection.end(), [])
 
     def test_closes_when_the_client_asks(self):
-        last = GET.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
-        closing = GREETING._replace(closes=True)
-        self.assertEqual(self.server.exchange(GET + last + GET, ends_after=None), [GREETING, closing])
-        self.assertEqual(self.server.exchange(b"GET / HTTP/1.0\r\n\r\n" + GET, ends_after=None), [closing])
+        last = get(b"/last").replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
+        closing = greeting(b"/last")._replace(closes=True)
+        self.assert_answers(GET + last + get(b"/more"), answers=[GREETING, closing])
+        self.assert_answers(b"GET /last HTTP/1.0\r\n\r\n" + get(b"/more"), answers=[closing])
 
     def test_closes_after_a_malformed_request(self):
-        self.assertEqual(self.server.exchange(GET + b"GET /\r\n\r\n" + GET, ends_after=None), [GREETING, refused(400)])
+        self.assert_answers(GET + b"GET /\r\n\r\n" + get(b"/more"), answers=[GREETING, refused(400)])
 
     def test_does_not_answer_what_is_cut_off(self):
         whole = post(b"12345")
         for length in range(1, len(whole)):
-            self.assertEqual(self.server.exchange(GET, whole[:length]), [GREETING])
+            self.assert_answers(GET, whole[:length], answers=[GREETING])
 
     def test_reads_requests_that_come_byte_by_byte(self):
         request = post(b"hello") + CHUNKED + b"2\r\nwo\r\n3\r\nrld\r\n0\r\n\r\n"
         pieces = [bytes([byte]) for byte in request]
-        self.assertEqual(self.server.exchange(*pieces, pause=0.001, ends_after=2), [posted(b"hello"), posted(b"world")])
+        self.assert_answers(*pieces, pause=0.001, answers=[posted(b"hello"), posted(b"world")])
 
     def test_asks_for_a_body_that_the_client_holds_back(self):
         head, body = post(b"hello").split(b"\r\n\r\n")
@@ -100,8 +106,9 @@ class ByDefault(ServerTest):
 
     def test_reads_the_largest_body(self):
         largest = bytes(range(256)) * 8192
-        self.assertEqual(self.server.exchange(post(largest) + GET), [posted(largest), GREETING])
-        self.assertEqual(self.server.exchange(post(largest + b"a")), [refused(413)])
+        self.assert_answers(post(largest) + GET, answers=[posted(largest), GREETING])
+        self.assert_answers(post(largest + b"a"), answers=[refused(413)])
+        self.assert_answers(post(largest + b"a")[: -len(largest) - 1], answers=[refused(413)])
 
     def test_serves_many_connections(self):
         connections = [self.server.connect() for _ in range(400)]
@@ -130,8 +137,8 @@ class WithSmallLimits(ServerTest):
     )
 
     def check(self, fitting, answer, status, exceeding):
-        self.assertEqual(self.server.exchange(fitting + get(b"/next"), ends_after=2), [answer, greeting(b"/next")])
-        self.assertEqual(self.server.exchange(exceeding + GET), [refused(status)])
+        self.assert_answers(fitting + get(b"/next"), answers=[answer, greeting(b"/next")])
+        self.assert_answers(exceeding + get(b"/next"), answers=[refused(status)])
 
     def test_limits_the_request_line(self):
         self.check(get(b"/" + b"a" * 24), greeting(b"/" + b"a" * 24), 414, get(b"/" + b"a" * 25))
@@ -200,19 +207,19 @@ class WithShortTimes(ServerTest):
             self.assertGreater(served_meanwhile, 0)
 
     def test_gives_a_client_that_sends_slowly_no_more_time(self):
-        started = time.monotonic()
-        with self.server.connect() as connection, selectors.DefaultSelector() as pending:
-            connection.send(b"GET / HTTP/1.1\r\nX: ")
-            pending.register(connection.socket, selectors.EVENT_READ)
-            while not pending.select(timeout=0.2):
-                self.assertLess(time.monotonic() - started, self.watchdog)
-                try:
-                    connection.send(b"a")
-                except OSError as error:
-                    self.assertIn(error.errno, GONE)
-            self.assertGreaterEqual(time.monotonic() - started, self.seconds)
-            self.assertLess(time.monotonic() - started, self.seconds + self.slack)
-            self.assertEqual(connection.rest(), [refused(408)])
+        for start in (b"GET / HTTP/1.1\r\nX: ", post(bytes(1000))[:-1000]):
+            started = time.monotonic()
+            with self.server.connect() as connection, selectors.DefaultSelector() as pending:
+                connection.send(start)
+                pending.register(connection.socket, selectors.EVENT_READ)
+                while not pending.select(timeout=0.2):
+                    self.assertLess(time.monotonic() - started, self.seconds + self.slack)
+                    try:
+                        connection.send(b"a")
+                    except OSError as error:
+                        self.assertIn(error.errno, GONE)
+                self.assertGreaterEqual(time.monotonic() - started, self.seconds)
+                self.assertEqual(connection.rest(), [refused(408)])
 
     def test_drops_a_client_that_reads_nothing(self):
         requests = GET * 1000
