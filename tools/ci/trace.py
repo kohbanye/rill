@@ -11,7 +11,8 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
-REQ_TAG = re.compile(r"@req\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)")
+REQ_TAG = re.compile(r"@req\b((?:[\s,]*\bREQ-[\w-]*)*)", re.I)
+PLACEHOLDERS = {"REQ-", "REQ-AREA-NNN"}
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -68,7 +69,19 @@ def searched_files():
                 yield path
 
 
-def find_citations():
+def cited_in(line):
+    """The IDs that a line cites, and what stands in the place of one but isn't one."""
+    cited, malformed = [], []
+    for tag in REQ_TAG.finditer(line):
+        for requirement_id in re.findall(r"[^\s,]+", tag.group(1)):
+            if re.fullmatch(REQUIREMENT_ID, requirement_id):
+                cited.append(requirement_id)
+            elif requirement_id not in PLACEHOLDERS:
+                malformed.append(requirement_id)
+    return cited, malformed
+
+
+def find_citations(report):
     citations = []
     for path in searched_files():
         try:
@@ -76,9 +89,12 @@ def find_citations():
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(lines, 1):
-            for tag in REQ_TAG.finditer(line):
-                for requirement_id in re.findall(REQUIREMENT_ID, tag.group(1)):
-                    citations.append((requirement_id, path.relative_to(ROOT), line_number))
+            cited, malformed = cited_in(line)
+            citations += [(requirement_id, path.relative_to(ROOT), line_number) for requirement_id in cited]
+            for text in malformed:
+                report.error("{}:{}: @req cites {!r}, which is no requirement ID".format(path.relative_to(ROOT), line_number, text))
+            if path.suffix in SPECIFICATION_SUFFIXES and "@req" in line and not cited and not malformed:
+                report.error("{}:{}: @req cites nothing".format(path.relative_to(ROOT), line_number))
     return citations
 
 
@@ -90,7 +106,7 @@ def main():
 
     report = Report()
     requirements = read_requirements(report)
-    citations = find_citations()
+    citations = find_citations(report)
 
     for requirement_id, path, line_number in citations:
         if requirement_id not in requirements:
