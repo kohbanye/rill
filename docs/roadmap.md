@@ -42,6 +42,7 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 | ID | Result |
 |---|---|
 | S1 | Yes. [`experiments/echo`](../experiments/echo) proves it with 80 lines of code, 60 of specification and 430 of proof. Blocking calls only; S2 adds epoll. |
+| S2 | Yes. [`experiments/epoll`](../experiments/epoll) keeps S1's claim with non-blocking sockets, level-triggered epoll and a buffer per connection: 175 lines of code, 75 of specification and 910 of proof, 290 of which repeat S1's steps. |
 
 ### Decisions
 

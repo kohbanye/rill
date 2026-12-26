@@ -1,0 +1,174 @@
+//! Serves many connections at once on 127.0.0.1:8080, writing back what each reads. Nothing blocks but
+//! `epoll_wait`, and its answers are only hints: any call may still fail with `EAGAIN`.
+
+#![never_panics]
+
+use std::io::{self, Errno};
+use std::os::linux;
+
+const AF_INET: u32 = 2;
+const SOCK_STREAM: u32 = 1;
+const SOCK_NONBLOCK: u32 = 0x800;
+const SOCK_CLOEXEC: u32 = 0x80000;
+const EPOLL_CLOEXEC: u32 = 0x80000;
+const EPOLLIN: u8 = 1;
+const EPOLLOUT: u8 = 4;
+const EPOLL_CTL_ADD: u32 = 1;
+const EPOLL_CTL_MOD: u32 = 3;
+const BACKLOG: u32 = 128;
+const AGAIN: u16 = 11;
+const FILES: usize = 1024;
+const EVENTS: usize = 64;
+const FOREVER: u32 = 0xffff_ffff;
+
+fn loopback_8080() -> [u8; 16]
+    ensures { result ≡ specs.loopback_8080 }
+{
+    [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+/// An `epoll_event` for `file`, which it carries as its data.
+fn event(interest: u8, file: u32) -> [u8; 12] {
+    let mut bytes = [0; 12];
+    bytes[0] = interest;
+    bytes[4] = (file & 0xff) as u8;
+    bytes[5] = ((file >> 8) & 0xff) as u8;
+    bytes[6] = ((file >> 16) & 0xff) as u8;
+    bytes[7] = (file >> 24) as u8;
+    bytes
+}
+
+fn file_of(events: &[u8], index: usize) -> u32
+    requires { (index + 1) * 12 ≤ length events.now }
+{
+    let at = index * 12 + 4;
+    events[at] as u32 | (events[at + 1] as u32) << 8 | (events[at + 2] as u32) << 16 | (events[at + 3] as u32) << 24
+}
+
+fn is_again(error: &Errno) -> bool {
+    error.0 == AGAIN
+}
+
+/// Writes what waits on `connection`, as much as it takes.
+fn flush(connection: u32, buffers: &mut Vec<Vec<u8>>) -> Result<(), Errno>
+    requires { (connection < length buffers.old) × (length buffers.old ≡ 1024) }
+    requires waiting { 0 < length (specs.get_or buffers.old connection []) }
+    requires io { specs.Serving io.old buffers.old }
+    always io { specs.Own specs.Echoing io.log }
+    ensures { length buffers.new ≡ 1024 }
+    ensures io { specs.Serving io.new buffers.new }
+{
+    let index = connection as usize;
+    let written = io::write(connection, &buffers[index])?;
+    let rest = buffers[index].split_at(written).1.to_vec();
+    buffers[index] = rest;
+    Ok(())
+}
+
+/// Reads from `connection` if nothing waits on it, and writes back what it can.
+fn exchange(connection: u32, buffers: &mut Vec<Vec<u8>>) -> Result<bool, Errno>
+    requires { (connection < length buffers.old) × (length buffers.old ≡ 1024) }
+    requires io { specs.Serving io.old buffers.old }
+    always io { specs.Own specs.Echoing io.log }
+    ensures { length buffers.new ≡ 1024 }
+    ensures io { specs.Serving io.new buffers.new }
+{
+    let index = connection as usize;
+    if !buffers[index].is_empty() {
+        flush(connection, buffers)?;
+        return Ok(true);
+    }
+    let mut chunk = [0; 4096];
+    let count = io::read(connection, &mut chunk)?;
+    if count == 0 {
+        return Ok(false);
+    }
+    buffers[index] = chunk.split_at(count).0.to_vec();
+    flush(connection, buffers)?;
+    Ok(true)
+}
+
+fn accept_all(listener: u32, poller: u32, buffers: &mut Vec<Vec<u8>>)
+    requires { length buffers.old ≡ 1024 }
+    requires io { specs.Serving io.old buffers.old }
+    always io { specs.Own specs.Echoing io.log }
+    ensures { length buffers.new ≡ 1024 }
+    ensures io { specs.Serving io.new buffers.new }
+{
+    loop {
+        let mut address = [0; 128];
+        let mut size = [128, 0, 0, 0];
+        let answer = linux::accept4(listener, &mut address, &mut size, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if answer < 0 || answer > 0x7fff_ffff {
+            return;
+        }
+        let connection = answer as u32;
+        if connection as usize >= FILES {
+            unsafe { linux::close(connection); }
+            continue;
+        }
+        buffers[connection as usize] = Vec::new();
+        let _ = linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, connection, Some(&event(EPOLLIN, connection)));
+    }
+}
+
+fn serve(listener: u32, poller: u32, mut buffers: Vec<Vec<u8>>) -> u8
+    requires { length buffers ≡ 1024 }
+    requires io { specs.Serving io.old buffers }
+    always io { specs.Own specs.Echoing io.log }
+{
+    let mut events = [0; EVENTS * 12];
+    loop {
+        let answer = linux::epoll_wait(poller, &mut events, EVENTS as u32, FOREVER);
+        if answer < 0 || answer > EVENTS as isize {
+            return 1;
+        }
+        let mut index = 0;
+        while index < answer as usize {
+            let file = file_of(&events, index);
+            index += 1;
+            if file == listener {
+                accept_all(listener, poller, &mut buffers);
+            } else if (file as usize) < FILES {
+                match exchange(file, &mut buffers) {
+                    Ok(true) => {
+                        let interest = if buffers[file as usize].is_empty() { EPOLLIN } else { EPOLLOUT };
+                        let _ = linux::epoll_ctl_mod(poller, EPOLL_CTL_MOD, file, Some(&event(interest, file)));
+                    }
+                    Err(error) if is_again(&error) => {}
+                    _ => unsafe { linux::close(file); },
+                }
+            }
+        }
+    }
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Echoing io.log }
+{
+    let mut buffers = Vec::new();
+    while buffers.len() < FILES {
+        buffers.push(Vec::new());
+    }
+    let answer = linux::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if answer < 0 || answer > 0x7fff_ffff {
+        return 1;
+    }
+    let listener = answer as u32;
+    if linux::bind(listener, Some(&loopback_8080()), 16) != 0 {
+        return 1;
+    }
+    if linux::listen(listener, BACKLOG) != 0 {
+        return 1;
+    }
+    let answer = linux::epoll_create1(EPOLL_CLOEXEC);
+    if answer < 0 || answer > 0x7fff_ffff {
+        return 1;
+    }
+    let poller = answer as u32;
+    if linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, listener, Some(&event(EPOLLIN, listener))) != 0 {
+        return 1;
+    }
+    serve(listener, poller, buffers)
+}
