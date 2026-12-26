@@ -276,6 +276,45 @@ class WithShortTimes(ServerTest):
             self.assertEqual(other.end(), [])
 
 
+class WithDistinctTimes(ServerTest):
+    head_seconds, body_seconds = 2, 8
+    settings = dict(HEAD_SECONDS=head_seconds, BODY_SECONDS=body_seconds, MAX_WAIT_SECONDS=4)
+
+    def send_slowly(self, connection, data, seconds):
+        for byte in data:
+            connection.send(bytes([byte]))
+            time.sleep(seconds / len(data))
+
+    def seconds_until_refused(self, start):
+        started = time.monotonic()
+        with self.server.connect() as connection, selectors.DefaultSelector() as pending:
+            connection.send(start)
+            pending.register(connection.socket, selectors.EVENT_READ)
+            while not pending.select(timeout=0.2):
+                self.assertLess(time.monotonic() - started, 60)
+                try:
+                    connection.send(b"a")
+                except OSError as error:
+                    self.assertIn(error.errno, GONE)
+            seconds = time.monotonic() - started
+            self.assertEqual(connection.rest(), [refused(408)])
+            return seconds
+
+    def test_gives_the_body_its_own_time(self):
+        with self.server.connect() as connection:
+            request = post(b"a" * 20)
+            self.send_slowly(connection, request[:-20], 1)
+            self.send_slowly(connection, request[-20:], self.head_seconds + 2.5)
+            self.assertEqual(connection.response(), posted(b"a" * 20))
+            self.assertEqual(connection.end(), [])
+
+    def test_ends_the_time_of_a_head_and_of_a_body(self):
+        head = self.seconds_until_refused(b"GET / HTTP/1.1\r\nX: ")
+        self.assertGreaterEqual(head, self.head_seconds)
+        self.assertLess(head, self.body_seconds)
+        self.assertGreaterEqual(self.seconds_until_refused(post(bytes(1000))[:-1000]), self.body_seconds)
+
+
 class StrictClient(unittest.TestCase):
     def test_refuses_malformed_responses(self):
         start = b"HTTP/1.1 200 OK\r\n"

@@ -172,7 +172,7 @@ def main():
     parser.add_argument("--streams", type=int, default=5000)
     arguments = parser.parse_args()
     server = Server(MAX_BODY=MOST_BODY)
-    served = refused = 0
+    served, refused, stream = 0, 0, b""
     try:
         for number in range(arguments.streams):
             source = random.Random("{}/{}".format(arguments.seed, number))
@@ -193,7 +193,7 @@ def main():
     finally:
         ran = server.ends_well()
     if not ran:
-        print("seed {}: the server ended or stopped answering after the last stream".format(arguments.seed))
+        print("seed {}: the server ended or stopped answering after the last stream\n{!r}".format(arguments.seed, stream))
         return 1
     print("seed {}: {} streams, {} requests answered, {} surely refused".format(arguments.seed, arguments.streams, served, refused))
     return 0

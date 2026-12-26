@@ -7,6 +7,7 @@ import select
 import signal
 import socket
 import subprocess
+import sys
 import time
 from collections import namedtuple
 from datetime import datetime
@@ -191,6 +192,7 @@ class Server:
         self.stop()
         if status != CANNOT_LISTEN:
             raise RuntimeError("the server does not listen, status {}".format(status))
+        print("the server did not listen on port {}, status {}".format(self.port, status), file=sys.stderr)
         return False
 
     def unsent_to(self, connection):
@@ -226,11 +228,12 @@ class Server:
     def ends_well(self):
         """Whether the server still answered a new client, and ran until it was stopped."""
         try:
-            with self.connect() as connection:
-                answers = connection.ask(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").status == 200
+            answers = self.exchange(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n") == [Response(200, False, b"GET /\n")]
         except (OSError, BadResponse):
             answers = False
-        return self.stop() and answers
+        finally:
+            ran = self.stop()
+        return ran and answers
 
     def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0, then=b""):
         """The responses to the pieces, until the server closes the connection."""
