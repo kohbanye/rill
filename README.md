@@ -9,7 +9,7 @@ Rill is under development and not ready for production, and Rattle itself is a r
 - an HTTP/1.1 server that serves many connections from one thread, with limits and timeouts
 - a router with typed arguments, access control, CORS, body limits, metrics and an OpenAPI document
 - JSON in both directions, and forms and query strings as input, with derived conversions
-- a PostgreSQL client with queries, transactions and a connection pool. A handler can ask queries over one connection, and can't use transactions or the pool yet
+- a PostgreSQL client with queries, transactions and a connection pool. All handlers of a server share one connection for their questions, also for transactions. They can't use the pool yet
 
 [`examples/`](examples) has small servers. None of them uses access control, CORS, metrics or the OpenAPI document yet.
 
