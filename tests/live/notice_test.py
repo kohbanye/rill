@@ -187,16 +187,12 @@ class NoticeTest(unittest.TestCase):
             ({"NOTICE_TOKEN": self.token[:31]}, "not 32 to 256 letters, digits and -._~+/: NOTICE_TOKEN\n"),
             ({"NOTICE_TOKEN": self.token * 8 + "0"}, "not 32 to 256 letters, digits and -._~+/: NOTICE_TOKEN\n"),
             ({"NOTICE_TOKEN": self.token + " "}, "not 32 to 256 letters, digits and -._~+/: NOTICE_TOKEN\n"),
-            ({"NOTICE_TOKEN": self.token, "RILL_PORT": "none"}, None),
+            ({"NOTICE_TOKEN": self.token, "RILL_PORT": "none"}, "not 1 to 19 decimal digits: RILL_PORT\n"),
         ):
             with self.subTest(told=told):
                 others = {name: value for name, value in os.environ.items() if not name.startswith(("RILL_", "NOTICE_"))}
                 done = subprocess.run([NOTICE], env=dict(others, **settings), capture_output=True, encoding="utf-8", timeout=PATIENCE)
-                self.assertEqual((done.returncode, done.stdout), (2, ""))
-                if told:
-                    self.assertEqual(done.stderr, told)
-                else:
-                    self.assertIn("RILL_PORT", done.stderr)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (2, "", told))
 
 
 if __name__ == "__main__":
