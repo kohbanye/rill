@@ -5,7 +5,7 @@ from Rattle.rill_http.specs.Awaiting use awaits, is_unfinished
 from Rattle.rill_http.specs.Connection use Answered, CaughtUp, Converses, Progresses, Resumes, continues_first, stays_open
 from Rattle.rill_http.specs.Hearing use Accepts
 from Rattle.rill_http.specs.BodyFraming use Framing
-from Rattle.rill_http.specs.Connection use BodyLimits, Request, body_read, interim, read_body
+from Rattle.rill_http.specs.Connection use BodyLimits, Request, body_read, interim, read_body, sent_before
 from Rattle.rill_http.specs.Parsing use Limits
 from Rattle.rill_http.specs.Dechunking use fresh as fresh_decoder
 from Rattle.rill_server.specs.Accounts use
@@ -45,7 +45,7 @@ abbrev pub no_connection : Connection
 no_connection =
   record {
     buffer = []; continued = false; decoder = fresh_decoder; in_body = false; out = []; is_ending = false; is_behind = false; writes = false;
-    since = None; still_since = None; is_still = false; is_over = false; has_tried = false; has_written = false; waits = None; is_unwatched = false;
+    since = None; still_since = None; is_still = false; is_over = false; has_tried = false; has_written = false; waits = None; owes_continue = false; is_unwatched = false;
     is_muted = false
   }
 
@@ -103,12 +103,13 @@ Hearable config connection =
     × (is_unfinished config.limits config.body_limits connection.buffer ≡ true)
     × CaughtUp config.limits connection.buffer connection.decoder
 
--- The first `size` bytes of `input` are the whole of `request`, and `written` is `before` and the `100 Continue` for it if that is due.
-abbrev pub IsHeld : Limits → BodyLimits → (input : Bytes) → (size : ℕ) → Request → (before written : Bytes) → Type 0
-IsHeld limits body_limits input size request before written =
+-- The first `size` bytes of `input` are the whole of `request`. A `100 Continue` is due for it if it was sent, or if the server `owes` it: once
+-- the whole request is there, the client needs none, and gets it with the reply.
+abbrev pub IsHeld : Limits → BodyLimits → (input : Bytes) → (size : ℕ) → Request → (was_sent owes : Bool) → Type 0
+IsHeld limits body_limits input size request was_sent owes =
   (head_size : ℕ) × (framing : Framing) × (used : ℕ) × Accepts limits input request.head head_size framing
     × (read_body body_limits framing (drop head_size input) ≡ body_read request.body used) × (size ≡ head_size + used)
-    × (written ≡ before ++ interim body_limits request.head framing)
+    × (sent_before was_sent ++ sent_before owes ≡ interim body_limits request.head framing)
 
 abbrev pub is_waiting : Connection → Bool
 is_waiting connection = elim connection.waits [ None ↦ false | Some _ ↦ true ]
@@ -119,7 +120,7 @@ MayAnswer config connection =
   (connection.is_behind ≡ true → (connection.is_ending ≡ false) × (connection.decoder ≡ fresh_decoder) × (connection.continued ≡ false))
     × (connection.is_ending ≡ false → connection.is_behind ≡ false → is_waiting connection ≡ false → Hearable config connection)
     × ((size : ℕ) → connection.waits ≡ Some size
-      → (connection.decoder ≡ fresh_decoder) × (connection.continued ≡ false) × (connection.in_body ≡ false) × (size ≤ length connection.buffer))
+      → (connection.decoder ≡ fresh_decoder) × (connection.in_body ≡ false) × (connection.is_behind ≡ false) × (connection.is_ending ≡ false) × (size ≤ length connection.buffer))
 
 -- The program has written what it could. epoll watches a connection for nothing just when all that waits there is a request for the database.
 abbrev pub IsSaid : Config → Connection → Type 0
@@ -159,11 +160,12 @@ pub data Says (config : Config) (callers : Waiting_ones) (served : List Served) 
     → connection.buffer ≡ drop consumed peer.input
     → Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input consumed (peer.output ++ connection.out)
     → ServedBelow served peer.accepted_at consumed → Says config callers served peer connection
-  -- The responses to the requests before the one that waits for the database, and perhaps the start of the answer to that.
+  -- The responses to the requests before the one that waits for the database, and the `100 Continue` for that if it was sent.
   sends_before : (size start : ℕ) (request : Request) (written : Bytes) → connection.waits ≡ Some size → connection.is_ending ≡ false
     → connection.is_behind ≡ false → peer.farewell ≡ None → waiting_for callers peer.accepted_at ≡ Some (start, request)
     → connection.buffer ≡ drop start peer.input
-    → IsHeld config.limits config.body_limits (drop start peer.input) size request written (peer.output ++ connection.out)
+    → IsHeld config.limits config.body_limits (drop start peer.input) size request connection.continued connection.owes_continue
+    → (connection.continued ≡ true → connection.out ≡ []) → peer.output ++ connection.out ≡ written ++ sent_before connection.continued
     → Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input start written
     → ServedBelow served peer.accepted_at start → Says config callers served peer connection
   ends : connection.waits ≡ None → connection.is_ending ≡ true → peer.farewell ≡ None
