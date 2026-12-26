@@ -1,5 +1,8 @@
-use crate::row::{Field, Row};
-use crate::value::Plain;
+use crate::query::Rows;
+use crate::replies::Status;
+use crate::row::{columns_are, Field, Row};
+use crate::session::Session;
+use crate::value::{Kind, Plain};
 
 /// A table whose rows are the values of a type. That the database has this table, with just these columns, is up to the
 /// application. The session's `search_path` says which schema it is found in. Every column is written, so none may be
@@ -20,6 +23,17 @@ pub trait Table: Row {
 pub struct Statement {
     text: String,
     arguments: Vec<Option<String>>,
+    place: Place,
+}
+
+/// Where a statement makes sense. The server only warns of a `BEGIN` in a transaction and of a `COMMIT` outside of one, and gives
+/// the same answers as when they do something.
+/// @req REQ-DB-005
+#[derive(Clone, Copy)]
+pub(crate) enum Place {
+    Anywhere,
+    Outside,
+    Inside,
 }
 
 impl Statement {
@@ -34,12 +48,29 @@ impl Statement {
     {
         self.arguments.as_slice()
     }
+
+    /// Whether the session is where this statement makes sense: outside of a transaction for `BEGIN`, and in one, which may have
+    /// failed, for `COMMIT` and `ROLLBACK`.
+    /// @req REQ-DB-005
+    pub fn fits(&self, session: &Session) -> bool
+        ensures { result ≡ specs.fits_in self.now session.now }
+    {
+        let is_outside = match session.status {
+            Status::Idle => true,
+            _ => false,
+        };
+        match self.place {
+            Place::Anywhere => true,
+            Place::Outside => is_outside,
+            Place::Inside => !is_outside,
+        }
+    }
 }
 
-pub(crate) fn fixed(text: &'static str) -> Statement
-    ensures { result ≡ specs.statement text.now [] }
+pub(crate) fn boundary(text: &'static str, place: Place) -> Statement
+    ensures { result ≡ specs.boundary text.now place }
 {
-    Statement { text: String::from(text), arguments: Vec::new() }
+    Statement { text: String::from(text), arguments: Vec::new(), place }
 }
 
 fn push_quoted(out: &mut String, name: &str)
@@ -146,7 +177,7 @@ pub fn insert<T: Table>(row: T) -> Statement
     text.push_str(") VALUES (");
     push_places(&mut text, columns.as_slice());
     text.push_str(")");
-    Statement { text, arguments: row.to_values() }
+    Statement { text, arguments: row.to_values(), place: Place::Anywhere }
 }
 
 /// Gets all rows. `typed` reads the answer.
@@ -154,7 +185,27 @@ pub fn insert<T: Table>(row: T) -> Statement
 pub fn select<T: Table>() -> Statement
     ensures { result ≡ specs.statement (specs.select_text T-Table.name T-Row.columns) [] }
 {
-    Statement { text: select_text::<T>(), arguments: Vec::new() }
+    Statement { text: select_text::<T>(), arguments: Vec::new(), place: Place::Anywhere }
+}
+
+/// Gets a 1 for each row, without the row itself. With a limit, this tells whether there are so many. `marks_in` reads the answer.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn mark<T: Table>() -> Statement
+    ensures { result ≡ specs.statement (specs.mark_text T-Table.name) [] }
+{
+    let mut text = String::from("SELECT 1::pg_catalog.int8 AS \"one\" FROM ");
+    push_quoted(&mut text, T::name());
+    Statement { text, arguments: Vec::new(), place: Place::Anywhere }
+}
+
+/// How many rows the answer to `mark` has, if it is one.
+/// @req REQ-DB-003
+pub fn marks_in(rows: &Rows) -> Option<usize>
+    ensures { result ≡ specs.marks_in rows.now }
+{
+    let mut expected = Vec::new();
+    expected.push(Field { name: String::from("one"), kind: Kind::Integer, may_be_null: false });
+    if columns_are(expected.as_slice(), rows.columns.as_slice()) { Some(rows.rows.len()) } else { None }
 }
 
 /// Gets the rows that have this value in this column. `typed` reads the answer.
@@ -171,7 +222,7 @@ pub fn select_by<T: Table, K: Plain>(column: &str, value: K) -> Statement
     push_condition(&mut text, column, 1);
     let mut arguments = Vec::new();
     arguments.push(Some(value.to_text()));
-    Statement { text, arguments }
+    Statement { text, arguments, place: Place::Anywhere }
 }
 
 /// Puts this row in the place of every row that has this value in this column, also in tables that inherit from this one.
@@ -194,7 +245,7 @@ pub fn update_by<T: Table, K: Plain>(column: &str, value: K, row: T) -> Statemen
     push_condition(&mut text, column, columns.len() + 1);
     let mut arguments = row.to_values();
     arguments.push(Some(value.to_text()));
-    Statement { text, arguments }
+    Statement { text, arguments, place: Place::Anywhere }
 }
 
 /// Removes every row that has this value in this column, also in tables that inherit from this one.
@@ -209,5 +260,5 @@ pub fn delete_by<T: Table, K: Plain>(column: &str, value: K) -> Statement
     push_condition(&mut text, column, 1);
     let mut arguments = Vec::new();
     arguments.push(Some(value.to_text()));
-    Statement { text, arguments }
+    Statement { text, arguments, place: Place::Anywhere }
 }
