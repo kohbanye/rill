@@ -11,7 +11,7 @@ POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="
 NOT_OURS = {".git", "third_party"}
 
 PANIC_FREE_DEFAULT = re.compile(
-    r"""(?:[ \t]*(?:#!\[\w+(?:\((?:"[^"\n]*"|\w+)\)|[ \t]*=[ \t]*"[^"\\\n]*")?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
+    r"""(?:[ \t]*(?:#!\[\w+(?:\([ \t]*(?:"[^"\n]*"|\w+)[ \t]*\)|[ \t]*=[ \t]*"[^"\\\n]*")?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|-\}|\")).*", re.M)

@@ -14,8 +14,10 @@ HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-NUMBER = r"(?:[A-Z]*-)?\d{1,3}(?!\w)"
-RANGE = r"(?:[-–—→:/~&+;]|\s*(?:to|through)\s+)" + NUMBER + r"|\s*(?:[-–—→/~&+;]|and|or)\s*" + NUMBER + r"(?!\s+[A-Za-z])"
+SHORT_ID = r"[A-Z]*-\d{1,3}(?!\w)"
+NUMBER = r"\d{1,3}(?!\w)"
+RANGE = (r"(?:[-–—→:/~&+;]|\s*(?:to|through)\s+)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|to|through|and|or)\s*" + SHORT_ID
+         + r"|\s*(?:[-–—→/~&+;]|and|or)\s*" + NUMBER + r"(?=\s*(?:$|[,.;`\"*]))")
 ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…)|" + RANGE + ")"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
