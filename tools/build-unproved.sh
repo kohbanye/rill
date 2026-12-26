@@ -10,6 +10,8 @@ parent=$(realpath -e "$(dirname "$2")")
 output=$parent/$(basename "$2")
 [ ! -L "$output" ] || { echo "$output is a symbolic link" >&2; exit 1; }
 cd "$root"
+base=$(realpath "$(bazel info output_base)")
+[[ $output/ != "$base"/* ]] || { echo "$output is among Bazel's outputs, which are of verified builds" >&2; exit 1; }
 
 name=$(basename "$directory")
 target=//$directory:$name
@@ -22,7 +24,7 @@ read -r -d "" -a direct <<< "$direct" || true
 
 bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${packages[@]}"
 bin=$(bazel info bazel-bin)
-rattle=$(bazel info output_base)/external/rattle+/build/rattle
+rattle=$base/external/rattle+/build/rattle
 
 crates=()
 for crate in "${standard[@]}"; do crates+=("$crate=$bin/external/rattle+/library/$crate/$crate.rti"); done

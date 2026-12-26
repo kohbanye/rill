@@ -18,7 +18,8 @@ Rill has no TLS, so a reverse proxy has to terminate it (REQ-HTTP-015). What the
 
 ```nginx
 upstream rill {
-    server 127.0.0.1:8080;
+    zone rill 64k;
+    server 127.0.0.1:8080 max_conns=200;
     keepalive 16;
     keepalive_timeout 30s;
 }
@@ -40,7 +41,8 @@ server {
 ```
 
 - Rill closes a connection that sends no request for `RILL_MAX_WAIT_SECONDS` or `RILL_HEAD_SECONDS`, whichever is shorter. Both are 60 by default. The proxy's `keepalive_timeout` has to be shorter than both, or it may send a request on a connection that Rill is closing.
-- `keepalive` counts for each worker process of nginx. All workers together should keep far fewer connections than the 1000 places that Rill has by default.
+- `max_conns` limits the connections, and `zone` makes all workers of nginx count together. Rill keeps a request in memory until it has all of it, so 200 bodies of 2 MiB take 400 MiB, and what the application makes of them comes on top. When all are taken, nginx answers 502.
+- `keepalive` is for each worker, and idle connections may come on top of `max_conns`. All together have to stay well below the 1000 places that Rill has by default.
 - `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
 - Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
 - Rill writes no `Date` field yet. nginx writes its own.

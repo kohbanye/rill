@@ -13,7 +13,7 @@ Rill is under development and not ready for production, and Rattle itself is a r
 
 [`examples/`](examples) has small servers. None of them uses access control, CORS, metrics or the OpenAPI document yet.
 
-These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and logs. All clients wait while a handler runs. [`tools/ci/partial.json`](tools/ci/partial.json) lists the requirements that are met only in part, and `python3 tools/ci/trace.py` those with no specification yet.
+These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and logs. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
 ## Documents
 
