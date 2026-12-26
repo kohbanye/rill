@@ -44,7 +44,7 @@ data Conversation (app : AppSpec) : Bytes → Bytes → Type where
 | 2 | rill-http | HTTP types, the RFC 9110 and 9112 models, the HTTP/1.1 state machine, and `Respond`, which a service implements |
 | 2 | rill-codec | JSON, forms, query strings |
 | 2 | rill-db | PostgreSQL protocol, pool, transactions |
-| 1 | rill-spec | Shared AnTT vocabulary: bytes, ABNF, system call log views |
+| 1 | rill-spec | Shared AnTT vocabulary: bytes, comma-separated lists, and which descriptors the system calls left open |
 | 0 | Rattle | Pinned in `third_party/rattle` |
 
 Planned: rill-runtime, a per-core executor with timers, synchronization, scopes and shutdown, on rill-io, a reactor with non-blocking sockets, eventfd and signals.
@@ -92,7 +92,7 @@ Per-core executor with the task states `idle`, `scheduled`, `running`, `running_
 
 ### rill-http
 
-It has the types and, in `specs/`, the ABNF of RFC 9112 as inductive relations. Its state machine for a connection, in `connection.rt`, takes the bytes that arrived and gives those to send. It does no I/O, and hands each request to a service:
+It has the types and, in `specs/`, what RFC 9112 asks of them. A head is specified by the texts that stand for it, a chunked body by a function that reads it byte by byte, and what a connection may send by an inductive relation, `ConversesFrom`. The state machine for a connection, in `connection.rt`, takes the bytes that arrived and gives those to send. It does no I/O, and hands each request to a service:
 
 ```rattle
 pub trait Respond<J> {
@@ -160,7 +160,7 @@ A client may send many requests at once and read none of the answers. The server
 
 ### rill-spec, and the planned rill-verify and rill-cli
 
-`rill-spec` holds the shared vocabulary: bytes, ABNF combinators, and per-descriptor views of the system call log. `rill-verify` and `rill-cli` are to be tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
+`rill-spec` holds the shared vocabulary: bytes, comma-separated lists, and which descriptors the system calls left open. `rill-verify` and `rill-cli` are to be tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
 
 ## Repository layout
 
