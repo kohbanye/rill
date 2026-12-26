@@ -3,6 +3,7 @@
 import atexit
 import contextlib
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -13,8 +14,11 @@ import threading
 import time
 from pathlib import Path
 
+from client import uninterrupted
+
 PATIENCE = 60
 INSTALLED = Path("/usr/lib/postgresql")
+SOCKET_FOLDER = re.compile(r"/[\w./ -]{1,88}", re.ASCII)
 
 
 def programs():
@@ -39,6 +43,9 @@ class Postgres:
     def __init__(self):
         self.programs = programs()
         self.folder = Path(tempfile.mkdtemp(prefix="rill-postgres-"))
+        if not SOCKET_FOLDER.fullmatch(str(self.folder)):
+            self.folder.rmdir()
+            raise RuntimeError("{} is too long or has characters that can't be in the path of a socket; set TMPDIR".format(self.folder))
         self.process = self.reserved = None
         atexit.register(self.remove)
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
@@ -105,14 +112,15 @@ class Postgres:
         self.reserve()
 
     def remove(self):
-        try:
-            if self.process and self.process.poll() is None:
-                self.stop()
-        finally:
-            if self.reserved:
-                self.reserved.close()
-            shutil.rmtree(self.folder, ignore_errors=True)
-            atexit.unregister(self.remove)
+        with uninterrupted():
+            try:
+                if self.process and self.process.poll() is None:
+                    self.stop()
+            finally:
+                if self.reserved:
+                    self.reserved.close()
+                shutil.rmtree(self.folder, ignore_errors=True)
+                atexit.unregister(self.remove)
 
     def psql(self):
         address = "host='{}' port={} user=owner dbname=postgres".format(self.folder, self.port)

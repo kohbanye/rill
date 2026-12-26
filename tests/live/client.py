@@ -1,6 +1,7 @@
 """A process of a server, by default `tests/live/echo_server`, and a client that sends it any bytes and reads its responses
 strictly."""
 
+import contextlib
 import errno
 import os
 import re
@@ -9,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import namedtuple
 from datetime import datetime
@@ -26,6 +28,23 @@ FIELD = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[\t ]*((?:[\x21-\x7e](?:[\t
 DATE = "%a, %d %b %Y %H:%M:%S GMT"
 
 Response = namedtuple("Response", "status closes body")
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Puts SIGINT and SIGTERM off to the end, so that they can't leave a cleanup half done."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    came = []
+    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        for number in came[:1]:
+            signal.raise_signal(number)
 
 
 class BadResponse(Exception):
@@ -224,9 +243,10 @@ class Server:
 
     def stop(self):
         """Whether the server ran until now, and did not end by itself."""
-        was_running = self.is_running()
-        self.process.kill()
-        return self.process.wait() == -signal.SIGKILL and was_running
+        with uninterrupted():
+            was_running = self.is_running()
+            self.process.kill()
+            return self.process.wait() == -signal.SIGKILL and was_running
 
     def ends_well(self):
         """Whether the server still answered a new client, and ran until it was stopped."""

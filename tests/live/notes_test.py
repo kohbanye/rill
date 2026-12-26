@@ -79,12 +79,14 @@ class NotesTest(unittest.TestCase):
         last = self.database.ask("SELECT state, query FROM pg_stat_activity WHERE usename = 'notes'")
         self.assertEqual(last, "idle|" + statement)
 
+    def wait_until(self, count, sessions):
+        deadline = time.monotonic() + PATIENCE
+        while self.database.ask("SELECT count(DISTINCT pid) FROM {}".format(sessions)) != str(count):
+            self.assertLess(time.monotonic(), deadline)
+
     def wait_for_blocked(self, count):
         """Until so many sessions of the servers wait for a lock."""
-        deadline = time.monotonic() + PATIENCE
-        blocked = "SELECT count(DISTINCT pid) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted"
-        while self.database.ask(blocked) != str(count):
-            self.assertLess(time.monotonic(), deadline)
+        self.wait_until(count, "pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted")
 
     def test_keeps_notes(self):
         texts = ["a", "", "it's \"quoted\" \\ $1; DROP TABLE note", "日本語 🦀", "\n\t\x01", "x" * 1000]
@@ -163,6 +165,14 @@ class NotesTest(unittest.TestCase):
             for connection in answers:
                 self.assertEqual(connection.ask(add("newer")), FULL)
         self.assertCountEqual(self.kept(), ["old"] * (MOST_NOTES - 1) + ["new"])
+
+    def test_lists_no_more_than_the_limit(self):
+        self.database.ask("INSERT INTO note SELECT 'old ' || number FROM generate_series(1, {}) AS number".format(MOST_NOTES + 50))
+        with self.serving() as server, server.connect() as connection:
+            for _ in range(2):
+                listed = {note["text"] for note in json.loads(connection.ask(LIST).body)}
+                self.assertEqual(len(listed), MOST_NOTES)
+                self.assertLessEqual(listed, set(self.kept()))
 
     def test_rolls_back_when_there_is_no_room(self):
         self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
@@ -261,6 +271,8 @@ class NotesTest(unittest.TestCase):
                 self.assert_lists(connection, [])
                 self.assertEqual(connection.ask(add("after")), ADDED)
                 self.assertEqual(self.kept(), ["after"])
+                self.wait_until(1, "pg_stat_activity WHERE usename = 'notes'")
+                self.assert_ended_with("COMMIT")
                 self.database.ask("DELETE FROM note")
 
 
