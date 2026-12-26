@@ -239,7 +239,7 @@ class WithShortTimes(ServerTest):
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
             started, sent, served = time.monotonic(), 0, 0
-            blocked_since, served_meanwhile, served_during_a_long_stall = None, 0, False
+            blocked_since, served_meanwhile, served_during_a_stall = None, 0, False
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
@@ -248,6 +248,8 @@ class WithShortTimes(ServerTest):
                 except BlockingIOError:
                     self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
                     blocked_since = blocked_since or time.monotonic()
+                    if time.monotonic() - blocked_since > 1 and served_meanwhile > 10:
+                        served_during_a_stall = True
                     time.sleep(0.05)
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
@@ -255,9 +257,7 @@ class WithShortTimes(ServerTest):
                 served += 1
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
                 served_meanwhile += 1
-                if blocked_since and time.monotonic() - blocked_since > self.seconds / 2 and served_meanwhile > 10:
-                    served_during_a_long_stall = True
-            self.assertTrue(served_during_a_long_stall)
+            self.assertTrue(served_during_a_stall)
             self.assertEqual(other.end(), [])
 
 

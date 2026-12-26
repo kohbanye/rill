@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
+CANNOT_LISTEN = 1
 PATIENCE = 60
 LONGEST_CONNECTION = 180
 MOST_UNREAD = 1 << 24
@@ -145,7 +146,7 @@ class Server:
         for _ in range(5):
             if self.starts():
                 return
-        raise RuntimeError("the server does not listen")
+        raise RuntimeError("the server finds no port")
 
     def starts(self):
         """Starts the server on a port that was free, which another process may take first."""
@@ -161,7 +162,10 @@ class Server:
         except BaseException:
             self.stop()
             raise
+        status = self.process.poll()
         self.stop()
+        if status != CANNOT_LISTEN:
+            raise RuntimeError("the server does not listen, status {}".format(status))
         return False
 
     def listens(self):
