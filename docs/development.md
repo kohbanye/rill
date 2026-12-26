@@ -10,7 +10,7 @@ Rill is built specification first.
 | 2. Specification | A person or AI, approved by a person | `specs/*.antt` and public contracts, citing requirements with `@req REQ-AREA-NNN` | Code owner review, traceability check |
 | 3. Implementation and proof | A person or AI | `src/` bodies and `proofs/` | Local builds may skip proofs |
 | 4. Verification | CI | — | `bazel build //...` checks every proof; `bazel test //...` |
-| 5. Release | CI | — | Uncached rebuild, `trace.py --strict`, evidence and attestation |
+| 5. Release | A person, then CI | — | `soak.py` for 8 hours by hand, then an uncached rebuild, `trace.py --strict`, evidence and attestation |
 
 ```antt
 -- @req REQ-HTTP-004
@@ -53,13 +53,24 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live` and `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
-`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. To run them:
+`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
 
 ```sh
-bazel build //tests/live/echo_server
+bazel build //tests/live/echo_server //examples/notes
 python3 tests/live/server_test.py
+python3 tests/live/notes_test.py
 python3 tests/live/fuzz.py --seed 1 --streams 5000
+python3 tests/live/soak.py --minutes 3
 ```
+
+`soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. CI runs it for 3 minutes. Before a release, run it for 8 hours, once for each server:
+
+```sh
+python3 tests/live/soak.py --minutes 480
+python3 tests/live/soak.py --minutes 480 --notes
+```
+
+It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
 `trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
