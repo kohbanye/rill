@@ -14,7 +14,7 @@ HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—→:/~&+;]|to|through|and|or)\s*(?:[A-Z]*-)?\d{3}(?!\w)))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?::|(?:[-–—→/~&+;]|to|through|and|or)\s*)(?:[A-Z]*-)?\d{3}(?!\w)))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
@@ -76,7 +76,7 @@ def read_requirements(report):
 def searched_files():
     for directory, subdirectories, files in os.walk(ROOT):
         if Path(directory) == ROOT:
-            subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
+            subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES]
         for name in files:
             path = Path(directory) / name
             if (path.suffix in SEARCHED_SUFFIXES or name == "BUILD") and path != Path(__file__).resolve():

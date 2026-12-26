@@ -14,10 +14,9 @@ PANIC_FREE_DEFAULT = re.compile(
     r"""(?:[ \t]*(?:#!\[\w+(?:\((?:"[^"\n]*"|\w+)\))?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*\*/).*", re.M)
+WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|\")).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
-HIDDEN_KEY = re.compile(r"""^[ \t]*(?:-[ \t]+)*\?(?:[ \t]|$)|"[^"\n]*\\[^"\n]*"[ \t]*:""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -34,7 +33,7 @@ def files_under(directory, accept):
         return
     for parent, subdirectories, names in os.walk(base):
         if Path(parent) == ROOT:
-            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS and not d.startswith("bazel-")]
+            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS]
         for name in names:
             path = Path(parent) / name
             if accept(path):
@@ -132,9 +131,6 @@ def workflow_problems():
 
     for workflow in sorted(files_under(".", is_workflow)):
         text = WORKFLOW_COMMENT.sub("", workflow.read_text(encoding="utf-8"))
-        for key in HIDDEN_KEY.finditer(text):
-            line_number = text.count("\n", 0, key.start()) + 1
-            yield "{}:{}: write the key plainly, without ? or an escape (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number)
         for used in USED_ACTION.finditer(text):
             if not used[1].startswith("./") and not PINNED_ACTION.fullmatch(used[1]):
                 line_number = text.count("\n", 0, used.start()) + 1

@@ -39,7 +39,7 @@ class CitedIn(unittest.TestCase):
         self.assertEqual(cited_in("-- This{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
 
     def test_lets_numbers_follow(self):
-        for text in (": 2xx responses", " and 16 more", " - 1 byte"):
+        for text in (": 2xx responses", ": 404 Not Found", " and 16 more", " - 1 byte"):
             self.assertEqual(cited_in("-- {} REQ-DB-001{}".format(TAG, text)), (["REQ-DB-001"], []))
 
     def test_is_not_misled_by_an_address(self):
