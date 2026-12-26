@@ -170,9 +170,11 @@ class NotesTest(unittest.TestCase):
         self.database.ask("INSERT INTO note SELECT 'old ' || number FROM generate_series(1, {}) AS number".format(MOST_NOTES + 50))
         with self.serving() as server, server.connect() as connection:
             for _ in range(2):
-                listed = {note["text"] for note in json.loads(connection.ask(LIST).body)}
-                self.assertEqual(len(listed), MOST_NOTES)
-                self.assertLessEqual(listed, set(self.kept()))
+                response = connection.ask(LIST)
+                self.assertEqual((response.status, response.closes), (200, False))
+                listed = [note["text"] for note in json.loads(response.body)]
+                self.assertEqual((len(listed), len(set(listed))), (MOST_NOTES, MOST_NOTES))
+                self.assertLessEqual(set(listed), set(self.kept()))
 
     def test_rolls_back_when_there_is_no_room(self):
         self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
@@ -268,10 +270,10 @@ class NotesTest(unittest.TestCase):
                 self.assertEqual(response, UNAVAILABLE)
                 self.assertGreater(passed, 0.9 * wait)
                 self.assertLess(passed, wait + DELAY)
+                self.wait_until(0, "pg_stat_activity WHERE usename = 'notes'")
                 self.assert_lists(connection, [])
                 self.assertEqual(connection.ask(add("after")), ADDED)
                 self.assertEqual(self.kept(), ["after"])
-                self.wait_until(1, "pg_stat_activity WHERE usename = 'notes'")
                 self.assert_ended_with("COMMIT")
                 self.database.ask("DELETE FROM note")
 
