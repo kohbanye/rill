@@ -14,17 +14,18 @@ HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-SHORT_ID = r"[A-Z]*-\d{1,3}(?!\w)"
+SHORT_ID = r"(?:[A-Z]*-\d{1,3}|0\d{1,2})(?!\w)"
 NUMBER = r"\d{1,3}(?!\w)"
 RANGE = (r"(?:[-–—→:/~&+;]|\s*(?:to|through)\s+)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|to|through|and|or)\s*" + SHORT_ID
          + r"|\s*(?:[-–—→/~&+;]|and|or)\s*" + NUMBER + r"(?=\s*(?:$|[,.;`\"*)\]]|-\}))")
 ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…)|" + RANGE + ")"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
-TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
+TAG_START = r"(?:(?<![\w@/])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
-SENTENCE_END = re.compile(r"\.(?:\s|$)|\(")
+SENTENCE_END = re.compile(r"\.(?:\s|$)")
+REMARK = re.compile(r"\([^)]*\)?")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
@@ -97,7 +98,7 @@ def cited_in(line, is_prose=False):
         if is_prose and NAMES_THE_FORM.match(text):
             continue
         citation = CITATION.match(text)
-        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(text[citation.end() :])[0]):
+        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(REMARK.sub("", text[citation.end() :]))[0]):
             malformed.append(tag.group().strip())
         cited += re.findall(WHOLE_ID, citation.group() if citation else text)
     return cited, malformed

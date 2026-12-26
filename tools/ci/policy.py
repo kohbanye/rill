@@ -11,7 +11,7 @@ POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="
 NOT_OURS = {".git", "third_party"}
 
 TEXT = r'"[^"\\\n]*"'
-PLAIN_ATTRIBUTE = r"#!\[[ \t]*\w+[ \t]*(?:\([ \t]*(?:" + TEXT + r"|\w+)[ \t]*\)[ \t]*|=[ \t]*" + TEXT + r"[ \t]*)?\][ \t]*"
+PLAIN_ATTRIBUTE = r"#!\[[ \t]*\w+[ \t]*(?:\([ \t]*(?:" + TEXT + r"|\w+)[ \t]*,?[ \t]*\)[ \t]*|=[ \t]*" + TEXT + r"[ \t]*)?\][ \t]*"
 PANIC_FREE_DEFAULT = re.compile(
     r"(?:[ \t]*(?:" + PLAIN_ATTRIBUTE + r")?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
