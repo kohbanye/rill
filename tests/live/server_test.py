@@ -8,6 +8,7 @@ they are no soak test, and one machine is client and server.
 """
 
 import selectors
+import socket
 import time
 import unittest
 
@@ -63,22 +64,22 @@ class ByDefault(ServerTest):
             self.assertEqual(connection.end(), [])
 
     def test_answers_pipelined_requests_in_order(self):
-        stream = b"".join(get(b"/%d" % number) for number in range(5000))
         with self.server.connect() as connection:
             for turn in range(2):
-                connection.send(stream)
-                for number in range(5000):
-                    self.assertEqual(connection.response(), greeting(b"/%d" % number))
+                targets = [b"/%d/%d" % (turn, number) for number in range(5000)]
+                connection.send(b"".join(map(get, targets)))
+                for target in targets:
+                    self.assertEqual(connection.response(), greeting(target))
             self.assertEqual(connection.end(), [])
 
     def test_closes_when_the_client_asks(self):
         last = GET.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
         closing = GREETING._replace(closes=True)
-        self.assertEqual(self.server.exchange(GET + last + GET, ends=False), [GREETING, closing])
-        self.assertEqual(self.server.exchange(b"GET / HTTP/1.0\r\n\r\n" + GET, ends=False), [closing])
+        self.assertEqual(self.server.exchange(GET + last + GET, ends_after=None), [GREETING, closing])
+        self.assertEqual(self.server.exchange(b"GET / HTTP/1.0\r\n\r\n" + GET, ends_after=None), [closing])
 
     def test_closes_after_a_malformed_request(self):
-        self.assertEqual(self.server.exchange(GET + b"GET /\r\n\r\n" + GET, ends=False), [GREETING, refused(400)])
+        self.assertEqual(self.server.exchange(GET + b"GET /\r\n\r\n" + GET, ends_after=None), [GREETING, refused(400)])
 
     def test_does_not_answer_what_is_cut_off(self):
         whole = post(b"12345")
@@ -88,7 +89,7 @@ class ByDefault(ServerTest):
     def test_reads_requests_that_come_byte_by_byte(self):
         request = post(b"hello") + CHUNKED + b"2\r\nwo\r\n3\r\nrld\r\n0\r\n\r\n"
         pieces = [bytes([byte]) for byte in request]
-        self.assertEqual(self.server.exchange(*pieces, pause=0.001), [posted(b"hello"), posted(b"world")])
+        self.assertEqual(self.server.exchange(*pieces, pause=0.001, ends_after=2), [posted(b"hello"), posted(b"world")])
 
     def test_asks_for_a_body_that_the_client_holds_back(self):
         head, body = post(b"hello").split(b"\r\n\r\n")
@@ -129,7 +130,7 @@ class WithSmallLimits(ServerTest):
     )
 
     def check(self, fitting, answer, status, exceeding):
-        self.assertEqual(self.server.exchange(fitting + get(b"/next")), [answer, greeting(b"/next")])
+        self.assertEqual(self.server.exchange(fitting + get(b"/next"), ends_after=2), [answer, greeting(b"/next")])
         self.assertEqual(self.server.exchange(exceeding + GET), [refused(status)])
 
     def test_limits_the_request_line(self):
@@ -166,6 +167,7 @@ class WithSmallLimits(ServerTest):
 
 class WithShortTimes(ServerTest):
     seconds = 4
+    slack = 15
     watchdog = 60
     settings = dict(HEAD_SECONDS=seconds, BODY_SECONDS=seconds, MAX_WAIT_SECONDS=seconds)
 
@@ -209,6 +211,7 @@ class WithShortTimes(ServerTest):
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
             self.assertGreaterEqual(time.monotonic() - started, self.seconds)
+            self.assertLess(time.monotonic() - started, self.seconds + self.slack)
             self.assertEqual(connection.rest(), [refused(408)])
 
     def test_drops_a_client_that_reads_nothing(self):
@@ -222,6 +225,7 @@ class WithShortTimes(ServerTest):
                     sent = (sent + idle.socket.send(requests[sent:])) % len(requests)
                     was_blocked = False
                 except BlockingIOError:
+                    self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
                     served_meanwhile += was_blocked
                     was_blocked = True
                     time.sleep(0.05)
@@ -230,6 +234,7 @@ class WithShortTimes(ServerTest):
                     break
                 served += 1
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
+            self.assertGreaterEqual(time.monotonic() - started, self.seconds)
             self.assertEqual(other.end(), [])
             self.assertGreater(served_meanwhile, 0)
 
@@ -245,7 +250,7 @@ class StrictClient(unittest.TestCase):
                      b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n"):
+        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Date: Sun, 26 Dec 2026 00:00:00 GMT\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"HEAD")
 

@@ -7,6 +7,7 @@ import socket
 import subprocess
 import time
 from collections import namedtuple
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,13 +18,20 @@ MOST_UNREAD = 1 << 24
 GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
 STATUS_LINE = re.compile(rb"HTTP/1\.1 (\d{3}) [\t \x21-\x7e]*")
 FIELD = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[\t ]*((?:[\x21-\x7e](?:[\t \x21-\x7e]*[\x21-\x7e])?)?)[\t ]*")
-DATE = re.compile(rb"[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT")
+DATE = "%a, %d %b %Y %H:%M:%S GMT"
 
 Response = namedtuple("Response", "status closes body")
 
 
 class BadResponse(Exception):
     pass
+
+
+def is_date(value):
+    try:
+        return datetime.strptime(value, DATE).strftime(DATE) == value
+    except ValueError:
+        return False
 
 
 def first_response(written, method):
@@ -44,7 +52,7 @@ def first_response(written, method):
     connection = named.get(b"connection", [b"keep-alive"])[0]
     if connection not in (b"close", b"keep-alive"):
         raise BadResponse("a Connection that the server never writes {!r}".format(lines))
-    if not DATE.fullmatch(named.get(b"date", [b"Thu, 01 Jan 1970 00:00:00 GMT"])[0]):
+    if b"date" in named and not is_date(named[b"date"][0].decode()):
         raise BadResponse("malformed Date {!r}".format(lines))
     status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
     if status not in (100, 200) and not 400 <= status <= 599:
@@ -100,14 +108,20 @@ class Connection:
 
     def end(self):
         """The responses that come although no more were asked for."""
-        self.socket.shutdown(socket.SHUT_WR)
-        return self.rest()
+        return self.rest(ends_after=0)
 
-    def rest(self, methods=(), most=10000):
-        """All responses up to the end, where `methods` are those of the first requests."""
+    def rest(self, methods=(), most=10000, ends_after=None):
+        """All responses up to the end, where `methods` are those of the first requests. The client ends its input once it has
+        read as many responses as `ends_after`."""
         methods, found = iter(methods), []
         method = next(methods, b"GET")
         while True:
+            if len(found) == ends_after:
+                try:
+                    self.socket.shutdown(socket.SHUT_WR)
+                except OSError as error:
+                    if error.errno not in GONE:
+                        raise
             response = self.response(method)
             if response is None:
                 return found
@@ -148,7 +162,7 @@ class Server:
         self.process.kill()
         self.process.wait()
 
-    def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends=True):
+    def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0):
         """The responses to the pieces, until the server closes the connection."""
         with self.connect() as connection:
             try:
@@ -156,9 +170,7 @@ class Server:
                     connection.send(piece)
                     if pause:
                         time.sleep(pause)
-                if ends:
-                    connection.socket.shutdown(socket.SHUT_WR)
             except OSError as error:
                 if error.errno not in GONE:
                     raise
-            return connection.rest(methods, most)
+            return connection.rest(methods, most, ends_after)

@@ -150,7 +150,9 @@ def fault(server, stream, pieces):
         wanted.append(REFUSED._replace(status=expected.status))
     allowed = [wanted] if expected.certain else [wanted, wanted + [REFUSED]]
     for sent, how in (([stream], "whole"), (pieces, "in pieces, unlike whole")):
-        found = server.exchange(*sent, methods=methods, most=len(wanted) + 1, pause=0.0 if len(sent) == 1 else 0.0005)
+        ends_after = None if expected.closes or expected.status else len(wanted)
+        pause = 0.0 if len(sent) == 1 else 0.0005
+        found = server.exchange(*sent, methods=methods, most=len(wanted) + 1, pause=pause, ends_after=ends_after)
         if found not in allowed:
             return "{} instead of {} when it came {}".format(found, " or ".join(map(str, allowed)), how)
         allowed = [found]
