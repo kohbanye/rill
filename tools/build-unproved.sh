@@ -17,8 +17,12 @@ base=$(realpath "$(bazel info output_base)")
 name=$(basename "$directory")
 target=//$directory:$name
 standard=(core os access heap global alloc std)
-own_libraries="filter('^//', kind('_library rule', deps($target))) except filter('[.]tests$', deps($target))"
-libraries=$(bazel query --order_output=deps "$own_libraries" | tac)
+used="$target" before=
+while [ "$used" != "$before" ]; do
+  before=$used
+  used=$(bazel query "filter('^//', set($before) union labels(deps, set($before)))")
+done
+libraries=$(bazel query --order_output=deps "deps($target) intersect (set($used) except $target)" | tac)
 direct=$(bazel query "labels(deps, $target)")
 main=$(bazel query "labels(root, $target)")
 main=${main#//}

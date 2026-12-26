@@ -57,7 +57,7 @@ The rows on the thread-per-core runtime, cancellation, `router!` and `Service::c
 
 | Decision | Why |
 |---|---|
-| **Pure state machines, thin drivers.** Parsers, serializers, routing and protocol state machines are `#[total]` code with no I/O. Only `rill-server` and `rill-db` make system calls. | Most proofs then need no reasoning about I/O. |
+| **Pure state machines, thin drivers.** Parsers, serializers, routing and protocol state machines are `#[total]` code with no I/O. Of the packages, only `rill-server` and `rill-db` make system calls. A program may make more, such as writing an error, and its `main` states them. | Most proofs then need no reasoning about I/O. |
 | **Readiness is a hint.** The reactor is correct whatever `epoll_wait` returns; spurious readiness ends in `EAGAIN`. | Rattle does not model what epoll means, and the theorem should not depend on the kernel being right about readiness. |
 | **epoll, not io_uring.** | With readiness, a system call completes inside `poll`, so cancelling a future loses no data. Rattle also has no io_uring or mmap. |
 | **Thread-per-core runtime.** Each core runs its own event loop, run queue and timers, with its own `SO_REUSEPORT` listener. | Task state needs no atomics, so its invariants are sequential proofs. Work stealing is left for later (REQ-RT-015). |
