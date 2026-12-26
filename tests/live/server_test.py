@@ -9,6 +9,7 @@ they are no soak test, and one machine is client and server.
 
 import selectors
 import socket
+import struct
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -293,6 +294,28 @@ class StrictClient(unittest.TestCase):
         for length in range(len(whole)):
             self.assertIsNone(first_response(whole[:length], b"GET"))
         self.assertEqual(first_response(whole + b"HTTP", b"GET"), (Response(200, False, b"ab"), len(whole)))
+
+    def test_accepts_a_reset_only_after_a_response_that_closes(self):
+        def answer_and_reset(listener, answer):
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(1)
+                connection.sendall(answer)
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        for pieces in ([b"a"], [b"a"] * 2, [b"a"] * 4):
+            for answer, is_accepted in ((b"", False), (ok + b"\r\n", False), (ok + b"Connection: close\r\n\r\n", True)):
+                with self.subTest(pieces=len(pieces), answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
+                    server = Server.__new__(Server)
+                    server.port = listener.getsockname()[1]
+                    with ThreadPoolExecutor(1) as other:
+                        other.submit(answer_and_reset, listener, answer)
+                        if is_accepted:
+                            self.assertEqual(server.exchange(*pieces, pause=0.1), [Response(200, True, b"")])
+                        else:
+                            with self.assertRaises(BadResponse):
+                                server.exchange(*pieces, pause=0.1)
 
 
 if __name__ == "__main__":

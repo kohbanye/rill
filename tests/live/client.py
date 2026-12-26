@@ -79,6 +79,7 @@ class Connection:
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.received = bytearray()
         self.deadline = time.monotonic() + LONGEST_CONNECTION
+        self.was_reset = False
 
     def __enter__(self):
         return self
@@ -132,13 +133,16 @@ class Connection:
                 except OSError as error:
                     if error.errno not in GONE:
                         raise
+                    self.was_reset = True
             try:
                 response = self.response(method)
             except Reset:
-                if self.received or not found or not found[-1].closes:
+                if self.received:
                     raise
-                return found
+                self.was_reset, response = True, None
             if response is None:
+                if self.was_reset and not (found and found[-1].closes):
+                    raise Reset("reset after {}".format(found[-1:]))
                 return found
             if found and found[-1].closes:
                 raise BadResponse("{} after a response that closes".format(response))
@@ -228,4 +232,5 @@ class Server:
             except OSError as error:
                 if error.errno not in GONE:
                     raise
+                connection.was_reset = True
             return connection.rest(methods, most, ends_after, then)
