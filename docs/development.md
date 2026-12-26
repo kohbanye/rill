@@ -72,7 +72,7 @@ python3 tests/live/soak.py --minutes 480 --notes
 
 It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
 `policy.py` fails on:
 
