@@ -3,10 +3,10 @@
 
 The server is `echo_server`, so its answers show what it took for a request. For each stream, it has to answer the requests
 that are whole and valid, each once and in order, and no others. Then it closes the connection, after a refusal if one is
-due. It has to do the same when the stream comes in pieces. The client ends its input at once after a whole stream, and
-after the last answer to one in pieces, or not at all if the server has to close. After a stream of whole requests it
-also sends one more, on the same connection. If the stream ends in the middle of a line, `reference.py` doesn't tell
-whether a refusal is due, and the server may do either.
+due. It has to do the same when the stream comes in pieces. The client ends its input at once after a whole stream.
+After one in pieces it waits for the last answer, or for the end if the server has to close, and if all requests were
+whole, it asks for one more on the same connection. If the stream ends in the middle of a line, `reference.py` doesn't
+tell whether a refusal is due, and the server may do either.
 
 Most requests have a target of their own, so that a swapped or repeated answer shows. Between requests with the same
 answer, as damage makes some, and HEAD, whose answer shows nothing, only the number of answers counts.
@@ -153,17 +153,16 @@ def fault(server, stream, pieces):
     if expected.status:
         wanted.append(REFUSED._replace(status=expected.status))
     allowed = [wanted] if expected.certain else [wanted, wanted + [REFUSED]]
+    whole = server.exchange(stream, methods=methods, most=len(wanted) + 1)
+    if whole not in allowed:
+        return "{} instead of {}".format(whole, " or ".join(map(str, allowed)))
+
     last = None if expected.closes or expected.status else len(wanted)
     is_complete = expect(stream + PROBE, MOST_BODY).answered == expected.answered + [(b"GET", b"/probe", b"")]
-    for sent, pause, ends_after, how in (([stream], 0.0, 0, "whole"), (pieces, 0.0005, last, "in pieces, unlike whole")):
-        found = server.exchange(*sent, methods=methods, most=len(wanted) + 1, pause=pause, ends_after=ends_after)
-        if found not in allowed:
-            return "{} instead of {} when it came {}".format(found, " or ".join(map(str, allowed)), how)
-        allowed = [found]
-    if is_complete:
-        found = server.exchange(stream, methods=methods, most=len(wanted) + 2, ends_after=last, then=PROBE)
-        if found != wanted + [Response(200, False, b"GET /probe\n")]:
-            return "{} instead of {} and an answer to one more request".format(found, wanted)
+    then, answer = (PROBE, [Response(200, False, b"GET /probe\n")]) if is_complete else (b"", [])
+    found = server.exchange(*pieces, methods=methods, most=len(wanted) + 2, pause=0.0005, ends_after=last, then=then)
+    if found != whole + answer:
+        return "{} instead of {} when it came in pieces".format(found, whole + answer)
     return None
 
 

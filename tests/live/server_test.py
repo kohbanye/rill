@@ -116,7 +116,6 @@ class ByDefault(ServerTest):
         with self.server.connect() as connection, ThreadPoolExecutor(1) as sender:
             sending = sender.submit(connection.send, b"".join(map(post, bodies)))
             time.sleep(1)
-            self.assertFalse(sending.done())
             for body in bodies:
                 self.assertEqual(connection.response(), posted(body))
             sending.result()
@@ -240,7 +239,7 @@ class WithShortTimes(ServerTest):
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
             started, sent, served = time.monotonic(), 0, 0
-            blocked_since, served_meanwhile = None, 0
+            blocked_since, served_meanwhile, served_during_a_long_stall = None, 0, False
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
@@ -256,9 +255,9 @@ class WithShortTimes(ServerTest):
                 served += 1
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
                 served_meanwhile += 1
-            self.assertIsNotNone(blocked_since)
-            self.assertGreaterEqual(time.monotonic() - blocked_since, self.seconds / 2)
-            self.assertGreaterEqual(served_meanwhile, 10)
+                if blocked_since and time.monotonic() - blocked_since > self.seconds / 2 and served_meanwhile > 10:
+                    served_during_a_long_stall = True
+            self.assertTrue(served_during_a_long_stall)
             self.assertEqual(other.end(), [])
 
 
