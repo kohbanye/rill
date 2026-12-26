@@ -90,7 +90,7 @@ class ByDefault(ServerTest):
     def test_does_not_answer_what_is_cut_off(self):
         whole = post(b"12345")
         for length in range(1, len(whole)):
-            self.assert_answers(GET, whole[:length], answers=[GREETING])
+            self.assertEqual(self.server.exchange(GET, get(b"/last") + whole[:length], ends_after=0), [GREETING, greeting(b"/last")])
 
     def test_reads_requests_that_come_byte_by_byte(self):
         request = post(b"hello") + CHUNKED + b"2\r\nwo\r\n3\r\nrld\r\n0\r\n\r\n"
@@ -191,10 +191,11 @@ class WithShortTimes(ServerTest):
                 if start == held_back:
                     self.assertEqual(connection.response().status, 100)
                 pending.register(connection.socket, selectors.EVENT_READ, (connection, starts[start]))
-            served_meanwhile = 0
+            served = served_meanwhile = 0
             while pending.get_map():
                 self.assertLess(time.monotonic() - started, self.watchdog)
-                target = b"/%d" % served_meanwhile
+                served += 1
+                target = b"/%d" % served
                 self.assertEqual(other.ask(get(target)), greeting(target))
                 ended = pending.select(timeout=0.05)
                 if not ended:
@@ -204,6 +205,7 @@ class WithShortTimes(ServerTest):
                     connection, wanted = key.data
                     self.assertEqual(connection.rest(), wanted)
                     pending.unregister(key.fileobj)
+            self.assertEqual(other.end(), [])
             self.assertGreater(served_meanwhile, 0)
 
     def test_gives_a_client_that_sends_slowly_no_more_time(self):
