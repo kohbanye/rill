@@ -32,6 +32,19 @@ bazel build //examples/hello
 
 Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in `user.bazelrc`, which is not checked in.
 
+## Building without proofs
+
+While you work on the code of a program, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
+
+```sh
+directory=$(mktemp -d)
+tools/build-unproved.sh examples/users "$directory/users" && "$directory/users"
+```
+
+It still checks types and ownership. Nothing else is guaranteed of the result, not even memory safety, so don't deploy it. A change is merged only with a verified build, which `bazel build //...` runs.
+
+While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what your edits reach and prints the goals that are open. It gives no verdict either.
+
 ## CI
 
 | Workflow | Runs on | Does |
