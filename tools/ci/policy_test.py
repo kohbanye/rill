@@ -33,7 +33,7 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
             passing=["// todo!()", "/* todo!() */", "/* /* */ todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
-            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())'],
+            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', 'cr#"a"b"#; todo!("c")'],
         )
 
     def test_finds_libraries_that_may_panic(self):
@@ -54,7 +54,7 @@ class PolicyTest(unittest.TestCase):
 
     def test_checks_the_arguments_of_rules(self):
         self.check(
-            policy.rule_problems, "experiments/a/BUILD",
+            policy.rule_problems, "apps/a/BUILD",
             passing=[
                 "load('@rattle//bazel:rules.bzl', 'rattle_library', 'rattle_binary')", "rattle_library(name = 'a', cc_deps = None)",
                 "rattle_binary(name = 'a', axioms = ['Known'], proved = True)",
@@ -69,9 +69,10 @@ class PolicyTest(unittest.TestCase):
 
     def test_refuses_what_it_can_not_check(self):
         self.check(
-            policy.rule_problems, "benchmarks/a/BUILD",
+            policy.rule_problems, "BUILD",
             failing=[
-                "rattle_library('a')", "rattle_library(name = 'a', **MORE)", "rattle_library(name = 'a', deps = DEPS)",
+                "rattle_library('a')", "rattle_library(name = 'a', root = 'other.rt')", "rattle_binary(name = 'a', tags = ['manual'])",
+                "rattle_library(name = 'a', **MORE)", "rattle_library(name = 'a', deps = DEPS)",
                 "rattle_library(name = 'a', deps = ['//packages/' + 'high:a'])", "rule = rattle_library",
                 "load('@rattle//bazel:rules.bzl', lib = 'rattle_library')", "load('@rattle//bazel:rules.bzl', 'rattle_join')",
                 "rattle_join(name = 'a', crate = ':b', image = ':c')", "antt_library(name = 'a', axioms = ['Known'])",
@@ -91,8 +92,8 @@ class PolicyTest(unittest.TestCase):
                     "rattle_library(name = 'a', visibility = ['//packages/high:__pkg__'])",
                 ],
                 failing=[
-                    rule("//packages/other:a"), rule("//packages/high:a"), rule("//packages/new:a"), rule("@@//packages/high:a"),
-                    "rattle_test(name = 'a', crate = '//packages/high:a')", "rattle_library(name = 'a', logic = '//packages/high:a')",
+                    rule("//packages/other:a"), rule("//packages/high:a"), rule("//packages/new:a"), rule("@@//packages/high:a"), rule("//tools:a"),
+                    "rattle_test(name = 'a', crate = '//packages/high:a')", "rattle_library(name = 'a', test_deps = ['//packages/high:a'])",
                 ],
             )
         self.check(policy.layer_problems, "packages/new/BUILD", failing=[""])

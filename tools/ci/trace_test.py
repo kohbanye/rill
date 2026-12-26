@@ -16,7 +16,7 @@ class CitedIn(unittest.TestCase):
     def test_reports_what_is_no_list(self):
         for text in (
             "", "REQ-WEB-99", "REQ-WEB-0011", "REQ-web-001", "req-web-001", "REQ_WEB-001", "REQ-WEB-001a", "REQ-AREA-NNN", "WEB-001",
-            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002",
+            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002",
         ):
             tag = "{} {}".format(TAG, text).strip()
             self.assertEqual(cited_in("-- " + tag)[1], [tag])

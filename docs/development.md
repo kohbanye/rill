@@ -52,7 +52,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | `todo!` or `unimplemented!` in such a library | REQ-VER-007 |
 | `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
-| Anything in a `BUILD.bazel` but `rattle_library`, `rattle_binary` and `rattle_test` with named, literal arguments, since it can't be checked for the above | |
+| Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
 | A workflow that uses an action by a tag instead of a commit | REQ-NFR-008 |
 
 `wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
