@@ -9,7 +9,7 @@ use crate::link::{Link, Question, Told};
 use crate::underway::{OpenQuestion, Standing};
 use crate::{Config, Connection, catch_up, event_once, file_of, send, settle, EPOLLIN, EPOLLOUT, EPOLL_CTL_ADD, EPOLL_CTL_MOD, LONGEST_WAIT, SECOND};
 
-ghost { from Rattle.std.specs.System.Io use Exchange };
+ghost { from Rattle.std.specs.System.Io use Exchange, Reads, Writes };
 ghost { from Rattle.rill_http.specs.BodyFraming use Framing };
 ghost { from Rattle.rill_http.specs.Requests use accept };
 ghost { from Rattle.rill_http.specs.Connection use is_framed };
@@ -152,10 +152,10 @@ impl Watch {
         if is_wrong && !adds {
             self.is_missing = true;
         }
-        self.is_armed = answer == 0;
+        self.is_armed = answer >= 0;
         self.sends = sends;
         if answer < 0 && (!is_wrong || self.is_there && self.is_missing) {
-            self.refusal = Some((-answer) as usize);
+            self.refusal = Some((-(answer + 1)) as usize + 1);
         }
     }
 
@@ -194,8 +194,46 @@ fn arm(poller: u32, open_one: &OpenQuestion, watch: &mut Watch)
     }
 }
 
-/// Turns to a question: writes once if there is something to write, reads once if epoll reported the socket or the database has been silent
-/// for too long, gives up if it still is, and has epoll watch for what the question needs otherwise.
+/// Writes what is left of a question once, unless epoll is yet to report room for it or the server has just written.
+/// @req REQ-WEB-008, REQ-HTTP-025
+fn try_sending(open_one: OpenQuestion, watch: &mut Watch) -> Standing
+    requires { watch.old.refusal ≡ None }
+    always io {
+        specs.Own (λ calls. (specs.may_send watch.old ≡ true) × (is_sending open_one.inquiry ≡ true)
+          × Writes open_one.inquiry.session.file open_one.inquiry.unsent io.old calls) io.log
+    }
+    ensures io { specs.TriesSending open_one watch.old io.old result watch.new io.new }
+{
+    if !open_one.is_sending() || watch.has_written || (watch.is_armed && !watch.is_due && !watch.is_reported) {
+        return Standing::Waits(open_one);
+    }
+    let (standing, has_moved) = open_one.send();
+    watch.after_moving(has_moved, false);
+    standing
+}
+
+/// Reads what came for a question once, if epoll reported its socket or the database has been silent for too long, but not before the
+/// server has tried to write what is left of the question.
+/// @req REQ-WEB-008, REQ-HTTP-025
+fn try_listening(open_one: OpenQuestion, watch: &mut Watch) -> Standing
+    requires { watch.old.refusal ≡ None }
+    always io {
+        specs.Own (λ calls. (specs.may_listen (is_sending open_one.inquiry) watch.old ≡ true)
+          × Reads open_one.inquiry.session.file 16384 io.old calls) io.log
+    }
+    ensures io { specs.TriesListening open_one watch.old io.old result watch.new io.new }
+{
+    if watch.has_read || (!watch.is_reported && !watch.is_due) || (open_one.is_sending() && !watch.has_written) {
+        return Standing::Waits(open_one);
+    }
+    let (standing, has_moved) = open_one.listen();
+    watch.after_moving(has_moved, true);
+    standing
+}
+
+/// Turns to a question: writes once if there is something to write, before it reads or, if what it reads is in the way, after that; reads
+/// once if epoll reported the socket or the database has been silent for too long; gives up if it still is; and has epoll watch for what
+/// the question needs otherwise.
 /// @req REQ-WEB-008, REQ-HTTP-025
 fn attend_question(poller: u32, open_one: OpenQuestion, watch: &mut Watch) -> Standing
     requires { specs.IsTurnable (is_sending open_one.inquiry) watch.old }
@@ -206,23 +244,18 @@ fn attend_question(poller: u32, open_one: OpenQuestion, watch: &mut Watch) -> St
           → (specs.is_tended (is_sending left.inquiry) watch.new ≡ true) × specs.IsTurnable (is_sending left.inquiry) watch.new
     }
 {
-    let mut open_one = open_one;
-    if open_one.is_sending() && !watch.has_written && (!watch.is_armed || watch.is_due) {
-        let (standing, has_moved) = open_one.send();
-        watch.after_moving(has_moved, false);
-        match standing {
-            Standing::Waits(left) => open_one = left,
-            Standing::Answered(link, told) => return Standing::Answered(link, told),
-        }
-    }
-    if !watch.has_read && (watch.is_reported || watch.is_due) && (!open_one.is_sending() || watch.has_written) {
-        let (standing, has_moved) = open_one.listen();
-        watch.after_moving(has_moved, true);
-        match standing {
-            Standing::Waits(left) => open_one = left,
-            Standing::Answered(link, told) => return Standing::Answered(link, told),
-        }
-    }
+    let begun = match try_sending(open_one, watch) {
+        Standing::Waits(left) => left,
+        Standing::Answered(link, told) => return Standing::Answered(link, told),
+    };
+    let heard = match try_listening(begun, watch) {
+        Standing::Waits(left) => left,
+        Standing::Answered(link, told) => return Standing::Answered(link, told),
+    };
+    let open_one = match try_sending(heard, watch) {
+        Standing::Waits(left) => left,
+        Standing::Answered(link, told) => return Standing::Answered(link, told),
+    };
     if watch.is_due {
         return open_one.give_up(Lost::TimedOut);
     }
