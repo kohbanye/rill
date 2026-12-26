@@ -1,0 +1,72 @@
+-- @req REQ-WEB-013, REQ-NFR-004
+-- Middleware around a handler that may ask questions before it replies. Each does to the replies what `Middleware` and `Metering` say
+-- of one that wraps a service without questions. The questions are the inner handler's, and pass unchanged.
+from RattleGenerated.Prelude use Bool, None, Option, Some, [], cond, false, leb, length, true, ℕ, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request, is_framed
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.specs.AskingAccess use refuses
+from Rattle.rill_web.specs.Metering use Metrics, Tally, asks_metrics, counted, metrics_answer
+from Rattle.rill_web.specs.Middleware use CorsPolicy, allowed_origin, decorated, is_preflight, preflight_reply
+from Rattle.rill_web.specs.Replies use status_reply
+
+-- A request whose content is longer than `max` gets a 413 before any question, and leaves the journal as it is.
+abbrev pub limited_moves : {Journal Question Told : Type 0} → (max : ℕ) → Moves Journal Question Told → Moves Journal Question Told
+limited_moves max inner before request turns move after =
+  cond (leb (length request.body) max) (inner before request turns move after) (refuses (status_reply 413) turns before move after)
+
+abbrev pub limited_waits : {Question Told Waiting : Type 0} → (max : ℕ) → Awaits Question Told Waiting → Awaits Question Told Waiting
+limited_waits max waits waiting request before question =
+  (leb (length request.body) max ≡ true) × waits waiting request before question
+
+-- The inner handler's question as it is, or its reply with the CORS fields.
+abbrev pub decorates : {Journal Question Told : Type 0} → CorsPolicy → (origin : Option Bytes) → Moves Journal Question Told
+  → Moves Journal Question Told
+decorates policy origin inner before request turns (asks question) after = inner before request turns (asks question) after
+decorates policy origin inner before request turns (replies reply) after =
+  (given : Reply) × inner before request turns (replies given) after × (is_framed given ≡ true) × (reply ≡ decorated policy origin given)
+
+-- Whether the CORS service answers by itself: a preflight from an allowed origin.
+abbrev pub answers_preflight : CorsPolicy → Request → Bool
+answers_preflight policy request = elim (allowed_origin policy request) [ None ↦ false | Some _ ↦ is_preflight request ]
+
+-- As `cors`: a preflight from an allowed origin is answered before any question.
+abbrev pub cors_moves : {Journal Question Told : Type 0} → CorsPolicy → Moves Journal Question Told → Moves Journal Question Told
+cors_moves policy inner before request turns move after =
+  elim (allowed_origin policy request) [
+    None ↦ decorates policy None inner before request turns move after
+  | Some origin ↦
+      cond (is_preflight request) (refuses (preflight_reply policy origin) turns before move after)
+        (decorates policy (Some origin) inner before request turns move after)
+  ]
+
+-- What is kept while the inner handler waits is the origin that the reply will allow, and what the handler keeps.
+abbrev pub cors_waits : {Question Told Waiting : Type 0} → CorsPolicy → Awaits Question Told Waiting
+  → Awaits Question Told (Option Bytes × Waiting)
+cors_waits policy waits kept request before question =
+  (allowed_origin policy request ≡ kept.0) × (answers_preflight policy request ≡ false) × waits kept.1 request before question
+
+-- The step that the CORS service makes of the inner handler's.
+abbrev pub decorated_step : {Question Waiting : Type 0} → CorsPolicy → (origin : Option Bytes) → Step Question Waiting Reply
+  → Step Question (Option Bytes × Waiting) Reply
+decorated_step policy origin (Asks question waiting) = Asks question (origin, waiting)
+decorated_step policy origin (Replies reply) = Replies (decorated policy origin reply)
+
+-- As `metered`: a request for `/metrics` is answered before any question. Only the reply of any other request is counted.
+abbrev pub metered_moves : {Journal Question Told : Type 0} → Moves Journal Question Told → Moves (Metrics Journal) Question Told
+metered_moves inner before request turns move after =
+  cond (asks_metrics request) (refuses (metrics_answer request.head.method before.tally) turns before move after)
+    (inner before.journal request turns move after.journal
+      × elim move [
+          asks _ ↦ after.tally ≡ before.tally
+        | replies reply ↦ after.tally ≡ counted reply.head.status before.tally
+        ])
+
+-- The numbers after a step: a question counts nothing.
+abbrev pub counted_step : {Question Waiting : Type 0} → Step Question Waiting Reply → Tally → Tally
+counted_step (Asks _ _) before = before
+counted_step (Replies reply) before = counted reply.head.status before
+
+abbrev pub metered_waits : {Question Told Waiting : Type 0} → Awaits Question Told Waiting → Awaits Question Told Waiting
+metered_waits waits waiting request before question = (asks_metrics request ≡ false) × waits waiting request before question

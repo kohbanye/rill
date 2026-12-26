@@ -1,5 +1,5 @@
 use core::marker::Model;
-use rill_http::{Field, Reply, Request, Respond, ResponseHead, count_named, is_named, is_tchar};
+use rill_http::{Consult, Field, Reply, Request, Respond, ResponseHead, Step, count_named, is_named, is_tchar};
 
 use crate::reply::{IntoReply, Status};
 use crate::router::{owned, same};
@@ -26,6 +26,27 @@ impl<J, S: Respond<J> + Drop> Respond<J> for Limited<S> {
         } else {
             Status::content_too_large().into_reply()
         }
+    }
+}
+
+/// The same around a handler that asks: a 413 comes before any question.
+/// @req REQ-WEB-013
+impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Limited<S> {
+    type Waiting = S::Waiting;
+
+    ghost moves = { λ limited. specs.limited_moves limited.1 (S-Consult.moves limited.0) };
+    ghost waits = { λ limited. specs.limited_waits limited.1 (S-Consult.waits limited.0) };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, S::Waiting> {
+        if request.body.len() <= self.max {
+            self.inner.begin(journal, request)
+        } else {
+            Step::Replies(Status::content_too_large().into_reply())
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
+        self.inner.resume(journal, waiting, told)
     }
 }
 
@@ -90,6 +111,53 @@ impl<J, S: Respond<J> + Drop> Respond<J> for Cors<S> {
                 }
             }
         }
+    }
+}
+
+/// What `Cors` keeps while its inner handler waits for an answer: the origin that the reply will allow, if any.
+#[derive(Drop)]
+pub struct CorsWaiting<Waiting> {
+    origin: Option<Vec<u8>>,
+    inner: Waiting,
+}
+
+impl<Waiting> Model for CorsWaiting<Waiting> {
+    ghost Value = { Option (List ℕ) × Waiting };
+    ghost CorsWaiting = { λ origin inner. (origin, inner) };
+}
+
+/// The same around a handler that asks: a preflight is answered before any question.
+/// @req REQ-WEB-013
+impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Cors<S> {
+    type Waiting = CorsWaiting<S::Waiting>;
+
+    ghost moves = { λ cors. specs.cors_moves cors.0 (S-Consult.moves cors.1) };
+    ghost waits = { λ cors. specs.cors_waits cors.0 (S-Consult.waits cors.1) };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, CorsWaiting<S::Waiting>> {
+        let origin = allowed_origin(&self.policy, request);
+        if is_preflight(request) {
+            if let Some(origin) = origin {
+                return Step::Replies(preflight_reply(&self.policy, origin));
+            }
+        }
+        decorated_step(&self.policy, origin, self.inner.begin(journal, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: CorsWaiting<S::Waiting>, told: Told) -> Step<Question, CorsWaiting<S::Waiting>> {
+        let CorsWaiting { origin, inner } = waiting;
+        decorated_step(&self.policy, origin, self.inner.resume(journal, inner, told))
+    }
+}
+
+fn decorated_step<Question, Waiting>(
+    policy: &CorsPolicy, origin: Option<Vec<u8>>, step: Step<Question, Waiting>,
+) -> Step<Question, CorsWaiting<Waiting>>
+    ensures { result ≡ specs.decorated_step policy.now origin step }
+{
+    match step {
+        Step::Asks(question, inner) => Step::Asks(question, CorsWaiting { origin, inner }),
+        Step::Replies(reply) => Step::Replies(decorated(policy, origin, reply)),
     }
 }
 
