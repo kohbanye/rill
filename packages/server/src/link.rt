@@ -20,13 +20,18 @@ pub enum AskFailure {
     /// The server has no database.
     NoDatabase,
     NotOpened(OpenFailure),
+    /// No connection could be opened for an earlier question of the same request. This one is not asked on a new one, which would
+    /// be outside of the transaction that the earlier one may have been meant to begin.
+    GivenUp,
+    /// It would begin a transaction in another, or end one where there is none. It was not asked.
+    OutOfPlace,
     Failed(QueryFailure),
 }
 
 pub type Told = Result<(Answer, Status), AskFailure>;
 
-/// The server's connection to the database. It is opened for the first question, and again for the next one after a failure
-/// or after a question that left a transaction open. It has no `Drop`: `close` ends it.
+/// The server's connection to the database. It is opened for the first question, and again for the first one of a request if
+/// `clear` closed it after an earlier one. It has no `Drop`: `close` ends it.
 ///
 /// All questions share the connection, whoever's request they are for. So what one of them changes for the session, itself or
 /// by a trigger, holds for the next ones: settings such as `search_path`, the role, temporary tables, advisory locks and `LISTEN`.
@@ -37,6 +42,7 @@ pub struct Link {
     password: Option<String>,
     rounds: Rounds,
     session: Option<Session>,
+    has_given_up: bool,
     ghost waits: { 0 < server.wait },
 }
 
@@ -47,10 +53,10 @@ impl Link {
         requires { 0 < server.wait }
         ensures {
             (result.server ≡ server) × (result.user ≡ user) × (result.database ≡ database) × (result.password ≡ password)
-              × (result.rounds ≡ rounds) × (result.session ≡ None)
+              × (result.rounds ≡ rounds) × (result.session ≡ None) × (result.has_given_up ≡ false)
         }
     {
-        Link { server, user, database, password, rounds, session: None }
+        Link { server, user, database, password, rounds, session: None, has_given_up: false }
     }
 
     /// A link that has not connected yet, to the database that the environment names. It is one connection, however many the
@@ -61,6 +67,7 @@ impl Link {
         ensures {
             (result.server ≡ settings.server) × (result.user ≡ settings.user) × (result.database ≡ settings.database)
               × (result.password ≡ settings.password) × (result.rounds ≡ settings.rounds) × (result.session ≡ None)
+              × (result.has_given_up ≡ false)
         }
     {
         let Settings { server, user, database, password, rounds, connections: _ } = settings;
@@ -80,7 +87,7 @@ impl Link {
             specs.Own (λ calls. (self.old.session ≡ None) × specs.Connects self.old io.old calls
               × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
         }
-        ensures { specs.SameLink self.old self.new × (self.new.session ≡ None) }
+        ensures { specs.SameLink self.old self.new × (self.new.session ≡ None) × (self.new.has_given_up ≡ self.old.has_given_up) }
         ensures io {
             specs.Reaches self.old io.old io.new result
               × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old io.new × specs.HasSession (specs.address_of self.old) result io.new)
@@ -100,7 +107,7 @@ impl Link {
             specs.Own (λ calls. (is_usable session ≡ false) × Departs session io.old calls
               × (HasOutside (specs.address_of self.old) session.file io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
         }
-        ensures { specs.SameLink self.old self.new }
+        ensures { specs.SameLink self.old self.new × (self.new.has_given_up ≡ self.old.has_given_up) }
         ensures io {
             specs.IsPutBack session self.new io.old io.new
               × (HasOutside (specs.address_of self.old) session.file io.old → specs.OnlyAsides (specs.address_of self.old) io.old io.new × specs.HasLink self.new io.new)
@@ -116,7 +123,35 @@ impl Link {
         }
     }
 
-    /// Asks the database, and waits for its answer.
+    fn keep(&mut self, session: Session)
+        requires { self.old.session ≡ None }
+        always io { specs.Own (λ _. ⊥) io.log }
+        ensures { specs.SameLink self.old self.new × (self.new.session ≡ Some session) × (self.new.has_given_up ≡ self.old.has_given_up) }
+        ensures io { io.old ≡ io.new }
+    {
+        if let Some(other) = self.session.replace(session) {
+            other.close();
+        }
+    }
+
+    /// Makes the connection ready for the next request: it closes one that failed or that is still in a transaction.
+    /// PostgreSQL then rolls back what it has not committed, which it may have done if the answer to a `COMMIT` was lost.
+    /// @req REQ-APP-002, REQ-DB-004, REQ-DB-005
+    pub fn clear(&mut self)
+        always io {
+            specs.Own (λ calls. specs.IsClearing self.old io.old calls
+              × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
+        }
+        ensures io { specs.Clears self.old self.new io.old io.new }
+    {
+        self.has_given_up = false;
+        if let Some(session) = self.session.take() {
+            self.put_back(session);
+        }
+    }
+
+    /// Asks the database, and waits for its answer. Until `clear`, all questions go to one connection, so they may be those of a
+    /// transaction. Once it has failed, or could not be opened, the others fail too.
     /// @req REQ-APP-002, REQ-WEB-004, REQ-DB-004
     pub fn ask(&mut self, question: &Question) -> Told
         always io {
@@ -127,12 +162,26 @@ impl Link {
             specs.AnswersBy self.old self.new io.old io.new question.now result
         }
     {
+        if self.has_given_up {
+            return Err(AskFailure::GivenUp);
+        }
         let mut session = match self.take_session() {
             Ok(session) => session,
-            Err(reason) => return Err(AskFailure::NotOpened(reason)),
+            Err(reason) => {
+                self.has_given_up = true;
+                return Err(AskFailure::NotOpened(reason));
+            }
         };
+        let before = session.status();
+        if !question.statement.fits(before) {
+            self.keep(session);
+            return Err(AskFailure::OutOfPlace);
+        }
         let answered = session.ask(question.statement.text(), question.statement.arguments(), question.limit);
-        self.put_back(session);
+        if !question.statement.settles(before, &answered) {
+            session.give_up();
+        }
+        self.keep(session);
         match answered {
             Ok(answer) => Ok(answer),
             Err(failure) => Err(AskFailure::Failed(failure)),
@@ -150,7 +199,7 @@ impl Link {
             specs.HasEnded self io.old io.new × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old io.new)
         }
     {
-        let Link { server: _, user: _, database: _, password: _, rounds: _, session } = self;
+        let Link { server: _, user: _, database: _, password: _, rounds: _, session, has_given_up: _ } = self;
         if let Some(session) = session {
             session.close();
         }
