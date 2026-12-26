@@ -17,19 +17,19 @@ base=$(realpath "$(bazel info output_base)")
 name=$(basename "$directory")
 target=//$directory:$name
 standard=(core os access heap global alloc std)
-in_packages="filter('^//packages/.*:rill_[a-z]*$', kind(rule, deps($target)))"
-packages=$(bazel query --order_output=deps "$in_packages" | tac)
+own_libraries="filter('^//', kind('_library rule', deps($target))) except filter('[.]tests$', deps($target))"
+libraries=$(bazel query --order_output=deps "$own_libraries" | tac)
 direct=$(bazel query "labels(deps, $target)")
-read -r -d "" -a packages <<< "$packages" || true
+read -r -d "" -a libraries <<< "$libraries" || true
 read -r -d "" -a direct <<< "$direct" || true
 
-bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${packages[@]}"
+bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${libraries[@]}"
 bin=$(bazel info bazel-bin)
 rattle=$base/external/rattle+/build/rattle
 
 crates=()
 for crate in "${standard[@]}"; do crates+=("$crate=$bin/external/rattle+/library/$crate/$crate.rti"); done
-for label in "${packages[@]}"; do
+for label in "${libraries[@]}"; do
   path=${label#//}
   crates+=("${label##*:}=$bin/${path/://}.rti")
 done
