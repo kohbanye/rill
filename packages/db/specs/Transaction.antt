@@ -3,13 +3,14 @@
 -- §54.2.3, §54.2.9 and `BEGIN`, `COMMIT`, `ROLLBACK`). That it ends at all is not stated here: a `Transaction` has no
 -- `Drop`, so the compiler refuses a program that loses one.
 from RattleGenerated.Prelude use
-  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, not, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Scram use rest_after
 from Rattle.rill_db.specs.Query use ask
 from Rattle.rill_db.specs.Session use AnsweredIn, AsksIn
 from Rattle.rill_db.types use
-  Begins, Broken, Commits, Committed, Nothing, Queries, RollsBack, table-Role as Role, table-Statement as Statement, Failed, Idle, InTransaction, NotBegun, Open, OutOfOrder, Over, ReadCommitted, Refused, Rejected, RepeatableRead,
+  Begins, NotSent, Unknowable, Broken, Commits, Committed, Nothing, Queries, RollsBack, transaction-Role as Role, table-Statement as Statement, Failed, Idle, InTransaction, NotBegun, Open, OutOfOrder, Over, ReadCommitted, Refused, Rejected, RepeatableRead,
   RolledBack, Serializable, Table, Unknown, query-Answer as Answer, wire-QueryFailure as QueryFailure,
   replies-Detail as Detail, replies-Status as Status, session-Session as Session, transaction-BeginFailure as BeginFailure,
   transaction-Ending as Ending, transaction-Isolation as Isolation, transaction-Transaction as Transaction
@@ -33,10 +34,12 @@ level ReadCommitted = [ 82, 69, 65, 68, 32, 67, 79, 77, 77, 73, 84, 84, 69, 68 ]
 level RepeatableRead = [ 82, 69, 80, 69, 65, 84, 65, 66, 76, 69, 32, 82, 69, 65, 68 ]
 level Serializable = [ 83, 69, 82, 73, 65, 76, 73, 90, 65, 66, 76, 69 ]
 
--- BEGIN ISOLATION LEVEL, and the level
+-- BEGIN ISOLATION LEVEL and a space
+abbrev pub begin_level : Bytes
+begin_level = [ 66, 69, 71, 73, 78, 32, 73, 83, 79, 76, 65, 84, 73, 79, 78, 32, 76, 69, 86, 69, 76, 32 ]
+
 abbrev pub begin_text : Isolation → Bytes
-begin_text isolation =
-  [ 66, 69, 71, 73, 78, 32, 73, 83, 79, 76, 65, 84, 73, 79, 78, 32, 76, 69, 86, 69, 76, 32 ] ++ level isolation
+begin_text isolation = begin_level ++ level isolation
 
 abbrev pub Told : Type 0
 Told = Result (Answer × Status) QueryFailure
@@ -107,26 +110,60 @@ told_ending (Rejected details (Some tag)) Idle = ending_named tag details
 told_ending (Rejected details None) Idle = RolledBack details
 told_ending _ _ = Unknown (Broken OutOfOrder)
 
--- Whether the server did with the transaction what the statement was for, or refused it and none is open.
-abbrev pub is_settled : Role → Answer → Status → Bool
-is_settled Queries _ _ = true
-is_settled Begins (Rejected _ _) status = is_idle status
-is_settled Begins (Table table) status = has_begun (Table table) status
-is_settled Begins Nothing _ = false
-is_settled Commits (Table table) status = is_idle status && is_end table.tag
-is_settled Commits (Rejected _ (Some tag)) status = is_idle status && is_end tag
-is_settled Commits (Rejected _ None) status = is_idle status
-is_settled Commits Nothing _ = false
-is_settled RollsBack (Table table) status = is_idle status && is_text rollback_text table.tag
-is_settled RollsBack _ _ = false
+abbrev pub begins_with : (wanted text : Bytes) → Bool
+begins_with wanted text = elim (rest_after wanted text) [ None ↦ false | Some _ ↦ true ]
 
-abbrev pub settles : Statement → Told → Bool
-settles statement (Ok (answer, status)) = is_settled statement.role answer status
-settles _ (Err _) = true
+-- SELECT, INSERT, UPDATE and DELETE, each with a space: what the statements of `Tables` begin with.
+abbrev pub is_query : (text : Bytes) → Bool
+is_query text =
+  begins_with [ 83, 69, 76, 69, 67, 84, 32 ] text || begins_with [ 73, 78, 83, 69, 82, 84, 32 ] text
+    || begins_with [ 85, 80, 68, 65, 84, 69, 32 ] text || begins_with [ 68, 69, 76, 69, 84, 69, 32 ] text
+
+-- @req REQ-DB-005
+-- What a statement does with a transaction. One with any other text is refused, so a transaction can't be begun or ended in another
+-- spelling.
+abbrev pub role_of : (text : Bytes) → Role
+role_of text =
+  cond (is_query text) Queries
+    (cond (begins_with begin_level text) Begins
+      (cond (is_text commit_text text) Commits (cond (is_text rollback_text text) RollsBack Unknowable)))
+
+-- @req REQ-DB-005
+-- `BEGIN` belongs outside of a transaction, and `COMMIT` and `ROLLBACK` in one, as far as the server last said.
+abbrev pub fits_in : Statement → (before : Status) → Bool
+fits_in statement before =
+  elim (role_of statement.text)
+    [ Queries ↦ true | Begins ↦ is_idle before | Commits ↦ not (is_idle before) | RollsBack ↦ not (is_idle before) | Unknowable ↦ false ]
+
+-- Whether the session is now where the statement leads. A query stays in the transaction, or outside of it. The others begin or end one,
+-- or the server refused them and none is open.
+abbrev pub is_settled : Role → (before : Status) → Answer → (after : Status) → Bool
+is_settled Queries before answer after = cond (is_idle before) (is_idle after) (not (leaves (Ok (answer, after))))
+is_settled Begins _ (Rejected _ _) after = is_idle after
+is_settled Begins _ (Table table) after = has_begun (Table table) after
+is_settled Begins _ Nothing _ = false
+is_settled Commits _ (Table table) after = is_idle after && is_end table.tag
+is_settled Commits _ (Rejected _ (Some tag)) after = is_idle after && is_end tag
+is_settled Commits _ (Rejected _ None) after = is_idle after
+is_settled Commits _ Nothing _ = false
+is_settled RollsBack _ (Table table) after = is_idle after && is_text rollback_text table.tag
+is_settled RollsBack _ (Rejected _ _) _ = false
+is_settled RollsBack _ Nothing _ = false
+is_settled Unknowable _ _ _ = false
+
+abbrev pub is_harmless : Role → Bool
+is_harmless Queries = true
+is_harmless _ = false
+
+-- After a failure the session is over, but for a question that was not sent. A `ROLLBACK` that was not sent leaves the transaction open.
+abbrev pub settles : Statement → (before : Status) → Told → Bool
+settles statement before (Ok (answer, after)) = is_settled (role_of statement.text) before answer after
+settles statement _ (Err NotSent) = is_harmless (role_of statement.text)
+settles _ _ (Err _) = false
 
 -- The session after a question, which can go on only if that was settled.
-abbrev pub settled : Statement → (heard : Session) → Told → Session
-settled statement heard told = cond (settles statement told) heard (shut heard)
+abbrev pub settled : Statement → (before : Status) → (heard : Session) → Told → Session
+settled statement before heard told = cond (settles statement before told) heard (shut heard)
 
 -- `text` was asked once on the session, and `out` is what `gives` makes of the answer.
 abbrev pub AskedOnce : {A : Type 0} (old : Session) (text : Bytes) (given : List (Option Bytes)) (limit : ℕ)

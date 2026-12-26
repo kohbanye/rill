@@ -1,8 +1,9 @@
 use crate::login::is_text;
 use crate::query::{Answer, Broken};
 use crate::replies::{Detail, Status};
+use crate::scram::rest_after;
 use crate::session::Session;
-use crate::table::{boundary, Role, Statement};
+use crate::table::{fixed, Statement};
 use crate::wire::QueryFailure;
 #[cfg(test)]
 use crate::query::Rows;
@@ -56,25 +57,25 @@ fn begin_text(isolation: Isolation) -> &'static str
 /// `rill-server`. `has_begun` reads the answer. Nothing makes such a program end the transaction, as a `Transaction` does.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn begin(isolation: Isolation) -> Statement
-    ensures { result ≡ specs.boundary (specs.begin_text isolation) types.Begins }
+    ensures { result ≡ specs.statement (specs.begin_text isolation) [] }
 {
-    boundary(begin_text(isolation), Role::Begins)
+    fixed(begin_text(isolation))
 }
 
 /// Asks to keep what the transaction did. `ending` reads the answer.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn commit() -> Statement
-    ensures { result ≡ specs.boundary specs.commit_text types.Commits }
+    ensures { result ≡ specs.statement specs.commit_text [] }
 {
-    boundary("COMMIT", Role::Commits)
+    fixed("COMMIT")
 }
 
 /// Asks to undo what the transaction did.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn rollback() -> Statement
-    ensures { result ≡ specs.boundary specs.rollback_text types.RollsBack }
+    ensures { result ≡ specs.statement specs.rollback_text [] }
 {
-    boundary("ROLLBACK", Role::RollsBack)
+    fixed("ROLLBACK")
 }
 
 /// Whether the answer to `begin` says that a transaction is open now. It tells whether this `BEGIN` began it only if the statement
@@ -117,11 +118,51 @@ pub fn ending(answer: Answer, status: Status) -> Ending
     }
 }
 
-fn is_settled(role: Role, answer: &Answer, status: Status) -> bool
-    ensures { result ≡ specs.is_settled role answer.now status }
+/// What a statement does with a transaction, by its text. The server only warns of a `BEGIN` in a transaction and of a `COMMIT`
+/// outside of one, and gives the same answers as when they do something.
+/// @req REQ-DB-005
+#[derive(Clone, Copy)]
+enum Role {
+    Queries,
+    Begins,
+    Commits,
+    RollsBack,
+    /// No `Statement` that a program can have.
+    Unknowable,
+}
+
+fn begins_with(wanted: &[u8], text: &[u8]) -> bool
+    ensures { result ≡ specs.begins_with wanted.now text.now }
+{
+    match rest_after(wanted, text) {
+        None => false,
+        Some(_) => true,
+    }
+}
+
+fn role_of(text: &[u8]) -> Role
+    ensures { result ≡ specs.role_of text.now }
+{
+    let is_query = begins_with(b"SELECT ", text) || begins_with(b"INSERT ", text) || begins_with(b"UPDATE ", text)
+        || begins_with(b"DELETE ", text);
+    if is_query {
+        Role::Queries
+    } else if begins_with(b"BEGIN ISOLATION LEVEL ", text) {
+        Role::Begins
+    } else if is_text(b"COMMIT", text) {
+        Role::Commits
+    } else if is_text(b"ROLLBACK", text) {
+        Role::RollsBack
+    } else {
+        Role::Unknowable
+    }
+}
+
+fn is_settled(role: Role, before: Status, answer: &Answer, status: Status) -> bool
+    ensures { result ≡ specs.is_settled role before answer.now status }
 {
     match role {
-        Role::Queries => true,
+        Role::Queries => if is_idle(before) { is_idle(status) } else { !leaves_by(answer, status) },
         Role::Begins => match answer {
             Answer::Rejected(_, _) => is_idle(status),
             _ => has_begun(answer, status),
@@ -136,20 +177,40 @@ fn is_settled(role: Role, answer: &Answer, status: Status) -> bool
             Answer::Table(table) => is_idle(status) && is_text(b"ROLLBACK", table.tag.as_slice()),
             _ => false,
         },
+        Role::Unknowable => false,
     }
 }
 
 impl Statement {
-    /// Whether the session can go on after this answer. It can't if the server didn't answer a statement that begins or ends a
-    /// transaction as it should, or if a transaction that was to be ended is still open. Then use `Session::give_up`, as a
-    /// `Transaction` does.
+    /// Whether this statement makes sense in a session with this status: outside of a transaction for `BEGIN`, and in one, which
+    /// may have failed, for `COMMIT` and `ROLLBACK`.
     /// @req REQ-DB-005
-    pub fn settles(&self, told: &Result<(Answer, Status), QueryFailure>) -> bool
-        ensures { result ≡ specs.settles self.now told.now }
+    pub fn fits(&self, before: Status) -> bool
+        ensures { result ≡ specs.fits_in self.now before }
     {
+        match role_of(self.text().as_bytes()) {
+            Role::Queries => true,
+            Role::Begins => is_idle(before),
+            Role::Commits | Role::RollsBack => !is_idle(before),
+            Role::Unknowable => false,
+        }
+    }
+
+    /// Whether a session with the status `before` can go on after this answer. It can't after a failure, except that of a query
+    /// that was not sent, nor if the session is not where the statement leads: a query stays in the transaction or outside of it,
+    /// and the others begin or end one. Then use `Session::give_up`, as a `Transaction` does.
+    /// @req REQ-DB-005
+    pub fn settles(&self, before: Status, told: &Result<(Answer, Status), QueryFailure>) -> bool
+        ensures { result ≡ specs.settles self.now before told.now }
+    {
+        let role = role_of(self.text().as_bytes());
         match told {
-            Ok((answer, status)) => is_settled(self.role, answer, *status),
-            Err(_) => true,
+            Ok((answer, status)) => is_settled(role, before, answer, *status),
+            Err(QueryFailure::NotSent) => match role {
+                Role::Queries => true,
+                _ => false,
+            },
+            Err(_) => false,
         }
     }
 }
@@ -195,13 +256,21 @@ fn is_end(tag: &[u8]) -> bool
     is_text(b"COMMIT", tag) || is_text(b"ROLLBACK", tag)
 }
 
+fn leaves_by(answer: &Answer, status: Status) -> bool
+    ensures { result ≡ specs.leaves (Ok (answer.now, status)) }
+{
+    match answer {
+        Answer::Table(table) => is_idle(status) || is_end(table.tag.as_slice()),
+        Answer::Rejected(_, Some(tag)) => is_idle(status) || is_end(tag.as_slice()),
+        _ => is_idle(status),
+    }
+}
+
 fn leaves(told: &Result<(Answer, Status), QueryFailure>) -> bool
     ensures { result ≡ specs.leaves told.now }
 {
     match told {
-        Ok((Answer::Table(table), status)) => is_idle(*status) || is_end(table.tag.as_slice()),
-        Ok((Answer::Rejected(_, Some(tag)), status)) => is_idle(*status) || is_end(tag.as_slice()),
-        Ok((_, status)) => is_idle(*status),
+        Ok((answer, status)) => leaves_by(answer, *status),
         Err(_) => false,
     }
 }
@@ -341,15 +410,25 @@ fn goes_on_only_after_a_settled_answer()
     panics_only_if { ⊤ }
 {
     let refused = |status: Status| Ok((Answer::Rejected(Vec::new(), None), status));
-    assert!(begin(Isolation::Serializable).settles(&told(b"BEGIN", Status::Open)));
-    assert!(!begin(Isolation::Serializable).settles(&told(b"BEGIN", Status::Idle)));
-    assert!(commit().settles(&told(b"COMMIT", Status::Idle)));
-    assert!(commit().settles(&told(b"ROLLBACK", Status::Idle)));
-    assert!(!commit().settles(&told(b"INSERT 0 1", Status::Idle)));
-    assert!(commit().settles(&refused(Status::Idle)));
-    assert!(!commit().settles(&refused(Status::Failed)));
-    assert!(rollback().settles(&told(b"ROLLBACK", Status::Idle)));
-    assert!(!rollback().settles(&told(b"COMMIT", Status::Idle)));
+    assert!(begin(Isolation::Serializable).settles(Status::Idle, &told(b"BEGIN", Status::Open)));
+    assert!(!begin(Isolation::Serializable).settles(Status::Idle, &told(b"BEGIN", Status::Idle)));
+    assert!(commit().settles(Status::Open, &told(b"COMMIT", Status::Idle)));
+    assert!(commit().settles(Status::Open, &told(b"ROLLBACK", Status::Idle)));
+    assert!(!commit().settles(Status::Open, &told(b"INSERT 0 1", Status::Idle)));
+    assert!(commit().settles(Status::Open, &refused(Status::Idle)));
+    assert!(!commit().settles(Status::Open, &refused(Status::Failed)));
+    assert!(rollback().settles(Status::Failed, &told(b"ROLLBACK", Status::Idle)));
+    assert!(!rollback().settles(Status::Failed, &told(b"COMMIT", Status::Idle)));
+    assert!(!rollback().settles(Status::Open, &Err(QueryFailure::NotSent)));
+    let query = fixed("SELECT 1");
+    assert!(query.settles(Status::Open, &told(b"SELECT 1", Status::Open)));
+    assert!(!query.settles(Status::Open, &told(b"SELECT 1", Status::Idle)));
+    assert!(!query.settles(Status::Open, &told(b"ROLLBACK", Status::Open)));
+    assert!(query.settles(Status::Idle, &told(b"SELECT 1", Status::Idle)));
+    assert!(query.settles(Status::Open, &Err(QueryFailure::NotSent)));
+    assert!(!query.settles(Status::Open, &Err(QueryFailure::Over)));
+    assert!(!commit().fits(Status::Idle) && commit().fits(Status::Failed));
+    assert!(!fixed("commit").fits(Status::Open));
     let still_open = match ending(Answer::Rejected(Vec::new(), None), Status::Failed) {
         Ending::Unknown(_) => true,
         _ => false,
