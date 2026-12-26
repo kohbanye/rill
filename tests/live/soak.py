@@ -16,14 +16,14 @@ import math
 import os
 import random
 import secrets
+import select
 import signal
-import socket
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 
-from client import ROOT, BadResponse, Response, Server
+from client import PATIENCE, ROOT, BadResponse, Response, Server
 from postgres import Postgres
 
 ROUND_SECONDS = 10
@@ -32,6 +32,7 @@ LEAST_ROUNDS = WARM_UP + 8
 CLIENTS = 16
 SECONDS_BETWEEN_VISITS = 0.01
 STALL_SECONDS = 8
+SECONDS_TO_REFUSE = 10
 SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT_SECONDS=60)
 SECONDS_TO_LEAVE = 10
 LATE = 1
@@ -108,17 +109,18 @@ class Echo:
 
 
 class Notes:
-    """Lists have all notes of earlier turns, and no others than those and the ones of this turn."""
+    """Lists have all notes of earlier turns, and no others than those and the ones of this turn. Of two lists of a turn, one was
+    made first, so the other has all that is in it."""
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
-    unread = get(b"/notes") * 2000
+    unread = get(b"/notes")
     health = Response(200, False, b"")
     first = Response(200, False, b"[]")
 
     def __init__(self, source):
         self.source = source
         self.asked = 0
-        self.kept, self.sent = set(), set()
+        self.kept, self.sent, self.lists = set(), set(), []
 
     @contextlib.contextmanager
     def serving(self):
@@ -153,12 +155,19 @@ class Notes:
             return response == wanted
         if (response.status, response.closes) != (200, False):
             return False
-        listed = [note["text"] for note in json.loads(response.body)]
-        return len(listed) == len(set(listed)) and self.kept <= set(listed) <= self.kept | self.sent
+        notes = json.loads(response.body)
+        if not isinstance(notes, list) or any(not isinstance(note, dict) or note.keys() != {"text"} for note in notes):
+            return False
+        listed = {note["text"] for note in notes}
+        self.lists.append(listed)
+        return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent
 
     def end_turn(self):
+        lists = sorted(self.lists, key=len)
+        if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
+            raise Failure("two lists of a turn each have a note that the other doesn't")
         self.kept |= self.sent
-        self.sent = set()
+        self.sent, self.lists = set(), []
         if len(self.kept) > 100 - 2 * CLIENTS:
             self.end()
 
@@ -183,7 +192,7 @@ def resident(server):
 
 
 class Times:
-    """How many replies took how long, to a sixteenth or so, in as little memory after hours as after minutes."""
+    """How many replies took how long, to 6 % or so, in as little memory after hours as after minutes."""
 
     def __init__(self):
         self.counts = Counter()
@@ -218,7 +227,7 @@ def check_ended(connection):
 
 def visit(server, load, source):
     """A client that comes for a moment. Some are wrong, and some leave in the middle. Only one of them sends a large body at a
-    time, so that the most that the server needs at once is about the same in every round."""
+    time, so that the most that the server needs at once is about the same in every round. Returns whether it got a reply."""
     kind = source.randrange(6)
     if kind == 0:
         with server.connect() as connection:
@@ -237,55 +246,85 @@ def visit(server, load, source):
     else:
         with server.connect() as connection:
             connection.send(get(b"/notes") * source.randrange(1, 50))
+    return kind not in (3, 5)
 
 
 def turn(connections, load, times):
     """Every client asks before the first one reads. Returns how long the slowest reply took."""
-    asked, longest = [], 0
+    asked, longest, ready = {}, 0, select.poll()
     for connection in connections:
         requests = load.requests()
         connection.refuse_early_answers()
         started = time.monotonic()
         connection.send(b"".join(request for request, _ in requests))
-        asked.append((connection, started, [wanted for _, wanted in requests]))
-    for connection, started, answers in asked:
-        for wanted in answers:
-            response = connection.response()
-            passed = time.monotonic() - started
-            if response is None or not load.is_right(response, wanted):
-                raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
-            times.add(passed)
-            longest = max(longest, passed)
+        asked[connection.socket.fileno()] = connection, started, [wanted for _, wanted in requests]
+        ready.register(connection.socket, select.POLLIN)
+    while asked:
+        came = ready.poll(1000 * PATIENCE)
+        if not came:
+            raise Failure("{} clients got no reply in {} s".format(len(asked), PATIENCE))
+        for number, _ in came:
+            ready.unregister(number)
+            connection, started, answers = asked.pop(number)
+            for wanted in answers:
+                response = connection.response()
+                passed = time.monotonic() - started
+                if response is None or not load.is_right(response, wanted):
+                    raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
+                times.add(passed)
+                longest = max(longest, passed)
     load.end_turn()
     return longest
 
 
+class Unread:
+    """A client that asks again and again and reads nothing, so that the server can't write the rest of a reply."""
+
+    def __init__(self, server, request):
+        self.server = server
+        self.connection = server.connect()
+        self.connection.socket.setblocking(False)
+        self.request = memoryview(request)
+        self.sent = 0
+
+    def ask_more(self):
+        with contextlib.suppress(BlockingIOError):
+            self.sent += self.connection.socket.send(self.request[self.sent % len(self.request) :])
+
+    def check_stalled(self):
+        if not self.server.unsent_to(self.connection):
+            raise Failure("no reply was held up by the client that reads nothing")
+
+
 def round_of(server, load, source, times):
     """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
-    ends = time.monotonic() + ROUND_SECONDS
+    began = time.monotonic()
     next_visit = longest = 0
-    stalled = [server.connect() for _ in range(3)]
+    unread = Unread(server, load.unread)
+    stalled = [server.connect() for _ in range(2)]
     connections = [server.connect() for _ in range(CLIENTS)]
     try:
-        for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1], load.unread)):
-            connection.socket.settimeout(1 if start is load.unread else connection.socket.gettimeout())
-            with contextlib.suppress(socket.timeout):
-                connection.send(start)
-        while time.monotonic() < ends:
+        for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1])):
+            connection.send(start)
+        while time.monotonic() < began + ROUND_SECONDS:
             longest = max(longest, turn(connections, load, times))
+            unread.ask_more()
             if time.monotonic() >= next_visit:
                 started = time.monotonic()
-                visit(server, load, source)
+                got_reply = visit(server, load, source)
                 passed = time.monotonic() - started
-                times.add(passed)
+                if got_reply:
+                    times.add(passed)
                 longest = max(longest, passed)
                 next_visit = time.monotonic() + SECONDS_BETWEEN_VISITS
         for connection in connections:
             check_ended(connection)
-        for connection in stalled[:2]:
+        unread.check_stalled()
+        for connection in stalled:
+            connection.socket.settimeout(max(0.1, began + STALL_SECONDS + SECONDS_TO_REFUSE - time.monotonic()))
             check(connection.rest(most=1), [refused(408)])
     finally:
-        for connection in stalled + connections:
+        for connection in [unread.connection, *stalled, *connections]:
             connection.socket.close()
     return longest
 
