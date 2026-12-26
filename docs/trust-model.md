@@ -32,7 +32,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | Property | Why | Covered by |
 |---|---|---|
 | Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, and the server's timeouts |
-| Latency and throughput | No notion of time in the logic | Nothing yet; benchmarks under recorded conditions are planned (REQ-NFR-001) |
+| Latency and throughput | No notion of time in the logic | `tests/live` fails if a small load gets no answer within a generous bound. Targets, and benchmarks under recorded conditions, are planned (REQ-NFR-001) |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
 | What becomes of a transaction that a handler left open, or whose `COMMIT` got no answer | Rill proves that it closes the connection and commits nothing itself after the reply. PostgreSQL then rolls back what it has not committed yet, but it may have committed before its answer was lost | PostgreSQL, and reading the data again |
@@ -51,7 +51,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 
 - Library crates default to `#![never_panics]` or `#![total]`. A panicking stub would otherwise satisfy any `ensures`.
 - `tools/ci/wrong_versions.py` checks that deliberately wrong implementations fail verification. Not every requirement has one yet.
-- `tools/ci/policy.py` fails on any axiom outside the allowlist and on any skipped proof in this repository. It doesn't look at Rattle's own libraries.
+- `tools/ci/policy.py` fails if a `BUILD.bazel` of this repository lists an axiom or skips a proof that `tools/ci/policy.json` doesn't allow. It reads declarations, not verdicts, and doesn't look at Rattle's own libraries.
 - The maintainer approves each change to a requirement or a specification before it is merged. No setting of the repository enforces it.
 - Specifications and contracts are reviewed for forms that mislead, with the `spec-review` skill. Rattle refuses a few of them, and Rill has no tool of its own for the rest.
 - Some files in `proofs/` show by an example that a premise can hold. Nothing checks that every precondition can be met.
