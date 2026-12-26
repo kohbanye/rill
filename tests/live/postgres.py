@@ -39,7 +39,7 @@ class Postgres:
     def __init__(self):
         self.programs = programs()
         self.folder = Path(tempfile.mkdtemp(prefix="rill-postgres-"))
-        self.process = None
+        self.process = self.reserved = None
         atexit.register(self.remove)
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
         password = secrets.token_hex(16)
@@ -49,8 +49,8 @@ class Postgres:
                 "initdb", "--pgdata", self.folder / "data", "--username=owner", "--pwfile=/dev/stdin", "--auth=scram-sha-256",
                 "--encoding=UTF8", "--no-locale", "--no-sync", given=password,
             )
-            with socket.create_server(("127.0.0.1", 0)) as probe:
-                self.port = probe.getsockname()[1]
+            self.port = 0
+            self.reserve()
             self.start()
         except BaseException:
             self.remove()
@@ -65,12 +65,21 @@ class Postgres:
             raise RuntimeError("{} failed: {}".format(program, done.stderr))
         return done.stdout
 
+    def reserve(self):
+        """Keeps the port, or any free one at first, from other programs. Nothing listens there."""
+        self.reserved = socket.socket()
+        self.reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.reserved.bind(("127.0.0.1", self.port))
+        self.reserved.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
+        self.port = self.reserved.getsockname()[1]
+
     def start(self):
+        self.reserved.close()
         with open(self.folder / "log", "ab") as log:
             self.process = subprocess.Popen(
                 [
                     self.programs / "postgres", "-D", self.folder / "data", "-p", str(self.port), "-c", "listen_addresses=127.0.0.1",
-                    "-c", "unix_socket_directories={}".format(self.folder), "-c", "fsync=off",
+                    "-c", 'unix_socket_directories="{}"'.format(self.folder), "-c", "fsync=off",
                 ],
                 env=self.environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
@@ -93,17 +102,20 @@ class Postgres:
             self.process.kill()
             self.process.wait()
             raise
+        self.reserve()
 
     def remove(self):
         try:
             if self.process and self.process.poll() is None:
                 self.stop()
         finally:
+            if self.reserved:
+                self.reserved.close()
             shutil.rmtree(self.folder, ignore_errors=True)
             atexit.unregister(self.remove)
 
     def psql(self):
-        address = "host={} port={} user=owner dbname=postgres".format(self.folder, self.port)
+        address = "host='{}' port={} user=owner dbname=postgres".format(self.folder, self.port)
         return ["psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", address]
 
     def ask(self, *statements):

@@ -11,6 +11,7 @@ import contextlib
 import json
 import secrets
 import signal
+import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +27,7 @@ ADDED = Response(204, False, b"")
 UNAVAILABLE = Response(503, False, b"")
 FULL = Response(409, False, b"")
 WAIT = 2
-WAIT_BY_DEFAULT = 10
+DELAY = 2.5
 PATIENCE = 60
 
 
@@ -97,19 +98,27 @@ class NotesTest(unittest.TestCase):
             self.assert_lists(connection, texts)
 
     def test_serves_several_clients(self):
-        def client(server, name):
-            with server.connect() as connection:
-                for number in range(10):
-                    text = "{} {}".format(name, number)
-                    self.assertEqual(connection.ask(add(text)), ADDED)
-                    listed = [note["text"] for note in json.loads(connection.ask(LIST).body)]
-                    mine = [other for other in listed if other.startswith("{} ".format(name))]
-                    self.assertCountEqual(mine, ["{} {}".format(name, earlier) for earlier in range(number + 1)])
+        texts = ["{} {}".format(name, number) for name in range(8) for number in range(10)]
+        all_added = threading.Barrier(8, timeout=PATIENCE)
 
-        with self.serving() as server, ThreadPoolExecutor(8) as clients:
+        def client(server, name):
+            try:
+                with server.connect() as connection:
+                    for number in range(10):
+                        self.assertEqual(connection.ask(add("{} {}".format(name, number))), ADDED)
+                        listed = [note["text"] for note in json.loads(connection.ask(LIST).body)]
+                        mine = [other for other in listed if other.startswith("{} ".format(name))]
+                        self.assertCountEqual(mine, ["{} {}".format(name, earlier) for earlier in range(number + 1)])
+                    all_added.wait()
+                    self.assert_lists(connection, texts)
+            except BaseException:
+                all_added.abort()
+                raise
+
+        with ThreadPoolExecutor(8) as clients, self.serving() as server:
             for done in [clients.submit(client, server, name) for name in range(8)]:
                 done.result()
-        self.assertCountEqual(self.kept(), ["{} {}".format(name, number) for name in range(8) for number in range(10)])
+        self.assertCountEqual(self.kept(), texts)
 
     def test_keeps_the_limit_when_two_servers_add(self):
         """The database refuses one of two transactions that don't fit together. Its client gets 503, and asks again."""
@@ -130,7 +139,7 @@ class NotesTest(unittest.TestCase):
                         self.assertEqual(len(self.kept()), MOST_NOTES)
             return added
 
-        with self.serving() as one, self.serving() as other, ThreadPoolExecutor(6) as clients:
+        with ThreadPoolExecutor(6) as clients, self.serving() as one, self.serving() as other:
             running = [clients.submit(client, server, name) for name, server in enumerate([one, other] * 3)]
             added = [text for done in running for text in done.result()]
         self.assertEqual(len(added), MOST_NOTES)
@@ -233,18 +242,26 @@ class NotesTest(unittest.TestCase):
                 self.database.start()
 
     def test_gives_up_a_database_that_does_not_answer(self):
-        with self.serving() as server, server.connect() as connection:
-            self.assert_lists(connection, [])
-            with self.database.holding("LOCK TABLE note"):
-                started = time.monotonic()
-                connection.send(add("lost"))
-                self.wait_for_blocked(1)
-                self.assertEqual(connection.response(), UNAVAILABLE)
-                self.assertGreater(time.monotonic() - started, 0.9 * WAIT)
-                self.assertLess(time.monotonic() - started, 0.9 * WAIT_BY_DEFAULT)
-            self.assert_lists(connection, [])
-            self.assertEqual(connection.ask(add("after")), ADDED)
-        self.assertEqual(self.kept(), ["after"])
+        """No time between the server's two limits passes for both of them."""
+
+        def timed(connection):
+            started = time.monotonic()
+            return connection.ask(add("lost")), time.monotonic() - started
+
+        for wait in (1, 4):
+            with self.subTest(wait=wait), ThreadPoolExecutor(1) as client, self.serving(wait) as server, server.connect() as connection:
+                self.assert_lists(connection, [])
+                with self.database.holding("LOCK TABLE note"):
+                    asked = client.submit(timed, connection)
+                    self.wait_for_blocked(1)
+                    response, passed = asked.result()
+                self.assertEqual(response, UNAVAILABLE)
+                self.assertGreater(passed, 0.9 * wait)
+                self.assertLess(passed, wait + DELAY)
+                self.assert_lists(connection, [])
+                self.assertEqual(connection.ask(add("after")), ADDED)
+                self.assertEqual(self.kept(), ["after"])
+                self.database.ask("DELETE FROM note")
 
 
 if __name__ == "__main__":
