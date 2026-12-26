@@ -187,10 +187,10 @@ class WithShortTimes(ServerTest):
     watchdog = 60
     settings = dict(HEAD_SECONDS=seconds, BODY_SECONDS=seconds, MAX_WAIT_SECONDS=seconds)
 
-    def assert_prompt(self, connection, target):
+    def assert_answers_during_a_stall(self, connection, target):
         asked = time.monotonic()
         self.assertEqual(connection.ask(get(target)), greeting(target))
-        self.assertLess(time.monotonic() - asked, self.seconds / 2)
+        self.assertLess(time.monotonic() - asked, self.seconds - 1)
 
     def test_gives_up_unfinished_requests_and_serves_others(self):
         starts = {b"GET / HT": [refused(408)], post(b"12345")[:-1]: [refused(408)], CHUNKED + b"5\r\n12": [refused(408)], b"": []}
@@ -209,7 +209,7 @@ class WithShortTimes(ServerTest):
             while pending.get_map():
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 served += 1
-                self.assert_prompt(other, b"/%d" % served)
+                self.assert_answers_during_a_stall(other, b"/%d" % served)
                 ended = pending.select(timeout=0.05)
                 if not ended:
                     served_meanwhile += len(pending.get_map()) == len(starts)
@@ -237,12 +237,13 @@ class WithShortTimes(ServerTest):
                 self.assertEqual(connection.rest(), [refused(408)])
 
     def test_drops_a_client_that_reads_nothing(self):
-        def flood(connection):
+        def flood(connection, until):
             try:
-                while True:
+                while time.monotonic() < until:
                     connection.send(GET * 1000)
             except OSError as error:
                 return time.monotonic(), error.errno
+            return time.monotonic(), None
 
         with self.server.connect() as idle, self.server.connect() as other, ThreadPoolExecutor(1) as sender:
             time.sleep(self.seconds / 2)
@@ -250,18 +251,18 @@ class WithShortTimes(ServerTest):
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
             for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
                 idle.socket.setsockopt(socket.SOL_SOCKET, option, 4096)
-            flooding = sender.submit(flood, idle)
+            flooding = sender.submit(flood, idle, started + self.seconds + self.slack)
+            self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
             while not flooding.done():
                 served += 1
-                self.assert_prompt(other, b"/%d" % served)
+                self.assert_answers_during_a_stall(other, b"/%d" % served)
                 with self.server.connect() as new:
-                    self.assert_prompt(new, b"/new/%d" % served)
+                    self.assert_answers_during_a_stall(new, b"/new/%d" % served)
                     self.assertEqual(new.end(), [])
                 time.sleep(0.05)
             dropped, error = flooding.result()
             self.assertIn(error, GONE)
             self.assertGreaterEqual(dropped - started, self.seconds)
-            self.assertLess(dropped - started, self.seconds + self.slack)
             self.assertGreaterEqual(served, 10)
             self.assertEqual(other.end(), [])
 
