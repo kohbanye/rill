@@ -49,20 +49,24 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and `tools/ci/wrong_versions_test.py` |
+| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
 `policy.py` fails on:
 
 | Finding | Requirement |
 |---|---|
-| `proved = False` or `unproved` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
+| `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
-| A library root without `#![never_panics]` or `#![total]` | REQ-VER-006 |
-| `todo!` or `unimplemented!` in a library | REQ-VER-007 |
+| The root of a library in `packages/` without `#![never_panics]` or `#![total]` | REQ-VER-006 |
+| `todo!` or `unimplemented!` in such a library | REQ-VER-007 |
+| `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
+| A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
+| Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
+| A workflow that uses an action by a tag instead of a commit | REQ-NFR-008 |
 
 `wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 
