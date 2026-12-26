@@ -7,7 +7,7 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 | Address | 127.0.0.1 only. Other machines reach it through a proxy on the same machine or in the same network namespace. |
 | Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
 | Exit status | 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. |
-| Signals | None is handled. SIGTERM ends the process at once, and requests that are being answered are lost. |
+| Signals | None is handled. SIGTERM ends the process at once, and requests that are being answered are lost. As process 1 of a container the program ignores SIGTERM, so start it there through an init, as `docker run --init` does. |
 | Log | It writes none. `Logged` in `rill-web` keeps lines of JSON in memory, and nothing writes them out yet. |
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.

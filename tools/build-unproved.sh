@@ -9,6 +9,7 @@ directory=$(realpath --relative-to "$root" "$1")
 parent=$(realpath -e "$(dirname "$2")")
 output=$parent/$(basename "$2")
 [ ! -L "$output" ] || { echo "$output is a symbolic link" >&2; exit 1; }
+[ ! -e "$output.axioms" ] || { echo "$output.axioms belongs to a verified build" >&2; exit 1; }
 cd "$root"
 base=$(realpath "$(bazel info output_base)")
 [[ $output != */bazel-out/* ]] || { echo "$output is among the outputs of Bazel, which are of verified builds" >&2; exit 1; }
