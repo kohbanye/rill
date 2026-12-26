@@ -49,7 +49,7 @@ def first_response(written, method):
     named = {}
     for field in fields:
         named.setdefault(field[1].lower(), []).append(field[2])
-    if any(len(values) > 1 for values in named.values()) or b"transfer-encoding" in named:
+    if any(len(values) > 1 for values in named.values()) or {b"transfer-encoding", b"upgrade"} & set(named):
         raise BadResponse("fields that the server never writes {!r}".format(lines))
     connection = named.get(b"connection", [b"keep-alive"])[0]
     if connection not in (b"close", b"keep-alive"):

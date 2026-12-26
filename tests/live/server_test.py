@@ -255,12 +255,13 @@ class WithShortTimes(ServerTest):
             self.addCleanup(other.socket.close)
             flooding = sender.submit(flood, idle, started + self.seconds + self.slack)
             while not flooding.done():
-                served += 1
+                served, asked = served + 1, time.monotonic()
                 was_stuck = self.server.unsent_to(idle) > 0
                 self.assert_answers_during_a_stall(other, b"/%d" % served)
                 with self.server.connect() as new:
                     self.assert_answers_during_a_stall(new, b"/new/%d" % served)
                     self.assertEqual(new.end(), [])
+                self.assertLess(time.monotonic() - asked, self.seconds - 1)
                 served_meanwhile = served_meanwhile + 1 if was_stuck and self.server.unsent_to(idle) > 0 else 0
                 longest = max(longest, served_meanwhile)
                 time.sleep(0.05)
@@ -283,7 +284,7 @@ class StrictClient(unittest.TestCase):
                      b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Date: Sun, 26 Dec 2026 00:00:00 GMT\r\n"):
+        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Upgrade: h2c\r\n", b"Date: Sun, 26 Dec 2026 00:00:00 GMT\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"HEAD")
 
