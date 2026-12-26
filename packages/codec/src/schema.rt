@@ -1,0 +1,253 @@
+use crate::from_form::FromText;
+use crate::from_json::FromJson;
+use crate::json::{Json, Member};
+use crate::structs::field_name;
+
+/// A field of a struct as its description sees it.
+/// @req REQ-WEB-015
+#[derive(Drop)]
+pub struct Property {
+    pub name: String,
+    pub is_required: bool,
+    pub schema: Json,
+}
+
+/// The schema that every value meets.
+/// @req REQ-WEB-015
+pub fn any_schema() -> Json {
+    Json::Boolean(true)
+}
+
+/// How many types inside each other the schema of a request's body describes. This bounds it, also for a type that holds itself.
+/// @req REQ-WEB-015
+pub const SCHEMA_LEVELS: usize = 8;
+
+/// The schema of a type inside another whose own schema has `levels` left. Without any left it is met by everything.
+/// @req REQ-WEB-015
+pub fn schema_inside<T: FromJson>(levels: usize) -> Json {
+    if levels == 0 { any_schema() } else { T::schema(levels - 1) }
+}
+
+/// @req REQ-WEB-015
+pub fn push_property<T: FromJson>(properties: &mut Vec<Property>, spelled: &str, levels: usize) {
+    let name = String::from(field_name(spelled));
+    properties.push(Property { name, is_required: T::from_missing().is_none(), schema: schema_inside::<T>(levels) });
+}
+
+/// @req REQ-WEB-015
+pub fn push_text_property<T: FromText>(properties: &mut Vec<Property>, spelled: &str) {
+    let name = String::from(field_name(spelled));
+    properties.push(Property { name, is_required: T::from_missing().is_none(), schema: T::schema() });
+}
+
+/// @req REQ-WEB-015
+pub fn push_schema(schemas: &mut Vec<Json>, schema: Json) {
+    schemas.push(schema);
+}
+
+fn is_any(schema: &Json) -> bool {
+    match schema {
+        Json::Boolean(is_met) => *is_met,
+        Json::Object(members) => members.len() == 0,
+        _ => false,
+    }
+}
+
+fn plain_type_of(schema: &Json) -> Option<&[u8]> {
+    let Json::Object(members) = schema else { return None };
+    for member in members.as_slice() {
+        if member.name.as_bytes() == b"type" {
+            return match &member.value {
+                Json::Text(name) => match name.as_bytes() {
+                    b"array" | b"object" => None,
+                    plain => Some(plain),
+                },
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn merged(one: Json, other: Json) -> Json {
+    let name = match (plain_type_of(&one), plain_type_of(&other)) {
+        (Some(first), Some(second)) => if first == second { String::from_utf8(first.to_vec()) } else { return any_schema() },
+        _ => return any_schema(),
+    };
+    let Ok(name) = name else { return any_schema() };
+    let mut schemas = Vec::new();
+    schemas.push(one);
+    schemas.push(other);
+    let mut members = typed(name.as_str());
+    members.push(member("allOf", Json::Array(schemas)));
+    Json::Object(members)
+}
+
+/// Adds a property, or merges it with the one of that name. This is required if one of the two is. It meets both
+/// schemas if they have the same `type`, other than an array or an object, and else it can be anything, since one text may be read as
+/// several types.
+/// @req REQ-WEB-015
+pub fn add_property(properties: &mut Vec<Property>, added: Property) {
+    let before = std::mem::replace(properties, Vec::new());
+    let mut left = Some(added);
+    for property in before {
+        match left.take() {
+            Some(added) if added.name.as_bytes() == property.name.as_bytes() => {
+                properties.push(Property {
+                    name: property.name,
+                    is_required: property.is_required || added.is_required,
+                    schema: merged(property.schema, added.schema),
+                });
+            }
+            other => {
+                left = other;
+                properties.push(property);
+            }
+        }
+    }
+    if let Some(added) = left {
+        properties.push(added);
+    }
+}
+
+/// An object with these fields. It may have others too, which are ignored when it is read.
+/// @req REQ-WEB-015
+pub fn object_schema(fields: Vec<Property>) -> Json {
+    let mut properties = Vec::new();
+    let mut required = Vec::new();
+    let mut merged = Vec::new();
+    for field in fields {
+        add_property(&mut merged, field);
+    }
+    for field in merged {
+        let Property { name, is_required, schema } = field;
+        if is_required {
+            required.push(Json::Text(name.clone()));
+        }
+        properties.push(Member { name, value: schema });
+    }
+    let mut members = typed("object");
+    members.push(member("properties", Json::Object(properties)));
+    members.push(member("required", Json::Array(required)));
+    Json::Object(members)
+}
+
+/// An object with the fields of a form. If none are known it says that there may be any, since tools take an object without
+/// properties for one that has to be empty. A field that can be anything is a text: without a `type` it would be taken for bytes that are
+/// no text (OpenAPI 3.2 §4.15.1.1).
+/// @req REQ-WEB-015
+pub fn form_schema(fields: Vec<Property>) -> Json {
+    let mut merged = Vec::new();
+    for field in fields {
+        add_property(&mut merged, field);
+    }
+    let mut texts = Vec::new();
+    for field in merged {
+        let Property { name, is_required, schema } = field;
+        let schema = if is_any(&schema) { type_schema("string") } else { schema };
+        texts.push(Property { name, is_required, schema });
+    }
+    if texts.len() == 0 {
+        let mut members = typed("object");
+        members.push(member("additionalProperties", Json::Boolean(true)));
+        return Json::Object(members);
+    }
+    object_schema(texts)
+}
+
+/// An array with just these items.
+/// @req REQ-WEB-015
+pub fn tuple_schema(items: Vec<Json>) -> Json {
+    let count = items.len() as u64;
+    let mut members = typed("array");
+    if count != 0 {
+        members.push(member("prefixItems", Json::Array(items)));
+    }
+    members.push(member("minItems", number(count)));
+    members.push(member("maxItems", number(count)));
+    Json::Object(members)
+}
+
+/// A variant that holds nothing, which is its name.
+/// @req REQ-WEB-015
+pub fn name_schema(spelled: &str) -> Json {
+    text_constant(field_name(spelled))
+}
+
+/// A variant that holds something: an object with its name as the only member.
+/// @req REQ-WEB-015
+pub fn variant_schema(spelled: &str, held: Json) -> Json {
+    let name = String::from(field_name(spelled));
+    let mut required = Vec::new();
+    required.push(Json::Text(name.clone()));
+    let mut properties = Vec::new();
+    properties.push(Member { name, value: held });
+    let mut members = typed("object");
+    members.push(member("properties", Json::Object(properties)));
+    members.push(member("required", Json::Array(required)));
+    members.push(member("additionalProperties", Json::Boolean(false)));
+    Json::Object(members)
+}
+
+/// What meets one of these. Nothing does if there are none.
+/// @req REQ-WEB-015
+pub fn choice_schema(choices: Vec<Json>) -> Json {
+    if choices.len() == 0 {
+        return Json::Boolean(false);
+    }
+    let mut members = Vec::new();
+    members.push(member("anyOf", Json::Array(choices)));
+    Json::Object(members)
+}
+
+pub(crate) fn either(schema: Json, other: Json) -> Json {
+    let mut choices = Vec::new();
+    choices.push(schema);
+    choices.push(other);
+    choice_schema(choices)
+}
+
+pub(crate) fn type_schema(name: &str) -> Json {
+    Json::Object(typed(name))
+}
+
+pub(crate) fn list_schema(item: Json) -> Json {
+    let mut members = typed("array");
+    members.push(member("items", item));
+    Json::Object(members)
+}
+
+pub(crate) fn integer_schema(format: &str, least: &str, most: &str) -> Json {
+    let mut members = typed("integer");
+    members.push(member("minimum", Json::Number(String::from(least))));
+    members.push(member("maximum", Json::Number(String::from(most))));
+    members.push(member("format", Json::Text(String::from(format))));
+    Json::Object(members)
+}
+
+/// Has its `type` too: a form's field without one is taken for bytes that are no text (OpenAPI 3.2 §4.15.1.1).
+pub(crate) fn typed_text_constant(text: &str) -> Json {
+    let mut members = typed("string");
+    members.push(member("const", Json::Text(String::from(text))));
+    Json::Object(members)
+}
+
+pub(crate) fn text_constant(text: &str) -> Json {
+    let mut members = Vec::new();
+    members.push(member("const", Json::Text(String::from(text))));
+    Json::Object(members)
+}
+
+fn typed(name: &str) -> Vec<Member> {
+    let mut members = Vec::new();
+    members.push(member("type", Json::Text(String::from(name))));
+    members
+}
+
+fn member(name: &str, value: Json) -> Member {
+    Member { name: String::from(name), value }
+}
+
+fn number(count: u64) -> Json {
+    <u64 as crate::to_json::ToJson>::to_json(count)
+}
