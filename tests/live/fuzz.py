@@ -191,7 +191,10 @@ def main():
             served += sum(answered != CONTINUE for answered in expected.answered)
             refused += expected.status is not None
     finally:
-        server.stop()
+        ran = server.stop()
+    if not ran:
+        print("seed {}: the server ended after the last stream".format(arguments.seed))
+        return 1
     print("seed {}: {} streams, {} requests answered, {} surely refused".format(arguments.seed, arguments.streams, served, refused))
     return 0
 

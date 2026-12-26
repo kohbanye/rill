@@ -3,6 +3,7 @@
 import errno
 import os
 import re
+import signal
 import socket
 import subprocess
 import time
@@ -194,8 +195,10 @@ class Server:
         return self.process.poll() is None
 
     def stop(self):
+        """Whether the server ran until now, and did not end by itself."""
+        was_running = self.is_running()
         self.process.kill()
-        self.process.wait()
+        return self.process.wait() == -signal.SIGKILL and was_running
 
     def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0, then=b""):
         """The responses to the pieces, until the server closes the connection."""

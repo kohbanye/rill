@@ -51,9 +51,7 @@ class ServerTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        was_running = cls.server.is_running()
-        cls.server.stop()
-        if not was_running:
+        if not cls.server.stop():
             raise AssertionError("the server ended by itself")
 
     def assert_answers(self, *pieces, answers, pause=0.0):
@@ -242,7 +240,7 @@ class WithShortTimes(ServerTest):
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
             idle.socket.setblocking(False)
             sent, served = 0, 0
-            blocked_since, served_meanwhile, served_during_a_stall = None, 0, False
+            blocked_since, served_meanwhile, longest_stall = None, 0, 0
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
@@ -251,8 +249,8 @@ class WithShortTimes(ServerTest):
                 except BlockingIOError:
                     self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
                     blocked_since = blocked_since or time.monotonic()
-                    if time.monotonic() - blocked_since > 1 and served_meanwhile > 10:
-                        served_during_a_stall = True
+                    if served_meanwhile > 10:
+                        longest_stall = max(longest_stall, time.monotonic() - blocked_since)
                     time.sleep(0.05)
                 except OSError as error:
                     dropped = time.monotonic()
@@ -262,9 +260,10 @@ class WithShortTimes(ServerTest):
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
                 with self.server.connect() as new:
                     self.assertEqual(new.ask(get(b"/new/%d" % served)), greeting(b"/new/%d" % served))
+                    self.assertEqual(new.end(), [])
                 served_meanwhile += 1
-            self.assertTrue(served_during_a_stall)
             self.assertGreaterEqual(dropped - started, self.seconds)
+            self.assertGreaterEqual(longest_stall, self.seconds - 1)
             self.assertEqual(other.end(), [])
 
 
