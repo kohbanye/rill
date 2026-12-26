@@ -29,6 +29,11 @@ class CitedIn(unittest.TestCase):
         cited, malformed = cited_in("{0} REQ-DB-001, REQ_WEB-001, REQ-DB-999, REQ-DB-0021 {0} REQ-DB-002 {0}".format(TAG))
         self.assertEqual((cited, len(malformed)), (["REQ-DB-001", "REQ-DB-999", "REQ-DB-002"], 2))
 
+    def test_reports_a_tag_joined_to_its_id(self):
+        self.assertEqual(len(cited_in("-- {}REQ-DB-001".format(TAG))[1]), 1)
+        cited, malformed = cited_in("-- {0} REQ-DB-001 {0}REQ-DB-002".format(TAG))
+        self.assertEqual((cited[0], len(malformed)), ("REQ-DB-001", 1))
+
     def test_is_not_misled_by_an_address(self):
         self.assertEqual(cited_in('b"user{}"'.format(TAG)), ([], []))
         self.assertEqual(cited_in('b"user{}.example"'.format(TAG)), ([], []))
@@ -48,6 +53,7 @@ class ReadRequirements(unittest.TestCase):
                     ("| REQ-DB-001 | a | Test | v1 |", 0), (" | REQ-DB-001 | a | Test | v1", 0), ("| REQ_DB-001 | a | Test | v1 |", 1),
                     ("| RQE-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a | Test |", 1), ("REQ-DB-001 | a | Test | v1 |", 0),
                     ("| REQ-DB-001 | a | test | v1 |", 1), ("| REQ-DB-001 | a | Test | V1 |", 1), ("\n| RQE-DB-001 | a | Test | v1 |", 1),
+                    ("RQE-DB-001 | a | Test | v1 |", 1), ("| ID | a | Test | v1 |", 1), ("| Test | a | Test | v1 |", 1),
                 ):
                     table.write_text("| ID | Requirement | Method | Target |\n|---|---|---|---|\n" + row, encoding="utf-8")
                     report = trace.Report()

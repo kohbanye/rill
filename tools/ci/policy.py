@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 
-PANIC_FREE_DEFAULT = re.compile(r"(?:\s|#!\[[^\]]*\])*#!\[\s*(?:never_panics|total)\s*\]")
+PANIC_FREE_DEFAULT = re.compile(r"(?:\s|//.*\n|/\*(?:[^*]|\*(?!/))*\*/|#!\[[^\]]*\])*#!\[\s*(?:never_panics|total)\s*\]")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*(?://|--(?=\s)).*", re.M)

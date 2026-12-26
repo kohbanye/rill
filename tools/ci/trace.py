@@ -10,13 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
-TABLE_ROW = re.compile(r"\s*(?:\||(?=REQ[^|]*\|))(.*?)\|?\s*$")
-OTHER_ROWS = re.compile(r"\s*\|(?: (?:ID|Method|Proof|Test|Review|Operations) \||[\s|:-]+$)")
+HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
 ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/]|to|through)\s*\d))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
-REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
+REQ_TAG = re.compile(r"(?<![\w@.])@req(?:\b|(?=REQ))(.*?)(?=(?<![\w@.])@req(?:\b|REQ)|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
@@ -49,10 +48,12 @@ class Report:
 def read_requirements(report):
     requirements = {}
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
-        row = TABLE_ROW.match(line)
-        if not row or OTHER_ROWS.match(line):
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
+        explains_a_method = len(cells) == 3 and cells[0] in METHODS | {"Method"}
+        if "|" not in line or cells == HEADER or is_rule or explains_a_method:
             continue
-        requirement_id, *cells = [cell.strip() for cell in row.group(1).split("|")]
+        requirement_id, *cells = cells
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)
         if not re.fullmatch(REQUIREMENT_ID, requirement_id):
             report.error("{}: malformed requirement ID {!r}".format(location, requirement_id))
