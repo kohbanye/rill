@@ -1,18 +1,23 @@
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use [], Err, List, None, Ok, Option, Result, Some, false, ⊤, ◌∷◌, ◌≡◌, ◌⊎◌
-from Rattle.notes.types use Note
-from Rattle.rill_codec.specs use list_written
+from RattleGenerated.Prelude use [], Err, List, None, Ok, Option, Result, Some, cond, eqb, false, length, take, true, ⊤, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.notes.types use Note, Refused, TooLong, Unavailable, Unfit
+from Rattle.rill_codec.specs use Each, default_limits, field_of, fields_of, is_text, list_written, text_of
 from Rattle.rill_codec.types use json-Json as Json, json-Member-list-back as members_back, make, Object, Text as Text_of
 from Rattle.rill_db.specs.Rows use column, not_null, text_read, typed
 from Rattle.rill_db.specs.Startup use Fault as DatabaseFault, Settings as Database, fault_line
-from Rattle.rill_db.specs.Tables use select_text, statement
-from Rattle.rill_db.types use Table, Text, row-Field as Field
-from Rattle.rill_http.specs.Connection use Reply, Request
-from Rattle.rill_http.specs.Dialogue use Move, asks, replies
+from Rattle.rill_db.specs.Tables use insert_text, select_text, statement
+from Rattle.rill_db.types use Idle, NotSent, Table, Text, row-Field as Field
+from Rattle.rill_http.specs.Connection use Request
+from Rattle.rill_http.specs.Dialogue use Awaits
+from Rattle.rill_http.specs.Turns use Acts, leaving_journal
 pub from Rattle.rill_server.specs use is_config
 from Rattle.rill_server.specs use Accounted, Config, Dealings, Fault, HasEnded, HasRun, IsEnding, Kept, OnlyAsides, Settings, Told, address_of, consulting, done, loopback, message, opening
-from Rattle.rill_server.types use link-Link as Link, link-Question as Question
-from Rattle.rill_web.specs use json_reply
+from Rattle.rill_server.types use Failed, link-Link as Link, link-Question as Question
+from Rattle.rill_web.specs use
+  MovesTable, Path, Pattern, ReadsJson, answered, asking_moves, asking_waits, at_once, captured, exactly, get, health, is_answer_status, is_written,
+  json_reply, literal, matches, on_reading, placed, result_exists, result_reply, returned, routes_moves, routes_waits, same, status_reply, taken_count
+from Rattle.rill_web.types use asking-Place as Place
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange, GivesUp, WritesOn
 pub from Rattle.rill_db.specs.Startup use settings_in as database_in
@@ -34,32 +39,106 @@ note_written note = [ Some note.text ]
 abbrev pub note_json : Note → Json
 note_json note = Object (members_back [ make [ 116, 101, 120, 116 ] (Text_of note.text) ])
 
--- `503 Service Unavailable`, with `The notes are not available.`
-abbrev pub unavailable : Reply
-unavailable = record {
-  head = record { status = 503; reason = [ 83, 101, 114, 118, 105, 99, 101, 32, 85, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101 ]; fields = [] };
-  body = [ 84, 104, 101, 32, 110, 111, 116, 101, 115, 32, 97, 114, 101, 32, 110, 111, 116, 32, 97, 118, 97, 105, 108, 97, 98, 108, 101, 46, 10 ];
-}
+abbrev pub note_from : List (Option Json) → Option Note
+note_from (text ∷ []) = elim (field_of text_of None text) [ None ↦ None | Some text_is ↦ Some (record { text = text_is }) ]
+note_from _ = None
 
-abbrev pub reply : Told → Reply
-reply (Ok (Table rows, _)) = elim (typed note_columns note_read rows.columns rows.rows) [ Ok notes ↦ json_reply (list_written note_json notes) | Err _ ↦ unavailable ]
-reply (Ok _) = unavailable
-reply (Err _) = unavailable
+abbrev pub note_of : Json → Option Note
+note_of value = elim (fields_of [ [ 116, 101, 120, 116 ] ] value) [ None ↦ None | Some fields ↦ note_from fields ]
+
+abbrev pub status_of : Refused → ℕ
+status_of TooLong = 413
+status_of Unfit = 422
+status_of Unavailable = 503
+
+abbrev pub notes_in : Told → Result (List Note) Refused
+notes_in (Ok (Table rows, _)) = elim (typed note_columns note_read rows.columns rows.rows) [ Ok notes ↦ Ok notes | Err _ ↦ Err Unavailable ]
+notes_in (Ok _) = Err Unavailable
+notes_in (Err _) = Err Unavailable
+
+-- `INSERT 0 1`, which tells that one row was added.
+abbrev pub added_tag : Bytes
+added_tag = [ 73, 78, 83, 69, 82, 84, 32, 48, 32, 49 ]
+
+-- A trigger can keep the row out, and what is done in a transaction that is still open may be lost.
+abbrev pub added : Told → Result ℕ Refused
+added (Ok (Table rows, Idle)) = cond (list_eq eqb rows.tag added_tag) (Ok 204) (Err Unavailable)
+added (Ok _) = Err Unavailable
+added (Err (Failed NotSent)) = Err Unfit
+added (Err _) = Err Unavailable
 
 -- @req REQ-WEB-008, REQ-DB-003
--- For any request it asks for all notes, 1000 at most, and then replies with what it was told.
-abbrev pub question : Question
-question = record { statement = statement (select_text note_table note_columns) []; limit = 1000 }
+-- `GET /notes` asks for all notes, 100 at most, and then gives those that it was told.
+abbrev pub lists : {Journal : Type 0} → List (Question × Told) → Journal → Question → Journal → Type 0
+lists turns before question after =
+  (turns ≡ []) × (question ≡ record { statement = statement (select_text note_table note_columns) []; limit = 100 }) × (after ≡ before)
 
-abbrev pub moves : {Journal : Type 0} → (before : Journal) → Request → List (Question × Told) → Move Question → (after : Journal) → Type 0
-moves before _ [] move after = (move ≡ asks question) × (after ≡ before)
-moves before _ (turn ∷ _) move after = (move ≡ replies (reply turn.1)) × (after ≡ before)
+abbrev pub has_listed : {Journal : Type 0} → List (Question × Told) → Journal → Result (List Note) Refused → Journal → Type 0
+has_listed [] _ _ _ = ⊥
+has_listed (turn ∷ _) before output after = (output ≡ notes_in turn.1) × (after ≡ before)
+
+-- @req REQ-WEB-008, REQ-DB-003
+-- `POST /notes` asks the database to add the note, once, and then says whether it did. It refuses a note that is too long, and asks
+-- nothing.
+abbrev pub most_text : ℕ
+most_text = 1000
+
+abbrev pub adds : {Journal : Type 0} → Note → List (Question × Told) → Journal → Question → Journal → Type 0
+adds note turns before question after =
+  (turns ≡ []) × (length note.text ≤ most_text)
+    × (question ≡ record { statement = statement (insert_text note_table note_columns) (note_written note); limit = 0 })
+    × (after ≡ before)
+
+abbrev pub has_added : {Journal : Type 0} → Note → List (Question × Told) → Journal → Result ℕ Refused → Journal → Type 0
+has_added note [] before output after = (most_text < length note.text) × (output ≡ Err TooLong) × (after ≡ before)
+has_added _ (turn ∷ _) before output after = (output ≡ added turn.1) × (after ≡ before)
 
 abbrev pub waits : ⊤ → Request → (before : List (Question × Told)) → Question → Type 0
 waits _ _ before _ = before ≡ []
 
+abbrev pub notes_path : Pattern
+notes_path = [ literal [ 110, 111, 116, 101, 115 ] ]
+
+abbrev pub post : Bytes
+post = [ 80, 79, 83, 84 ]
+
+-- `GET /health` gives 200, whatever the database does.
+abbrev pub is_alive : {Journal : Type 0} → List Bytes → Acts Journal
+is_alive captures = leaving_journal (λ request reply.
+  on_reading (exactly (Ok tt))
+    (λ read. answered read (λ _. returned (λ status. is_answer_status status ≡ true) status_reply (λ status. status ≡ 200)) reply))
+
+abbrev pub note_exists : Note → Type 0
+note_exists note = is_text note.text
+
+abbrev pub table : {Journal : Type 0} → MovesTable Journal Question Told
+table =
+  [ ( record { method = get; pattern = notes_path }
+    , λ captures.
+        asking_moves 0 (λ _ _. exactly (Ok tt))
+          (result_exists (λ notes. is_written (list_written note_json notes) × Each note_exists notes) (λ _. ⊤) status_of)
+          (result_reply (λ notes. json_reply (list_written note_json notes)) status_of) (λ _ _. lists) (λ _ _. has_listed)
+          (take (taken_count 0) captures) )
+  , ( record { method = post; pattern = notes_path }
+    , λ captures.
+        asking_moves 0 (λ _ request. ReadsJson default_limits note_of request)
+          (result_exists (λ status. is_answer_status status ≡ true) (λ _. ⊤) status_of) (result_reply status_reply status_of)
+          (λ note _. adds note) (λ note _. has_added note) (take (taken_count 0) captures) )
+  , (record { method = get; pattern = [ literal health ] }, λ captures. at_once (is_alive (take (taken_count 0) captures)))
+  ]
+
+-- Which route a request waits for, and that it has asked nothing before.
+abbrev pub table_waits : Bytes → Path → Awaits Question Told (Place ⊤ (Place ⊤ (Place ⊤ ⊤)))
+table_waits method path =
+  placed (same get method && matches notes_path path)
+    (asking_waits 0 (λ _ _. exactly (Ok tt)) (λ _. waits) (take (taken_count 0) (captured notes_path path)))
+    (placed (same post method && matches notes_path path)
+      (asking_waits 0 (λ _ request. ReadsJson default_limits note_of request) (λ _. waits) (take (taken_count 0) (captured notes_path path)))
+      (placed (same get method && matches [ literal health ] path) (λ _ _ _ _. ⊥) (λ _ _ _ _. ⊥)))
+
+-- @req REQ-APP-002, REQ-WEB-009
 abbrev pub notes : Dealings (Kept ⊤)
-notes = consulting moves waits
+notes = consulting (routes_moves table) (routes_waits (table {Journal = ⊤}) table_waits)
 
 abbrev pub for_database : Config → Link → Config
 for_database config link = record config { database = Some (address_of link) }

@@ -1,0 +1,173 @@
+-- @req REQ-WEB-003, REQ-WEB-004, REQ-WEB-008, REQ-WEB-009
+-- A router whose handlers may ask questions, such as of a database, before they reply. `Dialogue` of rill-http says what a
+-- dialogue is.
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, take, true, ℕ, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Awaits, Move, Moves, asks, replies
+from Rattle.rill_http.specs.Requests use connect_method
+from Rattle.rill_http.specs.Target use is_asterisk, names_server, path_of
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+from Rattle.rill_web.specs.Dispatch use
+  JournalTable, answers, bad_request, bytes_exist, captured, find_exact, find_route, get, head, no_content, options, routes_request
+from Rattle.rill_web.specs.Extract use client_error, on_reading, taken_count
+from Rattle.rill_web.specs.Replies use returned
+from Rattle.rill_web.specs.Routes use Path, Route, same
+from Rattle.rill_web.types use Gives, Here, Later, Poses, asking-Place as Place, asking-Turn as Turn
+
+-- What the handler of each route may do next, from what its pattern captured.
+abbrev pub MovesTable : (Journal Question Told : Type 0) → Type 1
+MovesTable Journal Question Told = List (Route × (List Bytes → Moves Journal Question Told))
+
+-- What the handlers may reply after these questions and answers.
+abbrev pub replying : {Journal Question Told : Type 0} → MovesTable Journal Question Told → List (Question × Told) → JournalTable Journal
+replying [] _ = []
+replying (entry ∷ more) turns =
+  (entry.0, λ captures before request reply after. entry.1 captures before request turns (replies reply) after) ∷ replying more turns
+
+-- The path that a router looks up for a request, or the reply that it gives without looking; as `dispatch` has it.
+abbrev pub asked_path : Request → Result Path Reply
+asked_path request =
+  cond (same request.head.method connect_method) (Err bad_request)
+    (cond (is_asterisk request.head.target) (Err (cond (same request.head.method options) no_content bad_request))
+      (cond (same request.head.method options && names_server request.head.target) (Err no_content)
+        (elim (path_of request.head.target) [ None ↦ Err bad_request | Some path ↦ Ok path ])))
+
+-- What the handler that a request goes to may do, if it goes to one.
+abbrev pub handler_moves : {Journal Question Told : Type 0} → MovesTable Journal Question Told → Request
+  → Option (Moves Journal Question Told)
+handler_moves table request =
+  elim (asked_path request) [
+    Err _ ↦ None
+  | Ok path ↦
+      elim (find_route table request.head.method path) [
+        None ↦ None
+      | Some entry ↦ Some (entry.1 (captured entry.0.pattern path))
+      ]
+  ]
+
+-- What a router does next with a request. Only the handler that the request goes to asks questions. The reply is one that a
+-- router of handlers without questions could give, if each handler could reply what it may reply after these.
+abbrev pub routes_moves : {Journal Question Told : Type 0} → MovesTable Journal Question Told → Moves Journal Question Told
+routes_moves table before request turns (asks question) after =
+  elim (handler_moves table request) [
+    None ↦ ⊥
+  | Some moves ↦ moves before request turns (asks question) after
+  ]
+routes_moves table before request turns (replies reply) after = routes_request (replying table turns) before request reply after
+
+-- A step that a handler may take after `turns`. If it asks, what it keeps meanwhile fits all that was asked before and this.
+abbrev pub Steps_on : {Journal Question Told Waiting : Type 0} → Moves Journal Question Told → Awaits Question Told Waiting
+  → Request → (turns : List (Question × Told)) → Step Question Waiting Reply → (first last : Journal) → Type 0
+Steps_on moves waits request turns (Asks question waiting) first last =
+  moves first request turns (asks question) last × waits waiting request turns question
+Steps_on moves _ request turns (Replies reply) first last = moves first request turns (replies reply) last × (answers reply ≡ true)
+
+-- The body is one that a `Vec<u8>` can hold.
+abbrev pub is_held : {Question Waiting : Type 0} → Step Question Waiting Reply → Type 0
+is_held (Asks _ _) = ⊤
+is_held (Replies reply) = bytes_exist reply.body
+
+-- `result` is a step of the first route that the method and path match, if one does.
+abbrev pub Finds : {Journal Question Told Waiting : Type 0} → MovesTable Journal Question Told → Awaits Question Told Waiting
+  → (method : Bytes) → Path → Request → (turns : List (Question × Told)) → Option (Step Question Waiting Reply)
+  → (first last : Journal) → Type 0
+Finds {Question} {Waiting} table waits method path request turns result first last =
+  elim (find_exact table method path) [
+    None ↦ (result ≡ None) × (last ≡ first)
+  | Some entry ↦ (step : Step Question Waiting Reply) × (result ≡ Some step)
+      × Steps_on (entry.1 (captured entry.0.pattern path)) waits request turns step first last × is_held step
+  ]
+
+-- No route matches the method and the path.
+abbrev pub misses : {Handled : Type 1} → List (Route × Handled) → (method : Bytes) → Path → Bool
+misses table method path = elim (find_exact table method path) [ None ↦ true | Some _ ↦ false ]
+
+-- The method and the path with which a router looks up the request: a HEAD request without a HEAD route is looked up as GET.
+abbrev pub Looked_up : {Handled : Type 1} → List (Route × Handled) → Request → (method : Bytes) → Path → Type 0
+Looked_up table request method path =
+  (asked_path request ≡ Ok path)
+    × ((method ≡ request.head.method)
+        ⊎ ((request.head.method ≡ head) × (method ≡ get) × (misses table request.head.method path ≡ true)))
+
+-- What a router keeps while a question of one of its handlers is open. `waits` says it for the route that a method and a path
+-- match.
+abbrev pub routes_waits : {Journal Question Told Waiting : Type 0} → MovesTable Journal Question Told
+  → (Bytes → Path → Awaits Question Told Waiting) → Awaits Question Told Waiting
+routes_waits table waits waiting request before question =
+  (method : Bytes) × (path : Path) × Looked_up table request method path × waits method path waiting request before question
+
+-- A handler that has no questions.
+abbrev pub at_once : {Journal Question Told : Type 0} → (Journal → Request → Reply → Journal → Type 0) → Moves Journal Question Told
+at_once acts before request turns (asks _) after = ⊥
+at_once acts before request turns (replies reply) after = (turns ≡ []) × acts before request reply after
+
+-- What a handler with typed arguments does next, where `poses` says which question it may ask and `outputs` what it may return,
+-- each with the journal before and after.
+abbrev pub typed_moves : {Journal Question Output : Type 0} → (exists : Output → Type 0) → (reply_of : Output → Reply)
+  → (poses : Journal → Question → Journal → Type 0) → (outputs : Journal → Output → Journal → Type 0)
+  → Journal → Move Question → Journal → Type 0
+typed_moves exists reply_of poses outputs before (asks question) after = poses before question after
+typed_moves exists reply_of poses outputs before (replies reply) after =
+  returned exists reply_of (λ output. outputs before output after) reply
+
+-- The handler is not called unless its arguments could be read. If not, the reply comes before any question, and the journal stays
+-- as it is.
+abbrev pub once_read : {Input Journal Question Told : Type 0} → Result Input Reply
+  → (Input → Journal → Move Question → Journal → Type 0)
+  → (turns : List (Question × Told)) → Journal → Move Question → Journal → Type 0
+once_read (Err rejection) _ turns before move after =
+  (turns ≡ []) × (move ≡ replies rejection) × (client_error rejection ≡ true) × (after ≡ before)
+once_read (Ok input) moves _ before move after = moves input before move after
+
+-- What a handler with typed arguments keeps, for the input that it was called with.
+abbrev pub typed_waits : {Input Question Told Waiting : Type 0} → (Request → Result Input Reply → Type 0)
+  → (Input → Awaits Question Told Waiting) → Awaits Question Told Waiting
+typed_waits {Input} extracts waits waiting request before question =
+  (input : Input) × extracts request (Ok input) × waits input waiting request before question
+
+-- What `Asking` makes of a handler whose arguments read the first `taken` captures as `extracts` says.
+abbrev pub asking_moves : {Input Output Journal Question Told : Type 0} → (taken : ℕ)
+  → (extracts : List Bytes → Request → Result Input Reply → Type 0) → (exists : Output → Type 0) → (reply_of : Output → Reply)
+  → (poses : Input → Request → List (Question × Told) → Journal → Question → Journal → Type 0)
+  → (outputs : Input → Request → List (Question × Told) → Journal → Output → Journal → Type 0)
+  → List Bytes → Moves Journal Question Told
+asking_moves taken extracts exists reply_of poses outputs captures before request turns move after =
+  on_reading (extracts (take (taken_count taken) captures) request)
+    (λ read.
+      once_read read (λ input. typed_moves exists reply_of (poses input request turns) (outputs input request turns)) turns before move
+        after)
+
+abbrev pub asking_waits : {Input Question Told Waiting : Type 0} → (taken : ℕ)
+  → (extracts : List Bytes → Request → Result Input Reply → Type 0) → (Input → Awaits Question Told Waiting)
+  → List Bytes → Awaits Question Told Waiting
+asking_waits taken extracts waits captures = typed_waits (extracts (take (taken_count taken) captures)) waits
+
+-- A turn that a handler with typed arguments may take after `turns`.
+abbrev pub Turns_on : {Journal Question Told Waiting Output : Type 0}
+  → (poses : List (Question × Told) → Journal → Question → Journal → Type 0)
+  → (outputs : List (Question × Told) → Journal → Output → Journal → Type 0) → Awaits Question Told Waiting
+  → Request → (turns : List (Question × Told)) → Turn Question Waiting Output → (first last : Journal) → Type 0
+Turns_on poses _ waits request turns (Poses question waiting) first last =
+  poses turns first question last × waits waiting request turns question
+Turns_on _ outputs _ _ turns (Gives output) first last = outputs turns first output last
+
+-- What a table keeps for its first route, if the request goes there, and otherwise for the others.
+abbrev pub placed : {Question Told First Others : Type 0} → (goes_here : Bool) → Awaits Question Told First → Awaits Question Told Others
+  → Awaits Question Told (Place First Others)
+placed goes_here first others (Here waiting) request before question = (goes_here ≡ true) × first waiting request before question
+placed goes_here first others (Later waiting) request before question = (goes_here ≡ false) × others waiting request before question
+
+abbrev pub here : {Question First Others : Type 0} → Step Question First Reply → Step Question (Place First Others) Reply
+here (Asks question waiting) = Asks question (Here waiting)
+here (Replies reply) = Replies reply
+
+abbrev pub later : {Question First Others : Type 0} → Step Question Others Reply → Step Question (Place First Others) Reply
+later (Asks question waiting) = Asks question (Later waiting)
+later (Replies reply) = Replies reply
+
+-- The step that a turn stands for.
+abbrev pub Written : {Question Waiting Output : Type 0} → (Output → Type 0) → (Output → Reply) → Turn Question Waiting Output
+  → Step Question Waiting Reply → Type 0
+Written _ _ (Poses question waiting) step = step ≡ Asks question waiting
+Written exists reply_of (Gives output) step = (step ≡ Replies (reply_of output)) × exists output × (answers (reply_of output) ≡ true)

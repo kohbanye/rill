@@ -1,28 +1,31 @@
-//! Answers every request on 127.0.0.1 with the notes in the table `note` of a PostgreSQL database, as a JSON array, or with
-//! `503 Service Unavailable` if the database doesn't give them. If there are more than 1000, it gives 1000 of them and doesn't
-//! say that there are more. The table is made by `CREATE TABLE note (text text NOT NULL)`.
+//! Keeps notes in the table `note` of a PostgreSQL database, on 127.0.0.1. `GET /notes` gives them as a JSON array: 100 of
+//! them if there are more, without saying that there are. `POST /notes` adds one, sent as `{"text": "..."}` with a text of
+//! 1000 bytes at most, and then answers 204, as a note has no address of its own. The notes that others put into the table
+//! may be longer. Both answer `503 Service Unavailable` if the database doesn't do its part, and then a note may have been
+//! added even so. `GET /health` asks no database. The table is made by `CREATE TABLE note (text text NOT NULL)`.
 //! The port, which is 8080 by default, the limits and the database come from the environment, as `rill_server::Settings` and
 //! `rill_db::settings::Settings` say. If a setting is wrong, it says so on standard error and ends with status 2.
 
 #![targets("x86_64-linux")]
-#![never_panics]
+#![total]
 
-use rill_db::{select, typed, Table};
+use rill_db::{insert, select, typed, QueryFailure, Table};
 use rill_db::query::Answer;
-use rill_http::{Consult, Reply, Request, ResponseHead, Step};
-use rill_web::{IntoReply, Json};
-use rill_server::{run_asking, Config, Link, Question, Settings, Told};
+use rill_http::Request;
+use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
+use rill_web::{End, Failure, Health, Json, Status, With};
+use rill_web::asking::{Ask, Asking, AtOnce, Route, Router, Turn};
 use std::io;
 
-ghost { from Rattle.rill_http.specs.Dialogue use asks, replies };
 ghost { from Rattle.rill_server.specs use Own, all_calls, settings_in };
 
 const PORT: u16 = 8080;
-const MOST_NOTES: u32 = 1000;
+const MOST_NOTES: u32 = 100;
+const MOST_TEXT: usize = 1000;
 const STANDARD_ERROR: u32 = 2;
 
 /// @req REQ-DB-003, REQ-CODEC-006
-#[derive(Drop, rill_db::Row, rill_codec::ToJson)]
+#[derive(Drop, rill_db::Row, rill_codec::FromJson, rill_codec::ToJson)]
 struct Note {
     text: String,
 }
@@ -36,39 +39,103 @@ impl Table for Note {
     }
 }
 
-fn reply(told: Told) -> Reply
-    ensures { result ≡ specs.reply told }
-{
-    if let Ok((Answer::Table(rows), _)) = told {
-        if let Ok(notes) = typed::<Note>(rows.columns.as_slice(), rows.rows) {
-            return Json(notes).into_reply();
+/// Why a client doesn't get what it asked for.
+#[derive(Drop)]
+enum Refused {
+    TooLong,
+    /// The database can't take the note, such as one with a zero byte.
+    Unfit,
+    Unavailable,
+}
+
+impl Failure for Refused {
+    ghost status_of = { specs.status_of };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            Refused::TooLong => Status::content_too_large(),
+            Refused::Unfit => Status::unprocessable_content(),
+            Refused::Unavailable => Status::service_unavailable(),
         }
-    }
-    Reply {
-        head: ResponseHead { status: 503, reason: b"Service Unavailable".to_vec(), fields: Vec::new() },
-        body: b"The notes are not available.\n".to_vec(),
     }
 }
 
 #[derive(Drop)]
-struct Notes;
+struct List;
 
 /// @req REQ-WEB-004, REQ-WEB-008
-impl<J> Consult<J, Question, Told> for Notes {
+impl<J> Ask<J, Question, Told> for List {
+    type Input = ();
+    type Output = Result<Json<Vec<Note>>, Refused>;
     type Waiting = ();
 
-    ghost moves = { λ _. specs.moves };
-    ghost waits = { λ _. specs.waits };
+    ghost poses = { λ _ _ _. specs.lists };
+    ghost outputs = { λ _ _ _. specs.has_listed };
+    ghost waits = { λ _ _. specs.waits };
 
-    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
-        Step::Asks(Question { statement: select::<Note>(), limit: MOST_NOTES }, ())
+    fn begin(&self, journal: &mut J, input: (), request: &Request) -> Turn<Question, (), Result<Json<Vec<Note>>, Refused>> {
+        Turn::Poses(Question { statement: select::<Note>(), limit: MOST_NOTES }, ())
     }
 
-    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
-        Step::Replies(reply(told))
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Turn<Question, (), Result<Json<Vec<Note>>, Refused>> {
+        Turn::Gives(notes_in(told))
     }
 }
 
+fn notes_in(told: Told) -> Result<Json<Vec<Note>>, Refused>
+    ensures { result ≡ specs.notes_in told }
+{
+    if let Ok((Answer::Table(rows), _)) = told {
+        if let Ok(notes) = typed::<Note>(rows.columns.as_slice(), rows.rows) {
+            return Ok(Json(notes));
+        }
+    }
+    Err(Refused::Unavailable)
+}
+
+#[derive(Drop)]
+struct Add;
+
+/// @req REQ-WEB-004, REQ-WEB-008
+impl<J> Ask<J, Question, Told> for Add {
+    type Input = Json<Note>;
+    type Output = Result<Status, Refused>;
+    type Waiting = ();
+
+    ghost poses = { λ _ note _. specs.adds note };
+    ghost outputs = { λ _ note _. specs.has_added note };
+    ghost waits = { λ _ _. specs.waits };
+
+    fn begin(&self, journal: &mut J, input: Json<Note>, request: &Request) -> Turn<Question, (), Result<Status, Refused>> {
+        let Json(note) = input;
+        let is_long = MOST_TEXT < note.text.len();
+        if is_long {
+            return Turn::Gives(Err(Refused::TooLong));
+        }
+        Turn::Poses(Question { statement: insert(note), limit: 0 }, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Turn<Question, (), Result<Status, Refused>> {
+        Turn::Gives(added(told))
+    }
+}
+
+fn added(told: Told) -> Result<Status, Refused>
+    ensures { result ≡ specs.added told }
+{
+    match told {
+        Ok((Answer::Table(rows), rill_db::Status::Idle)) => {
+            let is_added = rows.tag.as_slice() == b"INSERT 0 1";
+            if is_added { Ok(Status::no_content()) } else { Err(Refused::Unavailable) }
+        }
+        Err(AskFailure::Failed(QueryFailure::NotSent)) => Err(Refused::Unfit),
+        _ => Err(Refused::Unavailable),
+    }
+}
+
+#[partial]
 #[never_panics]
 fn refuse(message: &[u8]) -> u8
     ensures { result ≡ 2 }
@@ -79,6 +146,7 @@ fn refuse(message: &[u8]) -> u8
     2
 }
 
+#[partial]
 #[never_panics]
 fn serve(mut config: Config, port: u16, link: Link) -> u8
     requires { (specs.is_config config ≡ true) × (link.session ≡ None) }
@@ -88,7 +156,9 @@ fn serve(mut config: Config, port: u16, link: Link) -> u8
 {
     config.database = Some(link.address());
     let mut link = Some(link);
-    let code = run_asking(&config, &Notes, &mut (), &mut link, port);
+    let routes = Route::get(b"/health", AtOnce(With(Health)), End);
+    let routes = Route::get(b"/notes", Asking(List), Route::post(b"/notes", Asking(Add), routes));
+    let code = run_asking(&config, &Router::new(routes), &mut (), &mut link, port);
     if let Some(link) = link {
         link.close();
     }
@@ -96,6 +166,7 @@ fn serve(mut config: Config, port: u16, link: Link) -> u8
 }
 
 /// @req REQ-APP-002, REQ-APP-003, REQ-APP-004, REQ-NFR-007
+#[partial]
 #[never_panics]
 fn main() -> u8
     ensures io {
