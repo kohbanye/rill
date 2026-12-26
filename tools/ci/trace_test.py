@@ -31,7 +31,8 @@ class CitedIn(unittest.TestCase):
 
     def test_lets_prose_name_the_form(self):
         self.assertEqual(cited_in("`{0}` tags: `{0} REQ-AREA-NNN`, or `{0} REQ-...`".format(TAG), is_prose=True), ([], []))
-        self.assertEqual(len(cited_in(TAG + " REQ-WEB-99", is_prose=True)[1]), 1)
+        for text in ("", " REQ-WEB-99", " WEB-001", " REQ.WEB.001", " REQ-AREA-NNN"):
+            self.assertEqual(len(cited_in("-- " + TAG + text, is_prose=True)[1]), 1)
 
 
 if __name__ == "__main__":

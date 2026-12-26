@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-003, REQ-VER-004, REQ-VER-007, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
+"""@req REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
 import tempfile
 import unittest
 from pathlib import Path
@@ -36,11 +36,17 @@ class PolicyTest(unittest.TestCase):
             failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())'],
         )
 
+    def test_finds_libraries_that_may_panic(self):
+        self.check(
+            policy.library_problems, "packages/low/src/lib.rt",
+            passing=["#![never_panics]", "//! A library.\n\n#![total]"], failing=["", "/*\n#![total]\n*/", "// #![total]"],
+        )
+
     def test_finds_foreign_code(self):
         for path in ("examples/a/src/main.rt", "experiments/a/src/lib.rs", "tests/a/src/main.rt"):
             self.check(
                 policy.source_problems, path,
-                passing=['extern "Rattle" fn a() {}', 'extern\n"Rattle" fn a() {}', "// extern", 'b"extern"', "external();", "r#\"\"extern\"#"],
+                passing=['extern "Rattle" fn a() {}', 'extern\n"Rattle" fn a() {}', "// extern", 'b"extern"', "external();", "r#extern: bool,", "r#\"\"extern\"#"],
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "f('\"'); extern {} g('\"')"],
             )
 
@@ -50,7 +56,9 @@ class PolicyTest(unittest.TestCase):
             passing=["rattle_library(name = 'a', cc_deps = None)", "rattle_binary(name = 'a', axioms = ['Known'], proved = True)", "cc_library('a')"],
             failing=[
                 "rattle_library(name = 'a', cc_deps = [])", "rattle_library(name = 'a', rust_deps = DEPS)", "rattle_library('a')",
-                "rattle_library(name = 'a', **MORE)", "rattle_binary(name = 'a', proved = False)", "rattle_binary(name = 'a', unproved = ['b'])",
+                "rattle_library(name = 'a', **MORE)", "load('@rattle//bazel:rules.bzl', lib = 'rattle_library')",
+                "rattle_library(name = 'a', proves_on_build = False)", "rattle_library(name = 'a', unproved_tests = ['b'])",
+                "rattle_binary(name = 'a', proved = False)", "rattle_binary(name = 'a', unproved = ['b'])",
                 "rattle_binary(name = 'a', axioms = ['Other'])", "rattle_binary(name = 'a', axioms = AXIOMS)",
             ],
         )
@@ -59,7 +67,7 @@ class PolicyTest(unittest.TestCase):
         def rule(label):
             return "rattle_library(name = 'a', deps = ['{}'])".format(label)
 
-        for name in ("BUILD", "BUILD.bazel"):
+        for name in ("BUILD", "BUILD.bazel", "inner/BUILD.bazel"):
             self.check(
                 policy.layer_problems, "packages/middle/" + name,
                 passing=[
@@ -68,7 +76,7 @@ class PolicyTest(unittest.TestCase):
                 ],
                 failing=[
                     rule("//packages/other:a"), rule("//packages/high:a"), rule("//packages/new:a"), rule("@@//packages/high:a"),
-                    "rattle_library(name = 'a', deps = DEPS)",
+                    "rattle_library(name = 'a', deps = DEPS)", "rattle_library(name = 'a', deps = ['//packages/' + 'high:a'])",
                 ],
             )
         self.check(policy.layer_problems, "packages/new/BUILD", failing=[""])
@@ -78,7 +86,7 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.workflow_problems, ".github/workflows/a.yml",
             passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4"],
-            failing=["  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1]],
+            failing=["  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1], "- uses:\n    a/b@v4", "- uses: >-\n    " + commit],
         )
 
 
