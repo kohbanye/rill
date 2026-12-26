@@ -41,6 +41,9 @@ def first_response(written, method):
         named.setdefault(field[1].lower(), []).append(field[2])
     if any(len(values) > 1 for values in named.values()) or b"transfer-encoding" in named:
         raise BadResponse("fields that the server never writes {!r}".format(lines))
+    connection = named.get(b"connection", [b"keep-alive"])[0]
+    if connection not in (b"close", b"keep-alive"):
+        raise BadResponse("a Connection that the server never writes {!r}".format(lines))
     if not DATE.fullmatch(named.get(b"date", [b"Thu, 01 Jan 1970 00:00:00 GMT"])[0]):
         raise BadResponse("malformed Date {!r}".format(lines))
     status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
@@ -53,7 +56,7 @@ def first_response(written, method):
     length = 0 if status == 100 or method == b"HEAD" else int(stated)
     if len(written) < size + length:
         return None
-    return Response(status, named.get(b"connection") == [b"close"], bytes(written[size : size + length])), size + length
+    return Response(status, connection == b"close", bytes(written[size : size + length])), size + length
 
 
 class Connection:
@@ -103,6 +106,8 @@ class Connection:
             response = self.response(method)
             if response is None:
                 return found
+            if found and found[-1].closes:
+                raise BadResponse("{} after a response that closes".format(response))
             found.append(response)
             if len(found) > most:
                 raise BadResponse("more than {} responses, first {}".format(most, found[:5]))

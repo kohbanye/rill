@@ -5,7 +5,9 @@ The server is `echo_server`, so its answers show what it took for a request. For
 that are whole and valid, each once and in order, and no others. Then it closes the connection, after a refusal if one is
 due. It has to do the same when the stream comes in pieces. If the stream ends in the middle of a line, `reference.py`
 doesn't tell whether a refusal is due, and the server may do either. Most requests
-have a target of their own, so that a swapped or repeated answer shows. The answer to a HEAD shows nothing. The pieces are what the client writes; TCP may join them.
+have a target of their own, so that a swapped or repeated answer shows. Between requests with the same answer, as damage
+makes some, and HEAD, whose answer shows nothing, only the number of answers counts.
+The pieces are what the client writes; TCP may join them.
 
 It only sees what comes over TCP: nothing guides it to new branches of the parser, and all input stays far below the
 limits on heads.

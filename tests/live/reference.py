@@ -80,6 +80,7 @@ def fits(method, target):
 
 
 def elements(values):
+    """The elements of a list. Like rill-http, it also splits at a comma in a quoted string."""
     trimmed = (element.strip(b" \t") for value in values for element in value.split(b","))
     return [element.lower() for element in trimmed if element]
 
@@ -92,9 +93,11 @@ def framing(named, is_http10):
         if is_http10 or lengths or not listed or listed[-1] != b"chunked" or b"chunked" in listed[:-1]:
             return None, 400
         return ("chunked", None) if len(listed) == 1 else (None, 501)
-    if any(not re.fullmatch(rb"\d+", length) or int(length) >= 2**63 for length in lengths):
+    if not all(re.fullmatch(rb"0*\d{1,19}", length) for length in lengths):
         return None, 400
-    different = {int(length) for length in lengths}
+    different = {int(length.lstrip(b"0") or b"0") for length in lengths}
+    if any(length >= 2**63 for length in different):
+        return None, 400
     if len(different) > 1:
         return None, 400
     return (different.pop() if different else 0), None

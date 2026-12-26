@@ -14,12 +14,15 @@ import unittest
 from client import GONE, BadResponse, Response, Server, first_response
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
-GREETING = Response(200, False, b"GET /\n")
 CHUNKED = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 
 def get(target):
     return b"GET %s HTTP/1.1\r\nHost: a\r\n\r\n" % target
+
+
+def greeting(target):
+    return Response(200, False, b"GET %s\n" % target)
 
 
 def post(body):
@@ -32,6 +35,9 @@ def posted(body):
 
 def refused(status):
     return Response(status, True, b"")
+
+
+GREETING = greeting(b"/")
 
 
 class ServerTest(unittest.TestCase):
@@ -74,9 +80,9 @@ class ByDefault(ServerTest):
             self.assertEqual(self.server.exchange(GET, whole[:length]), [GREETING])
 
     def test_reads_requests_that_come_byte_by_byte(self):
-        request = post(b"hello") + CHUNKED + b"2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n"
+        request = post(b"hello") + CHUNKED + b"2\r\nwo\r\n3\r\nrld\r\n0\r\n\r\n"
         pieces = [bytes([byte]) for byte in request]
-        self.assertEqual(self.server.exchange(*pieces, pause=0.001), [posted(b"hello")] * 2)
+        self.assertEqual(self.server.exchange(*pieces, pause=0.001), [posted(b"hello"), posted(b"world")])
 
     def test_asks_for_a_body_that_the_client_holds_back(self):
         head, body = post(b"hello").split(b"\r\n\r\n")
@@ -112,13 +118,12 @@ class WithSmallLimits(ServerTest):
         MAX_HEAD_BYTES=200, MAX_REQUEST_LINE=40, MAX_FIELD_BYTES=30, MAX_FIELDS=3, MAX_BODY=100, MAX_CHUNKED=130
     )
 
-    def check(self, fitting, status, exceeding):
-        [answer, following] = self.server.exchange(fitting + GET)
-        self.assertEqual((answer.status, following), (200, GREETING))
+    def check(self, fitting, answer, status, exceeding):
+        self.assertEqual(self.server.exchange(fitting + get(b"/next")), [answer, greeting(b"/next")])
         self.assertEqual(self.server.exchange(exceeding + GET), [refused(status)])
 
     def test_limits_the_request_line(self):
-        self.check(get(b"/" + b"a" * 24), 414, get(b"/" + b"a" * 25))
+        self.check(get(b"/" + b"a" * 24), greeting(b"/" + b"a" * 24), 414, get(b"/" + b"a" * 25))
 
     def test_limits_fields(self):
         def value(length):
@@ -127,25 +132,26 @@ class WithSmallLimits(ServerTest):
         def count(fields):
             return b"GET / HTTP/1.1\r\nHost: a\r\n" + b"X: a\r\n" * (fields - 1) + b"\r\n"
 
-        self.check(value(30), 431, value(31))
-        self.check(count(3), 431, count(4))
+        self.check(value(30), GREETING, 431, value(31))
+        self.check(count(3), GREETING, 431, count(4))
 
     def test_limits_the_head(self):
         def head(length):
             start = b"GET / HTTP/1.1\r\nHost: a\r\nX:"
             return start + b" " * (length - len(start) - 4) + b"\r\n\r\n"
 
-        self.check(head(200), 431, head(201))
+        self.check(head(200), GREETING, 431, head(201))
 
     def test_limits_bodies(self):
-        self.check(post(bytes(100)), 413, post(bytes(101)))
-        self.check(CHUNKED + b"64\r\n" + bytes(100) + b"\r\n0\r\n\r\n", 413, CHUNKED + b"65\r\n" + bytes(101) + b"\r\n0\r\n\r\n")
+        self.check(post(bytes(100)), posted(bytes(100)), 413, post(bytes(101)))
+        fitting = CHUNKED + b"64\r\n" + bytes(100) + b"\r\n0\r\n\r\n"
+        self.check(fitting, posted(bytes(100)), 413, CHUNKED + b"65\r\n" + bytes(101) + b"\r\n0\r\n\r\n")
 
     def test_limits_what_a_chunked_body_takes(self):
         def chunked(length):
             return CHUNKED + b"1;" + b"a" * (length - 12) + b"\r\n.\r\n0\r\n\r\n"
 
-        self.check(chunked(130), 413, chunked(131))
+        self.check(chunked(130), posted(b"."), 413, chunked(131))
 
 
 class WithShortTimes(ServerTest):
@@ -155,17 +161,22 @@ class WithShortTimes(ServerTest):
 
     def test_gives_up_unfinished_requests_and_serves_others(self):
         starts = {b"GET / HT": [refused(408)], post(b"12345")[:-1]: [refused(408)], CHUNKED + b"5\r\n12": [refused(408)], b"": []}
+        held_back = post(b"a").replace(b"\r\n\r\n", b"\r\nExpect: 100-continue\r\n\r\n")[:-1]
+        starts[held_back] = [refused(408)]
         with self.server.connect() as other, selectors.DefaultSelector() as pending:
             started = time.monotonic()
             for start in starts:
                 connection = self.server.connect()
                 self.addCleanup(connection.socket.close)
                 connection.send(start)
+                if start == held_back:
+                    self.assertEqual(connection.response().status, 100)
                 pending.register(connection.socket, selectors.EVENT_READ, (connection, starts[start]))
             served_meanwhile = 0
             while pending.get_map():
                 self.assertLess(time.monotonic() - started, self.watchdog)
-                self.assertEqual(other.ask(GET), GREETING)
+                target = b"/%d" % served_meanwhile
+                self.assertEqual(other.ask(get(target)), greeting(target))
                 ended = pending.select(timeout=0.05)
                 if not ended:
                     served_meanwhile += len(pending.get_map()) == len(starts)
@@ -221,8 +232,9 @@ class StrictClient(unittest.TestCase):
         for head in (b"HTTP/1.1 101 Switching Protocols\r\n", b"HTTP/1.1 000 No\r\n", b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        with self.assertRaises(BadResponse):
-            first_response(start + b"Content-Length: a\r\n\r\n", b"HEAD")
+        for fields in (b"Content-Length: a\r\n", b"Connection: Close\r\n"):
+            with self.assertRaises(BadResponse):
+                first_response(start + fields + b"\r\n", b"HEAD")
 
     def test_waits_for_the_whole_response(self):
         whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nDate: Sat, 26 Dec 2026 00:00:00 GMT\r\n\r\nab"
