@@ -119,12 +119,15 @@ class Postgres:
             finally:
                 if self.reserved:
                     self.reserved.close()
-                shutil.rmtree(self.folder, ignore_errors=True)
+                if self.folder.exists():
+                    shutil.rmtree(self.folder)
                 atexit.unregister(self.remove)
 
     def psql(self):
-        address = "host='{}' port={} user=owner dbname=postgres".format(self.folder, self.port)
-        return ["psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", address]
+        return [
+            "psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", "--host={}".format(self.folder),
+            "--port={}".format(self.port), "--username=owner", "--dbname=postgres",
+        ]
 
     def ask(self, *statements):
         """What `psql` prints for the statements, which its owner asks, each in a transaction of its own."""
