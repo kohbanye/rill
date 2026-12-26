@@ -4,7 +4,14 @@ A specification-first web backend ecosystem built on [Rattle](https://github.com
 
 Rill aims at what Axum, Tokio, Hyper and their neighbours provide (an async runtime, HTTP, a web framework, serialization and database access), with each layer's contracts checked by Rattle's prover. An application states what its endpoints may do, and a verified build proves that the executable does nothing else.
 
-Rill is in Phase 0: requirements, architecture and CI. There is no usable library yet, and Rattle itself is a research preview that is not meant for production.
+Rill is under development and not ready for production, and Rattle itself is a research preview. These parts work, and `examples/` uses them:
+
+- an HTTP/1.1 server that serves many connections from one thread, with limits and timeouts
+- a router with typed arguments, access control, CORS, body limits, metrics and an OpenAPI document
+- JSON, forms and query strings, with derived encoders and decoders
+- PostgreSQL queries, transactions and a connection pool
+
+These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and logs. All clients wait while a handler runs. [`tools/ci/partial.json`](tools/ci/partial.json) lists the requirements that are met only in part, and `python3 tools/ci/trace.py` those with no specification yet.
 
 ## Documents
 
@@ -13,5 +20,6 @@ Rill is in Phase 0: requirements, architecture and CI. There is no usable librar
 | [Requirements](docs/requirements.md) | What Rill must do, how each requirement is verified, and what it does not guarantee |
 | [Architecture](docs/architecture.md) | The theorem a Rill server carries, the layers, and the main design decisions |
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
-| [Roadmap](docs/roadmap.md) | Phases and the open questions of Phase 0 |
+| [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
+| [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |

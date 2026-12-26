@@ -1,0 +1,74 @@
+# Running a server
+
+Rill is not ready for production; see [README.md](../README.md). This page says how a Rill program expects to be run. It uses `examples/configured`, which reads its settings from the environment.
+
+| | |
+|---|---|
+| Address | 127.0.0.1 only. Other machines reach it through a proxy on the same machine or in the same network namespace. |
+| Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
+| Exit status | 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. |
+| Signals | None is handled. SIGTERM ends the process at once, and requests that are being answered are lost. |
+| Log | It writes none. |
+
+The exit statuses are those of `examples/configured`, and other programs may choose their own.
+
+## Behind a reverse proxy
+
+Rill has no TLS, so a reverse proxy has to terminate it (REQ-HTTP-015). What the theorems say then holds behind the proxy, and the proxy and its link to Rill are trusted (E5 in [trust-model.md](trust-model.md)). For nginx:
+
+```nginx
+upstream rill {
+    server 127.0.0.1:8080;
+    keepalive 16;
+    keepalive_timeout 30s;
+}
+
+server {
+    listen 443 ssl;
+    server_name example.com;
+    ssl_certificate /etc/ssl/example.com.pem;
+    ssl_certificate_key /etc/ssl/private/example.com.key;
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass http://rill;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+    }
+}
+```
+
+- Rill closes a connection that sends nothing for `RILL_MAX_WAIT_SECONDS`, 60 by default. The proxy's `keepalive_timeout` has to be shorter, or it may send a request on a connection that Rill is closing.
+- `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
+- Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
+- Rill writes no `Date` field yet. nginx writes its own.
+- Rill gives an application the `X-Forwarded-*` fields as the client or proxy sent them, and does nothing with them itself.
+
+## Under a supervisor
+
+A Rill program ends when it runs out of memory or when it can't go on, so something has to start it again (REQ-NFR-003, E6). For systemd:
+
+```ini
+[Unit]
+Description=A Rill server
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/configured
+Environment=RILL_PORT=8080
+DynamicUser=yes
+Restart=always
+RestartSec=1
+RestartPreventExitStatus=2
+LimitNOFILE=4096
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- `RestartPreventExitStatus=2` leaves a program with a wrong setting stopped, since starting it again would not help.
+- The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
+- Nothing limits the memory of all connections together, so set `MemoryMax`.
