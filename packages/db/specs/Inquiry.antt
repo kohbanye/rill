@@ -1,0 +1,193 @@
+-- @req REQ-DB-001
+-- A question that is asked a step at a time, so that a program can do something else while it waits for the database. Where it stands
+-- is told by the bytes that came and went on its own socket since it was posed, whatever other calls the program made in between.
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, leb, pos, true, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleDenotation.Platform use SystemRequest
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, bytes_written
+from Rattle.rill_db.specs.Query use before_question, Breaks, Settles, proceed
+from Rattle.rill_db.specs.Replies use next_reply
+from Rattle.rill_db.specs.Transaction use shut
+from Rattle.rill_db.specs.Wire use Holds, goes_on, read_fails, write_fails
+from Rattle.rill_db.types use
+  Asked, Pending, query-Course as Course, Broken, Halfway, Lost, Malformed, NotSent, Over, Settled, inquiry-Inquiry as Inquiry, inquiry-Progress as Progress,
+  Back, Told, Underway, query-Answer as Answer, query-Broken as Disorder, query-Phase as Phase, query-Question as Question, replies-Reply as Reply,
+  replies-Status as Status, session-Session as Session, wire-Lost as Reason, wire-QueryFailure as QueryFailure
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Prim.Native.Nat use ℕ
+
+-- These messages take a question from one phase to another, and its answer is not complete.
+abbrev pub Inquiry_Reaches : (limit : ℕ) → (from now : Phase) → List Reply → Type 0
+Inquiry_Reaches _ from now [] = from ≡ now
+Inquiry_Reaches limit from now (reply ∷ more) =
+  elim (proceed limit from reply) [ Err _ ↦ ⊥ | Ok (Settled _ _) ↦ ⊥ | Ok (Halfway after) ↦ Inquiry_Reaches limit after now more ]
+
+-- Each of these messages may come while nothing is asked.
+abbrev pub AreAsides : List Reply → Type 0
+AreAsides [] = ⊤
+AreAsides (reply ∷ more) = (before_question reply ≡ Ok tt) × AreAsides more
+
+-- `question` is what is sent for a query, whose answer has `limit` rows at most. `old` is the session on which it was posed.
+mod _ (old : Session) (question : Bytes) (limit : ℕ) where
+  -- What had come before the question has been taken away. Nothing is sent before that.
+  abbrev pub Cleared : (early : Bytes) → Type 0
+  Cleared early = (asides : List Reply) × Holds old.most (old.unread ++ early) asides [] × AreAsides asides
+
+  -- The rest of a message that began to come before the question is still to come.
+  abbrev pub IsClearing : (input output : Bytes) → (unread unsent : Bytes) → Phase → Type 0
+  IsClearing input output unread unsent phase =
+    (asides : List Reply) × Holds old.most (old.unread ++ input) asides unread × AreAsides asides × (unread ≢ [])
+      × (next_reply old.most unread ≡ Ok None) × (output ≡ []) × (unsent ≡ question) × (unsent ≢ []) × (phase ≡ Asked)
+
+  -- A part of the question is sent, and nothing is read before all of it is.
+  abbrev pub IsSending : (input output : Bytes) → (unread unsent : Bytes) → Phase → Type 0
+  IsSending input output unread unsent phase =
+    Cleared input × (unread ≡ []) × (output ++ unsent ≡ question) × (unsent ≢ []) × (phase ≡ Asked)
+
+  -- The question is sent, and a part of its answer has come. No whole message is left that was not looked at.
+  abbrev pub IsHearing : (input output : Bytes) → (unread unsent : Bytes) → Phase → Type 0
+  IsHearing input output unread unsent phase =
+    (early late : Bytes) × (replies : List Reply) × (input ≡ early ++ late) × Cleared early × Holds old.most late replies unread
+      × Inquiry_Reaches limit Asked phase replies × (next_reply old.most unread ≡ Ok None) × (output ≡ question) × (unsent ≡ [])
+
+  -- Where a question stands after `input` came and `output` was sent.
+  abbrev pub Stands : Inquiry → (input output : Bytes) → Type 0
+  Stands inquiry input output =
+    (inquiry.session ≡ record old { unread = inquiry.session.unread }) × (old.is_over ≡ false) × (inquiry.question.limit ≡ limit)
+      × (IsClearing input output inquiry.session.unread inquiry.unsent inquiry.question.phase
+        ⊎ IsSending input output inquiry.session.unread inquiry.unsent inquiry.question.phase
+        ⊎ IsHearing input output inquiry.session.unread inquiry.unsent inquiry.question.phase)
+
+  -- The question has its answer: what the server said after it had the whole question, up to the end of the answer.
+  abbrev pub IsAnswered : (input output : Bytes) → (left : Bytes) → Answer → Status → Type 0
+  IsAnswered input output left answer status =
+    (early late : Bytes) × (replies : List Reply) × (input ≡ early ++ late) × Cleared early × Holds old.most late replies left
+      × Settles limit Asked replies answer status × (output ≡ question)
+
+  -- A message came that ends the session: before the question was sent, or in its answer.
+  abbrev pub IsBroken : (input output : Bytes) → Disorder → Type 0
+  IsBroken input output reason =
+    ((asides : List Reply) × (reply : Reply) × (left : Bytes) × Holds old.most (old.unread ++ input) (asides ++ [ reply ]) left × AreAsides asides
+        × (before_question reply ≡ Err reason) × (output ≡ []))
+      ⊎ ((early late : Bytes) × (replies : List Reply) × (left : Bytes) × (input ≡ early ++ late) × Cleared early
+        × Holds old.most late replies left × Breaks limit Asked replies reason × (output ≡ question))
+
+  -- What came is no message, after some that are.
+  abbrev pub IsMalformed : (input output : Bytes) → Type 0
+  IsMalformed input output =
+    ((asides : List Reply) × (left : Bytes) × Holds old.most (old.unread ++ input) asides left × AreAsides asides
+        × (next_reply old.most left ≡ Err tt) × (output ≡ []))
+      ⊎ ((early late : Bytes) × (replies : List Reply) × (left : Bytes) × (phase : Phase) × (input ≡ early ++ late) × Cleared early
+        × Holds old.most late replies left × Inquiry_Reaches limit Asked phase replies × (next_reply old.most left ≡ Err tt) × (output ≡ question))
+
+  -- What the bytes alone say of a question that is over. The session can go on only after an answer.
+  abbrev pub IsOver : (input output : Bytes) → Session → Result (Answer × Status) QueryFailure → Type 0
+  IsOver input output session (Ok (answer, status)) =
+    (session ≡ record old { unread = session.unread; status = status }) × (old.is_over ≡ false) × IsAnswered input output session.unread answer status
+  IsOver input output session (Err (Broken reason)) =
+    (session ≡ record old { unread = session.unread; is_over = true }) × (old.is_over ≡ false) × IsBroken input output reason
+  IsOver input output session (Err (Lost Malformed)) =
+    (session ≡ record old { unread = session.unread; is_over = true }) × (old.is_over ≡ false) × IsMalformed input output
+  IsOver _ _ _ (Err _) = ⊥
+
+  abbrev pub Leads : (input output : Bytes) → Progress → Type 0
+  Leads input output (Underway inquiry) = Stands inquiry input output
+  Leads input output (Back session told) = IsOver input output session told
+
+-- What it takes to look at everything whole that has come before a question is sent.
+abbrev pub TakesAsides : (most : ℕ) → (unread left : Bytes) → Option QueryFailure → Type 0
+TakesAsides most unread left None = (asides : List Reply) × Holds most unread asides left × AreAsides asides × (next_reply most left ≡ Ok None)
+TakesAsides most unread left (Some (Broken reason)) =
+  (asides : List Reply) × (reply : Reply) × Holds most unread (asides ++ [ reply ]) left × AreAsides asides × (before_question reply ≡ Err reason)
+TakesAsides most unread left (Some (Lost Malformed)) =
+  (asides : List Reply) × Holds most unread asides left × AreAsides asides × (next_reply most left ≡ Err tt)
+TakesAsides _ _ _ (Some _) = ⊥
+
+abbrev pub TakesAnswer : (most : ℕ) → Question → (unread left : Bytes) → Result Course QueryFailure → Type 0
+TakesAnswer most question unread left (Ok (Pending next)) =
+  (replies : List Reply) × Holds most unread replies left × Inquiry_Reaches question.limit question.phase next.phase replies
+    × (next.limit ≡ question.limit) × (next_reply most left ≡ Ok None)
+TakesAnswer most question unread left (Ok (Told answer status)) =
+  (replies : List Reply) × Holds most unread replies left × Settles question.limit question.phase replies answer status
+TakesAnswer most question unread left (Err (Broken reason)) =
+  (replies : List Reply) × Holds most unread replies left × Breaks question.limit question.phase replies reason
+TakesAnswer most question unread left (Err (Lost Malformed)) =
+  (replies : List Reply) × (phase : Phase) × Holds most unread replies left × Inquiry_Reaches question.limit question.phase phase replies
+    × (next_reply most left ≡ Err tt)
+TakesAnswer _ _ _ _ (Err _) = ⊥
+
+abbrev pub with_unread : Session → Bytes → Session
+with_unread session left = record session { unread = left }
+
+abbrev pub Looks : Inquiry → Progress → Type 0
+Looks inquiry progress =
+  elim inquiry.unsent [
+    _ ∷ _ ↦ (left : Bytes) × (failure : Option QueryFailure) × TakesAsides inquiry.session.most inquiry.session.unread left failure
+        × (progress ≡ elim failure [
+            None ↦ Underway (record inquiry { session = with_unread inquiry.session left })
+          | Some reason ↦ Back (shut (with_unread inquiry.session left)) (Err reason) ])
+  | [] ↦ (left : Bytes) × (course : Result Course QueryFailure) × TakesAnswer inquiry.session.most inquiry.question inquiry.session.unread left course
+        × (progress ≡ elim course [
+            Ok (Pending next) ↦ Underway (record inquiry { session = with_unread inquiry.session left; question = next })
+          | Ok (Told answer status) ↦ Back (record inquiry.session { unread = left; status = status }) (Ok (answer, status))
+          | Err reason ↦ Back (shut (with_unread inquiry.session left)) (Err reason) ])
+  ]
+
+-- FIONBIO, with a `1` of four bytes.
+abbrev pub not_waiting : (file : ℕ) → SystemRequest
+not_waiting file = request "ioctl_fionbio" [ file, 21537, 1 ] [ [ 1, 0, 0, 0 ] ]
+
+abbrev pub Turns : SystemRequest → (before after : List Exchange) → Bool → Type 0
+Turns asked before after done = (it : Appends asked before after) × cond done (it.call.result ≡ pos 0) (it.call.result ≢ pos 0)
+
+-- No socket has a number over 2147483647, and nothing is called for one.
+abbrev pub StopsWaiting : (file : ℕ) → (before after : List Exchange) → (done : Bool) → Type 0
+StopsWaiting file before after done =
+  cond (leb file 2147483647) (Turns (not_waiting file) before after done) ((before ≡ after) × (done ≡ false))
+
+-- A question that can't be sent, or that is posed on a session that is over, gives the session back as it was.
+abbrev pub Posed : (old : Session) → Result (Bytes × Question) ⊤ → Progress → Type 0
+Posed old asked progress =
+  cond old.is_over (progress ≡ Back old (Err Over))
+    (elim asked [
+      Err _ ↦ progress ≡ Back old (Err NotSent)
+    | Ok (question, first) ↦ Leads old question first.limit [] [] progress
+    ])
+
+-- It waits for the server to say something, and not to take something.
+abbrev pub is_hearing : Inquiry → Bool
+is_hearing inquiry = elim inquiry.unsent [ [] ↦ true | _ ∷ _ ↦ elim inquiry.session.unread [ [] ↦ false | _ ∷ _ ↦ true ] ]
+
+abbrev pub tries_call : (reads : Bool) {file : ℕ} {unsent : Bytes} {before after : List Exchange}
+  → cond reads (Reads file 16384 before after) (Writes file unsent before after) → Exchange
+tries_call true it = it.call
+tries_call false it = it.call
+
+-- The one call of a step.
+abbrev pub Tries : Inquiry → (before after : List Exchange) → Type 0
+Tries inquiry before after =
+  cond (is_hearing inquiry) (Reads inquiry.session.file 16384 before after) (Writes inquiry.session.file inquiry.unsent before after)
+
+abbrev pub tried : (inquiry : Inquiry) {before after : List Exchange} → Tries inquiry before after → Exchange
+tried inquiry it = tries_call (is_hearing inquiry) it
+
+-- EAGAIN, 11, says that the call would have had to wait.
+abbrev pub would_wait : (result : ℤ) → Bool
+would_wait (pos _) = false
+would_wait (negsuc before) = eqb before 10
+
+abbrev pub Fails : Inquiry → Exchange → Reason → Type 0
+Fails inquiry call reason = cond (is_hearing inquiry) (read_fails call.result reason) (write_fails call.result reason) ≡ true
+
+-- @req REQ-DB-001
+-- After one call, a question stands where the bytes that it moved take it. If it would have had to wait, or a signal came first, nothing
+-- has changed. If it failed, the session is over.
+abbrev pub Steps : Inquiry → (call : Exchange) → Progress → Type 0
+Steps inquiry call progress =
+  cond (goes_on call.result || would_wait call.result)
+    ((old : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) → Stands old question limit inquiry input output
+      → Leads old question limit (input ++ cond (is_hearing inquiry) (bytes_read call) [])
+          (output ++ cond (is_hearing inquiry) [] (bytes_written call)) progress)
+    ((reason : Reason) × Fails inquiry call reason × (progress ≡ Back (shut inquiry.session) (Err (Lost reason))))

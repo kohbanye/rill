@@ -1,0 +1,329 @@
+use crate::query::{self, Broken, Course, Question};
+use crate::replies::{next_reply, Status};
+use crate::session::Session;
+use crate::wire::{lost, Lost, QueryFailure};
+use crate::query::Answer;
+use std::io;
+use std::os::linux;
+
+ghost { from Rattle.std.specs.System.Io use Reads, Writes };
+
+const READ_SIZE: usize = 16384;
+const FIONBIO: u32 = 0x5421;
+const MOST_FILE: u32 = 0x7fff_ffff;
+const EINTR: u16 = 4;
+const EIO: u16 = 5;
+const EAGAIN: u16 = 11;
+
+/// A question on its way to the server, or its answer on its way back. It holds the session, which comes back with the answer, so
+/// nothing else can be asked meanwhile. It has no `Drop`, as a `Session` has none.
+pub struct Inquiry {
+    session: Session,
+    unsent: Vec<u8>,
+    question: Question,
+}
+
+pub enum Progress {
+    Underway(Inquiry),
+    Back(Session, Result<(Answer, Status), QueryFailure>),
+}
+
+/// Takes the messages that need no question, as far as they are whole. Gives what is left, and why the session can't go on.
+fn clear(unread: Vec<u8>, most: usize) -> (Vec<u8>, Option<QueryFailure>)
+    ensures { specs.TakesAsides most unread result.0 result.1 }
+{
+    let mut unread = unread;
+    'clearing: loop {
+        let (reply, size) = match next_reply(unread.as_slice(), most) {
+            Err(_) => return (unread, Some(QueryFailure::Lost(Lost::Malformed))),
+            Ok(None) => return (unread, None),
+            Ok(Some(first)) => first,
+        };
+        let left = unread.split_off(size);
+        unread = left;
+        match query::before_question(reply) {
+            Ok(_) => {}
+            Err(reason) => return (unread, Some(QueryFailure::Broken(reason))),
+        }
+    }
+}
+
+/// Takes the messages of an answer, as far as they are whole.
+fn hear(question: Question, unread: Vec<u8>, most: usize) -> (Vec<u8>, Result<Course, QueryFailure>)
+    ensures { specs.TakesAnswer most question unread result.0 result.1 }
+{
+    let mut unread = unread;
+    let mut question = question;
+    'hearing: loop {
+        let (reply, size) = match next_reply(unread.as_slice(), most) {
+            Err(_) => return (unread, Err(QueryFailure::Lost(Lost::Malformed))),
+            Ok(None) => return (unread, Ok(Course::Pending(question))),
+            Ok(Some(first)) => first,
+        };
+        let left = unread.split_off(size);
+        unread = left;
+        match query::next(question, reply) {
+            Err(reason) => return (unread, Err(QueryFailure::Broken(reason))),
+            Ok(Course::Told(answer, status)) => return (unread, Ok(Course::Told(answer, status))),
+            Ok(Course::Pending(next)) => question = next,
+        }
+    }
+}
+
+fn fail(session: Session, failure: QueryFailure) -> Progress
+    ensures { result ≡ types.Back (specs.shut session) (Err failure) }
+{
+    let mut session = session;
+    session.is_over = true;
+    Progress::Back(session, Err(failure))
+}
+
+impl Inquiry {
+    /// Looks at what has come.
+    fn look(self) -> Progress
+        ensures { specs.Looks self result }
+    {
+        let Inquiry { session, unsent, question } = self;
+        let Session { file, unread, most, is_over, status } = session;
+        if unsent.len() > 0 {
+            let (unread, failure) = clear(unread, most);
+            let session = Session { file, unread, most, is_over, status };
+            return match failure {
+                None => Progress::Underway(Inquiry { session, unsent, question }),
+                Some(failure) => fail(session, failure),
+            };
+        }
+        let (unread, course) = hear(question, unread, most);
+        match course {
+            Ok(Course::Pending(question)) => {
+                let session = Session { file, unread, most, is_over, status };
+                Progress::Underway(Inquiry { session, unsent, question })
+            }
+            Ok(Course::Told(answer, status)) => {
+                Progress::Back(Session { file, unread, most, is_over, status }, Ok((answer, status)))
+            }
+            Err(failure) => fail(Session { file, unread, most, is_over, status }, failure),
+        }
+    }
+
+    /// The number of the session's socket, for a program that watches it.
+    /// @req REQ-DB-001
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now.session.file }
+    {
+        self.session.file
+    }
+
+    /// Whether it waits for bytes from the server. If not, it waits for room to send more.
+    /// @req REQ-DB-001
+    pub fn is_hearing(&self) -> bool
+        ensures { result ≡ specs.is_hearing self.now }
+    {
+        self.unsent.len() == 0 || self.session.unread.len() > 0
+    }
+
+    /// Makes one call: reads what has come, or writes what is left of the question. If the socket is one that waits, so does this, and
+    /// its time limit isn't told as a failure: use `Session::stop_waiting` first.
+    /// @req REQ-DB-001
+    #[partial]
+    #[never_panics]
+    pub fn advance(self) -> Progress
+        always io { specs.Own (specs.Tries self io.old) io.log }
+        ensures io { (it : specs.Tries self io.old io.new) × specs.Steps self (specs.tried self it) result }
+    {
+        if self.is_hearing() { self.read_more() } else { self.write_more() }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn read_more(self) -> Progress
+        requires { specs.is_hearing self ≡ true }
+        always io { specs.Own (Reads self.session.file 16384 io.old) io.log }
+        ensures io { (it : Reads self.session.file 16384 io.old io.new) × specs.Steps self it.call result }
+    {
+        let mut chunk = [0; READ_SIZE];
+        let mut inquiry = self;
+        match io::read(inquiry.session.file, &mut chunk) {
+            Ok(0) => {
+                let Inquiry { session, unsent: _, question: _ } = inquiry;
+                return fail(session, QueryFailure::Lost(Lost::Closed));
+            }
+            Ok(count) => {
+                inquiry.session.unread.extend_from_slice(chunk.split_at(count).0);
+                return inquiry.look();
+            }
+            Err(error) => {
+                if error.0 == EINTR || error.0 == EAGAIN {
+                    return Progress::Underway(inquiry);
+                }
+                let Inquiry { session, unsent: _, question: _ } = inquiry;
+                return fail(session, QueryFailure::Lost(lost(error)));
+            }
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    fn write_more(self) -> Progress
+        requires { specs.is_hearing self ≡ false }
+        always io { specs.Own (Writes self.session.file self.unsent io.old) io.log }
+        ensures io { (it : Writes self.session.file self.unsent io.old io.new) × specs.Steps self it.call result }
+    {
+        let mut inquiry = self;
+        match io::write(inquiry.session.file, inquiry.unsent.as_slice()) {
+            Ok(0) => {
+                let Inquiry { session, unsent: _, question: _ } = inquiry;
+                return fail(session, QueryFailure::Lost(Lost::Failed(EIO)));
+            }
+            Ok(count) => {
+                inquiry.unsent = inquiry.unsent.split_off(count);
+                return Progress::Underway(inquiry);
+            }
+            Err(error) => {
+                if error.0 == EINTR || error.0 == EAGAIN {
+                    return Progress::Underway(inquiry);
+                }
+                let Inquiry { session, unsent: _, question: _ } = inquiry;
+                return fail(session, QueryFailure::Lost(lost(error)));
+            }
+        }
+    }
+
+    /// Gives the question up, such as when its time is over. The session can then only be closed. The server may do what was asked even so.
+    /// @req REQ-DB-001
+    pub fn abandon(self) -> Session
+        ensures { result ≡ specs.shut self.session }
+    {
+        let Inquiry { session, unsent: _, question: _ } = self;
+        let mut session = session;
+        session.is_over = true;
+        session
+    }
+}
+
+impl Session {
+    /// Begins to ask one query, as `ask` does, but makes no call: `Inquiry::advance` does. If the query can't be sent, or the session is
+    /// over, or what had come before ends it, it is told at once.
+    /// @req REQ-DB-001, REQ-DB-002
+    pub fn pose(self, text: &str, arguments: &[Option<String>], limit: u32) -> Progress
+        ensures { specs.Posed self (specs.ask text.now arguments.now limit) result }
+    {
+        if self.is_over {
+            return Progress::Back(self, Err(QueryFailure::Over));
+        }
+        match query::ask(text, arguments, limit) {
+            Err(_) => Progress::Back(self, Err(QueryFailure::NotSent)),
+            Ok((unsent, question)) => Inquiry { session: self, unsent, question }.look(),
+        }
+    }
+
+    /// Has the calls on the session's socket return at once instead of waiting. `Session::ask` then fails if an answer is not there yet,
+    /// so use `pose`. Returns whether it worked.
+    /// @req REQ-DB-001
+    #[partial]
+    #[never_panics]
+    pub fn stop_waiting(&self) -> bool
+        always io { specs.Own (specs.Appends (specs.not_waiting self.now.file) io.old) io.log }
+        ensures io { specs.StopsWaiting self.now.file io.old io.new result }
+    {
+        if self.file > MOST_FILE {
+            return false;
+        }
+        linux::ioctl_fionbio(self.file, FIONBIO, Some(&[1, 0, 0, 0])) == 0
+    }
+}
+
+/// Two ends of a connection: one for a session, and one for the test to play the server with.
+#[cfg(test)]
+#[partial]
+fn connected(unread: &[u8]) -> (Session, u32)
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let mut ends = [0; 8];
+    assert!(linux::socketpair(1, 1, 0, &mut ends) == 0);
+    let mut early = Vec::new();
+    early.extend_from_slice(unread);
+    let session = Session { file: ends[0] as u32, unread: early, most: 1000, is_over: false, status: Status::Idle };
+    assert!(session.stop_waiting());
+    (session, ends[4] as u32)
+}
+
+#[cfg(test)]
+#[partial]
+fn says(server: u32, bytes: &[u8])
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    assert!(bytes.len() > 0);
+    assert!(matches!(io::write(server, bytes), Ok(count) if count == bytes.len()));
+}
+
+#[cfg(test)]
+fn underway(progress: Progress) -> Inquiry
+    panics_only_if { ⊤ }
+{
+    match progress {
+        Progress::Underway(inquiry) => inquiry,
+        Progress::Back(_, _) => panic!(),
+    }
+}
+
+/// @req REQ-DB-001
+#[test]
+#[partial]
+fn asks_without_waiting_for_the_server()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"N\x00\x00");
+    let inquiry = underway(session.pose("SELECT 1", &[], 10));
+    assert!(inquiry.is_hearing());
+    let inquiry = underway(inquiry.advance());
+    says(server, b"\x00\x09Shi\x00\x00");
+    let inquiry = underway(inquiry.advance());
+    assert!(!inquiry.is_hearing());
+    let inquiry = underway(inquiry.advance());
+    assert!(inquiry.is_hearing());
+    let mut asked = [0; 1000];
+    assert!(matches!(io::read(server, &mut asked), Ok(count) if count > 0));
+    assert!(asked[0] == b'P');
+    let inquiry = underway(inquiry.advance());
+    says(server, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00");
+    let inquiry = underway(inquiry.advance());
+    says(server, b"\x00\x0aBEGIN\x00Z\x00\x00\x00\x05T");
+    match inquiry.advance() {
+        Progress::Back(session, Ok((Answer::Table(table), Status::Open))) => {
+            assert!(table.tag.as_slice() == b"BEGIN");
+            assert!(!session.is_over);
+            session.close();
+        }
+        _ => panic!(),
+    }
+}
+
+/// @req REQ-DB-001
+#[test]
+#[partial]
+fn ends_a_session_whose_server_leaves_or_answers_too_early()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, _) = connected(b"1\x00\x00\x00\x04");
+    match session.pose("SELECT 1", &[], 10) {
+        Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
+        _ => panic!(),
+    }
+    let (session, server) = connected(b"");
+    let inquiry = underway(underway(session.pose("SELECT 1", &[], 10)).advance());
+    assert!(linux::shutdown(server, 1) == 0);
+    match inquiry.advance() {
+        Progress::Back(session, Err(QueryFailure::Lost(Lost::Closed))) => {
+            match session.pose("SELECT 1", &[], 10) {
+                Progress::Back(session, Err(QueryFailure::Over)) => session.close(),
+                _ => panic!(),
+            }
+        }
+        _ => panic!(),
+    }
+}
