@@ -11,9 +11,10 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w)")
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
-CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-])(?!\s*,)")
-LIKE_AN_ID = re.compile(r"\breq[-_][\w-]*", re.I)
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w)(?!\s*,)")
+LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
@@ -65,7 +66,8 @@ def read_requirements(report):
 
 def searched_files():
     for directory, subdirectories, files in os.walk(ROOT):
-        subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
+        if Path(directory) == ROOT:
+            subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
         for name in files:
             path = Path(directory) / name
             if path.suffix in SEARCHED_SUFFIXES and path not in (REQUIREMENTS, Path(__file__).resolve()):
@@ -82,7 +84,7 @@ def cited_in(line, is_prose=False):
         citation = CITATION.match(text)
         if not citation or LIKE_AN_ID.search(SENTENCE_END.split(text[citation.end() :])[0]):
             malformed.append(tag.group().strip())
-        cited += re.findall(REQUIREMENT_ID, citation.group() if citation else text)
+        cited += re.findall(WHOLE_ID, citation.group() if citation else text)
     return cited, malformed
 
 

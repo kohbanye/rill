@@ -17,10 +17,10 @@ COMMENT_EDGE = re.compile(r"/\*|\*/")
 LINE_COMMENT = r"//[^\n]*"
 RAW_TEXT = r'\b[bc]?r(\#*)".*?"\1'
 TEXT = r'"(?:\\.|[^"\\])*"'
-CHARACTER = r"'(?:\\[^\n]*?|[^'\\\n])'"
+CHARACTER = r"'(?:\\.[^'\n]*|[^'\\\n])'"
 NOT_CODE = re.compile("|".join([LINE_COMMENT, r"/\*", RAW_TEXT, TEXT, CHARACTER]), re.S)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
-USED_ACTION = re.compile(r"""(?<![\w-])["']?uses["']?\s*:\s*["']?([^\s"',}]+)""")
+USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^\s*#.*", re.M)
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -36,7 +36,8 @@ def files_under(directory, accept):
     if not base.is_dir():
         return
     for parent, subdirectories, names in os.walk(base):
-        subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS and not d.startswith("bazel-")]
+        if Path(parent) == ROOT:
+            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS and not d.startswith("bazel-")]
         for name in names:
             path = Path(parent) / name
             if accept(path):
@@ -144,7 +145,10 @@ def layer_problems():
 
 
 def workflow_problems():
-    for workflow in sorted((ROOT / ".github").rglob("*.y*ml")):
+    def is_workflow(path):
+        return path.parent == ROOT / ".github" / "workflows" and path.suffix in (".yml", ".yaml") or path.name in ("action.yml", "action.yaml")
+
+    for workflow in sorted(files_under(".", is_workflow)):
         text = WORKFLOW_COMMENT.sub("", workflow.read_text(encoding="utf-8"))
         for used in USED_ACTION.finditer(text):
             if not used[1].startswith("./") and not PINNED_ACTION.fullmatch(used[1]):

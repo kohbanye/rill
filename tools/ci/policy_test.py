@@ -33,7 +33,7 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
             passing=["// todo!()", "/* todo!() */", "/* /* */ todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
-            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', 'cr#"a"b"#; todo!("c")'],
+            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "['\\'', '\"']; todo!(\"a\")", 'cr#"a"b"#; todo!("c")'],
         )
 
     def test_finds_libraries_that_may_panic(self):
@@ -66,6 +66,12 @@ class PolicyTest(unittest.TestCase):
                 "rattle_binary(name = 'a', axioms = ['Other'])",
             ],
         )
+
+    def test_looks_into_each_folder_of_ours(self):
+        for path in ("a/third_party/BUILD", "a/bazel-a/BUILD"):
+            self.check(policy.rule_problems, path, failing=["rattle_library(name = 'a', proved = False)"])
+        self.check(policy.rule_problems, "third_party/a/BUILD", passing=["cc_library(name = 'a')"])
+        self.check(policy.workflow_problems, "tools/a/action.yml", failing=["- uses: a/b@v4"])
 
     def test_refuses_what_it_can_not_check(self):
         self.check(
@@ -102,7 +108,8 @@ class PolicyTest(unittest.TestCase):
         commit = "a/b@" + "0" * 40
         self.check(
             policy.workflow_problems, ".github/workflows/a.yml",
-            passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4"],
+            passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4",
+                     "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
             failing=[
                 "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
                 "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, '- {name: "c #1", uses: a/b@v4}',
