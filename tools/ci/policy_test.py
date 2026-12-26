@@ -52,7 +52,7 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a", "#![total(derives)]\n#![never_panics]"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a", "#![total(derives)]\n#![never_panics]", "#![edition = \"2026\"]\n#![total]"],
                 failing=["", "#![total(derives)]", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
                          "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]", "#![doc = \"[a]\n#![total]\n\"]", "    \n" * 100],
             )
@@ -123,7 +123,7 @@ class PolicyTest(unittest.TestCase):
         commit = "a/b@" + "0" * 40
         self.check(
             policy.workflow_problems, ".github/workflows/a.yml",
-            passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4",
+            passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "steps: [uses: " + commit + "]", "- uses: ./a", "# uses: a/b@v4",
                      "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
             failing=[
                 "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "steps: [uses: a/b@v4]", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
