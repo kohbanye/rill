@@ -1,5 +1,5 @@
 from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌
-from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, true, ⊤, ◌||◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
 from Rattle.rill_db.specs.Inquiry use is_sending
 from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Request, continue_response
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
@@ -10,7 +10,7 @@ from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules
 from Rattle.rill_server.specs.Conversations use Config, Service, longest_wait
 from Rattle.rill_server.specs.Link use Told
 from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, closing, is_late, next, peer_at, serving
-from Rattle.rill_server.specs.Tending use Tended, is_given_up, is_tended, just_posed, silence_left, tended_since
+from Rattle.rill_server.specs.Tending use Tended, is_given_up, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
 from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
@@ -104,14 +104,21 @@ waiting_at (caller ∷ rest) accepted_at = cond (eqb caller.talk.place.accepted_
 abbrev pub file_of_question : OpenQuestion → ℕ
 file_of_question open_one = open_one.inquiry.session.file
 
-abbrev pub asks_at : Waiting_ones → (file : ℕ) → Bool
-asks_at [] _ = false
-asks_at (caller ∷ rest) file = elim caller.turned [ asks_on _ open_one ↦ eqb (file_of_question open_one) file | _ ↦ false ] || asks_at rest file
-
 -- The question's time limit is that of the link's calls.
 abbrev pub tended : (poller : ℕ) → (calls : List Exchange) → (asked_at : ℕ) → OpenQuestion → Tended
 tended poller calls asked_at open_one =
   tended_since poller open_one.link.server.wait (file_of_question open_one) just_posed (drop asked_at calls)
+
+-- epoll is told of a question only once between two calls on its socket, or twice if the first call that tells it is the wrong one.
+abbrev pub may_arm_for : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → (file : ℕ) → (sends : Bool) → Bool
+may_arm_for _ _ [] _ _ = false
+may_arm_for poller calls (caller ∷ rest) file sends =
+  elim caller.turned [
+    asks_on asked_at open_one ↦
+      eqb (file_of_question open_one) file && cond sends (is_sending open_one.inquiry) (not (is_sending open_one.inquiry))
+        && may_arm (tended poller calls asked_at open_one)
+  | _ ↦ false
+  ] || may_arm_for poller calls rest file sends
 
 abbrev pub first_left : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → (now : ℕ) → ℕ
 first_left _ _ [] _ = longest_wait
@@ -139,7 +146,7 @@ abbrev pub service_from : Config → (links : List Link) → (poller : ℕ) → 
   → Service
 service_from config links poller callers finished free calls =
   record {
-    config = config; replies = from_served (served_of finished); asks = false; waits_at = waiting_at callers; is_question = asks_at callers;
+    config = config; replies = from_served (served_of finished); asks = false; waits_at = waiting_at callers; may_arm_at = may_arm_for poller calls callers;
     question_left = first_left poller calls callers; HasTended = IsLineHeld links free callers × AllTended poller calls callers
   }
 
@@ -148,10 +155,14 @@ poller_of (serving server) = server.poller
 poller_of _ = 0
 
 -- @req REQ-HTTP-025
--- The server is at one of its clients, and has yet to read the clock before it waits.
-abbrev pub IsAwake : Stage → Type 0
-IsAwake (serving server) = server.now ≡ None
-IsAwake _ = ⊥
+-- The application may take long, so the server reads the clock again before it waits.
+abbrev pub after_acting : Stage → Stage
+after_acting (serving server) = serving (record server { now = None })
+after_acting stage = stage
+
+abbrev pub IsServing : Stage → Type 0
+IsServing (serving _) = ⊤
+IsServing _ = ⊥
 
 abbrev pub IsStopping : Stage → Type 0
 IsStopping (closing _) = ⊤
@@ -165,8 +176,8 @@ IsNextOn config callers finished (serving server) place request =
     × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
 IsNextOn _ _ _ _ _ _ = ⊥
 
--- Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question may be given
--- up. Before a server that stops closes anything, it lets go of the requests that wait.
+-- Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
+-- turned to. Before a server that stops closes anything, it lets go of the requests that wait.
 abbrev pub rules_of : Config → (links : List Link) → Rules Place Stage
 rules_of config links = record {
   Calls = λ callers finished free calls stage call later.
@@ -174,8 +185,11 @@ rules_of config links = record {
       × Permits (service_from config links (poller_of stage) callers finished free calls) stage call
       × (IsStopping stage → callers ≡ []);
   MayBegin = IsNextOn config;
-  MayAct = IsAwake;
-  MayGiveUp = λ calls stage asked_at open_one. is_given_up (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MayAct = IsServing;
+  acted = after_acting;
+  MayListen = λ calls stage asked_at open_one. may_listen (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MaySend = λ calls stage asked_at open_one. may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MayGiveUp = λ calls stage asked_at open_one. is_given_up (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
   IsStopping = IsStopping;
   Confined = AsidesOf config.database;
   midway = asking;

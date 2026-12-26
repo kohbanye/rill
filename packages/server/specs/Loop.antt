@@ -121,16 +121,12 @@ too_still config peer now =
 abbrev pub too_long : Config → Peer → (now : ℕ) → Bool
 too_long config peer now = not peer.writes && not (is_between config peer.input (first_reading peer.since now) now)
 
--- The server waits for nothing from this client, or no longer.
-abbrev pub is_apart : Peer → Bool
-is_apart peer = peer.is_muted || peer.is_spent
-
 -- How many milliseconds are left until the client's time is up, rounded up.
 abbrev pub patience : Config → Peer → (now : ℕ) → ℕ
 patience config peer now =
   let still = first_reading peer.still_since now + config.max_wait * 10 ^ 9 in
   let latest = cond peer.writes still (min still (deadline config peer.input (first_reading peer.since now))) in
-  cond (is_apart peer) longest_wait (cond (too_still config peer now || too_long config peer now) 0 ((latest - now + 999999) / 1000000))
+  cond peer.is_muted longest_wait (cond (too_still config peer now || too_long config peer now) 0 ((latest - now + 999999) / 1000000))
 
 -- How long the server waits: until the first client's time is up, or as long as `epoll_wait` can.
 abbrev pub wait_for : Config → (now : ℕ) → List (Option Peer) → ℕ
@@ -141,7 +137,7 @@ wait_for config now (Some peer ∷ rest) = min (patience config peer now) (wait_
 abbrev pub read_time : (now : ℕ) → Option Peer → Option Peer
 read_time _ None = None
 read_time now (Some peer) =
-  Some (cond (is_apart peer) (record peer { since = None; still_since = None })
+  Some (cond peer.is_muted (record peer { since = None; still_since = None })
     (record peer { since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now) }))
 
 abbrev pub all_read_time : (now : ℕ) → List (Option Peer) → List (Option Peer)
@@ -152,7 +148,7 @@ all_read_time now (peer ∷ rest) = read_time now peer ∷ all_read_time now res
 abbrev pub woken : Config → (now : ℕ) → Option Peer → Option Peer
 woken _ _ None = None
 woken config now (Some peer) =
-  Some (cond (is_apart peer)
+  Some (cond peer.is_muted
     (record peer { since = None; still_since = None; has_read = false; has_written = false; is_still = false; is_over = false })
     (record peer {
       since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now);
@@ -263,7 +259,7 @@ peer_next config poller file peer call =
       (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
         (cond (peer.is_watched && (peer.is_muted || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
           (cond (peer.is_watched && (peer.is_muted || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
-            (cond (peer.is_watched && mutes poller file call)
+            (cond (peer.is_watched && not peer.is_muted && mutes poller file call)
               (Some (Some (record peer { is_muted = is_zero call; is_spent = peer.is_spent || not (is_zero call) })))
               (cond (is_named "close" call.request.name) (Some None) None))))))
 
@@ -490,13 +486,9 @@ serve_next config made server call =
           ]
         ]))))
 
-abbrev pub is_some : Option ℕ → Bool
-is_some None = false
-is_some (Some _) = true
-
--- The connection is left as it is until the application has the answer that it waits for.
-abbrev pub is_left : Service → Peer → Bool
-is_left service peer = is_some (service.waits_at peer.accepted_at) && is_apart peer
+-- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it.
+abbrev pub IsLeft : Service → Peer → Type 0
+IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
@@ -508,11 +500,11 @@ MayWait service server call =
   (now : ℕ) × (server.now ≡ Some now) × service.HasTended
     × (call.request.arguments ≡ [ server.poller, 64, nap server.rests (min (service.question_left now) (wait_for service.config now server.peers)) ])
     × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false)
-      × ((peer : Peer) → peer_at server file ≡ Some peer → is_left service peer ≡ true))
+      × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
-      → (is_left service peer ≡ true)
-        ⊎ ((peer.is_spent ≡ false) × (peer.is_watched ≡ true) × (peer.is_muted ≡ false) × (peer.is_still || peer.is_over ≡ false)
-          × Matches service peer peer.writes))
+      → (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
+        × (IsLeft service peer
+          ⊎ ((peer.is_muted ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
 
 -- @req REQ-HTTP-025
 -- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
@@ -521,7 +513,7 @@ abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
   (reads_clock call ≡ true → server.now ≡ None) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
     × (waits server.poller call ≡ true → MayWait service server call)
-    × (arms server.poller (about call) false call || arms server.poller (about call) true call ≡ true → service.is_question (about call) ≡ true)
+    × ((sends : Bool) → arms server.poller (about call) sends call ≡ true → service.may_arm_at (about call) sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
       → reads_clock call || waits server.poller call || accepts server.listener call ≡ false
       → PeerPermits service server.poller (about call) peer call)
