@@ -2,7 +2,7 @@ use crate::login::is_text;
 use crate::query::{Answer, Broken};
 use crate::replies::{Detail, Status};
 use crate::session::Session;
-use crate::table::{boundary, Place, Statement};
+use crate::table::{boundary, Role, Statement};
 use crate::wire::QueryFailure;
 #[cfg(test)]
 use crate::query::Rows;
@@ -56,25 +56,25 @@ fn begin_text(isolation: Isolation) -> &'static str
 /// `rill-server`. `has_begun` reads the answer. Nothing makes such a program end the transaction, as a `Transaction` does.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn begin(isolation: Isolation) -> Statement
-    ensures { result ≡ specs.boundary (specs.begin_text isolation) types.Outside }
+    ensures { result ≡ specs.boundary (specs.begin_text isolation) types.Begins }
 {
-    boundary(begin_text(isolation), Place::Outside)
+    boundary(begin_text(isolation), Role::Begins)
 }
 
 /// Asks to keep what the transaction did. `ending` reads the answer.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn commit() -> Statement
-    ensures { result ≡ specs.boundary specs.commit_text types.Inside }
+    ensures { result ≡ specs.boundary specs.commit_text types.Commits }
 {
-    boundary("COMMIT", Place::Inside)
+    boundary("COMMIT", Role::Commits)
 }
 
 /// Asks to undo what the transaction did.
 /// @req REQ-DB-002, REQ-DB-005
 pub fn rollback() -> Statement
-    ensures { result ≡ specs.boundary specs.rollback_text types.Inside }
+    ensures { result ≡ specs.boundary specs.rollback_text types.RollsBack }
 {
-    boundary("ROLLBACK", Place::Inside)
+    boundary("ROLLBACK", Role::RollsBack)
 }
 
 /// Whether the answer to `begin` says that a transaction is open now. It tells whether this `BEGIN` began it only if the statement
@@ -101,7 +101,8 @@ fn ending_named(tag: &[u8], details: Vec<Detail>) -> Ending
     }
 }
 
-/// What the answer to `commit` says of the transaction. The server answers `COMMIT` without an error even if the transaction had
+/// What the answer to `commit` says of the transaction. If the transaction has failed but is still open, that is `Unknown`, since
+/// what was done before a savepoint could still be committed. The server answers `COMMIT` without an error even if the transaction had
 /// failed and nothing of it was kept. As for `has_begun`, the statement must have fitted the session: the answer is the same if there
 /// was no transaction at all.
 /// @req REQ-DB-005
@@ -112,8 +113,44 @@ pub fn ending(answer: Answer, status: Status) -> Ending
         (Answer::Table(table), Status::Idle) => ending_named(table.tag.as_slice(), Vec::new()),
         (Answer::Rejected(details, Some(tag)), Status::Idle) => ending_named(tag.as_slice(), details),
         (Answer::Rejected(details, None), Status::Idle) => Ending::RolledBack(details),
-        (Answer::Rejected(details, None), Status::Failed) => Ending::RolledBack(details),
         _ => Ending::Unknown(QueryFailure::Broken(Broken::OutOfOrder)),
+    }
+}
+
+fn is_settled(role: Role, answer: &Answer, status: Status) -> bool
+    ensures { result ≡ specs.is_settled role answer.now status }
+{
+    match role {
+        Role::Queries => true,
+        Role::Begins => match answer {
+            Answer::Rejected(_, _) => is_idle(status),
+            _ => has_begun(answer, status),
+        },
+        Role::Commits => match answer {
+            Answer::Table(table) => is_idle(status) && is_end(table.tag.as_slice()),
+            Answer::Rejected(_, Some(tag)) => is_idle(status) && is_end(tag.as_slice()),
+            Answer::Rejected(_, None) => is_idle(status),
+            Answer::Nothing => false,
+        },
+        Role::RollsBack => match answer {
+            Answer::Table(table) => is_idle(status) && is_text(b"ROLLBACK", table.tag.as_slice()),
+            _ => false,
+        },
+    }
+}
+
+impl Statement {
+    /// Whether the session can go on after this answer. It can't if the server didn't answer a statement that begins or ends a
+    /// transaction as it should, or if a transaction that was to be ended is still open. Then use `Session::give_up`, as a
+    /// `Transaction` does.
+    /// @req REQ-DB-005
+    pub fn settles(&self, told: &Result<(Answer, Status), QueryFailure>) -> bool
+        ensures { result ≡ specs.settles self.now told.now }
+    {
+        match told {
+            Ok((answer, status)) => is_settled(self.role, answer, *status),
+            Err(_) => true,
+        }
     }
 }
 
@@ -296,4 +333,26 @@ fn notices_a_query_that_ends_the_transaction()
     assert!(leaves(&told(b"ROLLBACK", Status::Idle)));
     assert!(leaves(&told(b"COMMIT", Status::Open)));
     assert!(!leaves(&Err(QueryFailure::NotSent)));
+}
+
+/// @req REQ-DB-005
+#[test]
+fn goes_on_only_after_a_settled_answer()
+    panics_only_if { ⊤ }
+{
+    let refused = |status: Status| Ok((Answer::Rejected(Vec::new(), None), status));
+    assert!(begin(Isolation::Serializable).settles(&told(b"BEGIN", Status::Open)));
+    assert!(!begin(Isolation::Serializable).settles(&told(b"BEGIN", Status::Idle)));
+    assert!(commit().settles(&told(b"COMMIT", Status::Idle)));
+    assert!(commit().settles(&told(b"ROLLBACK", Status::Idle)));
+    assert!(!commit().settles(&told(b"INSERT 0 1", Status::Idle)));
+    assert!(commit().settles(&refused(Status::Idle)));
+    assert!(!commit().settles(&refused(Status::Failed)));
+    assert!(rollback().settles(&told(b"ROLLBACK", Status::Idle)));
+    assert!(!rollback().settles(&told(b"COMMIT", Status::Idle)));
+    let still_open = match ending(Answer::Rejected(Vec::new(), None), Status::Failed) {
+        Ending::Unknown(_) => true,
+        _ => false,
+    };
+    assert!(still_open);
 }
