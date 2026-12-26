@@ -14,7 +14,7 @@ PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 COMMENT_EDGE = re.compile(r"/\*|\*/")
-LINE_COMMENT = r"//[^\n]*"
+LINE_COMMENT = r"(?://|--)[^\n]*"
 RAW_TEXT = r'\b[bc]?r(\#*)".*?"\1'
 TEXT = r'"(?:\\.|[^"\\])*"'
 CHARACTER = r"'(?:\\.[^'\n]*|[^'\\\n])'"
@@ -55,7 +55,8 @@ def end_of_comment(text, start):
 
 
 def code_of(source):
-    """A source without its comments and literals, but for `"Rattle"`, which may name an ABI. Its lines keep their numbers."""
+    """A source without its literals and comments, also those of its contracts, and with the same lines. `"Rattle"` stays,
+    since it may name an ABI."""
     text, code, at = source.read_text(encoding="utf-8"), "", 0
     while True:
         found = NOT_CODE.search(text, at)

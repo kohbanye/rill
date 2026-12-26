@@ -32,8 +32,8 @@ class PolicyTest(unittest.TestCase):
     def test_finds_stubs(self):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
-            passing=["// todo!()", "/* todo!() */", "/* /* */ todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
-            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "['\\'', '\"']; todo!(\"a\")", 'cr#"a"b"#; todo!("c")'],
+            passing=["// todo!()", "requires { -- todo!()\n a }", "/* todo!() */", "/* /* */ todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
+            failing=["todo!()", "requires { -- /a/*b\n a } todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "['\\'', '\"']; todo!(\"a\")", 'cr#"a"b"#; todo!("c")'],
         )
 
     def test_finds_libraries_that_may_panic(self):

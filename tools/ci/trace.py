@@ -10,10 +10,10 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
-TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
-WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w)")
+TABLE_ROW = re.compile(r"^\|\s*(REQ[^|]*?)\s*\|(.*?)\|?\s*$", re.I)
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\.\.|[–—])")
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
-CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w)(?!\s*,)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\.\.|[–—])(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
@@ -70,7 +70,7 @@ def searched_files():
             subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in SEARCHED_SUFFIXES and path not in (REQUIREMENTS, Path(__file__).resolve()):
+            if (path.suffix in SEARCHED_SUFFIXES or name == "BUILD") and path not in (REQUIREMENTS, Path(__file__).resolve()):
                 yield path
 
 
