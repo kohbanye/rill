@@ -3,21 +3,23 @@ mod Writing ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
 from Rattle.rill_server.crate.needs use
-  flush-returns-goal, flush-returns-then-is_ending-goal, flush-watch-always-goal,
+  flush-returns-goal, flush-settle-always-goal, send-returns-goal, settle-returns-goal, settle-returns-then-is_ending-goal,
   watch-epoll_ctl_mod-always-goal, watch-returns-goal, watch-returns-then-epoll_ctl_mod-ne0-goal, write_out-returns-goal, write_out-write-always-goal
-from Rattle.rill_server.specs use HasWritten,
+from Rattle.rill_server.specs use HasSent, HasWritten,
   Config, IsUsable, IsSaid, Left, MayEnd, MaySay, MayWrite, Peer, Relates, Served, Server, Steps, TurnsTo, after_write, event, in_farewell, interest, is_empty, is_zero, service_from, serving, watching
 from Rattle.rill_server.specs.Lemmas.Calling use changing-next, changing-permits, writing-next, writing-permits
+from Rattle.rill_server.specs.Loop use begun
+from Rattle.rill_server.specs.Lemmas.Ending use stays
 from Rattle.rill_server.specs.Lemmas.Passing use
-  Wrote, broke, count-none, decoded-err, decoded-ok, ends_it, gave-error, gave-none, had-epoll_watch, no-call, none_went, one-step, some_went, would_wait, wrote-late, wrote-leaves,
+  Wrote, broke, count-none, decoded-err, decoded-ok, ends_it, gave-error, gave-none, had-epoll_watch, no-call, none_went, one-step, some_went, would_wait, wrote-late, wrote-behind, wrote-leaves, wrote-renewed,
   wrote-tried, wrote-usable
 from Rattle.rill_server.specs.Lemmas.Saying use ended, matches, none-empty
-from Rattle.rill_server.specs.Lemmas.Turning use after_turn, after_watch, left-ends, left-stops, left-then, steps-then
+from Rattle.rill_server.specs.Lemmas.Turning use after_turn, after_watch, left-ends, left-then, steps-then
 from Rattle.rill_server.specs.Holding use Connection
 from Rattle.std.specs.System.Io use Exchange, Writes, count_of
 from Rattle.std.specs.System.Linux use request
 from Rattle.std.specs.Lemmas.Io use count_is
-from RattleGenerated.Prelude use Option, Some
+from RattleGenerated.Prelude use None, Option, Some
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleStatements.Proofs.OwnCalls use own_steps
 from native.List use length, take
@@ -97,6 +99,8 @@ write_out-returns known =
         sound = λ config. wrote-usable config it.call old new known.match-write.value outcome;
         tried = wrote-tried it.call old new known.match-write.value outcome;
         late = wrote-late it.call old new known.match-write.value outcome;
+        renewed = wrote-renewed it.call old new known.match-write.value outcome it.not_empty;
+        same = wrote-behind it.call old new known.match-write.value outcome;
       };
       io = λ config served server peer turns related may.
         wrote-leaves config served server file peer turns old new known.match-write.value it outcome related may;
@@ -220,7 +224,7 @@ watch-returns known =
         ];
     }
 
-length-none : (out : List ℕ) → length out ≤ 0 → out ≡ []
+pub length-none : (out : List ℕ) → length out ≤ 0 → out ≡ []
 length-none [] _ = refl
 length-none (_ ∷ rest) never = absurd (omega (never))
 
@@ -228,161 +232,219 @@ pub not-empty : (out : List ℕ) → 0 < length out → is_empty out ≡ false
 not-empty [] never = absurd (omega (never))
 not-empty (_ ∷ _) _ = refl
 
--- What `flush` has done when it is past writing.
-abbrev Said : Config → List Served → Server → (file : ℕ) → Peer → (before after : List Exchange) → Connection → Type 0
-Said config served server file peer before after connection =
+-- What `send` has done.
+abbrev Sent : Config → List Served → Server → (file : ℕ) → Peer → (before after : List Exchange) → (goes_on : Bool) → Connection → Type 0
+Sent config served server file peer before after goes_on connection =
   (middle : Server) × Steps (service_from config served) (serving server) before after (serving middle)
-    × Left server middle file peer true
-        (λ later. Relates config served later connection × (is_empty connection.out ≡ false → later.has_written ≡ true)) (MayEnd config served)
+    × Left server middle file peer goes_on (λ later. HasSent config served later connection) (MayEnd config served)
 
 left-more : {config : Config} {served : List Served} {server : Server} {file : ℕ} (peer : Peer) {before after : List Exchange} {goes_on : Bool}
     {Before After MayEnd : Peer → Type 0}
     → (middle : Server) × Steps (service_from config served) (serving server) before after (serving middle)
       × Left server middle file peer goes_on Before MayEnd
-    → ((later : Peer) → Before later → After later)
+    → ((later : Peer) → goes_on ≡ true → Before later → After later)
     → (middle : Server) × Steps (service_from config served) (serving server) before after (serving middle)
       × Left server middle file peer goes_on After MayEnd
 left-more _ (middle, steps, (later, changes, now, place, ready, goes, ends)) more =
-    (middle, steps, (later, changes, now, place, ready, λ is. more later (goes is), ends))
+    (middle, steps, (later, changes, now, place, ready, λ is. more later is (goes is), ends))
 
-said-nothing : (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (log : List Exchange) (connection : Connection)
-    → TurnsTo server file peer → MaySay config served server file peer connection → length connection.out ≤ 0
-    → Said config served server file peer log log connection
-said-nothing config served server file peer _ connection turns (inl (none, ready, related)) _ =
-    left-more peer (no-call config served server file peer turns connection ready related) (λ _ related. (related, λ some. absurd (cc (some, ap is_empty none))))
-said-nothing _ _ _ _ _ _ connection _ (inr (some, _, _)) none = absurd (cc (some, ap is_empty (length-none connection.out none)))
+sent-nothing : (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (old new : Connection) (before after : List Exchange) (goes_on : Bool)
+    → goes_on ≡ true → new ≡ old → after ≡ before → old.out ≡ [] → TurnsTo server file peer → MaySay config served server file peer old
+    → Sent config served server file peer before after goes_on new
+sent-nothing config served server file peer old new before after goes_on goes same quiet none turns may =
+    subst (λ goes_on. Sent config served server file peer before after goes_on new) (sym goes)
+      (subst (Sent config served server file peer before after true) (sym same)
+        (subst (λ after. Sent config served server file peer before after true old) (sym quiet)
+          (elim may [
+          | inl (_, up_to_date, ready, related) ↦
+              left-more peer (no-call config served server file peer turns old ready related)
+                (λ _ _ related. (related, (λ some. absurd (cc (some, ap is_empty none))), λ behind. absurd (cc (behind, up_to_date))))
+          | inr (some, _, _) ↦ absurd (cc (some, ap is_empty none))
+          ])))
 
--- What `flush` has done with `old`, which left `mid`.
-record Past (file : ℕ) (old mid : Connection) (before after : List Exchange) : Type 0 where
-  pub sound : (config : Config) → IsUsable config old → IsUsable config mid
-  pub tried : is_empty old.out ≡ false → mid.has_tried ≡ true
-  pub late : old.is_still || old.is_over ≡ false → mid.is_still || mid.is_over ≡ false
-  pub quiet : old.out ≡ [] → mid ≡ old
-  pub said : (config : Config) (served : List Served) (server : Server) (peer : Peer) → TurnsTo server file peer
-    → MaySay config served server file peer old → Said config served server file peer before after mid
-
-past-nothing : (file : ℕ) (old mid : Connection) (before after : List Exchange) → mid ≡ old → after ≡ before → length old.out ≤ 0
-    → Past file old mid before after
-past-nothing file old mid before after same quiet none = record {
-  sound = λ config. subst (IsUsable config) (sym same);
-  tried = λ some. absurd (cc (some, ap is_empty (length-none old.out none)));
-  late = λ late. ap (λ it. it.is_still || it.is_over) same ∙ late;
-  quiet = λ _. same;
-  said = λ config served server peer turns may.
-    subst (λ it. Said config served server file peer before after it) (sym same)
-      (subst (λ log. Said config served server file peer before log old) (sym quiet)
-        (said-nothing config served server file peer before old turns may none));
-}
-
-past-writing : (file : ℕ) (old left mid : Connection) (before between after : List Exchange) (goes_on : Bool) → goes_on ≡ true → mid ≡ left
-    → after ≡ between → 0 < length old.out
-    → ((config : Config) → IsUsable config old → IsUsable config left) → left.has_tried ≡ true
-    → (old.is_still || old.is_over ≡ false → left.is_still || left.is_over ≡ false)
-    → ((config : Config) (served : List Served) (server : Server) (peer : Peer) → TurnsTo server file peer
-      → Relates config served (in_farewell peer) old → MayWrite (service_from config served) peer old.out
+sent-writing : (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (old new : Connection) (before between after : List Exchange)
+    (wrote goes_on : Bool) → goes_on ≡ wrote → after ≡ between → 0 < length old.out
+    → (wrote ≡ true → new.out ≡ [] → (new.since ≡ None) × (new.is_still ≡ false) × (new.is_over ≡ false)) → MaySay config served server file peer old
+    → (Relates config served (in_farewell peer) old → MayWrite (service_from config served) peer old.out
       → (after : Server) × Steps (service_from config served) (serving server) before between (serving after)
-        × Left server after file peer goes_on (λ later. HasWritten config served later left) (MayEnd config served))
-    → Past file old mid before after
-past-writing file old left mid before between after goes_on goes same log some sound tried late writes = record {
-  sound = λ config usable. subst (IsUsable config) (sym same) (sound config usable);
-  tried = λ _. ap (λ it. it.has_tried) same ∙ tried;
-  late = λ is. ap (λ it. it.is_still || it.is_over) same ∙ late is;
-  quiet = λ none. absurd (cc (not-empty old.out some, ap is_empty none));
-  said = λ config served server peer turns may.
-    elim may [
-    | inl (none, _, _) ↦ absurd (cc (not-empty old.out some, ap is_empty none))
-    | inr (_, related, writable) ↦
-        subst (λ it. Said config served server file peer before after it) (sym same)
-          (subst (λ log. Said config served server file peer before log left) (sym log)
-            (left-more peer
-              (subst (λ goes. (middle : Server) × Steps (service_from config served) (serving server) before between (serving middle)
-                  × Left server middle file peer goes (λ later. HasWritten config served later left) (MayEnd config served)) goes
-                (writes config served server peer turns related writable))
-              (λ _ has. (has.0, λ _. has.1))))
-    ];
-}
+        × Left server after file peer wrote (λ later. HasWritten config served later new) (MayEnd config served))
+    → Sent config served server file peer before after goes_on new
+sent-writing config served server file peer old new before between after wrote goes_on goes same some renewed may writes =
+    subst (λ goes_on. Sent config served server file peer before after goes_on new) (sym goes)
+      (subst (λ after. Sent config served server file peer before after wrote new) (sym same)
+        (elim may [
+        | inl (none, _, _, _) ↦ absurd (cc (not-empty old.out some, ap is_empty none))
+        | inr (_, related, writable) ↦
+            left-more peer (writes related writable) (λ _ going has. (has.0, (λ _. has.1), λ _. (has.1, renewed going)))
+        ]))
 
-pub flush-returns-then-is_ending {𝓁} : flush-returns-then-is_ending-goal {𝓁}
-flush-returns-then-is_ending known =
+none-left : (out : List ℕ) (count : ℕ) → count ≡ length out → count ≡ 0 → out ≡ []
+none-left out _ counted zero_is = length-none out (omega (counted, zero_is))
+
+some-more : (out : List ℕ) (count : ℕ) → count ≡ length out → ¬ (count ≡ 0) → 0 < length out
+some-more out zero _ never = absurd (never refl)
+some-more out (suc _) counted _ = omega (counted)
+
+pub send-returns {𝓁} : send-returns-goal {𝓁}
+send-returns known =
     let file = known.args.file in
     let old = known.args.connection.old in
     let new = known.args.connection.new in
-    let mid = known.not-then-len-gt0.connection in
-    let past : Past file old mid known.io.old known.not-then-len-gt0.io =
-          elim known.not-then-len-gt0.branch [
-          | inl none ↦ past-nothing file old mid known.io.old known.not-then-len-gt0.io none.connection-is none.io-is
-              (subst (λ count. count ≤ 0) known.len.ensures.value none.if-len-gt0.is)
-          | inr some ↦ past-writing file old some.borrow-write_out.new mid known.io.old some.write_out.io known.not-then-len-gt0.io some.write_out.result
-              some.if-not-write_out.is some.connection-is some.io-is (subst (λ count. 0 < count) known.len.ensures.value some.if-len-gt0.is)
-              some.write_out.ensures.plain.sound some.write_out.ensures.plain.tried some.write_out.ensures.plain.late some.write_out.ensures.io
-          ] in
-    let same : new ≡ mid = known.end-connection in
-    let none : mid.out ≡ [] = length-none mid.out (omega (known.len-2.ensures.value, known.if-len-eq0.is)) in
+    let empty = none-left old.out known.len.result known.len.ensures.value in
+    let some = some-more old.out known.len.result known.len.ensures.value in
+    let done = known.after-if-len-eq0 in
+    elim done.branch [
+    | inl goes ↦
+        elim goes.after-if-len-eq0-2.branch [
+        | inl nothing ↦
+            let none = empty nothing.if-len-eq0.is in
+            let same = nothing.end-connection in
+            record {
+              plain = record {
+                sound = λ config. subst (IsUsable config) (sym same);
+                tried = λ some. absurd (cc (some, ap is_empty none));
+                late = λ late. ap (λ it. it.is_still || it.is_over) same ∙ late;
+                quiet = λ _. same;
+                same = ap (λ it. it.is_behind) same;
+              };
+              io = λ config served server peer turns may.
+                sent-nothing config served server file peer old new known.io.old done.io done.value goes.value-is same (goes.io-is ∙ nothing.io-is) none turns may;
+            }
+        | inr writes ↦
+            let given = writes.write_out.ensures.plain in
+            let nonempty = some writes.if-len-eq0.is in
+            record {
+              plain = record {
+                sound = given.sound; tried = λ _. given.tried; late = given.late;
+                quiet = λ none. absurd (cc (not-empty old.out nonempty, ap is_empty none)); same = given.same;
+              };
+              io = λ config served server peer turns may.
+                sent-writing config served server file peer old new known.io.old writes.write_out.io done.io writes.write_out.result done.value
+                  (goes.value-is ∙ sym writes.if-write_out.is) (goes.io-is ∙ writes.io-is) nonempty given.renewed may
+                  (writes.write_out.ensures.io config served server peer turns);
+            }
+        ]
+    | inr writes ↦
+        let given = writes.write_out.ensures.plain in
+        let nonempty = some writes.if-len-eq0.is in
+        record {
+          plain = record {
+            sound = given.sound; tried = λ _. given.tried; late = given.late;
+            quiet = λ none. absurd (cc (not-empty old.out nonempty, ap is_empty none)); same = given.same;
+          };
+          io = λ config served server peer turns may.
+            sent-writing config served server file peer old new known.io.old writes.write_out.io done.io writes.write_out.result done.value
+              (writes.value-is ∙ sym writes.if-write_out.is) writes.io-is nonempty given.renewed may (writes.write_out.ensures.io config served server peer turns);
+        }
+    ]
+
+pub settle-returns-then-is_ending {𝓁} : settle-returns-then-is_ending-goal {𝓁}
+settle-returns-then-is_ending known =
+    let old = known.args.connection.old in
+    let same = known.end-connection in
+    let none = none-left old.out known.len.result known.len.ensures.value known.if-len-eq0.is in
     record {
-      plain = record {
-        sound = λ _ _ never. absurd (cc (never));
-        tried = λ some. ap (λ it. it.has_tried) same ∙ past.tried some;
-        late = λ late. ap (λ it. it.is_still || it.is_over) same ∙ past.late late;
-        quiet = λ quiet. ap (λ it. it.has_tried) (same ∙ past.quiet quiet);
-      };
-      io = λ config served server peer _ turns may.
-        let (middle, steps, left) = past.said config served server peer turns may in
-        (middle, steps, left-stops peer left (λ later related. ended config served later mid related.0 none known.if-is_ending.is));
+      plain = record { sound = λ _ _ never. absurd (cc (never)); value = same ∙ ap (λ writes. record old { writes = writes }) (ap (λ it. it.writes) (sym same)) };
+      io = λ config served server peer _ turns ready related _.
+        (server, begun, stays server known.args.file peer turns ready (ended config served peer old related none known.if-is_ending.is));
     }
 
-pub flush-watch-always {𝓁} : flush-watch-always-goal {𝓁}
-flush-watch-always known = own_steps λ calls it. λ config served server peer same turns may.
-    let file = known.args.file in
-    let old = known.args.connection.old in
-    let mid = known.not-then-len-gt0.connection in
-    let past : Past file old mid known.io.old known.not-then-len-gt0.io =
-          elim known.not-then-len-gt0.branch [
-          | inl none ↦ past-nothing file old mid known.io.old known.not-then-len-gt0.io none.connection-is none.io-is
-              (subst (λ count. count ≤ 0) known.len.ensures.value none.if-len-gt0.is)
-          | inr some ↦ past-writing file old some.borrow-write_out.new mid known.io.old some.write_out.io known.not-then-len-gt0.io some.write_out.result
-              some.if-not-write_out.is some.connection-is some.io-is (subst (λ count. 0 < count) known.len.ensures.value some.if-len-gt0.is)
-              some.write_out.ensures.plain.sound some.write_out.ensures.plain.tried some.write_out.ensures.plain.late some.write_out.ensures.io
-          ] in
-    let (middle, steps, left) = past.said config served server peer turns may in
-    let (stage, more) =
-          it config served middle left.0 (left.1.same_poller ∙ same) (left.2, left.1.here) left.4 (left.5 refl).0 (left.5 refl).1 in
-    (stage, steps-then steps more)
-
-pub flush-returns {𝓁} : flush-returns-goal {𝓁}
-flush-returns known =
-    let file = known.args.file in
+pub settle-returns {𝓁} : settle-returns-goal {𝓁}
+settle-returns known =
     let old = known.args.connection.old in
     let new = known.args.connection.new in
-    let mid = known.not-then-len-gt0.connection in
-    let past : Past file old mid known.io.old known.not-then-len-gt0.io =
-          elim known.not-then-len-gt0.branch [
-          | inl none ↦ past-nothing file old mid known.io.old known.not-then-len-gt0.io none.connection-is none.io-is
-              (subst (λ count. count ≤ 0) known.len.ensures.value none.if-len-gt0.is)
-          | inr some ↦ past-writing file old some.borrow-write_out.new mid known.io.old some.write_out.io known.not-then-len-gt0.io some.write_out.result
-              some.if-not-write_out.is some.connection-is some.io-is (subst (λ count. 0 < count) known.len.ensures.value some.if-len-gt0.is)
-              some.write_out.ensures.plain.sound some.write_out.ensures.plain.tried some.write_out.ensures.plain.late some.write_out.ensures.io
-          ] in
     let after = known.watch.ensures.plain in
-    let ends : is_empty mid.out ≡ true → mid.is_ending ≡ false = λ none.
+    let up_to_date = known.requires.plain in
+    let ends : is_empty old.out ≡ true → old.is_ending ≡ false = λ none.
           elim known.not-then-len-eq0.branch [
-          | inl some ↦ absurd (some.if-len-eq0.is (known.len-2.ensures.value ∙ ap length (none-empty mid.out none)))
+          | inl some ↦ absurd (some.if-len-eq0.is (known.len.ensures.value ∙ ap length (none-empty old.out none)))
           | inr goes_on ↦ goes_on.if-is_ending.is
           ] in
     record {
       plain = record {
         sound = λ config usable goes.
+          let watches = flipped new.writes (is_empty old.out) (after.watches goes) in
           subst (IsSaid config) (sym after.value)
-            ( (past.sound config usable).0,
-              flipped new.writes (is_empty mid.out) (after.watches goes),
-              λ quiet. ends (flipped new.writes (is_empty mid.out) (after.watches goes) ∙ ap not quiet),
-              (past.sound config usable).1 );
-        tried = λ some. ap (λ it. it.has_tried) after.value ∙ past.tried some;
-        late = λ late. ap (λ it. it.is_still || it.is_over) after.value ∙ past.late late;
-        quiet = λ quiet. ap (λ it. it.has_tried) after.value ∙ ap (λ it. it.has_tried) (past.quiet quiet);
+            (usable.0, watches, (λ quiet. let none = watches ∙ ap not quiet in (ends none, up_to_date none)), usable.1);
+        value = after.value;
       };
-      io = λ config served server peer same turns may.
-        let (middle, steps, left) = past.said config served server peer turns may in
-        let (later, more, leaves) =
-              known.watch.ensures.io config served middle left.0 (left.1.same_poller ∙ same) (left.2, left.1.here) left.4 (left.5 refl).0 (left.5 refl).1 in
-        (later, steps-then steps more, left-then peer left leaves);
+      io = known.watch.ensures.io;
     }
+
+pub flush-settle-always {𝓁} : flush-settle-always-goal {𝓁}
+flush-settle-always known = own_steps λ calls it. λ config served server peer same turns may.
+    let (middle, steps, left) = known.send.ensures.io config served server peer turns may in
+    let (relates, tried, _) = left.5 known.if-send.is in
+    let (stage, more) = it config served middle left.0 (left.1.same_poller ∙ same) (left.2, left.1.here) left.4 relates tried in
+    (stage, steps-then steps more)
+
+flushed : (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (new : Connection) (before between after : List Exchange)
+    (wrote goes_on : Bool) → goes_on ≡ wrote → after ≡ between
+    → (later : Server) × Steps (service_from config served) (serving server) before between (serving later)
+      × Left server later file peer wrote (λ later. Relates config served later new) (MayEnd config served)
+    → (later : Server) × Steps (service_from config served) (serving server) before after (serving later)
+      × Left server later file peer goes_on (λ later. Relates config served later new) (MayEnd config served)
+flushed config served server file peer new before between after wrote goes_on goes same it =
+    subst (λ goes_on. (later : Server) × Steps (service_from config served) (serving server) before after (serving later)
+        × Left server later file peer goes_on (λ later. Relates config served later new) (MayEnd config served)) (sym goes)
+      (subst (λ after. (later : Server) × Steps (service_from config served) (serving server) before after (serving later)
+          × Left server later file peer wrote (λ later. Relates config served later new) (MayEnd config served)) (sym same) it)
+
+pub flush-returns {𝓁} : flush-returns-goal {𝓁}
+flush-returns known =
+    let old = known.args.connection.old in
+    let new = known.args.connection.new in
+    let done = known.after-if-send in
+    elim done.branch [
+    | inl goes ↦
+        let sent = known.send.ensures.plain in
+        let settled = goes.settle.ensures.plain in
+        record {
+          plain = record {
+            sound = λ config usable is. settled.sound config (sent.sound config usable) goes.if-settle.is;
+            tried = λ some. ap (λ it. it.has_tried) settled.value ∙ sent.tried some;
+            late = λ late. ap (λ it. it.is_still || it.is_over) settled.value ∙ sent.late late;
+            quiet = λ quiet. ap (λ it. it.has_tried) settled.value ∙ ap (λ it. it.has_tried) (sent.quiet quiet);
+          };
+          io = λ config served server peer same turns may.
+            let (middle, steps, left) = known.send.ensures.io config served server peer turns may in
+            let (relates, tried, _) = left.5 goes.if-send.is in
+            let (later, more, leaves) = goes.settle.ensures.io config served middle left.0 (left.1.same_poller ∙ same) (left.2, left.1.here) left.4 relates tried in
+            flushed config served server known.args.file peer new known.io.old goes.settle.io done.io goes.settle.result done.value
+              (goes.value-is ∙ sym goes.if-settle.is) goes.io-is (later, steps-then steps more, left-then peer left leaves);
+        }
+    | inr stops ↦
+        let sent = known.send.ensures.plain in
+        elim stops.not-then-send.branch [
+        | inl unsent ↦
+            record {
+              plain = record {
+                sound = λ _ _ is. absurd (cc (is, stops.value-is));
+                tried = λ some. ap (λ it. it.has_tried) unsent.end-connection ∙ sent.tried some;
+                late = λ late. ap (λ it. it.is_still || it.is_over) unsent.end-connection ∙ sent.late late;
+                quiet = λ quiet. ap (λ it. it.has_tried) unsent.end-connection ∙ ap (λ it. it.has_tried) (sent.quiet quiet);
+              };
+              io = λ config served server peer same turns may.
+                let (middle, steps, left) = known.send.ensures.io config served server peer turns may in
+                flushed config served server known.args.file peer new known.io.old known.send.io done.io known.send.result done.value
+                  (stops.value-is ∙ sym unsent.if-send.is) (stops.io-is ∙ unsent.io-is) (middle, steps, left-ends peer unsent.if-send.is left);
+            }
+        | inr unsettled ↦
+            let settled = unsettled.settle.ensures.plain in
+            record {
+              plain = record {
+                sound = λ _ _ is. absurd (cc (is, stops.value-is));
+                tried = λ some. ap (λ it. it.has_tried) settled.value ∙ sent.tried some;
+                late = λ late. ap (λ it. it.is_still || it.is_over) settled.value ∙ sent.late late;
+                quiet = λ quiet. ap (λ it. it.has_tried) settled.value ∙ ap (λ it. it.has_tried) (sent.quiet quiet);
+              };
+              io = λ config served server peer same turns may.
+                let (middle, steps, left) = known.send.ensures.io config served server peer turns may in
+                let (relates, tried, _) = left.5 unsettled.if-send.is in
+                let (later, more, leaves) =
+                      unsettled.settle.ensures.io config served middle left.0 (left.1.same_poller ∙ same) (left.2, left.1.here) left.4 relates tried in
+                flushed config served server known.args.file peer new known.io.old unsettled.settle.io done.io unsettled.settle.result done.value
+                  (stops.value-is ∙ sym unsettled.if-settle.is) (stops.io-is ∙ unsettled.io-is) (later, steps-then steps more, left-then peer left leaves);
+            }
+        ]
+    ]

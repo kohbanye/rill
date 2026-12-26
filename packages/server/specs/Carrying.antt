@@ -1,0 +1,83 @@
+-- What the program makes of the requests that a connection has sent, whether it has just read them or left them for later.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Option
+from Rattle.rill_http.specs.Awaiting use has_head, is_unfinished
+from Rattle.rill_http.specs.Connection use
+  Answered, BodyLimits, CaughtUp, PlacedReplies, Resumes, Settles, closed, continues_first, sent_before, stays_open
+from Rattle.rill_http.specs.Dechunking use Decoder, fresh as fresh_decoder
+from Rattle.rill_http.specs.Parsing use Limits
+from Rattle.rill_http.specs.Turns use Takes, Turn, from_turns
+from Rattle.rill_server.specs.Accounts use Dealings
+from Rattle.rill_server.specs.Answering use AskedInTime, Kept, confined
+from Rattle.rill_server.specs.Conversations use Config, is_empty
+from Rattle.rill_server.specs.Holding use Connection
+from Rattle.rill_server.specs.Link use HasLinkIn, IsConfigured
+from Rattle.rill_server.specs.Stopping use Stop, paused, settled
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.List use drop, length
+from std.Bool use Bool, beq, false, true
+from std.List use [], List, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- How `converse` left the rest of `input` and its decoder.
+pub record Leaves (limits : Limits) (body_limits : BodyLimits) (input : Bytes) (in_body : Bool) (decoder : Decoder) (stop : Stop) : Type 0 where
+  pub within : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept) → consumed ≤ length input
+  pub resumes : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept)
+    → Resumes limits body_limits (drop consumed input) decoder
+  pub caught_up : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept) → CaughtUp limits (drop consumed input) decoder
+  pub sent : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept) → kept ≡ true
+    → continues_first limits body_limits (drop consumed input) ≡ true
+  pub unfinished : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept)
+    → (is_unfinished limits body_limits (drop consumed input) ≡ true) × (in_body ≡ has_head limits (drop consumed input))
+  pub continues : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept) → in_body ≡ true
+    → kept ≡ continues_first limits body_limits (drop consumed input)
+  pub pauses : (consumed : ℕ) → stop ≡ paused consumed → (0 < consumed) × (consumed ≤ length input) × (decoder ≡ fresh_decoder)
+
+-- @req REQ-HTTP-026
+-- `written` answers all of `input` if the server settled, and the requests before `consumed` if it paused there.
+abbrev pub Answers_until : Limits → BodyLimits → PlacedReplies → (bound : ℕ) → (input written : Bytes) → Stop → Type 0
+Answers_until limits body_limits replies bound input written (settled progress) =
+  ((consumed : ℕ) (kept : Bool) → progress ≡ stays_open consumed kept → bound ≤ consumed)
+    × Settles limits body_limits replies input written progress
+Answers_until limits body_limits replies bound input written (paused consumed) =
+  (bound ≤ consumed) × Answered limits body_limits replies input consumed written
+
+-- What `converse` gave for `input`, where it added `written` to what the server owes.
+pub record Conversed {Journal : Type 0} (limits : Limits) (body_limits : BodyLimits) (database : Option Bytes) (acts : Dealings Journal)
+    (first last : Journal × List Exchange) (input : Bytes) (continued : Bool) (written : Bytes) (stop : Stop) : Type 0 where
+  pub turns : List Turn
+  pub bound : ℕ
+  pub takes : Takes (confined database acts.deals) first turns bound last
+  pub reaches : Answers_until limits body_limits (from_turns turns) bound input (sent_before continued ++ written) stop
+  pub asked : AskedInTime limits body_limits (length (sent_before continued)) input turns
+
+-- What the program made of that.
+pub data Outcome (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 where
+  closes : stop ≡ settled closed
+    → new ≡ record old {
+        buffer = []; decoder = new.decoder; out = new.out; is_ending = true; is_behind = false; since = None; is_over = false
+      }
+    → Outcome old new in_body stop
+  stays : (consumed : ℕ) (kept : Bool) (since : Option ℕ) (is_over : Bool) → stop ≡ settled (stays_open consumed kept)
+    → (((0 < consumed) ⊎ (beq in_body old.in_body ≡ false)) × (since ≡ None) × (is_over ≡ false))
+      ⊎ ((consumed ≤ 0) × (beq in_body old.in_body ≡ true) × (since ≡ old.since) × (is_over ≡ old.is_over))
+    → new ≡ record old {
+        buffer = drop consumed old.buffer; continued = kept; decoder = new.decoder; in_body = in_body; out = new.out; is_behind = false;
+        since = since; is_over = is_over
+      }
+    → Outcome old new in_body stop
+  pauses : (consumed : ℕ) → stop ≡ paused consumed → is_empty new.out ≡ false
+    → new ≡ record old {
+        buffer = drop consumed old.buffer; continued = false; decoder = new.decoder; in_body = false; out = new.out; is_behind = true;
+        since = None; is_over = false
+      }
+    → Outcome old new in_body stop
+
+-- The program has answered what it could of the requests in `old.buffer`, and put the responses in `new.out`.
+abbrev pub HasAnswered : {Journal : Type 0} → Config → Dealings (Kept Journal) → (first last : Kept Journal × List Exchange) → (old new : Connection) → Type 0
+HasAnswered config acts first last old new =
+  (in_body : Bool) × (stop : Stop) × Leaves config.limits config.body_limits old.buffer in_body new.decoder stop × Outcome old new in_body stop
+    × (IsConfigured first.0.1 config.database → HasLinkIn first.0.1 first.1
+      → Conversed config.limits config.body_limits config.database acts first last old.buffer old.continued new.out stop)
