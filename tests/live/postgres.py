@@ -29,20 +29,20 @@ def programs():
 
 
 class Postgres:
-    """It listens on 127.0.0.1, and takes passwords by SCRAM-SHA-256 only. They are made anew for each one."""
+    """It listens on 127.0.0.1, and takes passwords by SCRAM-SHA-256 only. They are made anew for each one, and given to
+    programs in a way that other users can't see."""
 
     def __init__(self):
         self.programs = programs()
         self.folder = Path(tempfile.mkdtemp(prefix="rill-postgres-"))
-        self.password = secrets.token_hex(16)
         self.process = None
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
+        password = secrets.token_hex(16)
+        self.login = {"PGPASSWORD": password}
         try:
-            secret = self.folder / "password"
-            secret.write_text(self.password)
             self.run(
-                "initdb", "--pgdata", self.folder / "data", "--username=owner", "--pwfile", secret, "--auth=scram-sha-256",
-                "--encoding=UTF8", "--no-locale", "--no-sync",
+                "initdb", "--pgdata", self.folder / "data", "--username=owner", "--pwfile=/dev/stdin", "--auth=scram-sha-256",
+                "--encoding=UTF8", "--no-locale", "--no-sync", given=password,
             )
             with socket.create_server(("127.0.0.1", 0)) as probe:
                 self.port = probe.getsockname()[1]
@@ -51,9 +51,9 @@ class Postgres:
             self.remove()
             raise
 
-    def run(self, program, *arguments):
+    def run(self, program, *arguments, given="", **more):
         done = subprocess.run(
-            [self.programs / program, *arguments], env=self.environment, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            [self.programs / program, *arguments], env=dict(self.environment, **more), input=given, capture_output=True, encoding="utf-8",
             timeout=PATIENCE,
         )
         if done.returncode != 0:
@@ -97,7 +97,9 @@ class Postgres:
             shutil.rmtree(self.folder)
 
     def ask(self, *statements):
-        """What `psql` prints for the statements, which its owner asks, one transaction for each."""
-        asked = [word for statement in statements for word in ("--command", statement)]
-        address = "host=127.0.0.1 port={} user=owner dbname=postgres password={}".format(self.port, self.password)
-        return self.run("psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "-v", "ON_ERROR_STOP=1", *asked, address).strip()
+        """What `psql` prints for the statements, which its owner asks, each in a transaction of its own."""
+        address = "host=127.0.0.1 port={} user=owner dbname=postgres".format(self.port)
+        return self.run(
+            "psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", address,
+            given="".join(statement + ";\n" for statement in statements), **self.login,
+        ).strip()
