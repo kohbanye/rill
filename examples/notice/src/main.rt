@@ -1,19 +1,319 @@
-//! Keeps one notice.
+//! Keeps one notice in memory, on 127.0.0.1. `GET /notice` gives it as `{"text": "..."}` to anyone. `PUT /notice` puts the one that is sent
+//! in its place and answers 204, if the request has `Authorization: Bearer` with the token of the editor. `GET /openapi.json` gives the
+//! OpenAPI document of these routes, and `GET /metrics` the number of replies, for Prometheus. Pages from `https://notices.example` may use
+//! all but `/metrics`.
+//!
+//! The token comes from `NOTICE_TOKEN`: 32 to 256 letters, digits and `-._~+/`, such as from `openssl rand -hex 32`. It is sent as it is, so
+//! put a proxy with TLS in front. The port, which is 8080 by default, and the limits come from the environment as well, as
+//! `rill_server::Settings` says. If a setting is wrong, the program says so on standard error and ends with status 2. The notice is lost
+//! when the program ends.
 
 #![targets("x86_64-linux")]
 #![never_panics]
 
+use rill_http::{count_named, is_named, Field, Reply, Request, RequestHead, ResponseHead};
 use rill_server::Settings;
-use rill_web::Json;
+use rill_web::{
+    Access, Cors, CorsPolicy, Description, End, Extract, Guard, Handle, IntoReply, Json, Limited, Metered, Metrics, Protected, Route, Router,
+    Status, Track, Tracking,
+};
+use std::env;
+use std::io;
+use std::marker::Model;
 
+ghost { from Rattle.rill_server.specs use Own, all_calls, environment, settings_in };
+
+const PORT: u16 = 8080;
+const MOST_CONTENT: usize = 4096;
+const STANDARD_ERROR: u32 = 2;
+
+/// @req REQ-CODEC-006
 #[derive(Drop, rill_codec::FromJson, rill_codec::ToJson)]
 struct Notice {
     text: String,
 }
 
+fn copy_of(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut copy = Vec::new();
+    copy.extend_from_slice(bytes);
+    copy
+}
+
+/// Compares all bytes whatever they are, so that the time doesn't tell a client how many of a guessed token are right.
+fn is_same(one: &[u8], other: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_equal one.now other.now }
+{
+    if one.len() != other.len() {
+        return false;
+    }
+    let mut differing = 0u8;
+    let mut i = 0;
+    while i < one.len() {
+        differing |= one[i] ^ other[i];
+        i += 1;
+    }
+    differing == 0
+}
+
+fn bearer_in(value: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.bearer_in value.now }
+{
+    if value.len() < 6 || !is_named(&value[..6], b"bearer") {
+        return None;
+    }
+    let mut left = &value[6..];
+    let mut spaced = false;
+    while let Some((&byte, rest)) = left.split_first() {
+        if byte != b' ' {
+            break;
+        }
+        spaced = true;
+        left = rest;
+    }
+    Some(if spaced { copy_of(left) } else { Vec::new() })
+}
+
+fn credentials(head: &RequestHead) -> Option<Vec<u8>>
+    ensures { result ≡ specs.credentials head.now }
+{
+    if count_named(head.fields.as_slice(), b"authorization") != 1 {
+        return None;
+    }
+    for field in &head.fields {
+        if is_named(field.name.as_slice(), b"authorization") {
+            return bearer_in(field.value.as_slice());
+        }
+    }
+    None
+}
+
+/// Whoever has the token.
+/// @req REQ-WEB-010, REQ-WEB-011
+#[derive(Drop)]
+struct Editor {
+    token: Vec<u8>,
+}
+
+impl Model for Editor {
+    ghost Value = { List ℕ };
+    ghost Editor = { λ token. token };
+}
+
+impl Access for Editor {
+    type Principal = ();
+    type Operation = ();
+
+    ghost authenticated = { λ token head. cond (specs.is_editor token head) (Some tt) None };
+    ghost permits = { λ _ _ _ _ _. true };
+    ghost challenge = { λ _ head. specs.challenge head };
+    ghost denial = { λ _ _ _. None };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<()> {
+        match credentials(head) {
+            None => None,
+            Some(sent) => if is_same(sent.as_slice(), self.token.as_slice()) { Some(()) } else { None },
+        }
+    }
+
+    fn permits(&self, who: &(), operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
+        true
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        match credentials(head) {
+            None => copy_of(b"Bearer realm=\"notice\""),
+            Some(_) => copy_of(b"Bearer realm=\"notice\", error=\"invalid_token\""),
+        }
+    }
+
+    fn denial(&self, who: &(), request: &Request) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[derive(Drop)]
+struct Read;
+
+impl Track<Notice> for Read {
+    type Input = ();
+    type Output = Json<Notice>;
+
+    ghost outputs = { λ _ _ _ before notice after. (notice ≡ before) × (after ≡ before) };
+
+    fn answer(&self, notice: &mut Notice, input: (), request: &Request) -> Json<Notice> {
+        Json(Notice { text: notice.text.clone() })
+    }
+}
+
+/// @req REQ-WEB-010, REQ-WEB-011
+#[derive(Drop)]
+struct Change {
+    token: Vec<u8>,
+}
+
+impl Model for Change {
+    ghost Value = { List ℕ };
+    ghost Change = { λ token. token };
+}
+
+impl Protected<Notice> for Change {
+    type Access = Editor;
+
+    ghost access = { λ token. token };
+    ghost operation = { λ _. tt };
+    ghost reads = { 0 };
+    ghost acts = { λ _ _ captures. specs.changes captures };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn operation(&self) {}
+
+    fn handle(&self, notice: &mut Notice, control: &Editor, who: &(), captures: &[Vec<u8>], request: &Request) -> Reply {
+        match Json::<Notice>::extract(captures, request) {
+            Err(refusal) => refusal,
+            Ok(Json(sent)) => {
+                *notice = sent;
+                Status::no_content().into_reply()
+            }
+        }
+    }
+
+    fn describe(out: &mut Description) {
+        <Json<Notice> as Extract>::describe(0, out);
+    }
+}
+
+#[derive(Drop)]
+struct Document(Vec<u8>);
+
+impl Model for Document {
+    ghost Value = { List ℕ };
+    ghost Document = { λ text. text };
+}
+
+impl Handle<Notice> for Document {
+    ghost reads = { 0 };
+    ghost acts = { specs.tells };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn handle(&self, notice: &mut Notice, captures: &[Vec<u8>], request: &Request) -> Reply {
+        let mut fields = Vec::new();
+        fields.push(Field { name: copy_of(b"Content-Type"), value: copy_of(b"application/json") });
+        fields.push(Field { name: copy_of(b"Cache-Control"), value: copy_of(b"no-store") });
+        Reply { head: ResponseHead { status: 200, reason: copy_of(b"OK"), fields }, body: copy_of(self.0.as_slice()) }
+    }
+}
+
+type Routes = Route<Notice, Tracking<Read>, Route<Notice, Guard<Notice, Change>, Route<Notice, Document, End>>>;
+
+fn router(token: &[u8], document: Vec<u8>) -> Router<Notice, Routes>
+    ensures {
+        result
+          ≡ (specs.get, [ specs.literal specs.notice_segment ], record {},
+              (specs.put, [ specs.literal specs.notice_segment ], (token.now, token.now),
+                (specs.get, [ specs.literal specs.document_segment ], document, record {})))
+    }
+{
+    let guarded = Guard::new(Editor { token: copy_of(token) }, Change { token: copy_of(token) });
+    let routes = Route::put(b"/notice", guarded, Route::get(b"/openapi.json", Document(document), End));
+    Router::new(Route::get(b"/notice", Tracking(Read), routes))
+}
+
+fn policy() -> CorsPolicy
+    ensures { result ≡ specs.policy }
+{
+    let mut origins = Vec::new();
+    origins.push(copy_of(b"https://notices.example"));
+    CorsPolicy {
+        origins,
+        methods: copy_of(b"PUT"),
+        headers: copy_of(b"Authorization, Content-Type"),
+        exposed: Vec::new(),
+        credentials: false,
+        max_age: copy_of(b"600"),
+    }
+}
+
+fn is_editor_token(token: &[u8]) -> bool
+    ensures { result ≡ specs.is_editor_token token.now }
+{
+    if token.len() < 32 || token.len() > 256 {
+        return false;
+    }
+    for &byte in token {
+        let is_letter = (b'a' <= byte && byte <= b'z') || (b'A' <= byte && byte <= b'Z');
+        let is_digit = b'0' <= byte && byte <= b'9';
+        if !(is_letter || is_digit || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The editor's token, or what to tell the operator, which never has the token in it.
+/// @req REQ-NFR-007
+fn token_in() -> Result<Vec<u8>, Vec<u8>>
+    ensures { result ≡ specs.token_in (environment this-call.ends) }
+{
+    let mut token = None;
+    for (name, value) in env::vars_os() {
+        if is_same(name.into_encoded_bytes().as_slice(), b"NOTICE_TOKEN") {
+            if token.is_some() {
+                return Err(copy_of(b"set more than once: NOTICE_TOKEN\n"));
+            }
+            token = Some(value.into_encoded_bytes());
+        }
+    }
+    match token {
+        None => Err(copy_of(b"not set: NOTICE_TOKEN\n")),
+        Some(token) => {
+            if is_editor_token(token.as_slice()) {
+                Ok(token)
+            } else {
+                Err(copy_of(b"not 32 to 256 letters, digits and -._~+/: NOTICE_TOKEN\n"))
+            }
+        }
+    }
+}
+
+fn refuse(message: &[u8]) -> u8
+    ensures { result ≡ 2 }
+    ensures io { specs.HasSaid message.now io.new }
+    requires io { io.old ≡ [] }
+    always io { Own (specs.Says message.now) io.log }
+{
+    let _ = io::write_all(STANDARD_ERROR, message);
+    STANDARD_ERROR as u8
+}
+
+/// @req REQ-APP-002, REQ-APP-003, REQ-APP-004, REQ-NFR-007
 #[never_panics]
 fn main() -> u8
-    ensures { result ≡ 2 }
+    ensures io {
+        specs.Ends (settings_in this-call.inputs.environment 8080) (specs.token_in this-call.inputs.environment) result (all_calls io.log)
+    }
+    always io {
+        Own (specs.Runs (settings_in this-call.inputs.environment 8080) (specs.token_in this-call.inputs.environment)) io.log
+    }
 {
-    2
+    let Settings { config, port } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(fault) => return refuse(&fault.message()),
+    };
+    let token = match token_in() {
+        Ok(token) => token,
+        Err(message) => return refuse(message.as_slice()),
+    };
+    let document = router(token.as_slice(), Vec::new()).openapi(b"Notice", b"1");
+    let routes = Limited { inner: router(token.as_slice(), document), max: MOST_CONTENT };
+    let service = Metered(Cors::new(policy(), routes));
+    let mut journal = Metrics::new(Notice { text: String::from("Nothing to announce.") });
+    rill_server::run_with(&config, &service, &mut journal, port)
 }
