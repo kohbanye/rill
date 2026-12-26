@@ -20,7 +20,7 @@ None of these is an axiom. Each one appears as a hypothesis of the theorems it a
 | E1 | The kernel behaves as Rattle's Linux model says. | Everything |
 | E2 | Bytes read from a socket are what the peer sent. | Authenticity without TLS; this is why the proxy link must be trusted |
 | E3 | The monotonic clock never goes back. | What the deadlines of REQ-HTTP-023 mean; they are proved of the clock's readings, whatever those are |
-| E4 | PostgreSQL honours the declared isolation level and constraints, and rolls back a transaction whose connection ends before it is committed. | Transaction properties |
+| E4 | PostgreSQL honours the declared isolation level and constraints. | Transaction properties |
 | E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity |
 | E6 | A supervisor restarts the process after an abort. | Availability |
 | E7 | The kernel gives out no descriptor number that is still open (`GivesNew`). | That the server and the application's database connections never use each other's descriptors (REQ-APP-002), and that a new client is no other's (REQ-HTTP-025) |
@@ -35,6 +35,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | Latency and throughput | No notion of time in the logic | Benchmarks under recorded conditions |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, configured stack sizes, tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, container memory limits |
+| What becomes of a transaction that a handler left open, or whose `COMMIT` got no answer | Rill proves that it closes the connection and commits nothing itself after the reply. PostgreSQL then rolls back what it has not committed yet, but it may have committed before its answer was lost | PostgreSQL, and reading the data again |
 | Timing side channels | Not expressible | Constant-time code by review |
 | Correctness across processes or with the database | Rattle verifies a single process | Premise E4 and idempotency |
 
