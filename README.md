@@ -7,13 +7,13 @@ Rill aims at what Axum, Tokio, Hyper and their neighbours provide (an async runt
 Rill is under development and not ready for production, and Rattle itself is a research preview. These parts work:
 
 - an HTTP/1.1 server that serves many connections from one thread, with limits and timeouts
-- a router with typed arguments, access control, CORS, body limits, metrics and an OpenAPI document
+- a router with typed arguments, access control, CORS, body limits, metrics, a log in memory and an OpenAPI document
 - JSON in both directions, and forms and query strings as input, with derived conversions
 - a PostgreSQL client with queries, transactions and a connection pool. All handlers of a server share one connection for their questions, also for transactions. They can't use the pool yet
 
-[`examples/`](examples) has small servers. None of them uses access control, CORS, metrics or the OpenAPI document yet.
+[`examples/`](examples) has small servers. None of them uses access control, CORS, metrics, the log or the OpenAPI document yet.
 
-These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and logs. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
+These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
 ## Documents
 

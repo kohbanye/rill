@@ -11,7 +11,7 @@ output=$parent/$(basename "$2")
 [ ! -L "$output" ] || { echo "$output is a symbolic link" >&2; exit 1; }
 cd "$root"
 base=$(realpath "$(bazel info output_base)")
-[[ $output/ != "$base"/* ]] || { echo "$output is among Bazel's outputs, which are of verified builds" >&2; exit 1; }
+[[ $output != */bazel-out/* ]] || { echo "$output is among the outputs of Bazel, which are of verified builds" >&2; exit 1; }
 
 name=$(basename "$directory")
 target=//$directory:$name
