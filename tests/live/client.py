@@ -171,7 +171,7 @@ class Server:
         for _ in range(5):
             if self.starts():
                 return
-        raise RuntimeError("the server finds no port")
+        raise RuntimeError("the server can't listen, status {}".format(CANNOT_LISTEN))
 
     def starts(self):
         """Starts the server on a port that was free, which another process may take first."""
@@ -189,18 +189,9 @@ class Server:
             raise
         status = self.process.poll()
         self.stop()
-        if status != CANNOT_LISTEN or self.port_is_free():
+        if status != CANNOT_LISTEN:
             raise RuntimeError("the server does not listen, status {}".format(status))
         return False
-
-    def port_is_free(self):
-        try:
-            socket.create_server(("127.0.0.1", self.port)).close()
-            return True
-        except OSError as error:
-            if error.errno != errno.EADDRINUSE:
-                raise
-            return False
 
     def unsent_to(self, connection):
         """How many bytes to a client the kernel holds because the client has no room for them."""
@@ -231,6 +222,15 @@ class Server:
         was_running = self.is_running()
         self.process.kill()
         return self.process.wait() == -signal.SIGKILL and was_running
+
+    def ends_well(self):
+        """Whether the server still answered a new client, and ran until it was stopped."""
+        try:
+            with self.connect() as connection:
+                answers = connection.ask(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").status == 200
+        except (OSError, BadResponse):
+            answers = False
+        return self.stop() and answers
 
     def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0, then=b""):
         """The responses to the pieces, until the server closes the connection."""

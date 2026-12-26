@@ -7,6 +7,7 @@ they are no soak test, and one machine is client and server.
 @req REQ-REL-003
 """
 
+import select
 import selectors
 import socket
 import struct
@@ -52,8 +53,8 @@ class ServerTest(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if not cls.server.stop():
-            raise AssertionError("the server ended by itself")
+        if not cls.server.ends_well():
+            raise AssertionError("the server ended by itself or stopped answering")
 
     def assert_answers(self, *pieces, answers, pause=0.0):
         """The client keeps its side open until it has all answers, or until the server closes, if it has to."""
@@ -114,6 +115,7 @@ class ByDefault(ServerTest):
         bodies = [bytes([number]) * (2 << 20) for number in range(8)]
         with self.server.connect() as connection, ThreadPoolExecutor(1) as sender:
             sending = sender.submit(connection.send, b"".join(map(post, bodies)))
+            select.select([connection.socket], [], [], 60)
             time.sleep(1)
             for body in bodies:
                 self.assertEqual(connection.response(), posted(body))
