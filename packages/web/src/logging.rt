@@ -1,0 +1,197 @@
+use core::marker::Model;
+use rill_http::{Consult, Reply, Request, Respond, Step, path_text, push_decimal};
+
+use crate::router::owned;
+
+/// Lines for a log that a program has not written out yet: see `specs.Log`.
+/// @req REQ-NFR-004
+#[derive(Drop)]
+pub struct Log {
+    limit: usize,
+    lines: Vec<u8>,
+    dropped: u64,
+}
+
+impl Model for Log {
+    ghost Value = { specs.Log };
+    ghost Log = { λ limit lines dropped. specs.log limit lines dropped };
+}
+
+impl Log {
+    /// An empty log that holds up to `limit` bytes. Lines that have no room are counted instead.
+    /// @req REQ-NFR-004
+    pub fn new(limit: usize) -> Log
+        ensures { result ≡ specs.empty_log limit }
+    {
+        Log { limit, lines: Vec::new(), dropped: 0 }
+    }
+
+    /// Takes the lines out, to be written, with a last one that says how many are missing if any is.
+    /// @req REQ-NFR-004
+    pub fn take(&mut self) -> Vec<u8>
+        ensures { result ≡ specs.told_lines self.old }
+        ensures emptied { self.new ≡ specs.empty_log self.old.limit }
+    {
+        let mut lines = core::mem::replace(&mut self.lines, Vec::new());
+        if self.dropped > 0 {
+            append(b"{\"dropped\":", &mut lines);
+            push_decimal(self.dropped, &mut lines);
+            append(b"}\n", &mut lines);
+            self.dropped = 0;
+        }
+        lines
+    }
+
+    fn note(&mut self, start: &[u8], reply: &Reply)
+        ensures { self.new ≡ specs.noted (start.now ++ specs.line_end reply.now) self.old }
+    {
+        let mut line = owned(start);
+        append(b",\"status\":", &mut line);
+        push_decimal(reply.head.status as u64, &mut line);
+        append(b",\"content_length\":", &mut line);
+        push_decimal(reply.body.len() as u64, &mut line);
+        append(b"}\n", &mut line);
+        if self.lines.len() <= self.limit && line.len() <= self.limit - self.lines.len() {
+            append(line.as_slice(), &mut self.lines);
+        } else if self.dropped < u64::MAX {
+            self.dropped += 1;
+        }
+    }
+
+    fn note_step<Question, Waiting>(&mut self, start: &[u8], step: &Step<Question, Waiting>)
+        ensures { self.new ≡ specs.noted_step start.now step.now self.old }
+    {
+        if let Step::Replies(reply) = step {
+            self.note(start, reply);
+        }
+    }
+}
+
+/// The journal of a `Logged` service: the log, and the journal of the service that it wraps.
+/// @req REQ-NFR-004
+#[derive(Drop)]
+pub struct Logs<J: Drop> {
+    pub log: Log,
+    pub journal: J,
+}
+
+impl<J: Drop> Model for Logs<J> {
+    ghost Value = { specs.Logs J };
+    ghost Logs = { λ log journal. specs.logs log journal };
+}
+
+/// A service that notes a line of JSON for each reply of the one that it wraps, which it gives unchanged:
+///
+/// `{"method":"GET","path":"/notes","status":204,"content_length":0}`
+///
+/// Put it outside of `Limited` and `Cors`, so that it sees their replies too. A line has no query, no field and no content of a
+/// request or a reply. It has the path as it was sent, so don't put secrets in paths. It has no time either. A request that never
+/// reaches the service, such as one that the server refuses with a 400 or a 408, has no line.
+///
+/// The lines gather in the journal, up to the limit of its `Log`, until the program takes them. `rill_server` doesn't write them yet.
+/// @req REQ-NFR-004, REQ-WEB-013
+#[derive(Drop)]
+pub struct Logged<S: Drop>(pub S);
+
+impl<S: Drop> Model for Logged<S> {
+    ghost Value = { S };
+    ghost Logged = { λ inner. inner };
+}
+
+impl<J: Drop, S: Respond<J> + Drop> Respond<Logs<J>> for Logged<S> {
+    ghost acts = { λ inner. specs.logged (S-Respond.acts inner) };
+
+    fn respond(&self, logs: &mut Logs<J>, request: &Request) -> Reply {
+        let reply = self.0.respond(&mut logs.journal, request);
+        logs.log.note(line_start(request).as_slice(), &reply);
+        reply
+    }
+}
+
+/// What `Logged` keeps while its inner handler waits for an answer: the start of the line.
+#[derive(Drop)]
+pub struct LoggedWaiting<Waiting> {
+    start: Vec<u8>,
+    inner: Waiting,
+}
+
+impl<Waiting> Model for LoggedWaiting<Waiting> {
+    ghost Value = { List ℕ × Waiting };
+    ghost LoggedWaiting = { λ start inner. (start, inner) };
+}
+
+/// The same around a handler that asks: only its reply is noted.
+/// @req REQ-NFR-004, REQ-WEB-013
+impl<J: Drop, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<Logs<J>, Question, Told> for Logged<S> {
+    type Waiting = LoggedWaiting<S::Waiting>;
+
+    ghost moves = { λ inner. specs.logged_moves (S-Consult.moves inner) };
+    ghost waits = { λ inner. specs.logged_waits (S-Consult.waits inner) };
+
+    fn begin(&self, logs: &mut Logs<J>, request: &Request) -> Step<Question, LoggedWaiting<S::Waiting>> {
+        let step = self.0.begin(&mut logs.journal, request);
+        let start = line_start(request);
+        logs.log.note_step(start.as_slice(), &step);
+        with_start(start, step)
+    }
+
+    fn resume(&self, logs: &mut Logs<J>, waiting: LoggedWaiting<S::Waiting>, told: Told) -> Step<Question, LoggedWaiting<S::Waiting>> {
+        let LoggedWaiting { start, inner } = waiting;
+        let step = self.0.resume(&mut logs.journal, inner, told);
+        logs.log.note_step(start.as_slice(), &step);
+        with_start(start, step)
+    }
+}
+
+fn with_start<Question, Waiting>(start: Vec<u8>, step: Step<Question, Waiting>) -> Step<Question, LoggedWaiting<Waiting>>
+    ensures { result ≡ specs.with_start start step }
+{
+    match step {
+        Step::Asks(question, inner) => Step::Asks(question, LoggedWaiting { start, inner }),
+        Step::Replies(reply) => Step::Replies(reply),
+    }
+}
+
+fn line_start(request: &Request) -> Vec<u8>
+    ensures { result ≡ specs.line_start request.now }
+{
+    let mut line = owned(b"{\"method\":\"");
+    push_shown(request.head.method.as_slice(), &mut line);
+    append(b"\",\"path\":\"", &mut line);
+    push_shown(path_text(request.head.target.as_slice()).as_slice(), &mut line);
+    line.push(b'"');
+    line
+}
+
+fn append(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    out.extend_from_slice(bytes);
+}
+
+fn push_shown(bytes: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.shown bytes.now }
+{
+    for &byte in bytes {
+        push_shown_byte(byte, out);
+    }
+}
+
+fn push_shown_byte(byte: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.shown_byte byte }
+{
+    if 33 <= byte && byte <= 126 && byte != b'"' && byte != b'\\' {
+        out.push(byte);
+    } else {
+        out.push(b'%');
+        out.push(upper_hex_digit(byte / 16));
+        out.push(upper_hex_digit(byte % 16));
+    }
+}
+
+fn upper_hex_digit(value: u8) -> u8
+    requires { value < 16 }
+    ensures { result ≡ specs.upper_hex_digit value }
+{
+    if value < 10 { b'0' + value } else { b'A' + (value - 10) }
+}
