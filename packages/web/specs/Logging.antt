@@ -1,0 +1,115 @@
+-- @req REQ-NFR-004, REQ-WEB-013
+-- A service that notes a line of JSON for each reply of another. The lines are for the program to write out.
+from RattleGenerated.Prelude use
+  Bool, [], cond, eqb, length, leb, ltb, not, ℕ, ◌%◌, ◌&&◌, ◌++◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
+from Rattle.rill_http.specs.Target use names_server, path_text
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+from Rattle.rill_spec.specs.Bytes use Bytes, between
+from Rattle.rill_web.specs.Dispatch use options
+from Rattle.rill_web.specs.Metering use one_more
+from Rattle.rill_web.specs.Routes use same
+
+-- A byte that stands for itself in a line: printable ASCII but for the space, `"` and `\`. So no byte of a request can end a text or a
+-- line. Every byte of a method or a path that the server takes is one of these.
+abbrev pub is_plain : ℕ → Bool
+is_plain byte = between 33 126 byte && not (eqb byte 34 || eqb byte 92)
+
+abbrev pub upper_hex_digit : ℕ → ℕ
+upper_hex_digit value = cond (ltb value 10) (48 + value) (55 + value)
+
+-- Any other byte is written as RFC 3986 §2.1 does it: `%` and two digits.
+abbrev pub shown_byte : ℕ → Bytes
+shown_byte byte = cond (is_plain byte) [ byte ] [ 37, upper_hex_digit (byte / 16), upper_hex_digit (byte % 16) ]
+
+abbrev pub shown : Bytes → Bytes
+shown [] = []
+shown (byte ∷ more) = shown_byte byte ++ shown more
+
+-- The path as it was sent. `OPTIONS http://example.com` asks about the server and not about `/` (RFC 9110 §4.2.3), and is told as `*`.
+abbrev pub told_target : Request → Bytes
+told_target request =
+  cond (same request.head.method options && names_server request.head.target) [ 42 ] (path_text request.head.target)
+
+-- `{"method":"GET","path":"/notes"`: all that a line tells of the request. The query, the fields and the content are left out, since they
+-- may hold passwords, tokens and what people wrote. The path is told as it was sent, so a program must not put a secret in one.
+abbrev pub line_start : Request → Bytes
+line_start request =
+  [ 123, 34, 109, 101, 116, 104, 111, 100, 34, 58, 34 ]
+    ++ shown request.head.method ++ [ 34, 44, 34, 112, 97, 116, 104, 34, 58, 34 ]
+    ++ shown (told_target request) ++ [ 34 ]
+
+-- `,"status":204,"content_length":0}` and the end of the line. The length is that of the content that the service gave, also where the
+-- server sends none, as for HEAD.
+abbrev pub line_end : Reply → Bytes
+line_end reply =
+  [ 44, 34, 115, 116, 97, 116, 117, 115, 34, 58 ] ++ of_natural reply.head.status
+    ++ [ 44, 34, 99, 111, 110, 116, 101, 110, 116, 95, 108, 101, 110, 103, 116, 104, 34, 58 ]
+    ++ of_natural (length reply.body) ++ [ 125, 10 ]
+
+abbrev pub log_line : Request → Reply → Bytes
+log_line request reply = line_start request ++ line_end reply
+
+-- The lines that were not written out yet, how many were left out since they had no room, and the room for them in bytes.
+pub record Log : Type 0 where
+  pub limit : ℕ
+  pub lines : Bytes
+  pub dropped : ℕ
+
+abbrev pub log : (limit : ℕ) → (lines : Bytes) → (dropped : ℕ) → Log
+log limit lines dropped = record { limit = limit; lines = lines; dropped = dropped }
+
+abbrev pub empty_log : (limit : ℕ) → Log
+empty_log limit = log limit [] 0
+
+-- A line is added whole or not at all.
+abbrev pub noted : (line : Bytes) → Log → Log
+noted line before =
+  cond (leb (length before.lines + length line) before.limit) (log before.limit (before.lines ++ line) before.dropped)
+    (log before.limit before.lines (one_more before.dropped))
+
+-- `{"dropped":3}` and the end of the line.
+abbrev pub dropped_line : ℕ → Bytes
+dropped_line count = [ 123, 34, 100, 114, 111, 112, 112, 101, 100, 34, 58 ] ++ of_natural count ++ [ 125, 10 ]
+
+-- What is to be written out: the lines, and how many are missing if any is.
+abbrev pub told_lines : Log → Bytes
+told_lines it = it.lines ++ cond (eqb it.dropped 0) [] (dropped_line it.dropped)
+
+-- The log, and the journal of the service that is wrapped.
+pub record Logs (Journal : Type 0) : Type 0 where
+  pub log : Log
+  pub journal : Journal
+
+abbrev pub logs : {Journal : Type 0} → Log → Journal → Logs Journal
+logs log journal = record { log = log; journal = journal }
+
+-- The reply is `inner`'s, unchanged, and its line is noted.
+abbrev pub logged : {Journal : Type 0} → Acts Journal → Acts (Logs Journal)
+logged inner before request reply after =
+  inner before.journal request reply after.journal × (after.log ≡ noted (log_line request reply) before.log)
+
+-- As `logged`, around a handler that asks: a question notes nothing. A handler that never gets to its reply has no line.
+abbrev pub logged_moves : {Journal Question Told : Type 0} → Moves Journal Question Told → Moves (Logs Journal) Question Told
+logged_moves inner before request turns move after =
+  inner before.journal request turns move after.journal
+    × elim move [
+        asks _ ↦ after.log ≡ before.log
+      | replies reply ↦ after.log ≡ noted (log_line request reply) before.log
+      ]
+
+-- What is kept while the inner handler waits is the start of the line, and what the handler keeps.
+abbrev pub logged_waits : {Question Told Waiting : Type 0} → Awaits Question Told Waiting → Awaits Question Told (Bytes × Waiting)
+logged_waits waits kept request before question = (kept.0 ≡ line_start request) × waits kept.1 request before question
+
+-- What the step of the inner handler makes of the log, and the step with the start of the line.
+abbrev pub noted_step : {Question Waiting : Type 0} → (start : Bytes) → Step Question Waiting Reply → Log → Log
+noted_step _ (Asks _ _) before = before
+noted_step start (Replies reply) before = noted (start ++ line_end reply) before
+
+abbrev pub with_start : {Question Waiting : Type 0} → (start : Bytes) → Step Question Waiting Reply → Step Question (Bytes × Waiting) Reply
+with_start start (Asks question waiting) = Asks question (start, waiting)
+with_start _ (Replies reply) = Replies reply
