@@ -6,7 +6,8 @@ set -euo pipefail
 
 root=$(realpath "$(dirname "$0")/..")
 directory=$(realpath --relative-to "$root" "$1")
-output=$(realpath "$(dirname "$2")")/$(basename "$2")
+parent=$(realpath -e "$(dirname "$2")")
+output=$parent/$(basename "$2")
 [ ! -L "$output" ] || { echo "$output is a symbolic link" >&2; exit 1; }
 cd "$root"
 
@@ -16,8 +17,8 @@ standard=(core os access heap global alloc std)
 in_packages="filter('^//packages/.*:rill_[a-z]*$', kind(rule, deps($target)))"
 packages=$(bazel query --order_output=deps "$in_packages" | tac)
 direct=$(bazel query "labels(deps, $target)")
-mapfile -t packages <<< "$packages"
-mapfile -t direct <<< "$direct"
+read -r -d "" -a packages <<< "$packages" || true
+read -r -d "" -a direct <<< "$direct" || true
 
 bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${packages[@]}"
 bin=$(bazel info bazel-bin)
