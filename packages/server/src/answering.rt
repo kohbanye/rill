@@ -2,10 +2,10 @@ use std::marker::Model;
 
 use rill_http::{BodyLimits, Consult, Decoder, Heard, Limits, Progress, Reply, Request, Respond, Step, hear, write_answer};
 
-ghost { from Rattle.rill_http.specs.Connection use Resumes, continues_first, Reply, is_framed, sent_before };
+ghost { from Rattle.rill_http.specs.Connection use Reply, Request, Resumes, continues_first, is_framed };
 ghost { from Rattle.rill_http.specs.Dialogue use replies };
 
-use crate::link::{AskFailure, Link, Question, Told};
+use crate::link::{AskFailure, Question, Told};
 
 const MOST_BEFORE: usize = 65536 - 25;
 
@@ -28,62 +28,36 @@ impl<J, H: Respond<J>> Consult<J, Question, Told> for AtOnce<'_, H> {
     }
 }
 
-/// Asks the database, if there is one, and waits for its answer.
-/// @req REQ-WEB-004
-fn ask(link: &mut Option<Link>, question: &Question) -> Told
-    always io {
-        specs.Own (λ calls. specs.HasLinkIn link.old io.old
-          → (one : types.link-Link) × (link.old ≡ Some one) × specs.IsAnswering one question.now io.old calls
-              × specs.OnlyAsides (specs.address_of one) io.old calls) io.log
-    }
-    ensures io { specs.AnswersIn link.old link.new io.old io.new question.now result }
-{
-    match link {
-        Some(link) => link.ask(question),
-        None => Err(AskFailure::NoDatabase),
-    }
+/// A request whose handler has asked the database, and what the handler keeps until it is told the answer.
+#[derive(Drop)]
+pub struct Asking<W> {
+    pub request: Request,
+    pub question: Question,
+    pub waiting: W,
 }
 
-/// Makes the connection to the database ready for the next request, if there is one.
-/// @req REQ-DB-004, REQ-DB-005
-fn clear(link: &mut Option<Link>)
-    always io {
-        specs.Own (λ calls. specs.HasLinkIn link.old io.old
-          → (one : types.link-Link) × (link.old ≡ Some one) × specs.IsClearing one io.old calls
-              × specs.OnlyAsides (specs.address_of one) io.old calls) io.log
+/// Has the handler go on without the database until it replies: it is told that the client has left, or else that there is no
+/// database, now and for each question after this one.
+/// @req REQ-WEB-004, REQ-HTTP-025
+pub fn conclude<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, waiting: H::Waiting, has_left: bool) -> Reply
+    requires {
+        (request : Request) × (before : List (types.link-Question × specs.Told)) × (question : types.link-Question)
+          × H-Consult.waits handler.now waiting request before question
     }
-    ensures io { specs.ClearsIn link.old link.new io.old io.new }
-{
-    if let Some(link) = link {
-        link.clear();
-    }
-}
-
-/// Has `handler` answer one request, and asks the database what it wants to know meanwhile. Other clients wait as well.
-/// @req REQ-WEB-004, REQ-WEB-008, REQ-APP-002
-fn reply_to<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, link: &mut Option<Link>, request: &Request) -> Reply
-    always io {
-        specs.Own (λ calls. specs.HasLinkIn link.old io.old
-          → (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)).asks ((journal.old, link.old), io.old) request.now calls
-            × (address : List ℕ) × (specs.address_in link.old ≡ Some address) × specs.OnlyAsides address io.old calls) io.log
+    ensures {
+        (request : Request) (before : List (types.link-Question × specs.Told)) (question : types.link-Question)
+          → H-Consult.waits handler.now waiting request before question
+          → specs.Concludes_alone (H-Consult.moves handler.now) (H-Consult.waits handler.now) (Err (specs.absence has_left)) request before question result
+              journal.old journal.new
     }
     ensures framed { is_framed result ≡ true }
-    ensures io {
-        (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)).deals ((journal.old, link.old), io.old) request.now result
-          ((journal.new, link.new), io.new)
-    }
 {
-    let mut step = handler.begin(journal, request);
-    loop {
-        match step {
-            Step::Replies(reply) => {
-                clear(link);
-                return reply;
-            }
-            Step::Asks(question, waiting) => {
-                let told = ask(link, &question);
-                step = handler.resume(journal, waiting, told);
-            }
+    let mut waiting = waiting;
+    'telling: loop {
+        let absence = if has_left { AskFailure::ClientLeft } else { AskFailure::NoDatabase };
+        match handler.resume(journal, waiting, Err(absence)) {
+            Step::Replies(reply) => return reply,
+            Step::Asks(_, next) => waiting = next,
         }
     }
 }
@@ -96,38 +70,37 @@ pub enum Stop {
     Settled(Progress),
     /// It answered those in the first bytes, this many, and has much to send already.
     Paused(usize),
+    /// It answered those in the first bytes, `consumed` of them, and the next request, which takes `size`, waits for the database.
+    Asked { consumed: usize, size: usize },
 }
 
 impl Model for Stop {
     ghost Value = { specs.Stop };
     ghost Settled = { specs.settled };
     ghost Paused = { specs.paused };
+    ghost Asked = { λ consumed size. specs.asked consumed size };
 }
 
 /// Carries on the conversation of a connection with `input`, the bytes that its client sent after the last request that was
 /// answered: answers each request in it, in order, and appends the answers to `out`. It stops early once `out` and a
-/// `100 Continue` would be 64 KiB. `continued` says that `100 Continue` is sent for the first request, and `decoder` holds
-/// what is decoded of its body. Sets `in_body` to whether the head of the request that is not whole yet is.
-/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-026, REQ-WEB-004, REQ-WEB-008
+/// `100 Continue` would be 64 KiB, or at a request that asks the database, which it puts in `asking`. `continued` says that
+/// `100 Continue` is sent for the first request, and `decoder` holds what is decoded of its body. Sets `in_body` to whether the head of
+/// the request that is not whole yet is.
+/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-025, REQ-HTTP-026, REQ-WEB-004, REQ-WEB-008
 pub fn converse<J, H: Consult<J, Question, Told>>(
-    limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, link: &mut Option<Link>, input: &[u8], continued: bool,
-    decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>,
+    limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, has_database: bool, input: &[u8], continued: bool,
+    decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>, asking: &mut Option<Asking<H::Waiting>>,
 ) -> Stop
     requires { body_limits.now.max_body < 2 ^ 59 }
     requires nothing_out { out.old ≡ [] }
+    requires nobody { asking.old ≡ None }
     requires resumes { Resumes limits.now body_limits.now input.now decoder.old }
     requires sent { continued ≡ true → continues_first limits.now body_limits.now input.now ≡ true }
-    always io {
-        specs.Own (λ calls. (database : Option (List ℕ)) → specs.IsConfigured link.old database → specs.HasLinkIn link.old io.old
-          → specs.IsAsking limits.now body_limits.now (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now))
-              database (length (sent_before continued)) input.now ((journal.old, link.old), io.old) calls) io.log
-    }
     ensures leaves { specs.Leaves limits.now body_limits.now input.now in_body.new decoder.new result }
     ensures much { (consumed : ℕ) → result ≡ specs.paused consumed → specs.most_before ≤ length out.new }
-    ensures io {
-        (database : Option (List ℕ)) → specs.IsConfigured link.old database → specs.HasLinkIn link.old io.old
-          → specs.Conversed limits.now body_limits.now database (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now))
-              ((journal.old, link.old), io.old) ((journal.new, link.new), io.new) input.now continued out.new result
+    ensures {
+        specs.Conversed limits.now body_limits.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) has_database journal.old journal.new
+          input.now continued out.new asking.new result
     }
 {
     let mut offset: usize = 0;
@@ -140,7 +113,17 @@ pub fn converse<J, H: Consult<J, Question, Told>>(
             }
             Heard::Refused => return Stop::Settled(Progress::Closed),
             Heard::Asks(request, size) => {
-                let reply = reply_to(handler, journal, link, &request);
+                let reply = match handler.begin(journal, &request) {
+                    Step::Replies(reply) => reply,
+                    Step::Asks(question, waiting) => {
+                        if has_database {
+                            *asking = Some(Asking { request, question, waiting });
+                            *decoder = Decoder::fresh();
+                            return Stop::Asked { consumed: offset, size };
+                        }
+                        conclude(handler, journal, waiting, false)
+                    }
+                };
                 if write_answer(&request, &reply, out) {
                     return Stop::Settled(Progress::Closed);
                 }

@@ -1,18 +1,20 @@
 -- What the program makes of the requests that a connection has sent, whether it has just read them or left them for later.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use None, Option
+from RattleGenerated.Prelude use None, Option, Some
 from Rattle.rill_http.specs.Awaiting use has_head, is_unfinished
 from Rattle.rill_http.specs.Connection use
-  Answered, BodyLimits, CaughtUp, PlacedReplies, Resumes, Settles, closed, continues_first, sent_before, stays_open
+  Answered, BodyLimits, CaughtUp, PlacedReplies, Reply, Request, Resumes, Settles, closed, continues_first, sent_before, stays_open
 from Rattle.rill_http.specs.Dechunking use Decoder, fresh as fresh_decoder
 from Rattle.rill_http.specs.Parsing use Limits
-from Rattle.rill_http.specs.Turns use Takes, Turn, from_turns
-from Rattle.rill_server.specs.Accounts use Dealings
-from Rattle.rill_server.specs.Answering use AskedInTime, Kept, confined
+from Rattle.rill_http.specs.Turns use Begins, Takes, Turn, from_turns
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks
+from Rattle.rill_server.specs.Accounts use most_before
+from Rattle.rill_server.specs.Answering use answers_now
+from Rattle.rill_server.types use answering-Asking as Asking, link-Question as Question
 from Rattle.rill_server.specs.Conversations use Config, is_empty
-from Rattle.rill_server.specs.Holding use Connection
-from Rattle.rill_server.specs.Link use HasLinkIn, IsConfigured
-from Rattle.rill_server.specs.Stopping use Stop, paused, settled
+from Rattle.rill_server.specs.Holding use Connection, IsHeld
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.specs.Stopping use Stop, asked, paused, settled
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 from native.List use drop, length
@@ -34,30 +36,64 @@ pub record Leaves (limits : Limits) (body_limits : BodyLimits) (input : Bytes) (
   pub continues : (consumed : ℕ) (kept : Bool) → stop ≡ settled (stays_open consumed kept) → in_body ≡ true
     → kept ≡ continues_first limits body_limits (drop consumed input)
   pub pauses : (consumed : ℕ) → stop ≡ paused consumed → (0 < consumed) × (consumed ≤ length input) × (decoder ≡ fresh_decoder)
+  pub asks : (consumed size : ℕ) → stop ≡ asked consumed size → (0 < size) × (consumed + size ≤ length input) × (decoder ≡ fresh_decoder)
 
--- @req REQ-HTTP-026
--- `written` answers all of `input` if the server settled, and the requests before `consumed` if it paused there.
-abbrev pub Answers_until : Limits → BodyLimits → PlacedReplies → (bound : ℕ) → (input written : Bytes) → Stop → Type 0
-Answers_until limits body_limits replies bound input written (settled progress) =
+-- @req REQ-WEB-008, REQ-HTTP-026
+-- For each of the turns, so few bytes were written before it, of which `sent` were written earlier.
+abbrev pub AskedInTime : Limits → BodyLimits → (sent : ℕ) → (input : Bytes) → List Turn → Type 0
+AskedInTime limits body_limits sent input turns =
+  (start : ℕ) (request : Request) (reply : Reply) → from_turns turns start request reply
+    → (written : Bytes) × Answered limits body_limits (from_turns turns) input start written × Begins limits body_limits input start request
+      × (length written < sent + most_before)
+
+-- @req REQ-HTTP-025, REQ-HTTP-026
+-- `written` answers all of `input` if the server settled, and the requests before `consumed` if it stopped there. If the next one waits, its
+-- `100 Continue` is written as well.
+abbrev pub Answers_until : Limits → BodyLimits → PlacedReplies → (sent bound : ℕ) → (input written : Bytes) → Option Request → Stop → Type 0
+Answers_until limits body_limits replies _ bound input written _ (settled progress) =
   ((consumed : ℕ) (kept : Bool) → progress ≡ stays_open consumed kept → bound ≤ consumed)
     × Settles limits body_limits replies input written progress
-Answers_until limits body_limits replies bound input written (paused consumed) =
+Answers_until limits body_limits replies _ bound input written _ (paused consumed) =
   (bound ≤ consumed) × Answered limits body_limits replies input consumed written
+Answers_until limits body_limits replies sent bound input written request (asked consumed size) =
+  (bound ≤ consumed) × (answered : Bytes) × Answered limits body_limits replies input consumed answered × (length answered < sent + most_before)
+    × ((one : Request) × (request ≡ Some one) × IsHeld limits body_limits (drop consumed input) size one answered written)
+
+-- The request of `asking` waits, and its handler asked its first question; or there is none.
+abbrev pub Suspends : {Journal Waiting : Type 0} → Moves Journal Question Told → Awaits Question Told Waiting → (has_database : Bool)
+  → Option (Asking Waiting) → Stop → (first last : Journal) → Type 0
+Suspends moves waits has_database asking (asked _ _) first last =
+  (has_database ≡ true) × ((one : Asking _) × (asking ≡ Some one) × moves first one.request [] (asks one.question) last × waits one.waiting one.request [] one.question)
+Suspends _ _ _ asking _ first last = (asking ≡ None) × (last ≡ first)
+
+abbrev pub request_of : {Waiting : Type 0} → Option (Asking Waiting) → Option Request
+request_of None = None
+request_of (Some one) = Some one.request
 
 -- What `converse` gave for `input`, where it added `written` to what the server owes.
-pub record Conversed {Journal : Type 0} (limits : Limits) (body_limits : BodyLimits) (database : Option Bytes) (acts : Dealings Journal)
-    (first last : Journal × List Exchange) (input : Bytes) (continued : Bool) (written : Bytes) (stop : Stop) : Type 0 where
+pub record Conversed {Journal Waiting : Type 0} (limits : Limits) (body_limits : BodyLimits) (moves : Moves Journal Question Told)
+    (waits : Awaits Question Told Waiting) (has_database : Bool) (first last : Journal) (input : Bytes) (continued : Bool) (written : Bytes)
+    (asking : Option (Asking Waiting)) (stop : Stop) : Type 0 where
   pub turns : List Turn
   pub bound : ℕ
-  pub takes : Takes (confined database acts.deals) first turns bound last
-  pub reaches : Answers_until limits body_limits (from_turns turns) bound input (sent_before continued ++ written) stop
-  pub asked : AskedInTime limits body_limits (length (sent_before continued)) input turns
+  pub between : Journal
+  pub takes : Takes (answers_now moves waits has_database) first turns bound between
+  pub reaches : Answers_until limits body_limits (from_turns turns) (length (sent_before continued)) bound input (sent_before continued ++ written)
+    (request_of asking) stop
+  pub in_time : AskedInTime limits body_limits (length (sent_before continued)) input turns
+  pub suspends : Suspends moves waits has_database asking stop between last
 
 -- What the program made of that.
 pub data Outcome (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 where
   closes : stop ≡ settled closed
     → new ≡ record old {
         buffer = []; decoder = new.decoder; out = new.out; is_ending = true; is_behind = false; since = None; is_over = false
+      }
+    → Outcome old new in_body stop
+  is_held : (consumed size : ℕ) → stop ≡ asked consumed size
+    → new ≡ record old {
+        buffer = drop consumed old.buffer; continued = false; decoder = new.decoder; in_body = false; out = new.out; is_behind = false;
+        since = None; is_over = false; waits = Some size
       }
     → Outcome old new in_body stop
   stays : (consumed : ℕ) (kept : Bool) (since : Option ℕ) (is_over : Bool) → stop ≡ settled (stays_open consumed kept)
@@ -76,8 +112,8 @@ pub data Outcome (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 
     → Outcome old new in_body stop
 
 -- The program has answered what it could of the requests in `old.buffer`, and put the responses in `new.out`.
-abbrev pub HasAnswered : {Journal : Type 0} → Config → Dealings (Kept Journal) → (first last : Kept Journal × List Exchange) → (old new : Connection) → Type 0
-HasAnswered config acts first last old new =
+abbrev pub HasAnswered : {Journal Waiting : Type 0} → Config → Moves Journal Question Told → Awaits Question Told Waiting → (has_database : Bool)
+  → (first last : Journal) → (old new : Connection) → Option (Asking Waiting) → Type 0
+HasAnswered config moves waits has_database first last old new asking =
   (in_body : Bool) × (stop : Stop) × Leaves config.limits config.body_limits old.buffer in_body new.decoder stop × Outcome old new in_body stop
-    × (IsConfigured first.0.1 config.database → HasLinkIn first.0.1 first.1
-      → Conversed config.limits config.body_limits config.database acts first last old.buffer old.continued new.out stop)
+    × Conversed config.limits config.body_limits moves waits has_database first last old.buffer old.continued new.out asking stop
