@@ -47,9 +47,9 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "#![doc = \"[a] b\"]\n#![total] // a"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a"],
                 failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
-                         "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]"],
+                         "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]", "#![doc = \"[a]\n#![total]\n\"]", "    \n" * 100],
             )
 
     def test_finds_foreign_code(self):
@@ -111,6 +111,8 @@ class PolicyTest(unittest.TestCase):
                 ],
             )
         self.check(policy.layer_problems, "packages/new/BUILD", failing=[""])
+        with mock.patch.dict(POLICY, layers=[["low"], ["low", "high"]]):
+            self.assertEqual(len(list(policy.layer_problems())), 1)
 
     def test_finds_actions_that_a_tag_names(self):
         commit = "a/b@" + "0" * 40

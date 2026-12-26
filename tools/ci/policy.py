@@ -10,9 +10,8 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 
-LINE_END = r"[ \t]*(?://.*)?$"
 PANIC_FREE_DEFAULT = re.compile(
-    r"(?:[ \t]*(?:(?!.*/\*)#!\[.*\])?" + LINE_END + r"\n)*[ \t]*#!\[\s*(?:never_panics|total)\s*\]" + LINE_END, re.M)
+    r"""(?:[ \t]*(?:#!\[\w+(?:\("[^"\n]*"\))?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*(?://|--(?=\s))(?!.*\*/).*", re.M)
@@ -111,6 +110,8 @@ def packages_in(value):
 def layer_problems():
     """@req REQ-NFR-010"""
     layers = {package: depth for depth, packages in enumerate(POLICY["layers"]) for package in packages}
+    if len(layers) < sum(map(len, POLICY["layers"])):
+        yield "tools/ci/policy.json: a package is in two layers (REQ-NFR-010)"
     for build_file in build_files("packages"):
         package = build_file.relative_to(ROOT / "packages").parts[0]
         location = build_file.relative_to(ROOT)
@@ -139,7 +140,7 @@ def workflow_problems():
 def library_problems():
     for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
-            yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes of one line (REQ-VER-006)".format(library_root.relative_to(ROOT))
+            yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
 
 def main():
