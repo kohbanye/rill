@@ -33,6 +33,7 @@ CLIENTS = 16
 SECONDS_BETWEEN_VISITS = 0.01
 STALL_SECONDS = 8
 SECONDS_TO_REFUSE = 10
+SECONDS_TO_FILL = 30
 SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT_SECONDS=60)
 SECONDS_TO_LEAVE = 10
 LATE = 1
@@ -113,7 +114,7 @@ class Notes:
     made first, so the other has all that is in it."""
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
-    unread = get(b"/notes")
+    unread = get(b"/health") * 2000
     health = Response(200, False, b"")
     first = Response(200, False, b"[]")
 
@@ -285,9 +286,12 @@ def turn(connections, load, times):
 
 
 def waits_to_write(server):
-    folder = Path("/proc/{}/fdinfo".format(server.process.pid))
-    watched = [line.split() for file in folder.iterdir() for line in file.read_text().splitlines() if line.startswith("tfd:")]
-    return any(int(fields[fields.index("events:") + 1], 16) & select.EPOLLOUT for fields in watched)
+    for file in Path("/proc/{}/fdinfo".format(server.process.pid)).iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            for fields in map(str.split, file.read_text().splitlines()):
+                if fields[0] == "tfd:" and int(fields[fields.index("events:") + 1], 16) & select.EPOLLOUT:
+                    return True
+    return False
 
 
 class Unread:
@@ -297,26 +301,28 @@ class Unread:
         self.server = server
         self.connection = server.connect()
         self.connection.socket.setblocking(False)
-        self.request = memoryview(request)
-        self.sent = 0
+        self.fill(memoryview(request))
 
-    def ask_more(self):
-        with contextlib.suppress(BlockingIOError):
-            self.sent += self.connection.socket.send(self.request[self.sent % len(self.request) :])
+    def fill(self, request):
+        """No other client is there yet, so if the server waits for room to write, it is for this one."""
+        deadline, sent = time.monotonic() + SECONDS_TO_FILL, 0
+        while not self.is_stalled():
+            if time.monotonic() > deadline:
+                raise Failure("the client that reads nothing did not hold up a reply")
+            with contextlib.suppress(BlockingIOError):
+                sent += self.connection.socket.send(request[sent % len(request) :])
+            time.sleep(0.001)
 
-    def check_stalled(self):
-        """Between turns no other client has a reply to come, so if the server waits for room to write, it is for this one."""
-        if not self.server.unsent_to(self.connection) or not waits_to_write(self.server):
-            raise Failure("the client that reads nothing has not held up a reply")
+    def is_stalled(self):
+        return self.server.unsent_to(self.connection) > 0 and waits_to_write(self.server)
 
 
 def round_of(server, load, source, times):
     """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
+    unread = Unread(server, load.unread)
     began = time.monotonic()
     refused_by = began + STALL_SECONDS + SECONDS_TO_REFUSE
-    was_stalled = False
     next_visit = longest = 0
-    unread = Unread(server, load.unread)
     stalled = [server.connect() for _ in range(2)]
     connections = [server.connect() for _ in range(CLIENTS)]
     try:
@@ -324,10 +330,9 @@ def round_of(server, load, source, times):
             connection.send(start)
         while time.monotonic() < began + ROUND_SECONDS:
             longest = max(longest, turn(connections, load, times))
-            unread.ask_more()
-            if not was_stalled and time.monotonic() > began + ROUND_SECONDS / 2:
-                unread.check_stalled()
-                was_stalled = True
+            answered = select.select([connection.socket for connection in stalled], [], [], 0)[0]
+            if answered and time.monotonic() < began + STALL_SECONDS:
+                raise Failure("a stalled request was refused early")
             if time.monotonic() >= next_visit:
                 started = time.monotonic()
                 got_reply = visit(server, load, source)
@@ -338,7 +343,8 @@ def round_of(server, load, source, times):
                 next_visit = time.monotonic() + SECONDS_BETWEEN_VISITS
         for connection in connections:
             check_ended(connection)
-        unread.check_stalled()
+        if not unread.is_stalled():
+            raise Failure("the client that reads nothing no longer holds up a reply")
         for connection in stalled:
             connection.socket.settimeout(max(0.1, refused_by - time.monotonic()))
             check(connection.rest(most=1), [refused(408)])
