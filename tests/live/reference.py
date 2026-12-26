@@ -1,18 +1,18 @@
 """What a server has to do with the bytes that a client sends, by RFC 9112, RFC 9110 and docs/requirements.md.
 
-It shares no code with rill-http, so the two can be compared. It doesn't always tell a head or a chunked body that is not whole
-yet from one that no more bytes can mend. If it can't, `status` is None and `certain` is False.
+It shares no code with rill-http, so the two can be compared. A line that the stream cuts off may be the start of a valid
+one or not. It doesn't tell which: then `status` is None and `certain` is False.
 """
 
 import ipaddress
 import re
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
 TEXT = rb"[\t \x21-\x7e\x80-\xff]*"
-HEAD = re.compile(rb"(?:\r\n)*(%s) ([\x21-\x7e]+) HTTP/(\d)\.(\d)\r\n((?:%s:%s\r\n)*)\r\n" % (TOKEN, TOKEN, TEXT))
-EMPTY_LINE = re.compile(rb"\A(?:\r\n)*")
+REQUEST_LINE = re.compile(rb"(%s) ([\x21-\x7e]+) HTTP/(\d)\.(\d)" % TOKEN)
+FIELD_LINE = re.compile(rb"%s:%s" % (TOKEN, TEXT))
 EMPTY_LINES = re.compile(rb"(?:\r\n)*\r?")
 
 HEX = rb"%[0-9A-Fa-f]{2}"
@@ -27,15 +27,16 @@ IPV6 = re.compile(rb"[0-9A-Fa-f:.]+")
 
 QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
 SIZE = re.compile(rb"[0-9A-Fa-f]+")
-EXTENSIONS = re.compile(rb"(?:[\t ]*;[\t ]*%s(?:[\t ]*=[\t ]*(?:%s|%s))?)*\r\n" % (TOKEN, TOKEN, QUOTED))
-TRAILERS = re.compile(rb"(?:%s:%s\r\n)*\r\n" % (TOKEN, TEXT))
+EXTENSIONS = re.compile(rb"(?:[\t ]*;[\t ]*%s(?:[\t ]*=[\t ]*(?:%s|%s))?)*" % (TOKEN, TOKEN, QUOTED))
 
 
 @dataclass
 class Expected:
-    """The methods of the requests that are answered in turn, and what follows them."""
+    """The method, target and body of each request that is answered in turn, whether the last of them ends the connection, and
+    the status of a refusal that follows them."""
 
-    methods: List[bytes] = field(default_factory=list)
+    requests: List[Tuple[bytes, bytes, bytes]] = field(default_factory=list)
+    closes: bool = False
     status: Optional[int] = None
     certain: bool = True
 
@@ -96,73 +97,104 @@ def framing(named, is_http10):
     return (different.pop() if different else 0), None
 
 
+class CutOff(Exception):
+    """The stream ends before the request does. `certain` says that its last bytes may go on to be valid."""
+
+    def __init__(self, certain):
+        self.certain = certain
+
+
+class Refused(Exception):
+    def __init__(self, status):
+        self.status = status
+
+
+def line_at(stream, at, form):
+    """A line of this form without its end, and where the next one starts."""
+    end = stream.find(b"\r\n", at)
+    if end < 0:
+        raise CutOff(certain=stream[at:] in (b"", b"\r"))
+    line = form.fullmatch(stream, at, end)
+    if not line:
+        raise Refused(400)
+    return line, end + 2
+
+
+def fields_at(stream, at):
+    """The fields up to the empty line that ends them, and what follows it."""
+    fields = []
+    while stream[at : at + 2] != b"\r\n":
+        line, at = line_at(stream, at, FIELD_LINE)
+        name, value = line[0].split(b":", 1)
+        fields.append((name.lower(), value.strip(b" \t")))
+    return fields, at + 2
+
+
 def dechunk(stream, at, most):
-    """Where a chunked body ends, else the status that refuses it, or neither."""
-    content = 0
+    content = b""
     while True:
         size = SIZE.match(stream, at)
         if not size:
-            return None, None
+            raise Refused(400) if at < len(stream) else CutOff(certain=True)
         length = int(size[0], 16)
-        if content + length > most:
-            return None, 413
-        extensions = EXTENSIONS.match(stream, size.end())
-        if not extensions:
-            return None, None
-        at = extensions.end()
+        if len(content) + length > most:
+            raise Refused(413)
+        _, at = line_at(stream, size.end(), EXTENSIONS)
         if length == 0:
-            trailers = TRAILERS.match(stream, at)
-            return (trailers.end(), None) if trailers else (None, None)
-        content += length
-        if stream[at + length : at + length + 2] != b"\r\n":
-            return None, None
+            return content, fields_at(stream, at)[1]
+        content += stream[at : at + length]
+        end = stream[at + length : at + length + 2]
+        if not b"\r\n".startswith(end):
+            raise Refused(400)
+        if len(end) < 2:
+            raise CutOff(certain=True)
         at += length + 2
+
+
+def request_at(stream, at, most_body):
+    """The request that starts at `at`, where the next one starts, and whether the connection ends in between."""
+    while stream[at : at + 2] == b"\r\n":
+        at += 2
+    line, at = line_at(stream, at, REQUEST_LINE)
+    method, target, major, minor = line.groups()
+    fields, at = fields_at(stream, at)
+
+    def named(wanted):
+        return [value for name, value in fields if name == wanted]
+
+    is_http10 = (major, minor) == (b"1", b"0")
+    hosts = named(b"host")
+    if major != b"1":
+        raise Refused(505)
+    if len(hosts) > 1 or (not hosts and not is_http10) or not all(map(is_host, hosts)):
+        raise Refused(400)
+    length, status = framing(named, is_http10)
+    if status:
+        raise Refused(status)
+    if method == b"CONNECT":
+        raise Refused(501)
+    if not fits(method, target):
+        raise Refused(400)
+    if length == "chunked":
+        body, at = dechunk(stream, at, most_body)
+    elif length > most_body:
+        raise Refused(413)
+    elif at + length > len(stream):
+        raise CutOff(certain=True)
+    else:
+        body, at = stream[at : at + length], at + length
+    return (method, target, body), at, is_http10 or b"close" in elements(named(b"connection"))
 
 
 def expect(stream, most_body):
     """For a stream whose client ends its input after it, and which stays below all limits but that on bodies."""
     expected, at = Expected(), 0
-    while not EMPTY_LINES.fullmatch(stream, at):
-        head = HEAD.match(stream, at)
-        if not head:
-            begun = EMPTY_LINE.sub(b"", stream[at:])
-            expected.certain = b"\r\n\r\n" in begun
-            expected.status = 400 if expected.certain else None
-            return expected
-        method, target, major, minor, lines = head.groups()
-        fields = [line.split(b":", 1) for line in lines.split(b"\r\n")[:-1]]
-
-        def named(wanted):
-            return [value.strip(b" \t") for name, value in fields if name.lower() == wanted]
-
-        is_http10 = (major, minor) == (b"1", b"0")
-        hosts = named(b"host")
-        length, fault = framing(named, is_http10)
-        if major != b"1":
-            expected.status = 505
-        elif len(hosts) > 1 or (not hosts and not is_http10) or not all(map(is_host, hosts)):
-            expected.status = 400
-        elif fault:
-            expected.status = fault
-        elif method == b"CONNECT":
-            expected.status = 501
-        elif not fits(method, target):
-            expected.status = 400
-        elif length != "chunked" and length > most_body:
-            expected.status = 413
-        if expected.status:
-            return expected
-        if length == "chunked":
-            end, expected.status = dechunk(stream, head.end(), most_body)
-            if end is None:
-                expected.certain = expected.status is not None
-                return expected
-        else:
-            end = head.end() + length
-            if end > len(stream):
-                return expected
-        expected.methods.append(method)
-        if is_http10 or b"close" in elements(named(b"connection")):
-            return expected
-        at = end
+    try:
+        while not expected.closes and not EMPTY_LINES.fullmatch(stream, at):
+            request, at, expected.closes = request_at(stream, at, most_body)
+            expected.requests.append(request)
+    except Refused as refused:
+        expected.status = refused.status
+    except CutOff as cut:
+        expected.certain = cut.certain
     return expected

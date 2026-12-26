@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Sends random and damaged requests to a running server, and compares the answers with `reference.py`.
 
-What it checks of each stream: the server answers each request that is whole and valid once, and no others. It then
-closes the connection, after the status that `reference.py` gives if a request has to be refused. It does the same when
-the stream comes in pieces. `reference.py` can't always tell whether a refusal is due; the server may then do either.
+The server is `echo_server`, so its answers show what it took for a request. For each stream, it has to answer the requests
+that are whole and valid, each once and in order, and no others. Then it closes the connection, after a refusal if one is
+due. It has to do the same when the stream comes in pieces. If the stream ends in the middle of a line, `reference.py`
+doesn't tell whether a refusal is due, and the server may do either.
 
 It only sees what comes over TCP: nothing guides it to new branches of the parser, and all input stays far below the
 limits on heads.
@@ -15,10 +16,12 @@ import argparse
 import random
 import sys
 
-from client import GET, GREETING, Server, responses
+from client import BadResponse, Response, Server
 from reference import expect
 
 MOST_BODY = 64
+REFUSED = Response(400, True, b"")
+GET = b"GET /inner HTTP/1.1\r\nHost: a\r\n\r\n"
 METHODS = [b"GET", b"POST", b"HEAD", b"OPTIONS", b"DELETE", b"get", b"CONNECT", b"M-SEARCH"]
 TARGETS = [
     b"/", b"/a/b?c=d", b"/%41", b"/a/../b", b"/%2e%2E/a", b"/a%2Fb", b"/%", b"/%4", b"*", b"a", b"//a", b"/?a?/%20",
@@ -128,19 +131,21 @@ def in_pieces(random, stream):
 def fault(server, stream, pieces):
     """What the server does wrong with a stream, or None."""
     expected = expect(stream, MOST_BODY)
-    written = server.exchange(stream)
-    answers = responses(written, expected.methods)
-    served, rest = answers[: len(expected.methods)], [status for status, _, _ in answers[len(expected.methods) :]]
-    for method, (status, _, body) in zip(expected.methods, served):
-        if status != 200 or body != (b"" if method == b"HEAD" else GREETING):
-            return "a valid request got {}".format(status)
-    if len(served) < len(expected.methods):
-        return "{} of {} requests answered".format(len(served), len(expected.methods))
-    due = [expected.status] if expected.status else []
-    if rest != due and (expected.certain or rest != [400]):
-        return "then {} instead of {}".format(rest, due)
-    if server.exchange(*pieces, pause=0.0005) != written:
-        return "other answers when it came as {!r}".format(pieces)
+    methods = [method for method, _, _ in expected.requests]
+    wanted = [
+        Response(200, False, b"" if method == b"HEAD" else method + b" " + target + b"\n" + body)
+        for method, target, body in expected.requests
+    ]
+    if expected.closes:
+        wanted[-1] = wanted[-1]._replace(closes=True)
+    if expected.status:
+        wanted.append(REFUSED._replace(status=expected.status))
+    allowed = [wanted] if expected.certain else [wanted, wanted + [REFUSED]]
+    for sent in ([stream], pieces):
+        found = server.exchange(*sent, methods=methods, pause=0.0 if len(sent) == 1 else 0.0005)
+        if found not in allowed:
+            return "{} instead of {} when it came as {} pieces".format(found, wanted, len(sent))
+        allowed = [found]
     return None
 
 
@@ -158,7 +163,7 @@ def main():
             pieces = in_pieces(source, stream)
             try:
                 found = fault(server, stream, pieces)
-            except (OSError, ValueError) as error:
+            except (OSError, BadResponse) as error:
                 found = repr(error)
             if not found and not server.is_running():
                 found = "the server ended"
@@ -166,7 +171,7 @@ def main():
                 print("seed {}, stream {}: {}\n{!r}".format(arguments.seed, number, found, stream))
                 return 1
             expected = expect(stream, MOST_BODY)
-            served += len(expected.methods)
+            served += len(expected.requests)
             refused += expected.status is not None
     finally:
         server.stop()

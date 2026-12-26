@@ -1,46 +1,126 @@
-"""A server of `examples/configured` in a process of its own, and a client that sends it any bytes."""
+"""A process of `tests/live/echo_server`, and a client that sends it any bytes and reads its responses strictly."""
 
+import errno
 import os
 import re
 import socket
 import subprocess
 import time
+from collections import namedtuple
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVER = ROOT / "bazel-bin/examples/configured/configured"
-PATIENCE = 20
-GREETING = b"Hello, world!\n"
-GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
-STATUS = re.compile(rb"HTTP/1\.1 (\d{3}) [^\r\n]*\r\n")
+SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
+PATIENCE = 60
+GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
+STATUS_LINE = re.compile(rb"HTTP/1\.1 (\d{3}) [\t \x21-\x7e]*")
+FIELD = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[\t ]*((?:[\x21-\x7e](?:[\t \x21-\x7e]*[\x21-\x7e])?)?)[\t ]*")
+DATE = re.compile(rb"[A-Z][a-z]{2}, \d\d [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d GMT")
+
+Response = namedtuple("Response", "status closes body")
 
 
-def free_port():
-    with socket.create_server(("127.0.0.1", 0)) as probe:
-        return probe.getsockname()[1]
+class BadResponse(Exception):
+    pass
+
+
+def first_response(written, method):
+    """The first response in `written`, to a request with this method, and its size; or None if it is not whole."""
+    end = written.find(b"\r\n\r\n")
+    if end < 0:
+        return None
+    line, *lines = bytes(written[:end]).split(b"\r\n")
+    status = STATUS_LINE.fullmatch(line)
+    fields = [FIELD.fullmatch(line) for line in lines]
+    if not status or not all(fields):
+        raise BadResponse("malformed head {!r}".format(bytes(written[:end])))
+    named = {}
+    for field in fields:
+        named.setdefault(field[1].lower(), []).append(field[2])
+    if any(len(values) > 1 for values in named.values()) or b"transfer-encoding" in named:
+        raise BadResponse("fields that the server never writes {!r}".format(lines))
+    if not DATE.fullmatch(named.get(b"date", [b"Thu, 01 Jan 1970 00:00:00 GMT"])[0]):
+        raise BadResponse("malformed Date {!r}".format(lines))
+    status, size, length = int(status[1]), end + 4, 0
+    if status >= 200 and method != b"HEAD":
+        stated = named.get(b"content-length", [b""])[0]
+        if not re.fullmatch(rb"\d{1,18}", stated):
+            raise BadResponse("no usable Content-Length {!r}".format(lines))
+        length = int(stated)
+    if len(written) < size + length:
+        return None
+    return Response(status, named.get(b"connection") == [b"close"], bytes(written[size : size + length])), size + length
+
+
+class Connection:
+    def __init__(self, port):
+        self.socket = socket.create_connection(("127.0.0.1", port), timeout=PATIENCE)
+        self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.received = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.socket.close()
+
+    def send(self, data):
+        self.socket.sendall(data)
+
+    def response(self, method=b"GET"):
+        """The next response, which may be an interim one, or None if the server has closed the connection."""
+        while True:
+            found = first_response(self.received, method)
+            if found:
+                del self.received[: found[1]]
+                return found[0]
+            try:
+                some = self.socket.recv(65536)
+            except ConnectionResetError:
+                some = b""
+            if not some:
+                if self.received:
+                    raise BadResponse("cut off: {!r}".format(bytes(self.received[:200])))
+                return None
+            self.received += some
+
+    def ask(self, request, method=b"GET"):
+        self.send(request)
+        return self.response(method)
+
+    def rest(self, methods=()):
+        """The final responses up to the end, where `methods` are those of the first requests."""
+        methods, found = iter(methods), []
+        method = next(methods, b"GET")
+        while True:
+            response = self.response(method)
+            if response is None:
+                return found
+            if response.status >= 200:
+                found.append(response)
+                method = next(methods, b"GET")
 
 
 class Server:
     def __init__(self, **settings):
-        self.port = free_port()
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            self.port = probe.getsockname()[1]
         environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
         environment.update({"RILL_" + name: str(value) for name, value in settings.items()}, RILL_PORT=str(self.port))
         self.process = subprocess.Popen([SERVER], env=environment, stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + PATIENCE
         while True:
             try:
-                self.connect().close()
+                self.connect().socket.close()
                 return
             except ConnectionRefusedError:
-                if self.process.poll() is not None or time.monotonic() > deadline:
+                if not self.is_running() or time.monotonic() > deadline:
                     self.stop()
                     raise RuntimeError("the server does not listen")
                 time.sleep(0.01)
 
     def connect(self):
-        connection = socket.create_connection(("127.0.0.1", self.port), timeout=PATIENCE)
-        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return connection
+        return Connection(self.port)
 
     def is_running(self):
         return self.process.poll() is None
@@ -49,50 +129,17 @@ class Server:
         self.process.kill()
         self.process.wait()
 
-    def exchange(self, *pieces, pause=0.0, ends=True):
-        """All that the server writes until it closes the connection."""
+    def exchange(self, *pieces, methods=(), pause=0.0, ends=True):
+        """The final responses to the pieces, until the server closes the connection."""
         with self.connect() as connection:
             try:
                 for piece in pieces:
-                    connection.sendall(piece)
+                    connection.send(piece)
                     if pause:
                         time.sleep(pause)
                 if ends:
-                    connection.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
-            return read_to_end(connection)
-
-
-def read_to_end(connection):
-    received = bytearray()
-    while True:
-        try:
-            some = connection.recv(65536)
-        except ConnectionResetError:
-            some = b""
-        if not some:
-            return bytes(received)
-        received += some
-
-
-def responses(written, methods=()):
-    """The status, fields and body of each response, where `methods` are those of the first requests."""
-    found, at, methods = [], 0, list(methods)
-    while at < len(written):
-        status = STATUS.match(written, at)
-        end = written.find(b"\r\n\r\n", at)
-        if not status or end < 0:
-            raise ValueError("not a response: {!r}".format(written[at : at + 200]))
-        lines = written[status.end() : end].split(b"\r\n") if end > status.end() else []
-        fields = dict(line.split(b": ", 1) for line in lines)
-        at = end + 4
-        if status[1].startswith(b"1"):
-            continue
-        method = methods.pop(0) if methods else b"GET"
-        length = 0 if method == b"HEAD" else int(fields[b"Content-Length"])
-        if at + length > len(written):
-            raise ValueError("a response is cut off")
-        found.append((int(status[1]), fields, written[at : at + length]))
-        at += length
-    return found
+                    connection.socket.shutdown(socket.SHUT_WR)
+            except OSError as error:
+                if error.errno not in GONE:
+                    raise
+            return connection.rest(methods)
