@@ -38,6 +38,11 @@ class CitedIn(unittest.TestCase):
         self.assertEqual(cited_in("-- This.{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
         self.assertEqual(cited_in("-- This{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
 
+    def test_reads_a_citation_within_other_text(self):
+        for line in ("(@{} REQ-DB-001 – 003)", "{{- @{} REQ-DB-001 – 003 -}}"):
+            self.assertEqual(len(cited_in(line.replace("@{}", "{}").format(TAG))[1]), 1)
+        self.assertEqual(cited_in("-- {} REQ-DB-001 for the head (see REQ-DB-002).".format(TAG)), (["REQ-DB-001"], []))
+
     def test_lets_numbers_follow(self):
         for text in (": 2xx responses", ": 404 Not Found", " — 100 Continue", " — 404 (Not Found)", " — 3-digit codes", " - 404 Not Found", " and 16 more", " - 1 byte"):
             self.assertEqual(cited_in("-- {} REQ-DB-001{}".format(TAG, text)), (["REQ-DB-001"], []))

@@ -10,8 +10,10 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 
+TEXT = r'"[^"\\\n]*"'
+PLAIN_ATTRIBUTE = r"#!\[[ \t]*\w+[ \t]*(?:\([ \t]*(?:" + TEXT + r"|\w+)[ \t]*\)[ \t]*|=[ \t]*" + TEXT + r"[ \t]*)?\][ \t]*"
 PANIC_FREE_DEFAULT = re.compile(
-    r"""(?:[ \t]*(?:#!\[\w+(?:\([ \t]*(?:"[^"\n]*"|\w+)[ \t]*\)|[ \t]*=[ \t]*"[^"\\\n]*")?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
+    r"(?:[ \t]*(?:" + PLAIN_ATTRIBUTE + r")?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|-\}|\")).*", re.M)

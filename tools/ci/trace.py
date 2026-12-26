@@ -17,14 +17,14 @@ TARGETS = {"v1", "later"}
 SHORT_ID = r"[A-Z]*-\d{1,3}(?!\w)"
 NUMBER = r"\d{1,3}(?!\w)"
 RANGE = (r"(?:[-–—→:/~&+;]|\s*(?:to|through)\s+)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|to|through|and|or)\s*" + SHORT_ID
-         + r"|\s*(?:[-–—→/~&+;]|and|or)\s*" + NUMBER + r"(?=\s*(?:$|[,.;`\"*]))")
+         + r"|\s*(?:[-–—→/~&+;]|and|or)\s*" + NUMBER + r"(?=\s*(?:$|[,.;`\"*)\]]|-\}))")
 ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…)|" + RANGE + ")"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
-SENTENCE_END = re.compile(r"\.(?:\s|$)")
+SENTENCE_END = re.compile(r"\.(?:\s|$)|\(")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
