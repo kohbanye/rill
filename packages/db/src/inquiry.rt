@@ -94,9 +94,15 @@ impl Inquiry {
         let Session { file, unread, most, is_over, status } = session;
         if !has_begun {
             let (unread, failure) = take_asides(unread, most);
+            let hasty = begins_ready(unread.as_slice());
             let session = Session { file, unread, most, is_over, status };
             return match failure {
-                None => Progress::Underway(Inquiry { session, unsent, has_begun, question }),
+                None => {
+                    if hasty {
+                        return fail(session, QueryFailure::Broken(Broken::OutOfOrder));
+                    }
+                    Progress::Underway(Inquiry { session, unsent, has_begun, question })
+                }
                 Some(failure) => fail(session, failure),
             };
         }
@@ -243,7 +249,7 @@ impl Session {
 /// Two ends of a connection: one for a session, and one for the test to play the server with.
 #[cfg(test)]
 #[partial]
-fn connected(unread: &[u8]) -> (Session, u32)
+fn connected(unread: &[u8]) -> (Session, Session)
     panics_only_if { ⊤ }
     always io { ⊤ }
 {
@@ -253,17 +259,18 @@ fn connected(unread: &[u8]) -> (Session, u32)
     early.extend_from_slice(unread);
     let session = Session { file: u32::from_le_bytes([ends[0], ends[1], ends[2], ends[3]]), unread: early, most: 1000, is_over: false, status: Status::Idle };
     assert!(session.stop_waiting());
-    (session, u32::from_le_bytes([ends[4], ends[5], ends[6], ends[7]]))
+    let file = u32::from_le_bytes([ends[4], ends[5], ends[6], ends[7]]);
+    (session, Session { file, unread: Vec::new(), most: 1000, is_over: false, status: Status::Idle })
 }
 
 #[cfg(test)]
 #[partial]
-fn says(server: u32, bytes: &[u8])
+fn says(server: &Session, bytes: &[u8])
     panics_only_if { ⊤ }
     always io { ⊤ }
 {
     assert!(bytes.len() > 0);
-    assert!(matches!(io::write(server, bytes), Ok(count) if count == bytes.len()));
+    assert!(matches!(io::write(server.file, bytes), Ok(count) if count == bytes.len()));
 }
 
 #[cfg(test)]
@@ -287,18 +294,18 @@ fn asks_without_waiting_for_the_server()
     let inquiry = underway(session.pose("SELECT 1", &[], 10));
     assert!(!inquiry.is_sending());
     let inquiry = underway(inquiry.listen());
-    says(server, b"\x00\x09Shi\x00\x00");
+    says(&server, b"\x00\x09Shi\x00\x00");
     let inquiry = underway(inquiry.listen());
     assert!(inquiry.is_sending());
     let inquiry = underway(inquiry.send());
     assert!(!inquiry.is_sending());
     let mut asked = [0; 1000];
-    assert!(matches!(io::read(server, &mut asked), Ok(52)));
+    assert!(matches!(io::read(server.file, &mut asked), Ok(52)));
     assert!(asked[0] == b'P');
     let inquiry = underway(inquiry.listen());
-    says(server, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00");
+    says(&server, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00");
     let inquiry = underway(inquiry.listen());
-    says(server, b"\x00\x0aBEGIN\x00Z\x00\x00\x00\x05T");
+    says(&server, b"\x00\x0aBEGIN\x00Z\x00\x00\x00\x05T");
     match inquiry.listen() {
         Progress::Back(session, Ok((Answer::Table(table), Status::Open))) => {
             assert!(table.tag.as_slice() == b"BEGIN");
@@ -307,6 +314,7 @@ fn asks_without_waiting_for_the_server()
         }
         _ => panic!(),
     }
+    server.close();
 }
 
 /// A question of which only a part is sent, as after a write for which the socket had too little room.
@@ -331,16 +339,17 @@ fn listens_while_it_sends()
     let (session, server) = connected(b"");
     let inquiry = half_sent(session);
     assert!(inquiry.is_sending());
-    says(server, b"1\x00\x00\x00\x04N\x00\x00");
+    says(&server, b"1\x00\x00\x00\x04N\x00\x00");
     let inquiry = underway(inquiry.listen());
     assert!(inquiry.is_sending());
     let inquiry = underway(inquiry.send());
     assert!(!inquiry.is_sending());
-    says(server, b"\x00\x09Shi\x00\x002\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x00Z\x00\x00\x00\x05T");
+    says(&server, b"\x00\x09Shi\x00\x002\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x00Z\x00\x00\x00\x05T");
     match inquiry.listen() {
         Progress::Back(session, Ok(_)) => session.close(),
         _ => panic!(),
     }
+    server.close();
 }
 
 /// @req REQ-DB-001
@@ -354,13 +363,14 @@ fn takes_no_end_of_an_answer_while_it_sends()
     for end in ends {
         let (session, server) = connected(b"");
         let inquiry = half_sent(session);
-        says(server, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x00");
+        says(&server, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x00");
         let inquiry = underway(inquiry.listen());
-        says(server, end);
+        says(&server, end);
         match inquiry.listen() {
             Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
             _ => panic!(),
         }
+        server.close();
     }
 }
 
@@ -371,22 +381,24 @@ fn ends_a_session_whose_server_leaves_or_answers_too_early()
     panics_only_if { ⊤ }
     always io { ⊤ }
 {
-    let (session, _) = connected(b"1\x00\x00\x00\x04");
+    let (session, server) = connected(b"1\x00\x00\x00\x04");
     match session.pose("SELECT 1", &[], 10) {
         Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
         _ => panic!(),
     }
+    server.close();
     let (session, server) = connected(b"");
-    says(server, b"1\x00\x00\x00\x04");
+    says(&server, b"1\x00\x00\x00\x04");
     match underway(session.pose("SELECT 1", &[], 10)).listen() {
         Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
         _ => panic!(),
     }
+    server.close();
     let (session, server) = connected(b"");
     let inquiry = underway(session.pose("SELECT 1", &[], 10));
     assert!(inquiry.is_sending());
     let inquiry = underway(inquiry.send());
-    assert!(linux::shutdown(server, 1) == 0);
+    assert!(linux::shutdown(server.file, 1) == 0);
     match inquiry.listen() {
         Progress::Back(session, Err(QueryFailure::Lost(Lost::Closed))) => {
             match session.pose("SELECT 1", &[], 10) {
@@ -396,4 +408,27 @@ fn ends_a_session_whose_server_leaves_or_answers_too_early()
         }
         _ => panic!(),
     }
+    server.close();
+}
+
+/// @req REQ-DB-001
+#[test]
+#[partial]
+fn takes_no_end_of_an_answer_before_it_sends()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"Z");
+    match session.pose("SELECT 1", &[], 10) {
+        Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
+        _ => panic!(),
+    }
+    server.close();
+    let (session, server) = connected(b"");
+    says(&server, b"Z");
+    match underway(session.pose("SELECT 1", &[], 10)).listen() {
+        Progress::Back(session, Err(QueryFailure::Broken(Broken::OutOfOrder))) => session.close(),
+        _ => panic!(),
+    }
+    server.close();
 }
