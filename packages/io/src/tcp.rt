@@ -1,0 +1,233 @@
+//! TCP over IPv4: a socket that is being set up, a listener, and an accepted stream.
+
+use core::marker::Model;
+use std::io::{self, Errno};
+use std::os::linux;
+
+use crate::answers::{ended, opened};
+
+const AF_INET: u32 = 2;
+const STREAM_FLAGS: u32 = 0x8_0801;
+const ACCEPT_FLAGS: u32 = 0x8_0800;
+const SOL_SOCKET: u32 = 1;
+const SO_REUSEPORT: u32 = 15;
+const ONE: [u8; 4] = [1, 0, 0, 0];
+
+/// A non-blocking TCP socket that is not listening yet.
+pub struct Socket {
+    file: u32,
+}
+
+impl Model for Socket {
+    ghost Value = { ℕ };
+    ghost Socket = { λ file. file };
+}
+
+/// A non-blocking TCP socket that listens.
+pub struct TcpListener {
+    file: u32,
+}
+
+impl Model for TcpListener {
+    ghost Value = { ℕ };
+    ghost TcpListener = { λ file. file };
+}
+
+/// A non-blocking TCP connection that a listener accepted.
+pub struct TcpStream {
+    file: u32,
+}
+
+impl Model for TcpStream {
+    ghost Value = { ℕ };
+    ghost TcpStream = { λ file. file };
+}
+
+impl Socket {
+    /// @req REQ-IO-001, REQ-IO-003
+    #[partial]
+    pub fn tcp() -> Result<Socket, Errno>
+        always io { specs.Own (specs.Appends (specs.request "socket" [ 2, specs.stream_flags, 0 ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "socket" [ 2, specs.stream_flags, 0 ] []) io.old io.new)
+            × specs.Opens (λ error. error.field-0) it.call.result result
+        }
+    {
+        let file = opened(linux::socket(AF_INET, STREAM_FLAGS, 0))?;
+        Ok(Socket { file })
+    }
+
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now }
+    {
+        self.file
+    }
+
+    /// Lets other sockets listen on the same address, so that each core can have its own listener. It works
+    /// only before `bind`, on every one of those sockets.
+    #[partial]
+    pub fn reuse_port(&self) -> Result<(), Errno>
+        always io {
+            specs.Own (specs.Appends (specs.request "setsockopt_reuseport" [ self.now, 1, 15, 1, 4 ] [ [ 1, 0, 0, 0 ] ]) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "setsockopt_reuseport" [ self.now, 1, 15, 1, 4 ] [ [ 1, 0, 0, 0 ] ]) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        ended(linux::setsockopt_reuseport(self.file, SOL_SOCKET, SO_REUSEPORT, Some(&ONE), 4))
+    }
+
+    /// Binds the socket to an IPv4 address and port.
+    #[partial]
+    pub fn bind(&self, address: [u8; 4], port: u16) -> Result<(), Errno>
+        always io {
+            specs.Own (specs.Appends (specs.request "bind" [ self.now, 1, 16 ] [ specs.sockaddr_in address port ]) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "bind" [ self.now, 1, 16 ] [ specs.sockaddr_in address port ]) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        let [a, b, c, d] = address;
+        let socket_address = [2, 0, (port >> 8) as u8, (port & 0xff) as u8, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0];
+        ended(linux::bind(self.file, Some(&socket_address), 16))
+    }
+
+    /// Starts listening, or gives the socket back with the error.
+    #[partial]
+    pub fn listen(self, backlog: u32) -> Result<TcpListener, (Socket, Errno)>
+        always io { specs.Own (specs.Appends (specs.request "listen" [ self, backlog ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "listen" [ self, backlog ] []) io.old io.new)
+            × elim result [
+                | Ok listener ↦ (listener ≡ self) × (it.call.result ≡ pos 0)
+                | Err failed ↦ (failed.0 ≡ self) × specs.Ends (λ error. error.field-0) it.call.result (Err failed.1)
+              ]
+        }
+    {
+        let Socket { file } = self;
+        match ended(linux::listen(file, backlog)) {
+            Ok(()) => Ok(TcpListener { file }),
+            Err(error) => Err((Socket { file }, error)),
+        }
+    }
+
+    /// @req REQ-IO-003
+    #[partial]
+    pub fn close(self) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "close" [ self ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "close" [ self ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        let Socket { file } = self;
+        ended(unsafe { linux::close(file) })
+    }
+}
+
+impl TcpListener {
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now }
+    {
+        self.file
+    }
+
+    /// Takes a connection that is waiting, if there is one. `EAGAIN` means that none is.
+    /// @req REQ-IO-001
+    #[partial]
+    pub fn accept(&self) -> Result<TcpStream, Errno>
+        always io {
+            specs.Own (specs.Appends (specs.request "accept4" [ self.now, 1, specs.accept_flags ] [ [ 128, 0, 0, 0 ] ]) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Appends (specs.request "accept4" [ self.now, 1, specs.accept_flags ] [ [ 128, 0, 0, 0 ] ]) io.old io.new)
+            × specs.Opens (λ error. error.field-0) it.call.result result
+        }
+    {
+        let mut address = [0; 128];
+        let mut size = [128, 0, 0, 0];
+        let file = opened(linux::accept4(self.file, &mut address, &mut size, ACCEPT_FLAGS))?;
+        Ok(TcpStream { file })
+    }
+
+    #[partial]
+    pub fn close(self) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "close" [ self ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "close" [ self ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        let TcpListener { file } = self;
+        ended(unsafe { linux::close(file) })
+    }
+}
+
+impl TcpStream {
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now }
+    {
+        self.file
+    }
+
+    /// Reads what has arrived, at most the buffer's length. Into a buffer that is not empty, 0 means that the
+    /// peer has stopped sending, and `EAGAIN` that nothing has arrived.
+    /// @req REQ-IO-001, REQ-IO-004
+    #[partial]
+    pub fn read(&self, buffer: &mut [u8]) -> Result<usize, Errno>
+        ensures same_length { length buffer.new ≡ length buffer.old }
+        ensures at_most { (count : ℕ) → result ≡ Ok count → count ≤ length buffer.old }
+        requires io { 0 < length buffer.old }
+        always io { specs.Own (specs.Reads self.now (length buffer.old) io.old) io.log }
+        ensures io {
+            (it : specs.Reads self.now (length buffer.old) io.old io.new)
+            × specs.StartsWith buffer.new it.call
+            × (result ≡ specs.decode Ok (λ error. Err (record { field-0 = error })) it.call.result)
+        }
+    {
+        io::read(self.file, buffer)
+    }
+
+    /// Writes the start of the bytes, and returns how many that was. `EAGAIN` means that none fit.
+    /// @req REQ-IO-001, REQ-IO-004
+    #[partial]
+    pub fn write(&self, bytes: &[u8]) -> Result<usize, Errno>
+        ensures { (count : ℕ) → result ≡ Ok count → count ≤ length bytes.now }
+        requires io { 0 < length bytes.now }
+        always io { specs.Own (specs.Writes self.now bytes.now io.old) io.log }
+        ensures io {
+            (it : specs.Writes self.now bytes.now io.old io.new)
+            × (result ≡ specs.decode Ok (λ error. Err (record { field-0 = error })) it.call.result)
+        }
+    {
+        io::write(self.file, bytes)
+    }
+
+    /// Stops sending: the peer reads the end after what was written.
+    /// @req REQ-IO-001
+    #[partial]
+    pub fn shutdown_write(&self) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "shutdown" [ self.now, 1 ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "shutdown" [ self.now, 1 ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        ended(linux::shutdown(self.file, 1))
+    }
+
+    /// @req REQ-IO-001, REQ-IO-003
+    #[partial]
+    pub fn close(self) -> Result<(), Errno>
+        always io { specs.Own (specs.Appends (specs.request "close" [ self ] []) io.old) io.log }
+        ensures io {
+            (it : specs.Appends (specs.request "close" [ self ] []) io.old io.new)
+            × specs.Ends (λ error. error.field-0) it.call.result result
+        }
+    {
+        let TcpStream { file } = self;
+        ended(unsafe { linux::close(file) })
+    }
+}
