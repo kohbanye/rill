@@ -35,6 +35,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | Latency and throughput | No notion of time in the logic | Benchmarks under recorded conditions |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, configured stack sizes, tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, container memory limits |
+| What becomes of a transaction that a handler left open, or whose `COMMIT` got no answer | Rill proves that it closes the connection and commits nothing itself after the reply. PostgreSQL then rolls back what it has not committed yet, but it may have committed before its answer was lost | PostgreSQL, and reading the data again |
 | Timing side channels | Not expressible | Constant-time code by review |
 | Correctness across processes or with the database | Rattle verifies a single process | Premise E4 and idempotency |
 

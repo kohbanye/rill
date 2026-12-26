@@ -1,13 +1,15 @@
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use [], Err, List, None, Ok, Option, Result, Some, cond, eqb, false, length, take, true, ⊤, ◌&&◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use
+  [], Err, List, None, Ok, Option, Result, Some, Bool, cond, eqb, false, inl, inr, leb, length, ltb, take, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.notes.types use Note, Refused, TooLong, Unavailable, Unfit
+from Rattle.notes.types use Adding, Begins, Commits, Counts, Full, Inserts, Note, Refused, RollsBack, TooLong, Unavailable, Unfit
 from Rattle.rill_codec.specs use Each, default_limits, field_of, fields_of, is_text, list_written, text_of
 from Rattle.rill_codec.types use json-Json as Json, json-Member-list-back as members_back, make, Object, Text as Text_of
 from Rattle.rill_db.specs.Rows use column, not_null, text_read, typed
 from Rattle.rill_db.specs.Startup use Fault as DatabaseFault, Settings as Database, fault_line
-from Rattle.rill_db.specs.Tables use insert_text, select_text, statement
-from Rattle.rill_db.types use Idle, NotSent, Table, Text, row-Field as Field
+from Rattle.rill_db.specs.Tables use insert_text, mark_text, marks_in, select_text, statement
+from Rattle.rill_db.specs.Transaction use begin_text, commit_text, has_begun, rollback_text, told_ending
+from Rattle.rill_db.types use Committed, NotSent, Open, RolledBack, Serializable, Table, Text, Unknown, Unresolved, row-Field as Field, table-Statement as Statement
 from Rattle.rill_http.specs.Connection use Request
 from Rattle.rill_http.specs.Dialogue use Awaits
 from Rattle.rill_http.specs.Turns use Acts, leaving_journal
@@ -48,6 +50,7 @@ note_of value = elim (fields_of [ [ 116, 101, 120, 116 ] ] value) [ None ↦ Non
 
 abbrev pub status_of : Refused → ℕ
 status_of TooLong = 413
+status_of Full = 409
 status_of Unfit = 422
 status_of Unavailable = 503
 
@@ -56,42 +59,91 @@ notes_in (Ok (Table rows, _)) = elim (typed note_columns note_read rows.columns 
 notes_in (Ok _) = Err Unavailable
 notes_in (Err _) = Err Unavailable
 
--- `INSERT 0 1`, which tells that one row was added.
-abbrev pub added_tag : Bytes
-added_tag = [ 73, 78, 83, 69, 82, 84, 32, 48, 32, 49 ]
+abbrev pub most_notes : ℕ
+most_notes = 100
 
--- A trigger can keep the row out, and what is done in a transaction that is still open may be lost.
-abbrev pub added : Told → Result ℕ Refused
-added (Ok (Table rows, Idle)) = cond (list_eq eqb rows.tag added_tag) (Ok 204) (Err Unavailable)
-added (Ok _) = Err Unavailable
-added (Err (Failed NotSent)) = Err Unfit
-added (Err _) = Err Unavailable
+abbrev pub list_all : Question
+list_all = record { statement = statement (select_text note_table note_columns) []; limit = most_notes }
 
 -- @req REQ-WEB-008, REQ-DB-003
 -- `GET /notes` asks for all notes, 100 at most, and then gives those that it was told.
 abbrev pub lists : {Journal : Type 0} → List (Question × Told) → Journal → Question → Journal → Type 0
 lists turns before question after =
-  (turns ≡ []) × (question ≡ record { statement = statement (select_text note_table note_columns) []; limit = 100 }) × (after ≡ before)
+  (turns ≡ []) × (question ≡ list_all) × (after ≡ before)
 
 abbrev pub has_listed : {Journal : Type 0} → List (Question × Told) → Journal → Result (List Note) Refused → Journal → Type 0
 has_listed [] _ _ _ = ⊥
 has_listed (turn ∷ _) before output after = (output ≡ notes_in turn.1) × (after ≡ before)
 
--- @req REQ-WEB-008, REQ-DB-003
--- `POST /notes` asks the database to add the note, once, and then says whether it did. It refuses a note that is too long, and asks
--- nothing.
 abbrev pub most_text : ℕ
 most_text = 1000
 
+abbrev pub asked : Statement → Question
+asked wanted = record { statement = wanted; limit = 0 }
+
+abbrev pub is_begun : Told → Bool
+is_begun (Ok (answer, status)) = has_begun answer status
+is_begun (Err _) = false
+
+abbrev pub count_all : Question
+count_all = record { statement = statement (mark_text note_table) []; limit = most_notes }
+
+-- Why no note may be added, after the notes were counted in the transaction. That there are 100 at most afterwards is not stated: a
+-- trigger of the table could add more.
+abbrev pub full : Told → Option Refused
+full (Ok (Table rows, Open)) = elim (marks_in rows) [ None ↦ Some Unavailable | Some count ↦ cond (ltb count most_notes) None (Some Full) ]
+full (Ok _) = Some Unavailable
+full (Err _) = Some Unavailable
+
+-- `INSERT 0 1`, which tells that one row was added.
+abbrev pub added_tag : Bytes
+added_tag = [ 73, 78, 83, 69, 82, 84, 32, 48, 32, 49 ]
+
+-- Why the note was not added in the transaction. A trigger can keep it out without an error.
+abbrev pub not_added : Told → Option Refused
+not_added (Ok (Table rows, Open)) = cond (list_eq eqb rows.tag added_tag) None (Some Unavailable)
+not_added (Ok _) = Some Unavailable
+not_added (Err (Failed NotSent)) = Some Unfit
+not_added (Err _) = Some Unavailable
+
+abbrev pub kept : Told → Result ℕ Refused
+kept (Ok (answer, status)) = elim (told_ending answer status) [ Committed ↦ Ok 204 | RolledBack _ ↦ Err Unavailable | Unresolved _ ↦ Err Unavailable | Unknown _ ↦ Err Unavailable ]
+kept (Err _) = Err Unavailable
+
+-- @req REQ-WEB-008, REQ-DB-003, REQ-DB-005
+-- `POST /notes` refuses a note that is too long, and asks nothing. Otherwise it begins a transaction, counts the notes, adds this one if
+-- there are less than `most_notes`, and commits. If there is no room, or the note could not be added, it rolls back. It answers 204 only
+-- if the database says that the transaction, in which one row was added, is committed.
+abbrev pub add_next : Note → List (Question × Told) → Question ⊎ Result ℕ Refused
+add_next note [] = cond (leb (length note.text) most_text) (inl (asked (statement (begin_text Serializable) []))) (inr (Err TooLong))
+add_next _ (begun ∷ []) = cond (is_begun begun.1) (inl count_all) (inr (Err Unavailable))
+add_next note (_ ∷ listed ∷ []) =
+  elim (full listed.1)
+    [ None ↦ inl (asked (statement (insert_text note_table note_columns) (note_written note)))
+    | Some _ ↦ inl (asked (statement rollback_text []))
+    ]
+add_next _ (_ ∷ listed ∷ third ∷ []) =
+  elim (full listed.1)
+    [ None ↦ elim (not_added third.1) [ None ↦ inl (asked (statement commit_text [])) | Some _ ↦ inl (asked (statement rollback_text [])) ]
+    | Some reason ↦ inr (Err reason)
+    ]
+add_next _ (_ ∷ _ ∷ third ∷ fourth ∷ _) = elim (not_added third.1) [ None ↦ inr (kept fourth.1) | Some reason ↦ inr (Err reason) ]
+
 abbrev pub adds : {Journal : Type 0} → Note → List (Question × Told) → Journal → Question → Journal → Type 0
-adds note turns before question after =
-  (turns ≡ []) × (length note.text ≤ most_text)
-    × (question ≡ record { statement = statement (insert_text note_table note_columns) (note_written note); limit = 0 })
-    × (after ≡ before)
+adds note turns before question after = (add_next note turns ≡ inl question) × (after ≡ before)
 
 abbrev pub has_added : {Journal : Type 0} → Note → List (Question × Told) → Journal → Result ℕ Refused → Journal → Type 0
-has_added note [] before output after = (most_text < length note.text) × (output ≡ Err TooLong) × (after ≡ before)
-has_added _ (turn ∷ _) before output after = (output ≡ added turn.1) × (after ≡ before)
+has_added note turns before output after = (add_next note turns ≡ inr output) × (after ≡ before)
+
+-- What is kept says how far the transaction has come.
+abbrev pub adding_waits : Note → Adding → Request → (before : List (Question × Told)) → Question → Type 0
+adding_waits note (Begins held) _ [] _ = held ≡ note
+adding_waits note (Counts held) _ (_ ∷ []) _ = held ≡ note
+adding_waits _ Inserts _ (_ ∷ listed ∷ []) _ = full listed.1 ≡ None
+adding_waits _ (RollsBack reason) _ (_ ∷ listed ∷ []) _ = full listed.1 ≡ Some reason
+adding_waits _ (RollsBack reason) _ (_ ∷ listed ∷ third ∷ []) _ = (full listed.1 ≡ None) × (not_added third.1 ≡ Some reason)
+adding_waits _ Commits _ (_ ∷ listed ∷ third ∷ []) _ = (full listed.1 ≡ None) × (not_added third.1 ≡ None)
+adding_waits _ _ _ _ _ = ⊥
 
 abbrev pub waits : ⊤ → Request → (before : List (Question × Told)) → Question → Type 0
 waits _ _ before _ = before ≡ []
@@ -128,12 +180,12 @@ table =
   ]
 
 -- Which route a request waits for, and that it has asked nothing before.
-abbrev pub table_waits : Bytes → Path → Awaits Question Told (Place ⊤ (Place ⊤ (Place ⊤ ⊤)))
+abbrev pub table_waits : Bytes → Path → Awaits Question Told (Place ⊤ (Place Adding (Place ⊤ ⊤)))
 table_waits method path =
   placed (same get method && matches notes_path path)
     (asking_waits 0 (λ _ _. exactly (Ok tt)) (λ _. waits) (take (taken_count 0) (captured notes_path path)))
     (placed (same post method && matches notes_path path)
-      (asking_waits 0 (λ _ request. ReadsJson default_limits note_of request) (λ _. waits) (take (taken_count 0) (captured notes_path path)))
+      (asking_waits 0 (λ _ request. ReadsJson default_limits note_of request) adding_waits (take (taken_count 0) (captured notes_path path)))
       (placed (same get method && matches [ literal health ] path) (λ _ _ _ _. ⊥) (λ _ _ _ _. ⊥)))
 
 -- @req REQ-APP-002, REQ-WEB-009
@@ -169,7 +221,7 @@ abbrev pub HasSaid : Bytes → (before calls : List Exchange) → Type 0
 HasSaid text before calls = WritesOn 2 text before calls [] ⊎ ((error : ℕ) × GivesUp 2 text before calls error)
 
 abbrev pub link_to : Database → Link
-link_to it = record { server = it.server; user = it.user; database = it.database; password = it.password; rounds = it.rounds; session = None }
+link_to it = record { server = it.server; user = it.user; database = it.database; password = it.password; rounds = it.rounds; session = None; has_given_up = false }
 
 -- @req REQ-NFR-007, REQ-APP-002, REQ-APP-003
 -- What it may have done at any time, given what the environment says. It opens a socket only if nothing is wrong there.
