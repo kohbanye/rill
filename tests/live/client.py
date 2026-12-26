@@ -140,21 +140,39 @@ class Connection:
 
 class Server:
     def __init__(self, **settings):
+        self.environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
+        self.environment.update({"RILL_" + name: str(value) for name, value in settings.items()})
+        for _ in range(5):
+            if self.starts():
+                return
+        raise RuntimeError("the server does not listen")
+
+    def starts(self):
+        """Starts the server on a port that was free, which another process may take first."""
         with socket.create_server(("127.0.0.1", 0)) as probe:
             self.port = probe.getsockname()[1]
-        environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
-        environment.update({"RILL_" + name: str(value) for name, value in settings.items()}, RILL_PORT=str(self.port))
-        self.process = subprocess.Popen([SERVER], env=environment, stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen([SERVER], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + PATIENCE
-        while True:
-            try:
-                self.connect().socket.close()
-                return
-            except ConnectionRefusedError:
-                if not self.is_running() or time.monotonic() > deadline:
-                    self.stop()
-                    raise RuntimeError("the server does not listen")
+        try:
+            while self.is_running() and time.monotonic() < deadline:
+                if self.listens():
+                    return True
                 time.sleep(0.01)
+        except BaseException:
+            self.stop()
+            raise
+        self.stop()
+        return False
+
+    def listens(self):
+        """Whether the socket that listens on the port is the server's own."""
+        rows = [row.split() for row in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+        address = "0100007F:{:04X}".format(self.port)
+        listening = {"socket:[{}]".format(row[9]) for row in rows if row[1] == address and row[3] == "0A"}
+        try:
+            return any(os.readlink(file) in listening for file in Path("/proc", str(self.process.pid), "fd").iterdir())
+        except (FileNotFoundError, PermissionError):
+            return False
 
     def connect(self):
         return Connection(self.port)
