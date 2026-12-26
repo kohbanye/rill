@@ -3,23 +3,30 @@
 # Nothing is guaranteed of the result, not even memory safety, so use it only while developing.
 # @req REQ-DX-005
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
-directory=$1 output=$2
+root=$(realpath "$(dirname "$0")/..")
+directory=$(realpath --relative-to "$root" "$1")
+output=$(realpath "$2")
+cd "$root"
+
 name=$(basename "$directory")
+target=//$directory:$name
 standard=(core os access heap global alloc std)
-packages=(spec codec db http server web)
+in_packages="filter('^//packages/.*:rill_[a-z]*$', kind(rule, deps($target)))"
+mapfile -t packages < <(bazel query --order_output=deps "$in_packages" | tac)
+mapfile -t direct < <(bazel query "labels(deps, $target)")
+[ ${#direct[@]} -gt 0 ]
 
-labels=()
-for crate in "${standard[@]}"; do labels+=("@rattle//library/$crate"); done
-for crate in "${packages[@]}"; do labels+=("//packages/$crate:rill_$crate"); done
-bazel build --output_groups=code "${labels[@]}"
+bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${packages[@]}"
 bin=$(bazel info bazel-bin)
 rattle=$(bazel info output_base)/external/rattle+/build/rattle
 
-crates=() names=()
+crates=()
 for crate in "${standard[@]}"; do crates+=("$crate=$bin/external/rattle+/library/$crate/$crate.rti"); done
-for crate in "${packages[@]}"; do crates+=("rill_$crate=$bin/packages/$crate/rill_$crate.rti"); names+=("rill_$crate"); done
+for label in "${packages[@]}"; do
+  path=${label#//}
+  crates+=("${label##*:}=$bin/${path/://}.rti")
+done
 "$rattle" build --unproved --crate-name "$name" --output "$output" \
   --library-crates "$(IFS=,; echo "${standard[*]}")" \
-  "${crates[@]}" "$name=$directory/src/main.rt,core,std,$(IFS=,; echo "${names[*]}")"
+  "${crates[@]}" "$name=$directory/src/main.rt,$(IFS=,; echo "${direct[*]##*:}")"

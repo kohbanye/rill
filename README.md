@@ -4,12 +4,14 @@ A specification-first web backend ecosystem built on [Rattle](https://github.com
 
 Rill aims at what Axum, Tokio, Hyper and their neighbours provide (an async runtime, HTTP, a web framework, serialization and database access), with each layer's contracts checked by Rattle's prover. An application states what its endpoints may do, and a verified build proves that the executable does nothing else.
 
-Rill is under development and not ready for production, and Rattle itself is a research preview. These parts work, and `examples/` uses them:
+Rill is under development and not ready for production, and Rattle itself is a research preview. These parts work:
 
 - an HTTP/1.1 server that serves many connections from one thread, with limits and timeouts
 - a router with typed arguments, access control, CORS, body limits, metrics and an OpenAPI document
-- JSON, forms and query strings, with derived encoders and decoders
-- PostgreSQL queries, transactions and a connection pool
+- JSON in both directions, and forms and query strings as input, with derived conversions
+- a PostgreSQL client with queries, transactions and a connection pool. A handler can ask queries over one connection, and can't use transactions or the pool yet
+
+[`examples/`](examples) has small servers. None of them uses access control, CORS, metrics or the OpenAPI document yet.
 
 These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and logs. All clients wait while a handler runs. [`tools/ci/partial.json`](tools/ci/partial.json) lists the requirements that are met only in part, and `python3 tools/ci/trace.py` those with no specification yet.
 

@@ -39,7 +39,7 @@ server {
 }
 ```
 
-- Rill closes a connection that sends nothing for `RILL_MAX_WAIT_SECONDS`, 60 by default. The proxy's `keepalive_timeout` has to be shorter, or it may send a request on a connection that Rill is closing.
+- Rill closes a connection that sends no request for `RILL_MAX_WAIT_SECONDS` or `RILL_HEAD_SECONDS`, whichever is shorter. Both are 60 by default. The proxy's `keepalive_timeout` has to be shorter than both, or it may send a request on a connection that Rill is closing.
 - `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
 - Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
 - Rill writes no `Date` field yet. nginx writes its own.
