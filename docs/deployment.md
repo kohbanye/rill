@@ -4,7 +4,7 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 
 | | |
 |---|---|
-| Address | 127.0.0.1 only. Other machines reach it through a proxy on the same machine or in the same network namespace. |
+| Address | 127.0.0.1 only. Others reach it through a proxy in the same network namespace: on the same machine, or for a container, in one that shares its network. Publishing a container's port is not enough. |
 | Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
 | Exit status | 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. |
 | Signals | None is handled. SIGTERM ends the process at once, and requests that are being answered are lost. As process 1 of a container the program ignores SIGTERM, so start it there through an init, as `docker run --init` does. |
