@@ -31,7 +31,7 @@ WARM_UP = 2
 LEAST_ROUNDS = WARM_UP + 8
 CLIENTS = 16
 SECONDS_BETWEEN_VISITS = 0.01
-STALL_SECONDS = 5
+STALL_SECONDS = 8
 SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT_SECONDS=60)
 SECONDS_TO_LEAVE = 10
 LATE = 1
@@ -68,6 +68,8 @@ class Echo:
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(200, False, b"POST /large\n" + bytes(LARGEST_BODY))
     unread = large[0]
+    health = Response(200, False, b"GET /health\n")
+    first = Response(200, False, b"GET /notes\n")
 
     def __init__(self, source):
         self.source = source
@@ -101,12 +103,17 @@ class Echo:
     def end_turn(self):
         pass
 
+    def end(self):
+        pass
+
 
 class Notes:
     """Lists have all notes of earlier turns, and no others than those and the ones of this turn."""
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
     unread = get(b"/notes") * 2000
+    health = Response(200, False, b"")
+    first = Response(200, False, b"[]")
 
     def __init__(self, source):
         self.source = source
@@ -153,8 +160,14 @@ class Notes:
         self.kept |= self.sent
         self.sent = set()
         if len(self.kept) > 100 - 2 * CLIENTS:
-            self.database.ask("DELETE FROM note")
-            self.kept = set()
+            self.end()
+
+    def end(self):
+        """Nothing that was answered with 204 may be missing in the table, which is empty afterwards."""
+        gone = self.database.ask("WITH gone AS (DELETE FROM note RETURNING text) SELECT coalesce(json_agg(text), '[]') FROM gone")
+        if sorted(json.loads(gone)) != sorted(self.kept):
+            raise Failure("{} notes in the table, and {} were added".format(len(json.loads(gone)), len(self.kept)))
+        self.kept = set()
 
 
 def descriptors(server):
@@ -199,25 +212,28 @@ def check(found, wanted):
         raise Failure("{} instead of {}".format(str(found)[:300], str(wanted)[:300]))
 
 
+def check_ended(connection):
+    check(connection.rest(most=1, ends_after=0), [])
+
+
 def visit(server, load, source):
     """A client that comes for a moment. Some are wrong, and some leave in the middle. Only one of them sends a large body at a
     time, so that the most that the server needs at once is about the same in every round."""
     kind = source.randrange(6)
     if kind == 0:
         with server.connect() as connection:
-            if not connection.ask(get(b"/health")):
-                raise Failure("no reply to a new client")
-            check(connection.end(), [])
+            check(connection.ask(get(b"/health")), load.health)
+            check_ended(connection)
     elif kind == 1:
-        check(server.exchange(b"GET /\r\n\r\n", ends_after=None), [refused(400)])
+        check(server.exchange(b"GET /\r\n\r\n", most=1, ends_after=None), [refused(400)])
     elif kind == 2:
-        check(server.exchange(post(b"/", bytes(LARGEST_BODY + 1))[: -LARGEST_BODY - 1], ends_after=None), [refused(413)])
+        check(server.exchange(post(b"/", bytes(LARGEST_BODY + 1))[: -LARGEST_BODY - 1], most=1, ends_after=None), [refused(413)])
     elif kind == 3:
         whole = post(b"/notes", b"12345")
-        check(server.exchange(whole[: source.randrange(1, len(whole))]), [])
+        check(server.exchange(whole[: source.randrange(1, len(whole))], most=1), [])
     elif kind == 4:
         request, wanted = load.large
-        check(server.exchange(request, ends_after=1), [wanted])
+        check(server.exchange(request, most=1, ends_after=1), [wanted])
     else:
         with server.connect() as connection:
             connection.send(get(b"/notes") * source.randrange(1, 50))
@@ -258,12 +274,16 @@ def round_of(server, load, source, times):
         while time.monotonic() < ends:
             longest = max(longest, turn(connections, load, times))
             if time.monotonic() >= next_visit:
+                started = time.monotonic()
                 visit(server, load, source)
+                passed = time.monotonic() - started
+                times.add(passed)
+                longest = max(longest, passed)
                 next_visit = time.monotonic() + SECONDS_BETWEEN_VISITS
         for connection in connections:
-            check(connection.end(), [])
+            check_ended(connection)
         for connection in stalled[:2]:
-            check(connection.rest(), [refused(408)])
+            check(connection.rest(most=1), [refused(408)])
     finally:
         for connection in stalled + connections:
             connection.socket.close()
@@ -290,9 +310,8 @@ def check_growth(memory):
 
 def soak(server, load, source, rounds, times):
     with server.connect() as connection:
-        if not connection.ask(get(b"/notes")):
-            raise Failure("no reply to the first client")
-        check(connection.end(), [])
+        check(connection.ask(get(b"/notes")), load.first)
+        check_ended(connection)
     before, memory, late = descriptors(server), [], 0
     for number in range(1, rounds + 1):
         longest = round_of(server, load, source, times)
@@ -305,6 +324,7 @@ def soak(server, load, source, rounds, times):
             raise Failure("a client waited longer than {} s in each of the last {} rounds".format(LATE, late))
         if number % 6 == 0 or number == rounds:
             print("round {} of {}: {} KiB, {} descriptors, {}".format(number, rounds, memory[-1], before, times), flush=True)
+    load.end()
     check_growth(memory)
 
 
@@ -334,4 +354,6 @@ def main():
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
     sys.exit(main())
