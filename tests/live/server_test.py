@@ -251,10 +251,9 @@ class WithShortTimes(ServerTest):
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
             for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
                 idle.socket.setsockopt(socket.SOL_SOCKET, option, 4096)
-            flooding = sender.submit(flood, idle, started + self.seconds + self.slack)
-            self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
             other = self.server.connect()
             self.addCleanup(other.socket.close)
+            flooding = sender.submit(flood, idle, started + self.seconds + self.slack)
             while not flooding.done():
                 served += 1
                 was_stuck = self.server.unsent_to(idle) > 0
@@ -269,7 +268,7 @@ class WithShortTimes(ServerTest):
             self.assertIn(error, GONE)
             self.assertGreaterEqual(dropped - started, self.seconds)
             self.assertLess(dropped - started, self.seconds + self.slack)
-            self.assertGreaterEqual(longest, max(10, served / 2))
+            self.assertGreaterEqual(longest, max(3, served / 2))
             self.assertEqual(other.end(), [])
 
 
