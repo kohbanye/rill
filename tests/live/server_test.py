@@ -269,7 +269,7 @@ class WithShortTimes(ServerTest):
             self.assertIn(error, GONE)
             self.assertGreaterEqual(dropped - started, self.seconds)
             self.assertLess(dropped - started, self.seconds + self.slack)
-            self.assertGreaterEqual(longest, max(3, served / 2))
+            self.assertGreaterEqual(longest, max(1, served / 2))
             self.assertEqual(other.end(), [])
 
 

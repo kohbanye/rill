@@ -97,7 +97,7 @@ class Connection:
             try:
                 some = self.socket.recv(65536)
             except ConnectionResetError:
-                some = b""
+                raise BadResponse("reset after {!r}".format(bytes(self.received[:200])))
             if not some:
                 if self.received:
                     raise BadResponse("cut off: {!r}".format(bytes(self.received[:200])))
