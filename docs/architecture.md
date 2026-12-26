@@ -53,7 +53,7 @@ Dependencies only point down (REQ-NFR-010). An upper layer depends on a lower on
 
 ## Decisions
 
-The rows on the thread-per-core runtime, cancellation, `router!` and `Service::call` are plans, and so are linear sockets, join handles and responders. Of the linear handles only those of `rill-db` exist. Today the server has one thread, routes are values that `Route::get` and its like put together, and a handler that waits for the database is written as its steps.
+The rows on the thread-per-core runtime, cancellation, `router!` and `Service::call` are plans, and so are linear sockets, join handles and responders. Of the linear handles only those for the database exist, in `rill-db` and as `rill_server::Link`. Today the server has one thread, routes are values that `Route::get` and its like put together, and a handler that waits for the database is written as its steps.
 
 | Decision | Why |
 |---|---|

@@ -37,7 +37,8 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 While you work on the code of a program, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
 
 ```sh
-tools/build-unproved.sh examples/users /tmp/users && /tmp/users
+directory=$(mktemp -d)
+tools/build-unproved.sh examples/users "$directory/users" && "$directory/users"
 ```
 
 It still checks types and ownership. Nothing else is guaranteed of the result, not even memory safety, so don't deploy it. A change is merged only with a verified build, which `bazel build //...` runs.
