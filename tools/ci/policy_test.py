@@ -47,8 +47,8 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "/* a\n * b */\n#![targets(\"a\")] // c\n#![total]"],
-                failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]"],
+                failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]"],
             )
 
     def test_finds_foreign_code(self):

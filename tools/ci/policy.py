@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 
-PANIC_FREE_DEFAULT = re.compile(r"(?:\s|//.*\n|/\*(?:[^*]|\*(?!/))*\*/|#!\[[^\]]*\])*#!\[\s*(?:never_panics|total)\s*\]")
+PANIC_FREE_DEFAULT = re.compile(r"(?:\s|//.*\n|#!\[[^\]*]*\])*#!\[\s*(?:never_panics|total)\s*\]")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*(?://|--(?=\s)).*", re.M)
@@ -137,7 +137,7 @@ def workflow_problems():
 def library_problems():
     for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
-            yield "{}: needs #![never_panics] or #![total] (REQ-VER-006)".format(library_root.relative_to(ROOT))
+            yield "{}: needs #![never_panics] or #![total] before any block comment (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
 
 def main():

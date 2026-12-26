@@ -13,7 +13,7 @@ REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/]|to|through)\s*\d))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/]|to|through)\s*(?:[A-Z]+-)?\d))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 REQ_TAG = re.compile(r"(?<![\w@.])@req(?:\b|(?=REQ))(.*?)(?=(?<![\w@.])@req(?:\b|REQ)|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
@@ -48,7 +48,7 @@ class Report:
 def read_requirements(report):
     requirements = {}
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        cells = [cell.strip() for cell in re.sub(r"^\||\|$", "", line.strip()).split("|")]
         is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
         explains_a_method = len(cells) == 3 and cells[0] in METHODS | {"Method"}
         if "|" not in line or cells == HEADER or is_rule or explains_a_method:
@@ -60,7 +60,7 @@ def read_requirements(report):
         elif requirement_id in requirements:
             report.error("{}: {} is already defined at {}".format(
                 location, requirement_id, requirements[requirement_id]["location"]))
-        elif len(cells) != 3:
+        elif len(cells) != 3 or not cells[0]:
             report.error("{}: {} needs the columns ID, requirement, method and target".format(location, requirement_id))
         elif cells[1] not in METHODS or cells[2] not in TARGETS:
             report.error("{}: {} has an unknown method or target".format(location, requirement_id))
