@@ -24,6 +24,7 @@ TAG_START = r"(?:(?:(?<![\w@/])|(?<=//))@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d|\b" + AREA + r"-\d|(?:[,;&/]|\band|\bor)\s*0\d\d(?!\w)")
+SEE_ALSO = re.compile(r"\bsee\s+" + REQUIREMENT_ID + ENDS)
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 REMARK = re.compile(r"\([^()]*\)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
@@ -89,7 +90,7 @@ def searched_files():
 
 
 def without_remarks(text):
-    shorter = REMARK.sub("", text)
+    shorter = REMARK.sub(" ", text)
     return text if shorter == text else without_remarks(shorter)
 
 
@@ -97,13 +98,13 @@ def cited_in(line, is_prose=False):
     """The IDs that a line cites, and the tags in it that are not a list of IDs. Prose may also name the form of a tag."""
     cited, malformed = [], []
     for tag in REQ_TAG.finditer(line):
-        text = tag.group(1)
+        text = without_remarks(tag.group(1))
         if is_prose and line[: tag.start()].endswith("`"):
             text = text.split("`")[0] + "`"
         if is_prose and NAMES_THE_FORM.match(text):
             continue
         citation = CITATION.match(text)
-        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(without_remarks(text[citation.end() :]))[0]):
+        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(SEE_ALSO.sub("", text[citation.end() :]))[0]):
             malformed.append(tag.group().strip())
         cited += re.findall(WHOLE_ID, citation.group() if citation else text)
     return cited, malformed
