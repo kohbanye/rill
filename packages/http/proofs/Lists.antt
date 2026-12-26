@@ -1,0 +1,239 @@
+-- What reading quoted strings changes, compared with a split at each comma.
+from RattleGenerated.Prelude use Bool, Err, List, Ok, Result, [], cond, eqb, false, inl, inr, not, refl, true, ℕ, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from std.List use append-nil, append_assoc
+from std.Path use ap, sym, ◌∙◌
+from Rattle.rill_spec.specs.Bytes use Bytes, all, is_whitespace, lower, non_empty, to_lower
+from Rattle.rill_spec.specs.ListRule use
+  Quoting, escaped, inside, joined, joined_after, list_elements, outside, quoted_list_elements, quoted_list_of, quoting_after, split_commas_from,
+  split_unquoted_from, trim_end, trim_start, trimmed_non_empty
+from Rattle.rill_http.specs.BodyFraming use Framing, bytes_equal, chunked, chunked_coding, codings_of, framing_by_codings, is_chunked
+from Rattle.rill_http.specs.Connection use continue_expectation, options_of, seek
+
+abbrev pub is_unquoted : Bytes → Bool
+is_unquoted = all (λ byte. not (eqb byte 34))
+
+abbrev pub all_unquoted : List Bytes → Bool
+all_unquoted [] = true
+all_unquoted (element ∷ rest) = is_unquoted element && all_unquoted rest
+
+unquoted-append : (xs ys : Bytes) → is_unquoted (xs ++ ys) ≡ (is_unquoted xs && is_unquoted ys)
+unquoted-append [] _ = refl
+unquoted-append (x ∷ xs) ys = grind (unquoted-append xs ys)
+
+white-unquoted : (xs : Bytes) → all is_whitespace xs ≡ true → is_unquoted xs ≡ true
+white-unquoted [] _ = refl
+white-unquoted (x ∷ xs) white = grind (white-unquoted xs, white)
+
+unquoted-start : (xs : Bytes) → is_unquoted (trim_start xs) ≡ is_unquoted xs
+unquoted-start [] = refl
+unquoted-start (x ∷ xs) = grind (unquoted-start xs)
+
+unquoted-end : (xs : Bytes) → is_unquoted (trim_end xs) ≡ is_unquoted xs
+unquoted-end [] = refl
+unquoted-end (x ∷ xs) = grind (unquoted-end xs, white-unquoted (x ∷ xs))
+
+unquoted-empty : (xs : Bytes) → non_empty xs ≡ false → is_unquoted xs ≡ true
+unquoted-empty [] _ = refl
+unquoted-empty (_ ∷ _) some = grind (some)
+
+unquoted-trimmed : (xs : List Bytes) → all_unquoted (trimmed_non_empty xs) ≡ all_unquoted xs
+unquoted-trimmed [] = refl
+unquoted-trimmed (x ∷ xs) =
+  grind (unquoted-trimmed xs, unquoted-end (trim_start x), unquoted-start x, unquoted-empty (trim_end (trim_start x)))
+
+unquoted-commas : (current value : Bytes) → all_unquoted (split_commas_from current value) ≡ (is_unquoted current && is_unquoted value)
+unquoted-commas current [] = grind
+unquoted-commas current (byte ∷ rest) =
+  grind (unquoted-commas [] rest, unquoted-commas (current ++ [ byte ]) rest, unquoted-append current [ byte ])
+
+unquoted-split : (quoting : Quoting) (current value : Bytes)
+  → all_unquoted (split_unquoted_from quoting current value) ≡ (is_unquoted current && is_unquoted value)
+unquoted-split _ current [] = grind
+unquoted-split outside current (byte ∷ rest) =
+  grind (unquoted-split outside [] rest, unquoted-split outside (current ++ [ byte ]) rest, unquoted-split inside (current ++ [ byte ]) rest,
+    unquoted-append current [ byte ])
+unquoted-split inside current (byte ∷ rest) =
+  grind (unquoted-split outside (current ++ [ byte ]) rest, unquoted-split inside (current ++ [ byte ]) rest,
+    unquoted-split escaped (current ++ [ byte ]) rest, unquoted-append current [ byte ])
+unquoted-split escaped current (byte ∷ rest) = grind (unquoted-split inside (current ++ [ byte ]) rest, unquoted-append current [ byte ])
+
+same-split : (current value : Bytes) → is_unquoted value ≡ true
+  → split_unquoted_from outside current value ≡ split_commas_from current value
+same-split _ [] _ = refl
+same-split current (byte ∷ rest) plain = grind (same-split [] rest, same-split (current ++ [ byte ]) rest, plain)
+
+pub same-elements : (value : Bytes) → is_unquoted value ≡ true → quoted_list_elements value ≡ list_elements value
+same-elements value plain = ap trimmed_non_empty (same-split [] value plain)
+
+commas-append : (current xs rest : Bytes)
+  → split_commas_from current (xs ++ 44 ∷ rest) ≡ split_commas_from current xs ++ split_commas_from [] rest
+commas-append _ [] _ = refl
+commas-append current (x ∷ xs) rest = grind (commas-append [] xs rest, commas-append (current ++ [ x ]) xs rest)
+
+trimmed-append : (xs ys : List Bytes) → trimmed_non_empty (xs ++ ys) ≡ trimmed_non_empty xs ++ trimmed_non_empty ys
+trimmed-append [] _ = refl
+trimmed-append (x ∷ xs) ys = grind (trimmed-append xs ys)
+
+space-first : (current value : Bytes)
+  → trimmed_non_empty (split_commas_from (32 ∷ current) value) ≡ trimmed_non_empty (split_commas_from current value)
+space-first _ [] = refl
+space-first current (byte ∷ rest) = grind (space-first (current ++ [ byte ]) rest)
+
+elements-append : (first rest : Bytes) → list_elements (first ++ 44 ∷ 32 ∷ rest) ≡ list_elements first ++ list_elements rest
+elements-append first rest =
+  ap trimmed_non_empty (commas-append [] first (32 ∷ rest))
+    ∙ trimmed-append (split_commas_from [] first) (split_commas_from [ 32 ] rest)
+    ∙ ap (λ later. list_elements first ++ later) (space-first [] rest)
+
+elements-after : (first : Bytes) (rest : List Bytes) → list_elements (first ++ joined_after rest) ≡ list_elements first ++ options_of rest
+elements-after first [] = ap list_elements (append-nil first) ∙ sym (append-nil (list_elements first))
+elements-after first (value ∷ rest) =
+  elements-append first (value ++ joined_after rest) ∙ ap (λ later. list_elements first ++ later) (elements-after value rest)
+
+-- A split at each comma gives the same whether or not the lines of a field are joined.
+pub options-joined : (values : List Bytes) → options_of values ≡ list_elements (joined values)
+options-joined [] = refl
+options-joined (value ∷ rest) = sym (elements-after value rest)
+
+-- So does a list with quoted strings: a proxy may join the lines (RFC 9110 §5.3).
+-- @req REQ-HTTP-004, REQ-HTTP-019
+pub quoted-joined : (values : List Bytes) → quoted_list_of [ joined values ] ≡ quoted_list_of values
+quoted-joined values = ap quoted_list_elements (append-nil (joined values))
+
+one-chunked : (codings : List Bytes) (framing : Framing) → framing_by_codings codings ≡ Ok framing
+  → (coding : Bytes) × (codings ≡ [ coding ]) × (is_chunked coding ≡ true)
+one-chunked [] _ accepted = absurd (grind (accepted))
+one-chunked (coding ∷ []) _ accepted = (coding, refl, grind (accepted))
+one-chunked (_ ∷ _ ∷ _) _ accepted = absurd (grind (accepted))
+
+unquoted-lower : (xs wanted : Bytes) → bytes_equal (lower xs) wanted ≡ true → is_unquoted wanted ≡ true → is_unquoted xs ≡ true
+unquoted-lower [] _ _ _ = refl
+unquoted-lower (_ ∷ _) [] same _ = absurd (grind (same))
+unquoted-lower (x ∷ xs) (y ∷ ys) same plain = grind (unquoted-lower xs ys, same, plain)
+
+accepted-unquoted : (codings : List Bytes) (framing : Framing) → framing_by_codings codings ≡ Ok framing → all_unquoted codings ≡ true
+accepted-unquoted codings framing accepted =
+  let one = one-chunked codings framing accepted in
+  ap all_unquoted one.1 ∙ grind (unquoted-lower one.0 chunked_coding one.2 refl)
+
+unquoted-value : (value : Bytes) → all_unquoted (quoted_list_elements value) ≡ is_unquoted value
+unquoted-value value = unquoted-trimmed (split_unquoted_from outside [] value) ∙ unquoted-split outside [] value
+
+unquoted-list : (value : Bytes) → all_unquoted (list_elements value) ≡ is_unquoted value
+unquoted-list value = unquoted-trimmed (split_commas_from [] value) ∙ unquoted-commas [] value
+
+-- A `Transfer-Encoding` with a quote anywhere is refused.
+-- @req REQ-HTTP-004
+pub quotes-refused : (values : List Bytes) (framing : Framing) → is_unquoted (joined values) ≡ false
+  → framing_by_codings (codings_of values) ≢ Ok framing
+quotes-refused values framing quoted accepted =
+  grind (accepted-unquoted (codings_of values) framing accepted, unquoted-value (joined values), quoted)
+
+-- A split at each comma accepts the same `Transfer-Encoding`s and gives them the same framing. Only which error a refused
+-- one gets can differ.
+-- @req REQ-HTTP-004
+pub accepted-as-split : (values : List Bytes) (framing : Framing) → framing_by_codings (codings_of values) ≡ Ok framing
+  → framing_by_codings (options_of values) ≡ Ok framing
+accepted-as-split values framing accepted =
+  let plain : is_unquoted (joined values) ≡ true =
+        sym (unquoted-value (joined values)) ∙ accepted-unquoted (codings_of values) framing accepted in
+  ap framing_by_codings (options-joined values ∙ sym (same-elements (joined values) plain)) ∙ accepted
+
+pub split-as-accepted : (values : List Bytes) (framing : Framing) → framing_by_codings (options_of values) ≡ Ok framing
+  → framing_by_codings (codings_of values) ≡ Ok framing
+split-as-accepted values framing accepted =
+  let plain : is_unquoted (joined values) ≡ true =
+        sym (unquoted-list (joined values)) ∙ ap all_unquoted (sym (options-joined values))
+          ∙ accepted-unquoted (options_of values) framing accepted in
+  ap framing_by_codings (same-elements (joined values) plain ∙ sym (options-joined values)) ∙ accepted
+
+seek-found : (wanted : Bytes) (elements : List Bytes) → seek wanted true elements ≡ true
+seek-found _ [] = refl
+seek-found wanted (_ ∷ rest) = seek-found wanted rest
+
+seek-or : (wanted : Bytes) (found : Bool) (elements : List Bytes) → seek wanted found elements ≡ (found || seek wanted false elements)
+seek-or wanted true elements = seek-found wanted elements
+seek-or _ false _ = refl
+
+abbrev lists : Bytes → List Bytes → Bool
+lists wanted = seek wanted false
+
+lists-element : (wanted element : Bytes) (rest : List Bytes)
+  → lists wanted (trimmed_non_empty (element ∷ rest))
+    ≡ (lists wanted (trimmed_non_empty [ element ]) || lists wanted (trimmed_non_empty rest))
+lists-element wanted element rest =
+  grind (seek-or wanted (bytes_equal (lower (trim_end (trim_start element))) wanted) (trimmed_non_empty rest))
+
+quoted-unlisted : (wanted element : Bytes) → is_unquoted wanted ≡ true → is_unquoted element ≡ false
+  → lists wanted (trimmed_non_empty [ element ]) ≡ false
+quoted-unlisted wanted element plain quoted =
+  grind (unquoted-lower (trim_end (trim_start element)) wanted, unquoted-end (trim_start element), unquoted-start element, plain, quoted)
+
+-- How the element being read stands to the one that a split at each comma reads.
+data Reads : Quoting → Bytes → Bytes → Type 0 where
+  alike : (current : Bytes) → Reads outside current current
+  apart : (quoting : Quoting) (current other : Bytes) → is_unquoted current ≡ false → (quoting ≡ outside → is_unquoted other ≡ false)
+    → Reads quoting current other
+
+still-quoted : (xs ys : Bytes) → is_unquoted xs ≡ false → is_unquoted (xs ++ ys) ≡ false
+still-quoted xs ys quoted = grind (unquoted-append xs ys, quoted)
+
+now-quoted : (xs : Bytes) (byte : ℕ) → eqb byte 34 ≡ true → is_unquoted (xs ++ [ byte ]) ≡ false
+now-quoted xs byte quote = grind (unquoted-append xs [ byte ], quote)
+
+cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+cases true = inl refl
+cases false = inr refl
+
+no-more : (wanted value : Bytes) → is_unquoted wanted ≡ true → {quoting : Quoting} {current other : Bytes} → Reads quoting current other
+  → lists wanted (trimmed_non_empty (split_unquoted_from quoting current value)) ≡ true
+  → lists wanted (trimmed_non_empty (split_commas_from other value)) ≡ true
+no-more _ [] _ (alike _) listed = listed
+no-more wanted [] plain (apart _ current _ quoted _) listed = absurd (grind (quoted-unlisted wanted current plain quoted, listed))
+no-more wanted (byte ∷ rest) plain (alike current) listed =
+  elim (cases (eqb byte 44)) [
+    inl comma ↦
+      grind (no-more wanted rest plain (alike []), lists-element wanted current (split_unquoted_from outside [] rest),
+        lists-element wanted current (split_commas_from [] rest), listed, comma)
+  | inr other ↦ elim (cases (eqb byte 34)) [
+      inl quote ↦
+        let quoted = now-quoted current byte quote in
+        grind (no-more wanted rest plain (apart inside (current ++ [ byte ]) (current ++ [ byte ]) quoted (λ _. quoted)), listed, other, quote)
+    | inr unquoted ↦ grind (no-more wanted rest plain (alike (current ++ [ byte ])), listed, other, unquoted)
+    ]
+  ]
+no-more wanted (byte ∷ rest) plain (apart outside current other quoted follows) listed =
+  let read = still-quoted current [ byte ] quoted in
+  let split = still-quoted other [ byte ] (follows refl) in
+  elim (cases (eqb byte 44)) [
+    inl comma ↦
+      grind (no-more wanted rest plain (alike []), lists-element wanted current (split_unquoted_from outside [] rest),
+        lists-element wanted other (split_commas_from [] rest), quoted-unlisted wanted current plain quoted, listed, comma)
+  | inr no_comma ↦
+      grind (no-more wanted rest plain (apart (quoting_after outside byte) (current ++ [ byte ]) (other ++ [ byte ]) read (λ _. split)), listed, no_comma)
+  ]
+no-more wanted (byte ∷ rest) plain (apart inside current other quoted _) listed =
+  let read = still-quoted current [ byte ] quoted in
+  elim (cases (eqb byte 34)) [
+    inl quote ↦
+      grind (no-more wanted rest plain (apart outside (current ++ [ byte ]) (other ++ [ byte ]) read (λ _. now-quoted other byte quote)), listed, quote)
+  | inr unquoted ↦
+      let after = quoting_after inside byte in
+      let never : after ≢ outside = λ closed. absurd (grind (closed, unquoted)) in
+      grind (no-more wanted rest plain (apart after (current ++ [ byte ]) (other ++ [ byte ]) read (λ closed. absurd (never closed))),
+        no-more wanted rest plain (apart after (current ++ [ byte ]) [] read (λ closed. absurd (never closed))),
+        lists-element wanted other (split_commas_from [] rest), listed, unquoted)
+  ]
+no-more wanted (byte ∷ rest) plain (apart escaped current other quoted _) listed =
+  let read = still-quoted current [ byte ] quoted in
+  let never : inside ≢ outside = λ closed. absurd (grind (closed)) in
+  grind (no-more wanted rest plain (apart inside (current ++ [ byte ]) (other ++ [ byte ]) read (λ closed. absurd (never closed))),
+    no-more wanted rest plain (apart inside (current ++ [ byte ]) [] read (λ closed. absurd (never closed))),
+    lists-element wanted other (split_commas_from [] rest), listed)
+
+-- A split at each comma finds every `100-continue` that is found when quoted strings are read.
+-- @req REQ-HTTP-019
+pub no-more-expectations : (values : List Bytes)
+  → seek continue_expectation false (quoted_list_of values) ≡ true → seek continue_expectation false (options_of values) ≡ true
+no-more-expectations values listed =
+  ap (seek continue_expectation false) (options-joined values) ∙ no-more continue_expectation (joined values) refl (alike []) listed
