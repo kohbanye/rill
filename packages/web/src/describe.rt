@@ -1,4 +1,4 @@
-use rill_codec::{any_schema, encode, Document, Json, Member, Property, ToJson};
+use rill_codec::{add_property, encode, Document, Json, Member, Property, ToJson};
 use rill_http::push_decimal;
 
 use crate::extract::to_lower;
@@ -9,7 +9,7 @@ use crate::router::owned;
 /// @req REQ-WEB-015
 #[derive(Drop)]
 pub struct Description {
-    captures: Vec<Json>,
+    captures: Vec<Property>,
     query: Vec<Property>,
     head: Vec<Property>,
     body: Option<Json>,
@@ -20,21 +20,21 @@ impl Description {
         Description { captures: Vec::new(), query: Vec::new(), head: Vec::new(), body: None }
     }
 
-    /// The capture at this place in the pattern, from 0, is text that meets `schema`.
+    /// The capture at this place in the pattern, from 0, is text that meets `schema`. The pattern has to have so many captures.
+    /// A place that is told of more than once is as a repeated name in `query`.
     /// @req REQ-WEB-015
     pub fn capture(&mut self, place: usize, schema: Json) {
         let mut name = owned(b"capture");
         push_decimal((place as u64).saturating_add(1), &mut name);
         let Ok(name) = String::from_utf8(name) else { return };
-        self.captures.push(parameter("path", name, true, both(schema, segment_schema())));
+        add_property(&mut self.captures, Property { name, is_required: true, schema });
     }
 
     /// The query has a name with a value of this kind. A name that is told of more than once is one parameter, of all these
     /// kinds if their schemas have the same `type`. If not, it can be anything, since one text may be read as several types.
     /// @req REQ-WEB-015
     pub fn query(&mut self, property: Property) {
-        let before = std::mem::replace(&mut self.query, Vec::new());
-        self.query = with_property(before, property);
+        add_property(&mut self.query, property);
     }
 
     /// The head has a field of this kind, whose name is written in lower case. Repeated names are as in `query`. `accept`,
@@ -50,8 +50,7 @@ impl Description {
             return;
         }
         let Ok(name) = String::from_utf8(lowered) else { return };
-        let before = std::mem::replace(&mut self.head, Vec::new());
-        self.head = with_property(before, Property { name, is_required, schema });
+        add_property(&mut self.head, Property { name, is_required, schema });
     }
 
     /// The body is of this media type and meets `schema`. If it isn't required, a request may have none.
@@ -73,7 +72,15 @@ impl Description {
         ensures { specs.IsOperation result }
     {
         let Description { captures, query, head, body } = self;
-        let mut parameters = captures;
+        let mut parameters = Vec::new();
+        for Property { name, is_required, schema } in captures {
+            let mut both = Vec::new();
+            both.push(schema);
+            both.push(segment_schema());
+            let mut members = Vec::new();
+            members.push(member("allOf", Json::Array(both)));
+            parameters.push(parameter("path", name, is_required, Json::Object(members)));
+        }
         push_parameters("query", query, &mut parameters);
         push_parameters("header", head, &mut parameters);
         let mut members = Vec::new();
@@ -110,64 +117,10 @@ fn segment_schema() -> Json {
     Json::Object(members)
 }
 
-fn type_of(schema: &Json) -> Option<&[u8]> {
-    let Json::Object(members) = schema else { return None };
-    for member in members.as_slice() {
-        if member.name.as_bytes() == b"type" {
-            return match &member.value {
-                Json::Text(name) => Some(name.as_bytes()),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
-fn merged(one: Json, other: Json) -> Json {
-    let is_alike = match (type_of(&one), type_of(&other)) {
-        (Some(first), Some(second)) => first == second,
-        _ => false,
-    };
-    if is_alike { both(one, other) } else { any_schema() }
-}
-
-fn with_property(properties: Vec<Property>, added: Property) -> Vec<Property> {
-    let mut kept = Vec::new();
-    let mut left = Some(added);
-    for property in properties {
-        match left.take() {
-            Some(added) if added.name.as_bytes() == property.name.as_bytes() => {
-                kept.push(Property {
-                    name: property.name,
-                    is_required: property.is_required || added.is_required,
-                    schema: merged(property.schema, added.schema),
-                });
-            }
-            other => {
-                left = other;
-                kept.push(property);
-            }
-        }
-    }
-    if let Some(added) = left {
-        kept.push(added);
-    }
-    kept
-}
-
 fn push_parameters(place: &str, properties: Vec<Property>, out: &mut Vec<Json>) {
     for Property { name, is_required, schema } in properties {
         out.push(parameter(place, name, is_required, schema));
     }
-}
-
-fn both(one: Json, other: Json) -> Json {
-    let mut schemas = Vec::new();
-    schemas.push(one);
-    schemas.push(other);
-    let mut members = Vec::new();
-    members.push(member("allOf", Json::Array(schemas)));
-    Json::Object(members)
 }
 
 fn parameter(place: &str, name: String, is_required: bool, schema: Json) -> Json {
