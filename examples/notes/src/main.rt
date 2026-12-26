@@ -1,16 +1,19 @@
 //! Keeps notes in the table `note` of a PostgreSQL database, on 127.0.0.1. `GET /notes` gives them as a JSON array: 100 of
 //! them if there are more, without saying that there are. `POST /notes` adds one, sent as `{"text": "..."}` with a text of
-//! 1000 bytes at most, and then answers 204, as a note has no address of its own. The notes that others put into the table
-//! may be longer. Both answer `503 Service Unavailable` if the database doesn't do its part, and then a note may have been
-//! added even so. `GET /health` asks no database. The table is made by `CREATE TABLE note (text text NOT NULL)`.
-//! The port, which is 8080 by default, the limits and the database come from the environment, as `rill_server::Settings` and
-//! `rill_db::settings::Settings` say. If a setting is wrong, it says so on standard error and ends with status 2.
+//! 1000 bytes at most, and then answers 204, as a note has no address of its own. If there are 100 already, it adds none and
+//! answers 409. That holds if the role of `RILL_DB_USER` sees all rows, which a row security policy can hide, and if no
+//! trigger or rule of the table adds notes of its own. The notes that others put into the table may be longer, and more. Both answer `503 Service Unavailable` if the database doesn't do its
+//! part, and then a note may have been added even so. `GET /health` asks no database. The table is made by `CREATE TABLE
+//! note (text text NOT NULL)`. The port, which is 8080 by default, the limits and the database come from the environment, as
+//! `rill_server::Settings` and `rill_db::settings::Settings` say. If a setting is wrong, it says so on standard error and
+//! ends with status 2.
 
 #![targets("x86_64-linux")]
 #![total]
 
-use rill_db::{insert, select, typed, QueryFailure, Table};
+use rill_db::{insert, mark, marks_in, select, typed, QueryFailure, Statement, Table};
 use rill_db::query::Answer;
+use rill_db::transaction::{begin, commit, ending, has_begun, rollback, Ending, Isolation};
 use rill_http::Request;
 use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
 use rill_web::{End, Failure, Health, Json, Status, With};
@@ -43,6 +46,8 @@ impl Table for Note {
 #[derive(Drop)]
 enum Refused {
     TooLong,
+    /// There are as many notes as there may be.
+    Full,
     /// The database can't take the note, such as one with a zero byte.
     Unfit,
     Unavailable,
@@ -56,6 +61,7 @@ impl Failure for Refused {
     fn status(&self) -> Status {
         match self {
             Refused::TooLong => Status::content_too_large(),
+            Refused::Full => Status::conflict(),
             Refused::Unfit => Status::unprocessable_content(),
             Refused::Unavailable => Status::service_unavailable(),
         }
@@ -98,41 +104,109 @@ fn notes_in(told: Told) -> Result<Json<Vec<Note>>, Refused>
 #[derive(Drop)]
 struct Add;
 
-/// @req REQ-WEB-004, REQ-WEB-008
+/// The question of the transaction that is open, with what is needed after its answer.
+#[derive(Drop)]
+enum Adding {
+    Begins(Note),
+    Counts(Note),
+    Inserts,
+    RollsBack(Refused),
+    Commits,
+}
+
+/// Counts the notes and adds one in a transaction, so that there are never more than `MOST_NOTES` by its doing, among those that its role
+/// may see.
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-DB-005
 impl<J> Ask<J, Question, Told> for Add {
     type Input = Json<Note>;
     type Output = Result<Status, Refused>;
-    type Waiting = ();
+    type Waiting = Adding;
 
     ghost poses = { λ _ note _. specs.adds note };
     ghost outputs = { λ _ note _. specs.has_added note };
-    ghost waits = { λ _ _. specs.waits };
+    ghost waits = { λ _ note. specs.adding_waits note };
 
-    fn begin(&self, journal: &mut J, input: Json<Note>, request: &Request) -> Turn<Question, (), Result<Status, Refused>> {
+    fn begin(&self, journal: &mut J, input: Json<Note>, request: &Request) -> Turn<Question, Adding, Result<Status, Refused>> {
         let Json(note) = input;
         let is_long = MOST_TEXT < note.text.len();
         if is_long {
             return Turn::Gives(Err(Refused::TooLong));
         }
-        Turn::Poses(Question { statement: insert(note), limit: 0 }, ())
+        Turn::Poses(asked(begin(Isolation::Serializable)), Adding::Begins(note))
     }
 
-    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Turn<Question, (), Result<Status, Refused>> {
-        Turn::Gives(added(told))
+    fn resume(&self, journal: &mut J, waiting: Adding, told: Told) -> Turn<Question, Adding, Result<Status, Refused>> {
+        match waiting {
+            Adding::Begins(note) => {
+                if is_begun(&told) {
+                    Turn::Poses(Question { statement: mark::<Note>(), limit: MOST_NOTES }, Adding::Counts(note))
+                } else {
+                    Turn::Gives(Err(Refused::Unavailable))
+                }
+            }
+            Adding::Counts(note) => match full(told) {
+                None => Turn::Poses(asked(insert(note)), Adding::Inserts),
+                Some(reason) => Turn::Poses(asked(rollback()), Adding::RollsBack(reason)),
+            },
+            Adding::Inserts => match not_added(told) {
+                None => Turn::Poses(asked(commit()), Adding::Commits),
+                Some(reason) => Turn::Poses(asked(rollback()), Adding::RollsBack(reason)),
+            },
+            Adding::RollsBack(reason) => Turn::Gives(Err(reason)),
+            Adding::Commits => Turn::Gives(kept(told)),
+        }
     }
 }
 
-fn added(told: Told) -> Result<Status, Refused>
-    ensures { result ≡ specs.added told }
+fn asked(statement: Statement) -> Question
+    ensures { result ≡ specs.asked statement }
+{
+    Question { statement, limit: 0 }
+}
+
+fn is_begun(told: &Told) -> bool
+    ensures { result ≡ specs.is_begun told.now }
 {
     match told {
-        Ok((Answer::Table(rows), rill_db::Status::Idle)) => {
-            let is_added = rows.tag.as_slice() == b"INSERT 0 1";
-            if is_added { Ok(Status::no_content()) } else { Err(Refused::Unavailable) }
-        }
-        Err(AskFailure::Failed(QueryFailure::NotSent)) => Err(Refused::Unfit),
-        _ => Err(Refused::Unavailable),
+        Ok((answer, status)) => has_begun(answer, *status),
+        Err(_) => false,
     }
+}
+
+fn full(told: Told) -> Option<Refused>
+    ensures { result ≡ specs.full told }
+{
+    match told {
+        Ok((Answer::Table(rows), rill_db::Status::Open)) => match marks_in(&rows) {
+            None => Some(Refused::Unavailable),
+            Some(count) => if count < MOST_NOTES as usize { None } else { Some(Refused::Full) },
+        },
+        _ => Some(Refused::Unavailable),
+    }
+}
+
+fn not_added(told: Told) -> Option<Refused>
+    ensures { result ≡ specs.not_added told }
+{
+    match told {
+        Ok((Answer::Table(rows), rill_db::Status::Open)) => {
+            let is_added = rows.tag.as_slice() == b"INSERT 0 1";
+            if is_added { None } else { Some(Refused::Unavailable) }
+        }
+        Err(AskFailure::Failed(QueryFailure::NotSent)) => Some(Refused::Unfit),
+        _ => Some(Refused::Unavailable),
+    }
+}
+
+fn kept(told: Told) -> Result<Status, Refused>
+    ensures { result ≡ specs.kept told }
+{
+    if let Ok((answer, status)) = told {
+        if let Ending::Committed = ending(answer, status) {
+            return Ok(Status::no_content());
+        }
+    }
+    Err(Refused::Unavailable)
 }
 
 #[partial]
@@ -149,7 +223,7 @@ fn refuse(message: &[u8]) -> u8
 #[partial]
 #[never_panics]
 fn serve(mut config: Config, port: u16, link: Link) -> u8
-    requires { (specs.is_config config ≡ true) × (link.session ≡ None) }
+    requires { (specs.is_config config ≡ true) × (link.session ≡ None) × (link.has_given_up ≡ false) }
     ensures { result ≡ 1 }
     ensures io { specs.HasServed config port link io.old io.new }
     always io { Own (specs.Serves config port link io.old) io.log }
