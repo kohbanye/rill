@@ -63,6 +63,8 @@ pub record Server : Type 0 where
   pub now : Option ℕ
   -- The descriptors that the last wait reported, but for those that the server has turned to since.
   pub ready : List ℕ
+  -- The server could not accept a client that may still be there, and epoll was told not to watch the listener.
+  pub rests : Bool
 
 pub data Stage : Type 0 where
   opening : Bytes → Stage
@@ -75,6 +77,10 @@ pub data Stage : Type 0 where
   -- the time which the server spends on other clients does not count.
   waking : Server → Stage
   serving : Server → Stage
+  -- The server woke after it rested, and lets epoll watch the listener again.
+  resuming : Server → Stage
+  -- The server could not accept a client that is still there, and stops epoll from reporting it at once again.
+  pausing : Server → Stage
   -- A connection was accepted that there is no place for, and is yet to be closed.
   turning_away : Server → (connection : ℕ) → Stage
   -- These are yet to be closed, in this order.
@@ -328,6 +334,17 @@ abbrev pub waits : (poller : ℕ) → Exchange → Bool
 waits poller call =
   on "epoll_wait" poller call && elim call.request.arguments [ [ _, events, _ ] ↦ eqb events 64 | _ ↦ false ]
 
+-- @req REQ-HTTP-025
+-- While the server rests, it asks to be woken after a tenth of a second at the latest.
+abbrev pub nap : (rests : Bool) → (wait : ℕ) → ℕ
+nap rests wait = cond rests (min 100 wait) wait
+
+-- epoll watches the listener for nothing.
+abbrev pub ignores : (poller listener : ℕ) → Exchange → Bool
+ignores poller listener call =
+  is_named "epoll_ctl_mod" call.request.name && same call.request.arguments [ poller, 3, listener, 1 ]
+    && same_parts call.request.sent [ event 0 listener ]
+
 abbrev pub accepts : (listener : ℕ) → Exchange → Bool
 accepts listener call = on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 526336 ]
 
@@ -345,6 +362,14 @@ is_descriptor it = ltb it 2147483648
 abbrev pub is_broken : (errno : ℕ) → Bool
 is_broken errno = eqb errno 9 || eqb errno 14 || eqb errno 22 || eqb errno 88
 
+-- `EINTR`, `EAGAIN`, `ECONNABORTED` and the network errors of one client that `accept4` passes on, which its manual says to
+-- treat like `EAGAIN`: ENONET, EPROTO, ENOPROTOOPT, EOPNOTSUPP, ENETDOWN, ENETUNREACH, EHOSTDOWN and EHOSTUNREACH. After any
+-- other error the client may still be there, and epoll would report it without end.
+abbrev pub is_passing : (errno : ℕ) → Bool
+is_passing errno =
+  eqb errno 4 || eqb errno 11 || eqb errno 103 || eqb errno 64 || eqb errno 71 || eqb errno 92 || eqb errno 95 || eqb errno 100
+    || eqb errno 101 || eqb errno 112 || eqb errno 113
+
 -- The new client takes nobody's place if the kernel gives no number that is still open (`a_new_client_replaces_nothing`).
 abbrev pub after_accept : (made : ℕ) → Server → Exchange → Stage
 after_accept made server call =
@@ -353,7 +378,7 @@ after_accept made server call =
     pos it ↦ cond (ltb it (length server.peers))
       (serving (record turned { peers = set server.peers it (Some (fresh (suc made))); ready = without turned.ready it }))
       (cond (is_descriptor it) (turning_away turned it) (stopping server))
-  | negsuc errno ↦ cond (is_broken (suc errno)) (stopping server) (serving turned)
+  | negsuc errno ↦ cond (is_broken (suc errno)) (stopping server) (cond (is_passing (suc errno)) (serving turned) (pausing turned))
   ]
 
 abbrev pub waited : Server → (ready : List ℕ) → Server
@@ -366,10 +391,16 @@ after_wait server call =
   | negsuc errno ↦ cond (eqb errno 3) (waking (waited server [])) (stopping server)
   ]
 
+abbrev pub resting : Server → (rests : Bool) → Server
+resting server rests = record server { rests = rests }
+
+abbrev pub arising : Server → Stage
+arising server = cond server.rests (resuming server) (serving server)
+
 abbrev pub after_waking : Config → Server → Exchange → Stage
 after_waking config server call =
   elim (clock_answer call) [
-    Ok now ↦ serving (record server { peers = all_woken config now server.peers })
+    Ok now ↦ arising (record server { peers = all_woken config now server.peers })
   | Err _ ↦ stopping server
   ]
 
@@ -409,7 +440,7 @@ serve_next config made server call =
 abbrev pub MayWait : Service → Server → Exchange → Type 0
 MayWait service server call =
   (now : ℕ) × (server.now ≡ Some now)
-    × (call.request.arguments ≡ [ server.poller, 64, wait_for service.config now server.peers ])
+    × (call.request.arguments ≡ [ server.poller, 64, nap server.rests (wait_for service.config now server.peers) ])
     × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false) × (peer_at server file ≡ None))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
       → (peer.is_spent ≡ false) × (peer.is_watched ≡ true) × (peer.is_still || peer.is_over ≡ false)
@@ -441,7 +472,7 @@ and_done given failed call = cond (is_zero call) given (closing failed)
 
 abbrev pub new_server : Config → (listener poller : ℕ) → Server
 new_server config listener poller =
-  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; ready = [] }
+  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; ready = []; rests = false }
 
 -- Where a call takes a server, if the server may make it: a TCP socket that does not block, which may reuse its address,
 -- is bound to the address and listened on; epoll watches it; and the server serves until it can't go on.
@@ -463,6 +494,10 @@ next config _ (polling listener poller) call =
     None
 next config _ (waking server) call = cond (reads_clock call) (Some (after_waking config server call)) None
 next config made (serving server) call = serve_next config made server call
+next _ _ (resuming server) call =
+  cond (watches "epoll_ctl_mod" 3 server.poller server.listener false call) (Some (serving (resting server (not (is_zero call))))) None
+next _ _ (pausing server) call =
+  cond (ignores server.poller server.listener call) (Some (serving (resting server true))) None
 next _ _ (turning_away server connection) call = cond (on "close" connection call) (Some (serving server)) None
 next _ _ (closing []) _ = None
 next _ _ (closing (file ∷ rest)) call = cond (on "close" file call) (Some (closing rest)) None

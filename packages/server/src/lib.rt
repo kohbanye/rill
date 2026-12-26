@@ -29,6 +29,7 @@ const EPOLL_CTL_MOD: u32 = 3;
 const EPOLLIN: u8 = 1;
 const EPOLLOUT: u8 = 4;
 const LONGEST_WAIT: u32 = 0x7fff_ffff;
+const LONGEST_REST: u32 = 100;
 const CLOCK_MONOTONIC: u32 = 1;
 const LATEST: u128 = 18446744073709551616 * 1000000000 - 1;
 const SECOND: u128 = 1000000000;
@@ -128,6 +129,14 @@ fn is_broken(errno: isize) -> bool
     ensures { (number : ℕ) → errno ≡ pos number → result ≡ specs.is_broken number }
 {
     errno == 9 || errno == 14 || errno == 22 || errno == 88
+}
+
+/// Whether the server may accept again at once after `accept4` failed. After other errors the client may still be there.
+fn is_passing(errno: isize) -> bool
+    ensures { (number : ℕ) → errno ≡ pos number → result ≡ specs.is_passing number }
+{
+    errno == 4 || errno == 11 || errno == 103 || errno == 64 || errno == 71 || errno == 92 || errno == 95 || errno == 100
+        || errno == 101 || errno == 112 || errno == 113
 }
 
 /// Bytes yet to be written. Those that are written stay in memory until all are, so that a write moves no others.
@@ -279,7 +288,12 @@ fn is_too_long(config: &Config, connection: &Connection, now: u128) -> bool
 fn event(writes: bool, file: u32) -> [u8; 12]
     ensures { result ≡ specs.event (specs.interest writes) file }
 {
-    let interest = if writes { EPOLLOUT } else { EPOLLIN };
+    event_of(if writes { EPOLLOUT } else { EPOLLIN }, file)
+}
+
+fn event_of(interest: u8, file: u32) -> [u8; 12]
+    ensures { result ≡ specs.event interest file }
+{
     [
         interest, 0, 0, 0, (file % 256) as u8, (file / 256 % 256) as u8, (file / 65536 % 256) as u8,
         (file / 16777216 % 256) as u8, 0, 0, 0, 0,
@@ -543,14 +557,31 @@ fn attend<J, H: Respond<J>>(
     !connection.is_late() || give_up(poller, file, connection)
 }
 
-/// Accepts a connection, if there is one. Returns whether the server can go on.
+/// Tells epoll not to watch the listener. If that fails, epoll may wake the server again at once, and it still rests.
+/// @req REQ-HTTP-025
+fn pause(poller: u32, listener: u32)
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) → server.listener ≡ listener
+          → server.poller ≡ poller
+          → (stage : specs.Stage) × specs.Steps (specs.service_from config served) (specs.pausing server) io.old calls stage) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) → server.listener ≡ listener → server.poller ≡ poller
+          → specs.Steps (specs.service_from config served) (specs.pausing server) io.old io.new (specs.serving (specs.resting server true))
+    }
+{
+    let _ = linux::epoll_ctl_mod(poller, EPOLL_CTL_MOD, listener, Some(&event_of(0, listener)));
+}
+
+/// Accepts a connection, if there is one. Returns whether the server can go on. If a client is there but can't be accepted,
+/// the server rests: epoll does not watch the listener until the server has waited again.
 /// @req REQ-HTTP-025, REQ-IO-004
-fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>) -> bool
+fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, is_resting: &mut bool) -> bool
     requires many { length places.old ≤ 2 ^ 20 }
     always io {
         specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server)
           → specs.is_config config ≡ true → specs.Table config served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
-          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true
+          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
           → specs.Goes config served server io.old calls) io.log
     }
     ensures sound { (config : specs.Config) → specs.is_config config ≡ true → specs.AllSound config places.old → specs.AllSound config places.new }
@@ -558,12 +589,12 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>) 
     ensures io {
         (config : specs.Config) (served : List specs.Served) (server : specs.Server)
           → specs.is_config config ≡ true → specs.Table config served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
-          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true
+          → server.poller ≡ poller → server.now ≡ None → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
           → (result ≡ true
               → (after : specs.Server)
                 × specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new (specs.serving after)
-                × specs.Table config served after places.new specs.nowhere (length io.new) × specs.SameFiles server after
-                × (specs.TurnedToClients server → specs.AllTurned after)
+                × specs.Table config served after places.new specs.nowhere (length io.new) × specs.KeepsFiles server after
+                × (after.rests ≡ is_resting.new) × (specs.TurnedToClients server → specs.AllTurned after)
                 × (specs.TriedAreTurned server → specs.TriedAreTurned after))
             × (result ≡ false
               → specs.Steps (specs.service_from config served) (specs.serving server) io.old io.new
@@ -574,7 +605,14 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>) 
     let mut size = [128, 0, 0, 0];
     let accepted = linux::accept4(listener, &mut address, &mut size, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if accepted < 0 {
-        return !is_broken(-accepted);
+        if is_broken(-accepted) {
+            return false;
+        }
+        if !is_passing(-accepted) {
+            pause(poller, listener);
+            *is_resting = true;
+        }
+        return true;
     }
     if accepted > 0x7fff_ffff {
         return false;
@@ -795,6 +833,35 @@ fn events_in(answer: isize) -> usize
     }
 }
 
+/// How long the server waits if it would wait for `wait` milliseconds when it did not rest.
+fn nap(is_resting: bool, wait: u32) -> u32
+    ensures { result ≡ specs.nap is_resting wait }
+{
+    if is_resting && wait > LONGEST_REST {
+        LONGEST_REST
+    } else {
+        wait
+    }
+}
+
+/// Lets epoll watch the listener again if the server rests. Returns whether it still rests.
+/// @req REQ-HTTP-025
+fn resume(poller: u32, listener: u32, is_resting: bool) -> bool
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (server : specs.Server) → server.listener ≡ listener → server.poller ≡ poller
+          → server.rests ≡ is_resting → (stage : specs.Stage) × specs.Steps (specs.service_from config served) (specs.arising server) io.old calls stage) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (server : specs.Server) → server.listener ≡ listener → server.poller ≡ poller → server.rests ≡ is_resting
+          → specs.Steps (specs.service_from config served) (specs.arising server) io.old io.new (specs.serving (specs.resting server result))
+    }
+{
+    if !is_resting {
+        return false;
+    }
+    linux::epoll_ctl_mod(poller, EPOLL_CTL_MOD, listener, Some(&event(false, listener))) != 0
+}
+
 /// Serves the connections of `listener`, all at once, until the server can't go on.
 /// @req REQ-HTTP-005, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-011, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023
 /// @req REQ-HTTP-024, REQ-HTTP-025, REQ-IO-004, REQ-WEB-008
@@ -825,17 +892,20 @@ fn serve<J, H: Respond<J>>(
     if read_clock().is_none() {
         return;
     }
+    let mut is_resting = false;
     'serving: loop {
         let Some(now) = read_clock() else { return };
-        let answer = linux::epoll_wait(poller, &mut events, EVENTS as u32, wait_for(config, places, now));
+        let wait = nap(is_resting, wait_for(config, places, now));
+        let answer = linux::epoll_wait(poller, &mut events, EVENTS as u32, wait);
         if answer < 0 && answer != -4 {
             return;
         }
         let Some(woke) = read_clock() else { return };
         wake(config, places, woke);
+        is_resting = resume(poller, listener, is_resting);
         let count = events_in(answer);
         if attend_ready(config, handler, journal, poller, listener, places, &events, count) {
-            if !accept_one(poller, listener, places) {
+            if !accept_one(poller, listener, places, &mut is_resting) {
                 return;
             }
         }
