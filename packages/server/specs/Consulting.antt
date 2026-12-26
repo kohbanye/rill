@@ -1,0 +1,123 @@
+-- @req REQ-WEB-008, REQ-HTTP-025, REQ-DB-004, REQ-DB-005
+-- The requests whose handlers have asked the database and wait to be told, and the connections on which they ask. Each request has
+-- a connection to itself from its first question until its reply. If none is free, it waits in line for one.
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Option, Some, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request, is_framed
+from Rattle.rill_http.specs.Dialogue use Asks_after, Awaits, Moves, replies
+from Rattle.rill_http.specs.Interleaving use Finished, Talk, told_with
+from Rattle.rill_server.specs.Link use ClearsIn, Told
+from Rattle.rill_server.specs.Underway use ListensOnce, Poses, SendsOnce, too_late
+from Rattle.rill_server.types use
+  Answered, NoDatabase, Waits, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion, underway-Standing as Standing
+from Rattle.std.specs.System.Io use Exchange
+
+-- How far a request is with the question that its handler asked last. It has the answer only for a moment: the handler goes on at once.
+pub data Turned : Type 0 where
+  in_line : Turned
+  asks_on : (open_one : OpenQuestion) → Turned
+  is_told : (link : Option Link) (answer : Told) → Turned
+
+pub record Caller (Place : Type 0) : Type 0 where
+  pub talk : Talk Place Question Told
+  pub turned : Turned
+
+abbrev pub turned_by : Standing → Turned
+turned_by (Waits open_one) = asks_on open_one
+turned_by (Answered link answer) = is_told (Some link) answer
+
+abbrev pub is_in_line : Turned → Bool
+is_in_line in_line = true
+is_in_line _ = false
+
+abbrev pub NoneInLine : {Place : Type 0} → List (Caller Place) → Type 0
+NoneInLine [] = ⊤
+NoneInLine (caller ∷ rest) = (is_in_line caller.turned ≡ false) × NoneInLine rest
+
+-- The connection of a request that has its reply is free for another, once it is cleared. Without a database there is none.
+abbrev pub freed : Option Link → List Link
+freed None = []
+freed (Some link) = [ link ]
+
+abbrev pub talks_of : {Place : Type 0} → List (Caller Place) → List (Talk Place Question Told)
+talks_of [] = []
+talks_of (caller ∷ rest) = caller.talk ∷ talks_of rest
+
+-- The next question of the same request goes to the same connection at once, or to nobody if there is no database.
+abbrev pub PosesIn : Option Link → (before after : List Exchange) → Question → Turned → Type 0
+PosesIn None before after _ turned = (turned ≡ is_told None (Err NoDatabase)) × (before ≡ after)
+PosesIn (Some link) before after question turned = (standing : Standing) × Poses link before after question standing × (turned ≡ turned_by standing)
+
+-- `Consults moves waits has_database first links callers finished last free calls`: since the journal was `first`, all of `links`
+-- were free and the calls were `before`, the requests of `callers` have asked and wait, in the order in which they began, and those
+-- of `finished` have their replies. The links of `free` are those that no request has. The server makes calls of its own in between,
+-- which `Elsewhere` says.
+pub data Consults {Place Journal Waiting : Type 0} (moves : Moves Journal Question Told) (waits : Awaits Question Told Waiting) (has_database : Bool)
+    (Elsewhere : (calls : List Exchange) → Exchange → Type 0) (first : Journal) (links : List Link) (before : List Exchange)
+    : List (Caller Place) → List (Finished Place Question Told) → (last : Journal) → (free : List Link) → (calls : List Exchange) → Type 0 where
+  none_asked : Consults moves waits has_database Elsewhere first links before [] [] first links before
+  calls_elsewhere : (callers : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free : List Link)
+    (calls : List Exchange) (call : Exchange)
+    → Consults moves waits has_database Elsewhere first links before callers finished last free calls → Elsewhere calls call
+    → Consults moves waits has_database Elsewhere first links before callers finished last free (calls ++ [ call ])
+  replies_unasked : (callers : List (Caller Place)) (finished : List (Finished Place Question Told)) (between last : Journal) (free : List Link)
+    (calls : List Exchange) (place : Place) (request : Request) (reply : Reply)
+    → Consults moves waits has_database Elsewhere first links before callers finished between free calls
+    → moves between request [] (replies reply) last → is_framed reply ≡ true
+    → Consults moves waits has_database Elsewhere first links before callers
+        (finished ++ [ record { place = place; request = request; told = []; reply = reply } ]) last free calls
+  joins_line : (callers : List (Caller Place)) (finished : List (Finished Place Question Told)) (between last : Journal) (free : List Link)
+    (calls : List Exchange) (place : Place) (request : Request) (question : Question)
+    → Consults moves waits has_database Elsewhere first links before callers finished between free calls
+    → Asks_after moves waits request [] question between last
+    → Consults moves waits has_database Elsewhere first links before
+        (callers ++ [ record { talk = record { place = place; request = request; told = []; question = question }; turned = in_line } ]) finished last free calls
+  -- The first in line gets a connection that is free.
+  leaves_line : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free others : List Link)
+    (calls after : List Exchange) (talk : Talk Place Question Told) (link : Link) (standing : Standing)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last
+        (free ++ link ∷ others) calls
+    → NoneInLine earlier → Poses link calls after talk.question standing
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = turned_by standing } ∷ later) finished
+        last (free ++ others) after
+  has_nobody_to_ask : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free : List Link)
+    (calls : List Exchange) (talk : Talk Place Question Told)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last free calls
+    → has_database ≡ false
+    → Consults moves waits has_database Elsewhere first links before
+        (earlier ++ record { talk = talk; turned = is_told None (Err NoDatabase) } ∷ later) finished last free calls
+  hears : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free : List Link)
+    (calls after : List Exchange) (talk : Talk Place Question Told) (open_one : OpenQuestion) (standing : Standing)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = asks_on open_one } ∷ later) finished last
+        free calls
+    → ListensOnce open_one calls after standing
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = turned_by standing } ∷ later) finished
+        last free after
+  tells : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free : List Link)
+    (calls after : List Exchange) (talk : Talk Place Question Told) (open_one : OpenQuestion) (standing : Standing)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = asks_on open_one } ∷ later) finished last
+        free calls
+    → SendsOnce open_one calls after standing
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = turned_by standing } ∷ later) finished
+        last free after
+  -- When the server may do so is for the account of its time to say.
+  gives_up : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (last : Journal) (free : List Link)
+    (calls : List Exchange) (talk : Talk Place Question Told) (open_one : OpenQuestion)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = asks_on open_one } ∷ later) finished last
+        free calls
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = turned_by (too_late open_one) } ∷ later)
+        finished last free calls
+  asks_more : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (between last : Journal) (free : List Link)
+    (calls after : List Exchange) (talk : Talk Place Question Told) (link : Option Link) (answer : Told) (question : Question) (turned : Turned)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = is_told link answer } ∷ later) finished
+        between free calls
+    → Asks_after moves waits talk.request (told_with talk answer) question between last → PosesIn link calls after question turned
+    → Consults moves waits has_database Elsewhere first links before
+        (earlier ++ record { talk = record talk { told = told_with talk answer; question = question }; turned = turned } ∷ later) finished last free after
+  replies_told : (earlier later : List (Caller Place)) (finished : List (Finished Place Question Told)) (between last : Journal) (free : List Link)
+    (calls after : List Exchange) (talk : Talk Place Question Told) (link cleared : Option Link) (answer : Told) (reply : Reply)
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ record { talk = talk; turned = is_told link answer } ∷ later) finished
+        between free calls
+    → moves between talk.request (told_with talk answer) (replies reply) last → is_framed reply ≡ true → ClearsIn link cleared calls after
+    → Consults moves waits has_database Elsewhere first links before (earlier ++ later)
+        (finished ++ [ record { place = talk.place; request = talk.request; told = told_with talk answer; reply = reply } ]) last
+        (free ++ freed cleared) after
