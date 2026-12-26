@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -117,6 +118,8 @@ class Postgres:
             [self.programs / program, *arguments], env=dict(self.environment, **self.login), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, encoding="utf-8",
         )
+        watchdog = threading.Timer(PATIENCE, session.kill)
+        watchdog.start()
         try:
             session.stdin.write("BEGIN;\n{};\n\\echo done\n".format(statement))
             session.stdin.flush()
@@ -125,6 +128,8 @@ class Postgres:
                     break
             else:
                 raise RuntimeError("{} failed".format(statement))
+            watchdog.cancel()
             yield
         finally:
+            watchdog.cancel()
             session.communicate(timeout=PATIENCE)

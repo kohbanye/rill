@@ -11,7 +11,6 @@ import contextlib
 import json
 import secrets
 import signal
-import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +26,7 @@ ADDED = Response(204, False, b"")
 UNAVAILABLE = Response(503, False, b"")
 FULL = Response(409, False, b"")
 WAIT = 2
+WAIT_BY_DEFAULT = 10
 PATIENCE = 60
 
 
@@ -69,12 +69,14 @@ class NotesTest(unittest.TestCase):
         response = connection.ask(LIST)
         self.assertEqual((response.status, response.closes), (200, False))
         listed = json.loads(response.body)
+        self.assertIsInstance(listed, list)
         self.assertTrue(all(note.keys() == {"text"} for note in listed))
         self.assertCountEqual([note["text"] for note in listed], texts)
 
-    def assert_is_outside_transactions(self):
-        states = self.database.ask("SELECT state FROM pg_stat_activity WHERE usename = 'notes'")
-        self.assertEqual(states, "idle")
+    def assert_ended_with(self, statement):
+        """This was the last that the server asked, and its connection is outside a transaction."""
+        last = self.database.ask("SELECT state, query FROM pg_stat_activity WHERE usename = 'notes'")
+        self.assertEqual(last, "idle|" + statement)
 
     def wait_for_blocked(self, count):
         """Until so many sessions of the servers wait for a lock."""
@@ -157,7 +159,7 @@ class NotesTest(unittest.TestCase):
         self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(add("new")), FULL)
-            self.assert_is_outside_transactions()
+            self.assert_ended_with("ROLLBACK")
             self.assertEqual(self.kept(), ["old"] * MOST_NOTES)
             self.database.ask("DELETE FROM note")
             self.assertEqual(connection.ask(add("new")), ADDED)
@@ -166,7 +168,7 @@ class NotesTest(unittest.TestCase):
     def test_rolls_back_a_note_that_the_database_cannot_take(self):
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(add("a\0b")), Response(422, False, b""))
-            self.assert_is_outside_transactions()
+            self.assert_ended_with("ROLLBACK")
             self.assertEqual(connection.ask(add("x" * 1001)), Response(413, False, b""))
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
@@ -183,12 +185,12 @@ class NotesTest(unittest.TestCase):
             " WHEN (NEW.text = 'late') EXECUTE FUNCTION refuse()",
         )
         with self.serving() as server, server.connect() as connection:
-            for text in ("early", "late"):
+            for text, end in (("early", "ROLLBACK"), ("late", "COMMIT")):
                 with self.subTest(text=text):
                     self.assertEqual(connection.ask(add(text)), UNAVAILABLE)
                     self.assertEqual(self.database.ask("SELECT is_called FROM {}".format(text)), "t")
                     self.assertEqual(self.kept(), [])
-                    self.assert_is_outside_transactions()
+                    self.assert_ended_with(end)
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
 
@@ -239,11 +241,12 @@ class NotesTest(unittest.TestCase):
                 self.wait_for_blocked(1)
                 self.assertEqual(connection.response(), UNAVAILABLE)
                 self.assertGreater(time.monotonic() - started, 0.9 * WAIT)
+                self.assertLess(time.monotonic() - started, 0.9 * WAIT_BY_DEFAULT)
             self.assert_lists(connection, [])
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     unittest.main()
