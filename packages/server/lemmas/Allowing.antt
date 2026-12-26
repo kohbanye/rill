@@ -1,0 +1,125 @@
+-- For a program that only wants to say which replies its server may give, and not in which order it served whom.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, subst
+from Rattle.rill_http.specs.Connection use PlacedReplies, Replies, Reply, Request
+from Rattle.rill_http.specs.Lemmas.Turns use converses-more
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_server.specs.Accounts use Accounted, Runs, Served, calls_next, from_served, not_begun, serves_next
+from Rattle.rill_server.specs.Conversations use Config, Service, service_of
+from Rattle.rill_server.specs.Holding use HasRun
+from Rattle.rill_server.specs.Loop use
+  Answered_all, Matches, MayClose, MayGiveUp, MayWrite, Owes, Peer, PeerPermits, Pending, Permits, Stage, Starts, Steps, begun, bound, closing, created,
+  listening, opening, polling, reusing, serving, stepped, turning_away, waking
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+
+-- What a server may do stays allowed if more replies are.
+mod _ (config : Config) (replies wider : (connection : ℕ) → PlacedReplies)
+    (widen : (connection start : ℕ) (request : Request) (reply : Reply) → replies connection start request reply → wider connection start request reply) where
+  abbrev narrow : Service
+  narrow = record { config = config; replies = replies }
+
+  abbrev wide : Service
+  wide = record { config = config; replies = wider }
+
+  owes-more : (peer : Peer) (pending : Bytes) → Owes narrow peer pending → Owes wide peer pending
+  owes-more peer pending (closes, conversed) =
+      (closes, converses-more config.limits config.body_limits (replies peer.accepted_at) (wider peer.accepted_at) (widen peer.accepted_at) conversed)
+
+  answered_all-more : (peer : Peer) → Answered_all narrow peer → Answered_all wide peer
+  answered_all-more peer =
+      converses-more config.limits config.body_limits (replies peer.accepted_at) (wider peer.accepted_at) (widen peer.accepted_at)
+
+  pending-more : (peer : Peer) → Pending narrow peer → Pending wide peer
+  pending-more _ (byte, more, inl farewell) = (byte, more, inl farewell)
+  pending-more peer (byte, more, inr (none, owes)) = (byte, more, inr (none, owes-more peer (byte ∷ more) owes))
+
+  matches-more : (peer : Peer) (writes : Bool) → Matches narrow peer writes → Matches wide peer writes
+  matches-more peer true pending = pending-more peer pending
+  matches-more peer false (none, answered) = (none, answered_all-more peer answered)
+
+  gives_up-more : (peer : Peer) → MayGiveUp narrow peer → MayGiveUp wide peer
+  gives_up-more peer (late, asks, none, answered) = (late, asks, none, answered_all-more peer answered)
+
+  writes-more : (peer : Peer) (bytes : Bytes) → MayWrite narrow peer bytes → MayWrite wide peer bytes
+  writes-more _ _ (usable, inl farewell) = (usable, inl farewell)
+  writes-more peer _ (usable, inr (inl (gives_up, is))) = (usable, inr (inl (gives_up-more peer gives_up, is)))
+  writes-more peer bytes (usable, inr (inr (first, early, none, owes))) = (usable, inr (inr (first, early, none, owes-more peer bytes owes)))
+
+  closes-more : (peer : Peer) → MayClose narrow peer → MayClose wide peer
+  closes-more _ (inl spent) = inl spent
+  closes-more peer (inr (inl conversed)) =
+      inr (inl (converses-more config.limits config.body_limits (replies peer.accepted_at) (wider peer.accepted_at) (widen peer.accepted_at) conversed))
+  closes-more _ (inr (inr (inl farewell))) = inr (inr (inl farewell))
+  closes-more peer (inr (inr (inr (late, inl pending)))) = inr (inr (inr (late, inl (pending-more peer pending))))
+  closes-more peer (inr (inr (inr (late, inr (idle, answered))))) = inr (inr (inr (late, inr (idle, answered_all-more peer answered))))
+
+  peer_permits-more : (poller file : ℕ) (peer : Peer) (call : Exchange) → PeerPermits narrow poller file peer call → PeerPermits wide poller file peer call
+  peer_permits-more poller file peer call (adds, reads, writes, to_write, to_read, closes) =
+      ( adds,
+        (λ is. let (usable, first, unwritten, none, answered) = reads is in (usable, first, unwritten, none, answered_all-more peer answered)),
+        (λ is. let (bytes, sent, may) = writes is in (bytes, sent, writes-more peer bytes may)),
+        (λ is. let (usable, tried, matches) = to_write is in (usable, tried, matches-more peer true matches)),
+        (λ is. let (usable, matches) = to_read is in (usable, matches-more peer false matches)),
+        λ is. closes-more peer (closes is) )
+
+  pub permits-more : (stage : Stage) (call : Exchange) → Permits narrow stage call → Permits wide stage call
+  permits-more (serving server) call (clock, accepts, waits, on_peer) =
+      ( clock, accepts,
+        (λ is.
+          let (now, read, asked, turned, all) = waits is in
+          ( now, read, asked, turned,
+            λ file peer there.
+              let (usable, watched, early, matches) = all file peer there in (usable, watched, early, matches-more peer peer.writes matches) )),
+        λ peer there other. peer_permits-more server.poller _ peer call (on_peer peer there other) )
+  permits-more (opening _) _ _ = tt
+  permits-more (created _ _) _ _ = tt
+  permits-more (reusing _ _) _ _ = tt
+  permits-more (bound _) _ _ = tt
+  permits-more (listening _) _ _ = tt
+  permits-more (polling _ _) _ _ = tt
+  permits-more (waking _) _ _ = tt
+  permits-more (turning_away _ _) _ _ = tt
+  permits-more (closing _) _ _ = tt
+
+mod _ {Journal : Type 0} (config : Config) (acts : Acts Journal) (allowed : Replies)
+    (permits : (before after : Journal) (request : Request) (reply : Reply) → acts before request reply after → allowed request reply) where
+  abbrev AllAllowed : List Served → Type 0
+  AllAllowed served = (connection start : ℕ) (request : Request) (reply : Reply) → from_served served connection start request reply → allowed request reply
+
+  one_more : (served : List Served) (newest : Served) → AllAllowed served → allowed newest.turn.request newest.turn.reply → AllAllowed (served ++ [ newest ])
+  one_more [] newest _ is connection start request reply (inl here) =
+      subst (allowed request) (ap (λ (it : Served). it.turn.reply) here)
+        (subst (λ asked. allowed asked newest.turn.reply) (ap (λ (it : Served). it.turn.request) here) is)
+  one_more [] _ _ _ _ _ _ _ (inr never) = absurd never
+  one_more (_ ∷ _) _ earlier _ connection start request reply (inl here) = earlier connection start request reply (inl here)
+  one_more (_ ∷ later) newest earlier is connection start request reply (inr there) =
+      one_more later newest (λ connection start request reply found. earlier connection start request reply (inr found)) is connection start request reply there
+
+  mod _ {start : Stage} {before : List Exchange} {first : Journal} where
+    all-allowed : {served : List Served} {last : Journal} {calls : List Exchange} {stage : Stage} → Runs config acts start before first served last calls stage
+        → AllAllowed served
+    all-allowed not_begun _ _ _ _ never = absurd never
+    all-allowed (calls_next _ _ _ _ _ _ runs _ _) connection place request reply found = all-allowed runs connection place request reply found
+    all-allowed (serves_next served between last _ _ _ peer turn runs _ _ _ gives) connection place request reply found =
+        one_more served (record { accepted_at = peer.accepted_at; turn = turn }) (all-allowed runs) (permits between last turn.request turn.reply gives.0)
+          connection place request reply found
+
+    allowed-steps : {served : List Served} {last : Journal} {calls : List Exchange} {stage : Stage} → Runs config acts start before first served last calls stage
+        → Steps (service_of config allowed) start before calls stage
+    allowed-steps not_begun = begun
+    allowed-steps (calls_next served _ calls stage later call runs is_next may) =
+        stepped calls stage later call (allowed-steps runs) is_next
+          (permits-more config (from_served served) (λ _ _. allowed) (all-allowed runs) stage call may)
+    allowed-steps (serves_next _ _ _ _ _ _ _ _ runs _ _ _ _) = allowed-steps runs
+
+    pub steps_as_allowed : {last : Journal} {calls : List Exchange} {stage : Stage} → Accounted config acts start before calls first last stage
+        → Steps (service_of config allowed) start before calls stage
+    steps_as_allowed (_, runs) = allowed-steps runs
+
+  pub starts_as_allowed : {address : Bytes} {before calls : List Exchange} {first last : Journal} → HasRun config acts (opening address) before calls first last
+      → Starts (service_of config allowed) address before calls
+  starts_as_allowed (_, stage, runs) = (stage, allowed-steps runs)

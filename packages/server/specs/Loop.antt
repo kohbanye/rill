@@ -1,0 +1,480 @@
+-- @req REQ-APP-002, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025, REQ-IO-001, REQ-IO-002, REQ-IO-004
+-- A server that serves many connections in one loop: where it stands, which calls it may make there, and where each takes it.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
+from RattleGuarantees.Calls use is_named
+from Rattle.rill_http.specs.Connection use Converses, PlacedReplies
+from Rattle.rill_server.specs.Conversations use
+  Config, Service, begins, clock_answer, deadline, first, first_reading, gave, is_between, is_empty, long, on, reads_clock, same, same_parts,
+  timeout_answer, waits_for_same
+from Rattle.rill_http.specs.Awaiting use awaits
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- What a server knows of a connection that it has open.
+pub record Peer : Type 0 where
+  -- Which call of all accepted it. The kernel hands out a descriptor again once it is closed, so this tells connections apart.
+  pub accepted_at : ℕ
+  -- What was read, and what was written but for a 408 that ends it.
+  pub input : Bytes
+  pub output : Bytes
+  -- The first reading of the clock since the server began to wait for the head or body that it waits for now, or last
+  -- sent something.
+  pub since : Option ℕ
+  -- The first reading since bytes last moved.
+  pub still_since : Option ℕ
+  -- epoll watches the connection: for room to write if `writes`, and for input if not.
+  pub is_watched : Bool
+  pub writes : Bool
+  -- The client ended its input, or a call on the connection failed.
+  pub is_spent : Bool
+  -- The server has read from the connection, or written to it, since it last waited.
+  pub has_read : Bool
+  pub has_written : Bool
+  -- When the server last woke, no bytes had moved for too long, or the time for the head or body was over; and since
+  -- then none have moved, or what the server waits for is still the same.
+  pub is_still : Bool
+  pub is_over : Bool
+  -- The client's time ran out, and this much of the 408 is yet to be written.
+  pub farewell : Option Bytes
+
+abbrev pub fresh : (accepted_at : ℕ) → Peer
+fresh accepted_at =
+  record {
+    accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; is_watched = false;
+    writes = false; is_spent = false; has_read = false; has_written = false; is_still = false;
+    is_over = false; farewell = None
+  }
+
+pub record Server : Type 0 where
+  pub listener : ℕ
+  pub poller : ℕ
+  -- The connections by their descriptors.
+  pub peers : List (Option Peer)
+  -- What the last call read from the clock, if it did, and the server has turned to its clients since it woke.
+  pub now : Option ℕ
+  -- The descriptors that the last wait reported, but for those that the server has turned to since.
+  pub ready : List ℕ
+
+pub data Stage : Type 0 where
+  opening : Bytes → Stage
+  created : Bytes → (listener : ℕ) → Stage
+  reusing : Bytes → (listener : ℕ) → Stage
+  bound : (listener : ℕ) → Stage
+  listening : (listener : ℕ) → Stage
+  polling : (listener poller : ℕ) → Stage
+  -- The server has just waited, and reads the clock next. Whether a client's time is up goes by this reading, so that
+  -- the time which the server spends on other clients does not count.
+  waking : Server → Stage
+  serving : Server → Stage
+  -- A connection was accepted that there is no place for, and is yet to be closed.
+  turning_away : Server → (connection : ℕ) → Stage
+  -- These are yet to be closed, in this order.
+  closing : List ℕ → Stage
+
+abbrev pub done : Stage
+done = closing []
+
+-- The descriptors of the connections, where the first place of the list is that of descriptor `from`.
+abbrev pub open_from : (from : ℕ) → List (Option Peer) → List ℕ
+open_from _ [] = []
+open_from from (None ∷ rest) = open_from (suc from) rest
+open_from from (Some _ ∷ rest) = from ∷ open_from (suc from) rest
+
+-- A server that can't go on closes all that it has open.
+abbrev pub stopping : Server → Stage
+stopping server = closing (open_from 0 server.peers ++ [ server.poller, server.listener ])
+
+-- ---- Time
+
+-- @req REQ-HTTP-022
+-- At `now`, no bytes have moved for as long as the server waits for that. So it is for a clock that went back.
+abbrev pub too_still : Config → Peer → (now : ℕ) → Bool
+too_still config peer now =
+  let since = first_reading peer.still_since now in
+  not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
+
+-- @req REQ-HTTP-023
+-- At `now`, the time for the head or body that the server waits for is over. While it waits for room to write, only the
+-- time without any bytes counts.
+abbrev pub too_long : Config → Peer → (now : ℕ) → Bool
+too_long config peer now = not peer.writes && not (is_between config peer.input (first_reading peer.since now) now)
+
+-- How many milliseconds are left until the client's time is up, rounded up.
+abbrev pub patience : Config → Peer → (now : ℕ) → ℕ
+patience config peer now =
+  let still = first_reading peer.still_since now + config.max_wait * 10 ^ 9 in
+  let latest = cond peer.writes still (min still (deadline config peer.input (first_reading peer.since now))) in
+  cond (too_still config peer now || too_long config peer now) 0 ((latest - now + 999999) / 1000000)
+
+-- How long the server waits: until the first client's time is up, or as long as `epoll_wait` can.
+abbrev pub wait_for : Config → (now : ℕ) → List (Option Peer) → ℕ
+wait_for _ _ [] = 2147483647
+wait_for config now (None ∷ rest) = wait_for config now rest
+wait_for config now (Some peer ∷ rest) = min (patience config peer now) (wait_for config now rest)
+
+abbrev pub read_time : (now : ℕ) → Option Peer → Option Peer
+read_time _ None = None
+read_time now (Some peer) =
+  Some (record peer { since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now) })
+
+abbrev pub all_read_time : (now : ℕ) → List (Option Peer) → List (Option Peer)
+all_read_time _ [] = []
+all_read_time now (peer ∷ rest) = read_time now peer ∷ all_read_time now rest
+
+-- The server woke at `now`.
+abbrev pub woken : Config → (now : ℕ) → Option Peer → Option Peer
+woken _ _ None = None
+woken config now (Some peer) =
+  Some (record peer {
+    since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now);
+    has_read = false; has_written = false; is_still = too_still config peer now; is_over = too_long config peer now
+  })
+
+abbrev pub all_woken : Config → (now : ℕ) → List (Option Peer) → List (Option Peer)
+all_woken _ _ [] = []
+all_woken config now (peer ∷ rest) = woken config now peer ∷ all_woken config now rest
+
+-- ---- One connection
+
+-- The call failed, and not only because a signal came or because it would have had to wait.
+abbrev pub fails : Exchange → Bool
+fails call = elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3 || eqb errno 10) ]
+
+abbrev pub after_read : Config → Peer → (received : Bytes) → (is_spent : Bool) → Peer
+after_read config peer received is_spent =
+  let input = peer.input ++ received in
+  let is_same = waits_for_same config peer.input input in
+  record peer {
+    input = input; is_spent = is_spent; has_read = true;
+    since = cond is_same peer.since None; is_over = is_same && peer.is_over;
+    still_since = cond (is_empty received) peer.still_since None; is_still = is_empty received && peer.is_still
+  }
+
+-- Bytes sent start the time again, so that the client is not charged for the time that an answer takes.
+abbrev pub after_write : Peer → (sent : Bytes) → (is_spent : Bool) → Peer
+after_write peer sent is_spent =
+  let is_same = is_empty sent in
+  let resting = record peer {
+    is_spent = is_spent; has_written = true;
+    since = cond is_same peer.since None; is_over = is_same && peer.is_over;
+    still_since = cond is_same peer.still_since None; is_still = is_same && peer.is_still
+  } in
+  elim peer.farewell [
+    Some rest ↦ record resting { farewell = Some (drop (length sent) rest) }
+  | None ↦ record resting { output = peer.output ++ sent }
+  ]
+
+-- @req REQ-HTTP-022, REQ-HTTP-023
+-- The client's time is up, and the server has tried since to read what may have come from it, or to write. A signal that
+-- interrupts this counts as well, so that the server does not try for ever.
+abbrev pub is_out : Peer → Bool
+is_out peer = (peer.is_still || peer.is_over) && (peer.has_read || peer.has_written)
+
+-- Once the client's time is up, the server writes nothing but a 408, which gets time of its own.
+abbrev pub in_farewell : Peer → Peer
+in_farewell peer =
+  elim peer.farewell [
+    Some _ ↦ peer
+  | None ↦ cond (is_out peer)
+      (record peer { farewell = Some timeout_answer; since = None; still_since = None; is_still = false; is_over = false }) peer
+  ]
+
+-- An `epoll_event` for `events` on `file`, whose data is the descriptor.
+abbrev pub event : (events file : ℕ) → Bytes
+event events file = [ events, 0, 0, 0 ] ++ long file
+
+-- `EPOLLIN` or `EPOLLOUT`.
+abbrev pub interest : (writes : Bool) → ℕ
+interest writes = cond writes 4 1
+
+abbrev pub watches : (name : String) → (operation poller file : ℕ) → (writes : Bool) → Exchange → Bool
+watches name operation poller file writes call =
+  is_named name call.request.name && same call.request.arguments [ poller, operation, file, 1 ]
+    && same_parts call.request.sent [ event (interest writes) file ]
+
+abbrev pub is_zero : Exchange → Bool
+is_zero call = gave call.result 0
+
+-- A read asks for at least 16 KiB, so that a client whose request has come is not late because the server took it in
+-- small pieces.
+abbrev pub reads : Exchange → Bool
+reads call = is_named "read" call.request.name && elim call.request.arguments [ [ _, size ] ↦ leb 16384 size | _ ↦ false ]
+
+abbrev pub writes_some : Exchange → Bool
+writes_some call = is_named "write" call.request.name && elim call.request.arguments [ [ _, suc _ ] ↦ true | _ ↦ false ]
+
+abbrev pub watching : Peer → (writes is_done : Bool) → Peer
+watching peer writes is_done = cond is_done (record peer { is_watched = true; writes = writes }) (record peer { is_spent = true })
+
+-- Where a call on the connection takes it, `Some None` if it is closed; and `None` for a call that is none of these.
+abbrev pub peer_next : Config → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
+peer_next config poller file peer call =
+  cond (reads call) (Some (Some (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call))))
+    (cond (writes_some call)
+      (Some (Some (after_write (in_farewell peer) (bytes_out file [ call ]) (is_zero call || fails call))))
+      (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
+        (cond (peer.is_watched && not peer.writes && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
+          (cond (peer.is_watched && peer.writes && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
+            (cond (is_named "close" call.request.name) (Some None) None)))))
+
+abbrev pub replies_to : Service → Peer → PlacedReplies
+replies_to service peer = service.replies peer.accepted_at
+
+-- The server has answered every complete request of the client, and sent any `100 Continue` for the next one.
+abbrev pub Answered_all : Service → Peer → Type 0
+Answered_all service peer =
+  Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input peer.output false
+
+-- What the server has written, and then `pending`, is right for what it has read, and answers every complete request there.
+abbrev pub Owes : Service → Peer → (pending : Bytes) → Type 0
+Owes service peer pending =
+  (closes : Bool)
+    × Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input (peer.output ++ pending) closes
+
+-- The client has sent part of the next request.
+abbrev pub is_begun : Config → Peer → Bool
+is_begun config peer = begins (drop (awaits config.limits config.body_limits peer.input).start peer.input)
+
+-- @req REQ-HTTP-011, REQ-HTTP-023, REQ-HTTP-025
+-- The server reads only once it has answered what it read before, so that no client waits for an answer that the server
+-- could give. It reads once before it waits again, so that a client that keeps sending does not keep it from the others; and
+-- not after it has written, since it writes once as well and could not try to send the answers to what it read.
+abbrev pub MayRead : Service → Peer → Type 0
+MayRead service peer = (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × Answered_all service peer
+
+-- @req REQ-HTTP-024
+-- The server gives a client a 408 if its time is up while it sends a request, every one before which is answered.
+abbrev pub MayGiveUp : Service → Peer → Type 0
+MayGiveUp service peer =
+  (is_out peer ≡ true) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
+
+-- The server writes once before it waits again, but for the start of a 408.
+abbrev pub MayWrite : Service → Peer → (bytes : Bytes) → Type 0
+MayWrite service peer bytes =
+  (peer.is_spent ≡ false)
+    × (((peer.has_written ≡ false) × (peer.farewell ≡ Some bytes))
+      ⊎ (MayGiveUp service peer × (bytes ≡ timeout_answer))
+      ⊎ ((peer.has_written ≡ false) × (is_out peer ≡ false) × (peer.farewell ≡ None) × Owes service peer bytes))
+
+-- Bytes are yet to be written.
+abbrev pub Pending : Service → Peer → Type 0
+Pending service peer =
+  (byte : ℕ) × (more : Bytes) × ((peer.farewell ≡ Some (byte ∷ more)) ⊎ ((peer.farewell ≡ None) × Owes service peer (byte ∷ more)))
+
+-- epoll watches for what the server waits for.
+abbrev pub Matches : Service → Peer → (writes : Bool) → Type 0
+Matches service peer true = Pending service peer
+Matches service peer false = (peer.farewell ≡ None) × Answered_all service peer
+
+-- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
+-- The conversation is over: the client ended its input, or a call on the connection failed; the server has said that it
+-- closes; it has written a 408; or the client's time is up while it leaves the server's bytes unread, or before
+-- it began another request.
+abbrev pub MayClose : Service → Peer → Type 0
+MayClose service peer =
+  (peer.is_spent ≡ true)
+    ⊎ Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input peer.output true
+    ⊎ (peer.farewell ≡ Some [])
+    ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
+
+-- What a call on the connection needs, besides `peer_next`. The server waits for room to write only once it has tried to
+-- write.
+abbrev pub PeerPermits : Service → (poller file : ℕ) → Peer → Exchange → Type 0
+PeerPermits service poller file peer call =
+  (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
+    × (reads call ≡ true → MayRead service peer)
+    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service peer bytes)
+    × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
+    × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
+    × (is_named "close" call.request.name ≡ true → MayClose service peer)
+
+-- ---- All connections
+
+abbrev pub holds_file : List ℕ → ℕ → Bool
+holds_file [] _ = false
+holds_file (one ∷ rest) file = eqb one file || holds_file rest file
+
+abbrev pub without : List ℕ → ℕ → List ℕ
+without [] _ = []
+without (one ∷ rest) file = cond (eqb one file) (without rest file) (one ∷ without rest file)
+
+abbrev pub number_from : Bytes → ℕ
+number_from [ a, b, c, d ] = a + b * 256 + c * 65536 + d * 16777216
+number_from _ = 0
+
+-- The descriptors in the first `count` events of what `epoll_wait` gave.
+abbrev pub reported : (count : ℕ) → Bytes → List ℕ
+reported zero _ = []
+reported (suc count) events =
+  cond (leb 12 (length events)) (number_from (take 4 (drop 4 events)) ∷ reported count (drop 12 events)) []
+
+abbrev pub peer_at : Server → (file : ℕ) → Option Peer
+peer_at server file = get_or server.peers file None
+
+abbrev pub is_ready : Server → (file : ℕ) → Bool
+is_ready server file = holds_file server.ready file
+
+-- The server takes up to 64 events at once.
+abbrev pub waits : (poller : ℕ) → Exchange → Bool
+waits poller call =
+  on "epoll_wait" poller call && elim call.request.arguments [ [ _, events, _ ] ↦ eqb events 64 | _ ↦ false ]
+
+abbrev pub accepts : (listener : ℕ) → Exchange → Bool
+accepts listener call = on "accept4" listener call && same (drop 1 call.request.arguments) [ 1, 526336 ]
+
+-- The descriptor of the connection that a call is about: the third argument of `epoll_ctl`, and the first of the others.
+abbrev pub about : Exchange → ℕ
+about call =
+  cond (is_named "epoll_ctl_add" call.request.name || is_named "epoll_ctl_mod" call.request.name)
+    (first (drop 2 call.request.arguments)) (first call.request.arguments)
+
+abbrev pub is_descriptor : ℕ → Bool
+is_descriptor it = ltb it 2147483648
+
+-- `EBADF`, `EFAULT`, `EINVAL` and `ENOTSOCK`: the listener itself is of no use. After any other error the server goes on,
+-- since that belongs to one connection or may pass, and its other clients need it.
+abbrev pub is_broken : (errno : ℕ) → Bool
+is_broken errno = eqb errno 9 || eqb errno 14 || eqb errno 22 || eqb errno 88
+
+-- The new client takes nobody's place if the kernel gives no number that is still open (`a_new_client_replaces_nothing`).
+abbrev pub after_accept : (made : ℕ) → Server → Exchange → Stage
+after_accept made server call =
+  let turned = record server { now = None; ready = without server.ready server.listener } in
+  elim call.result [
+    pos it ↦ cond (ltb it (length server.peers))
+      (serving (record turned { peers = set server.peers it (Some (fresh (suc made))); ready = without turned.ready it }))
+      (cond (is_descriptor it) (turning_away turned it) (stopping server))
+  | negsuc errno ↦ cond (is_broken (suc errno)) (stopping server) (serving turned)
+  ]
+
+abbrev pub waited : Server → (ready : List ℕ) → Server
+waited server ready = record server { now = None; ready = ready }
+
+abbrev pub after_wait : Server → Exchange → Stage
+after_wait server call =
+  elim call.result [
+    pos count ↦ waking (waited server (reported count (get_or call.received 0 [])))
+  | negsuc errno ↦ cond (eqb errno 3) (waking (waited server [])) (stopping server)
+  ]
+
+abbrev pub after_waking : Config → Server → Exchange → Stage
+after_waking config server call =
+  elim (clock_answer call) [
+    Ok now ↦ serving (record server { peers = all_woken config now server.peers })
+  | Err _ ↦ stopping server
+  ]
+
+abbrev pub after_clock : Server → Exchange → Stage
+after_clock server call =
+  elim (clock_answer call) [
+    Ok now ↦ serving (record server { now = Some now; peers = all_read_time now server.peers })
+  | Err _ ↦ stopping server
+  ]
+
+abbrev pub after_peer : Server → (file : ℕ) → Option Peer → Exchange → Stage
+after_peer server file peer call =
+  serving (record server {
+    now = None; peers = set server.peers file peer;
+    ready = cond (is_named "epoll_ctl_add" call.request.name || is_named "epoll_ctl_mod" call.request.name) server.ready
+      (without server.ready file)
+  })
+
+-- Where a call takes a server that is serving, after it and others made `made` calls.
+abbrev pub serve_next : Config → (made : ℕ) → Server → Exchange → Option Stage
+serve_next config made server call =
+  cond (reads_clock call) (Some (after_clock server call))
+    (cond (waits server.poller call) (Some (after_wait server call))
+      (cond (accepts server.listener call) (Some (after_accept made server call))
+        (elim (peer_at server (about call)) [
+          None ↦ None
+        | Some peer ↦ elim (peer_next config server.poller (about call) peer call) [
+            None ↦ None
+          | Some later ↦ Some (after_peer server (about call) later call)
+          ]
+        ])))
+
+-- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025
+-- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
+-- all whose time was up. Then each connection is watched for what the server waits for there, and the wait ends when the
+-- first client's time does. So no client is waited for alone.
+abbrev pub MayWait : Service → Server → Exchange → Type 0
+MayWait service server call =
+  (now : ℕ) × (server.now ≡ Some now)
+    × (call.request.arguments ≡ [ server.poller, 64, wait_for service.config now server.peers ])
+    × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false) × (peer_at server file ≡ None))
+    × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
+      → (peer.is_spent ≡ false) × (peer.is_watched ≡ true) × (peer.is_still || peer.is_over ≡ false)
+        × Matches service peer peer.writes)
+
+-- @req REQ-HTTP-025
+-- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
+-- again, so with the bounds for each connection it has to wait time and again, and to turn to all that are ready.
+abbrev pub Permits : Service → Stage → Exchange → Type 0
+Permits service (serving server) call =
+  (reads_clock call ≡ true → server.now ≡ None) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+    × (waits server.poller call ≡ true → MayWait service server call)
+    × ((peer : Peer) → peer_at server (about call) ≡ Some peer
+      → reads_clock call || waits server.poller call || accepts server.listener call ≡ false
+      → PeerPermits service server.poller (about call) peer call)
+Permits _ _ _ = ⊤
+
+abbrev pub makes : (name : String) → (arguments : List ℕ) → (sent : List Bytes) → Exchange → Bool
+makes name arguments sent call =
+  is_named name call.request.name && same call.request.arguments arguments && same_parts call.request.sent sent
+
+-- A new descriptor, unless the call failed.
+abbrev pub and_made : (given : ℕ → Stage) → (failed : List ℕ) → Exchange → Stage
+and_made given failed call =
+  elim call.result [ pos it ↦ cond (is_descriptor it) (given it) (closing failed) | negsuc _ ↦ closing failed ]
+
+abbrev pub and_done : Stage → (failed : List ℕ) → Exchange → Stage
+and_done given failed call = cond (is_zero call) given (closing failed)
+
+abbrev pub new_server : Config → (listener poller : ℕ) → Server
+new_server config listener poller =
+  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; ready = [] }
+
+-- Where a call takes a server, if the server may make it: a TCP socket that does not block, which may reuse its address,
+-- is bound to the address and listened on; epoll watches it; and the server serves until it can't go on.
+abbrev pub next : Config → (made : ℕ) → Stage → Exchange → Option Stage
+next _ _ (opening address) call = cond (makes "socket" [ 2, 526337, 0 ] [] call) (Some (and_made (created address) [] call)) None
+next _ _ (created address listener) call =
+  cond (makes "setsockopt_reuseaddr" [ listener, 1, 2, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call)
+    (Some (and_done (reusing address listener) [ listener ] call)) None
+next _ _ (reusing address listener) call =
+  cond (makes "bind" [ listener, 1, 16 ] [ address ] call) (Some (and_done (bound listener) [ listener ] call)) None
+next _ _ (bound listener) call = cond (makes "listen" [ listener, 1024 ] [] call) (Some (and_done (listening listener) [ listener ] call)) None
+next _ _ (listening listener) call =
+  cond (makes "epoll_create1" [ 524288 ] [] call) (Some (and_made (polling listener) [ listener ] call)) None
+next config _ (polling listener poller) call =
+  cond (watches "epoll_ctl_add" 1 poller listener false call)
+    (Some (and_done
+      (waking (new_server config listener poller))
+      [ poller, listener ] call))
+    None
+next config _ (waking server) call = cond (reads_clock call) (Some (after_waking config server call)) None
+next config made (serving server) call = serve_next config made server call
+next _ _ (turning_away server connection) call = cond (on "close" connection call) (Some (serving server)) None
+next _ _ (closing []) _ = None
+next _ _ (closing (file ∷ rest)) call = cond (on "close" file call) (Some (closing rest)) None
+
+-- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
+-- `Permits` allow.
+pub data Steps (service : Service) (start : Stage) (before : List Exchange) : List Exchange → Stage → Type 0 where
+  begun : Steps service start before before start
+  stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
+    → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
+    → Permits service stage call → Steps service start before (calls ++ [ call ]) later
+
+-- A server that, since `before`, has made its own listener at `address` and served its connections.
+abbrev pub Starts : Service → (address : Bytes) → (before calls : List Exchange) → Type 0
+Starts service address before calls = (stage : Stage) × Steps service (opening address) before calls stage
