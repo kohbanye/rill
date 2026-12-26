@@ -13,15 +13,18 @@ CHECKED_DIRECTORIES = ["packages", "examples", "experiments", "tests", "tools", 
 PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-COMMENT = r"//[^\n]*|/\*.*?\*/"
+COMMENT_EDGE = re.compile(r"/\*|\*/")
+LINE_COMMENT = r"//[^\n]*"
 RAW_TEXT = r'\bb?r(\#*)".*?"\1'
 TEXT = r'"(?:\\.|[^"\\])*"'
 CHARACTER = r"'(?:\\[^\n]*?|[^'\\\n])'"
-NOT_CODE = re.compile("|".join([COMMENT, RAW_TEXT, TEXT, CHARACTER]), re.S)
+NOT_CODE = re.compile("|".join([LINE_COMMENT, r"/\*", RAW_TEXT, TEXT, CHARACTER]), re.S)
 PACKAGE_LABEL = re.compile(r"(?:@@?(?:rill)?)?//packages/([^:/]+)")
 USED_ACTION = re.compile(r"""(?<![\w-])["']?uses["']?\s*:\s*["']?([^\s"',}]+)""")
-WORKFLOW_COMMENT = re.compile(r"(?:^|(?<=\s))#[^\n]*", re.M)
+WORKFLOW_COMMENT = re.compile(r"^\s*#.*", re.M)
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
+RATTLE_RULES = "@rattle//bazel:rules.bzl"
+CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 
@@ -38,58 +41,68 @@ def files_under(directory, accept):
                 yield path
 
 
+def end_of_comment(text, start):
+    """Where the block comment ends that starts at `start`. Rattle's nest."""
+    depth = 0
+    for edge in COMMENT_EDGE.finditer(text, start):
+        depth += 1 if edge.group() == "/*" else -1
+        if depth == 0:
+            return edge.end()
+    return len(text)
+
+
 def code_of(source):
     """A source without its comments and literals, but for `"Rattle"`, which may name an ABI. Its lines keep their numbers."""
-    def blank(found):
-        return found.group() if found.group() == '"Rattle"' else " " + "\n" * found.group().count("\n")
-
-    return NOT_CODE.sub(blank, source.read_text(encoding="utf-8"))
-
-
-def rattle_rules(build_file):
-    """The calls of Rattle's rules in a build file. Starlark's calls and literals are also Python's."""
-    for node in ast.walk(ast.parse(build_file.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.startswith("rattle_"):
-            yield node
+    text, code, at = source.read_text(encoding="utf-8"), "", 0
+    while True:
+        found = NOT_CODE.search(text, at)
+        if not found:
+            return code + text[at:]
+        end = end_of_comment(text, found.start()) if found.group() == "/*" else found.end()
+        skipped = text[found.start() : end]
+        code += text[at : found.start()] + (skipped if skipped == '"Rattle"' else " " + "\n" * skipped.count("\n"))
+        at = end
 
 
-def renamed_rules(build_file):
-    for node in ast.walk(ast.parse(build_file.read_text(encoding="utf-8"))):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "load":
-            for name in node.keywords:
-                if isinstance(name.value, ast.Constant) and str(name.value.value).startswith("rattle_"):
-                    yield node
+def build_files(directory):
+    return sorted(files_under(directory, lambda p: p.name in BUILD_FILES))
 
 
-def is_literally(node, value):
-    return isinstance(node, ast.Constant) and node.value is value
+def rules_of(build_file):
+    """The line and arguments of each rule in a build file, where the arguments are None if this can't check the statement.
+    Starlark's calls and literals are also Python's."""
+    for statement in ast.parse(build_file.read_text(encoding="utf-8")).body:
+        call = statement.value if isinstance(statement, ast.Expr) else None
+        name = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else None
+        try:
+            values = [ast.literal_eval(value) for value in call.args] if name else []
+            arguments = {argument.arg: ast.literal_eval(argument.value) for argument in call.keywords} if name else {}
+        except ValueError:
+            yield statement.lineno, None
+            continue
+        if name == "load" and values[:1] == [RATTLE_RULES] and set(values[1:]) <= CHECKED_RULES and not arguments:
+            continue
+        is_checked = name in CHECKED_RULES and not values and None not in arguments
+        yield statement.lineno, arguments if is_checked else None
 
 
 def rule_problems():
     for directory in CHECKED_DIRECTORIES:
-        for build_file in files_under(directory, lambda p: p.name in BUILD_FILES):
+        for build_file in build_files(directory):
             package = str(build_file.parent.relative_to(ROOT))
-            for load in renamed_rules(build_file):
-                yield "{}:{}: load Rattle's rules by their own names, so that they can be checked".format(
-                    build_file.relative_to(ROOT), load.lineno
-                )
-            for rule in rattle_rules(build_file):
-                location = "{}:{}".format(build_file.relative_to(ROOT), rule.lineno)
-                arguments = {argument.arg: argument.value for argument in rule.keywords}
-                if rule.args or None in arguments:
-                    yield "{}: name each argument, so that it can be checked".format(location)
-                is_proved = not {"unproved", "unproved_tests"} & set(arguments) and all(
-                    is_literally(arguments.get(name, ast.Constant(True)), True) for name in ("proved", "proves_on_build")
-                )
-                if not is_proved and package not in POLICY["unproved_allowed"]:
-                    yield "{}: skips proofs (REQ-VER-003)".format(location)
-                axioms = arguments.get("axioms", ast.List([]))
-                allowed = isinstance(axioms, ast.List) and all(
-                    isinstance(axiom, ast.Constant) and axiom.value in POLICY["axioms_allowed"] for axiom in axioms.elts
-                )
-                if not allowed:
-                    yield "{}: names an axiom that is not allowed (REQ-VER-004)".format(location)
-                if any(not is_literally(arguments.get(name, ast.Constant(None)), None) for name in ("cc_deps", "rust_deps", "shims")):
+            for line_number, arguments in rules_of(build_file):
+                location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
+                if arguments is None:
+                    yield "{}: only {} with named, literal arguments can be checked".format(location, ", ".join(sorted(CHECKED_RULES)))
+                    continue
+                is_proved = arguments.get("proved", True) is True and arguments.get("proves_on_build", True) is True
+                if not is_proved or arguments.get("unproved") or arguments.get("unproved_tests"):
+                    if package not in POLICY["unproved_allowed"]:
+                        yield "{}: skips proofs (REQ-VER-003)".format(location)
+                for axiom in arguments.get("axioms", []):
+                    if axiom not in POLICY["axioms_allowed"]:
+                        yield "{}: axiom {} is not allowed (REQ-VER-004)".format(location, axiom)
+                if any(arguments.get(name) is not None for name in ("cc_deps", "rust_deps", "shims")):
                     yield "{}: links foreign code (REQ-VER-012)".format(location)
 
 
@@ -104,36 +117,28 @@ def source_problems():
                         yield "{}:{}: {}".format(source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1, problem)
 
 
-def dependencies(rule):
-    """The packages that a rule depends on, and whether all of its dependencies are written out."""
-    found, is_written_out = set(), True
-    for argument in rule.keywords:
-        if argument.arg in ("deps", "test_deps"):
-            for label in argument.value.elts if isinstance(argument.value, ast.List) else [None]:
-                if isinstance(label, ast.Constant) and isinstance(label.value, str):
-                    package = PACKAGE_LABEL.match(label.value)
-                    found |= {package[1]} if package else set()
-                else:
-                    is_written_out = False
-    return found, is_written_out
+def packages_in(value):
+    """The packages whose labels are in an argument."""
+    if isinstance(value, str):
+        label = PACKAGE_LABEL.match(value)
+        return {label[1]} if label else set()
+    return set().union(*map(packages_in, value)) if isinstance(value, (list, tuple, dict)) else set()
 
 
 def layer_problems():
     """@req REQ-NFR-010"""
     layers = {package: depth for depth, packages in enumerate(POLICY["layers"]) for package in packages}
-    for build_file in sorted(files_under("packages", lambda p: p.name in BUILD_FILES)):
+    for build_file in build_files("packages"):
         package = build_file.relative_to(ROOT / "packages").parts[0]
         location = build_file.relative_to(ROOT)
         if package not in layers:
             yield "{}: no layer in tools/ci/policy.json (REQ-NFR-010)".format(location)
             continue
-        for rule in rattle_rules(build_file):
-            others, is_written_out = dependencies(rule)
-            if not is_written_out:
-                yield "{}:{}: write the dependencies as a list of labels (REQ-NFR-010)".format(location, rule.lineno)
-            for other in sorted(others - {package}):
+        for line_number, arguments in rules_of(build_file):
+            others = [packages_in(value) for name, value in (arguments or {}).items() if name != "visibility"]
+            for other in sorted(set().union(*others) - {package}):
                 if layers.get(other, len(layers)) >= layers[package]:
-                    yield "{}:{}: depends on {}, which is not in a layer below (REQ-NFR-010)".format(location, rule.lineno, other)
+                    yield "{}:{}: depends on {}, which is not in a layer below (REQ-NFR-010)".format(location, line_number, other)
 
 
 def workflow_problems():
@@ -146,7 +151,7 @@ def workflow_problems():
 
 
 def library_problems():
-    for library_root in sorted((ROOT / "packages").glob("*/src/lib.rt")):
+    for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
         if not PANIC_FREE_DEFAULT.search(code_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 

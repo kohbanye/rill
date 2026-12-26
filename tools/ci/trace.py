@@ -14,6 +14,7 @@ TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-])(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\breq[-_][\w-]*", re.I)
+SENTENCE_END = re.compile(r"[.;](?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
@@ -76,13 +77,12 @@ def cited_in(line, is_prose=False):
     cited, malformed = [], []
     for tag in REQ_TAG.finditer(line):
         text = tag.group(1)
-        found = LIKE_AN_ID.findall(text)
-        cited += [requirement_id for requirement_id in found if re.fullmatch(REQUIREMENT_ID, requirement_id)]
         if is_prose and NAMES_THE_FORM.match(text):
             continue
         citation = CITATION.match(text)
-        if not citation or LIKE_AN_ID.search(text, citation.end()):
+        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(text[citation.end() :])[0]):
             malformed.append(tag.group().strip())
+        cited += re.findall(REQUIREMENT_ID, citation.group() if citation else text)
     return cited, malformed
 
 

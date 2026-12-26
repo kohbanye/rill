@@ -32,15 +32,17 @@ class PolicyTest(unittest.TestCase):
     def test_finds_stubs(self):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
-            passing=["// todo!()", "/* todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
-            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())'],
+            passing=["// todo!()", "/* todo!() */", "/* /* */ todo!() */", "todo != 1", "my_todo!()", 'b"todo!()"'],
+            failing=["todo!()", "/* /* */ // */ todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())'],
         )
 
     def test_finds_libraries_that_may_panic(self):
-        self.check(
-            policy.library_problems, "packages/low/src/lib.rt",
-            passing=["#![never_panics]", "//! A library.\n\n#![total]"], failing=["", "/*\n#![total]\n*/", "// #![total]"],
-        )
+        for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
+            self.check(
+                policy.library_problems, path,
+                passing=["#![never_panics]", "//! A library.\n\n#![total]"],
+                failing=["", "/*\n#![total]\n*/", "/* /* */\n#![total]\n*/", "// #![total]"],
+            )
 
     def test_finds_foreign_code(self):
         for path in ("examples/a/src/main.rt", "experiments/a/src/lib.rs", "tests/a/src/main.rt"):
@@ -53,13 +55,27 @@ class PolicyTest(unittest.TestCase):
     def test_checks_the_arguments_of_rules(self):
         self.check(
             policy.rule_problems, "experiments/a/BUILD",
-            passing=["rattle_library(name = 'a', cc_deps = None)", "rattle_binary(name = 'a', axioms = ['Known'], proved = True)", "cc_library('a')"],
+            passing=[
+                "load('@rattle//bazel:rules.bzl', 'rattle_library', 'rattle_binary')", "rattle_library(name = 'a', cc_deps = None)",
+                "rattle_binary(name = 'a', axioms = ['Known'], proved = True)",
+            ],
             failing=[
-                "rattle_library(name = 'a', cc_deps = [])", "rattle_library(name = 'a', rust_deps = DEPS)", "rattle_library('a')",
-                "rattle_library(name = 'a', **MORE)", "load('@rattle//bazel:rules.bzl', lib = 'rattle_library')",
+                "rattle_library(name = 'a', cc_deps = [])", "rattle_library(name = 'a', rust_deps = ['b'])",
                 "rattle_library(name = 'a', proves_on_build = False)", "rattle_library(name = 'a', unproved_tests = ['b'])",
                 "rattle_binary(name = 'a', proved = False)", "rattle_binary(name = 'a', unproved = ['b'])",
-                "rattle_binary(name = 'a', axioms = ['Other'])", "rattle_binary(name = 'a', axioms = AXIOMS)",
+                "rattle_binary(name = 'a', axioms = ['Other'])",
+            ],
+        )
+
+    def test_refuses_what_it_can_not_check(self):
+        self.check(
+            policy.rule_problems, "benchmarks/a/BUILD",
+            failing=[
+                "rattle_library('a')", "rattle_library(name = 'a', **MORE)", "rattle_library(name = 'a', deps = DEPS)",
+                "rattle_library(name = 'a', deps = ['//packages/' + 'high:a'])", "rule = rattle_library",
+                "load('@rattle//bazel:rules.bzl', lib = 'rattle_library')", "load('@rattle//bazel:rules.bzl', 'rattle_join')",
+                "rattle_join(name = 'a', crate = ':b', image = ':c')", "antt_library(name = 'a', axioms = ['Known'])",
+                "alias(name = 'a', actual = '//packages/high:a')", "[rattle_library(name = n) for n in ['a']]",
             ],
         )
 
@@ -76,7 +92,7 @@ class PolicyTest(unittest.TestCase):
                 ],
                 failing=[
                     rule("//packages/other:a"), rule("//packages/high:a"), rule("//packages/new:a"), rule("@@//packages/high:a"),
-                    "rattle_library(name = 'a', deps = DEPS)", "rattle_library(name = 'a', deps = ['//packages/' + 'high:a'])",
+                    "rattle_test(name = 'a', crate = '//packages/high:a')", "rattle_library(name = 'a', logic = '//packages/high:a')",
                 ],
             )
         self.check(policy.layer_problems, "packages/new/BUILD", failing=[""])
@@ -86,7 +102,10 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.workflow_problems, ".github/workflows/a.yml",
             passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4"],
-            failing=["  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1], "- uses:\n    a/b@v4", "- uses: >-\n    " + commit],
+            failing=[
+                "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
+                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, '- {name: "c #1", uses: a/b@v4}',
+            ],
         )
 
 

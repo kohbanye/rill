@@ -10,7 +10,7 @@ TAG = "@" + "req"
 
 class CitedIn(unittest.TestCase):
     def test_reads_each_id_of_a_list(self):
-        for line in ("-- {} REQ-WEB-001, REQ-DB-002", '"""{} REQ-WEB-001, REQ-DB-002"""', "/// {} REQ-WEB-001, REQ-DB-002 for a part."):
+        for line in ("-- {} REQ-WEB-001, REQ-DB-002", '"""{} REQ-WEB-001, REQ-DB-002"""', "/// {} REQ-WEB-001, REQ-DB-002 for a part. See REQ-DB-003."):
             self.assertEqual(cited_in(line.format(TAG)), (["REQ-WEB-001", "REQ-DB-002"], []))
 
     def test_reports_what_is_no_list(self):
