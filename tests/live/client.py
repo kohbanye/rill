@@ -164,9 +164,18 @@ class Server:
             raise
         status = self.process.poll()
         self.stop()
-        if status != CANNOT_LISTEN:
+        if status != CANNOT_LISTEN or self.port_is_free():
             raise RuntimeError("the server does not listen, status {}".format(status))
         return False
+
+    def port_is_free(self):
+        try:
+            socket.create_server(("127.0.0.1", self.port)).close()
+            return True
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            return False
 
     def listens(self):
         """Whether the socket that listens on the port is the server's own."""

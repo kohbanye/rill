@@ -235,10 +235,10 @@ class WithShortTimes(ServerTest):
                 self.assertEqual(connection.rest(), [refused(408)])
 
     def test_drops_a_client_that_reads_nothing(self):
-        requests = GET * 1000
+        requests, started = GET * 1000, time.monotonic()
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
-            started, sent, served = time.monotonic(), 0, 0
+            sent, served = 0, 0
             blocked_since, served_meanwhile, served_during_a_stall = None, 0, False
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
@@ -252,12 +252,14 @@ class WithShortTimes(ServerTest):
                         served_during_a_stall = True
                     time.sleep(0.05)
                 except OSError as error:
+                    dropped = time.monotonic()
                     self.assertIn(error.errno, GONE)
                     break
                 served += 1
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
                 served_meanwhile += 1
             self.assertTrue(served_during_a_stall)
+            self.assertGreaterEqual(dropped - started, self.seconds)
             self.assertEqual(other.end(), [])
 
 
