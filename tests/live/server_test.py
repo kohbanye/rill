@@ -11,6 +11,7 @@ import selectors
 import socket
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 from client import GONE, BadResponse, Response, Server, first_response
 
@@ -109,6 +110,17 @@ class ByDefault(ServerTest):
         self.assert_answers(post(largest) + GET, answers=[posted(largest), GREETING])
         self.assert_answers(post(largest + b"a"), answers=[refused(413)])
         self.assert_answers(post(largest + b"a")[: -len(largest) - 1], answers=[refused(413)])
+
+    def test_waits_for_a_client_that_reads_late(self):
+        bodies = [bytes([number]) * (2 << 20) for number in range(8)]
+        with self.server.connect() as connection, ThreadPoolExecutor(1) as sender:
+            sending = sender.submit(connection.send, b"".join(map(post, bodies)))
+            time.sleep(1)
+            self.assertFalse(sending.done())
+            for body in bodies:
+                self.assertEqual(connection.response(), posted(body))
+            sending.result()
+            self.assertEqual(connection.end(), [])
 
     def test_serves_many_connections(self):
         connections = [self.server.connect() for _ in range(400)]
@@ -227,25 +239,27 @@ class WithShortTimes(ServerTest):
         requests = GET * 1000
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
-            started, sent, was_blocked, served, served_meanwhile = time.monotonic(), 0, False, 0, 0
+            started, sent, served = time.monotonic(), 0, 0
+            blocked_since, served_meanwhile = None, 0
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
                     sent = (sent + idle.socket.send(requests[sent:])) % len(requests)
-                    was_blocked = False
+                    blocked_since, served_meanwhile = None, 0
                 except BlockingIOError:
                     self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
-                    served_meanwhile += was_blocked
-                    was_blocked = True
+                    blocked_since = blocked_since or time.monotonic()
                     time.sleep(0.05)
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
                     break
                 served += 1
                 self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
-            self.assertGreaterEqual(time.monotonic() - started, self.seconds)
+                served_meanwhile += 1
+            self.assertIsNotNone(blocked_since)
+            self.assertGreaterEqual(time.monotonic() - blocked_since, self.seconds / 2)
+            self.assertGreaterEqual(served_meanwhile, 10)
             self.assertEqual(other.end(), [])
-            self.assertGreater(served_meanwhile, 0)
 
 
 class StrictClient(unittest.TestCase):

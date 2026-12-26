@@ -110,15 +110,19 @@ class Connection:
         """The responses that come although no more were asked for."""
         return self.rest(ends_after=0)
 
-    def rest(self, methods=(), most=10000, ends_after=None):
+    def rest(self, methods=(), most=10000, ends_after=None, then=b""):
         """All responses up to the end, where `methods` are those of the first requests. The client ends its input once it has
-        read as many responses as `ends_after`."""
+        read as many responses as `ends_after`, or if it has one more request, `then`, after the response to that."""
         methods, found = iter(methods), []
         method = next(methods, b"GET")
         while True:
             if len(found) == ends_after:
                 try:
-                    self.socket.shutdown(socket.SHUT_WR)
+                    if then:
+                        self.send(then)
+                        ends_after, then = ends_after + 1, b""
+                    else:
+                        self.socket.shutdown(socket.SHUT_WR)
                 except OSError as error:
                     if error.errno not in GONE:
                         raise
@@ -162,7 +166,7 @@ class Server:
         self.process.kill()
         self.process.wait()
 
-    def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0):
+    def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends_after=0, then=b""):
         """The responses to the pieces, until the server closes the connection."""
         with self.connect() as connection:
             try:
@@ -173,4 +177,4 @@ class Server:
             except OSError as error:
                 if error.errno not in GONE:
                     raise
-            return connection.rest(methods, most, ends_after)
+            return connection.rest(methods, most, ends_after, then)
