@@ -12,7 +12,9 @@ NOT_OURS = {".git", "third_party"}
 
 TEXT = r'"[^"\\\n]*"'
 VALUE = r"(?:" + TEXT + r"|\w+)"
-PLAIN_ATTRIBUTE = (r"#!\[\s*\w+\s*(?:\(\s*" + VALUE + r"(?:\s*,\s*" + VALUE + r")*\s*(?:,\s*)?\)\s*|=\s*" + TEXT + r"\s*)?\][ \t]*")
+GAP = r"(?:\s|//.*\n)*"
+PLAIN_ATTRIBUTE = (r"#!\[" + GAP + r"\w+" + GAP + r"(?:\(" + GAP + VALUE + "(?:" + GAP + "," + GAP + VALUE + ")*" + GAP + "(?:," + GAP + r")?\)" + GAP
+                   + "|=" + GAP + TEXT + GAP + r")?\][ \t]*")
 PANIC_FREE_DEFAULT = re.compile(
     r"(?:[ \t]*(?:" + PLAIN_ATTRIBUTE + r")?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")

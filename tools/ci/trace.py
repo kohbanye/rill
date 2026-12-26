@@ -15,9 +15,10 @@ METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
 AREA = "(?:APP|CODEC|DB|DX|HTTP|IO|NFR|PROC|REL|RT|VER|WEB)"
-SHORT_ID = r"(?:" + AREA + r"?-\d{1,3}|0\d{1,2})(?!\w)"
+SHORT_ID = AREA + r"-\d{1,3}(?!\w)"
 NUMBER = r"\d{1,3}(?!\w)"
-RANGE = (r"(?:[-–—→:/~&+;]|\s*(?:to|through)\s+)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|to|through|and|or)\s*" + SHORT_ID)
+RANGE = (r"(?:[-–—→:/~&+;]|->|\s*(?:to|through)\s+-?)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|->|to|through|and|or)\s*" + SHORT_ID
+         + r"|\s*(?:[-–—→/~&+;]|->|and|or)\s*0\d\d(?!\w)")
 ENDS = r"(?!\w|-(?!\})|[./]\w|\s*(?:\.\.|…)|" + RANGE + ")"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?:(?<![\w@/])|(?<=//))@req(?:\b|(?=REQ))|@req(?=\s+REQ))"

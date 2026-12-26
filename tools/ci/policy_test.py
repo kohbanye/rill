@@ -52,7 +52,7 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a", "#![total(derives)]\n#![never_panics]", "#![ edition = \"2026\" ]\n#![ targets( \"a\", ) ]\n#![total]", "#![targets(\n    \"a\",\n    \"b\",\n)]\n#![never_panics]"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a", "#![total(derives)]\n#![never_panics]", "#![ edition = \"2026\" ]\n#![ targets( \"a\", ) ]\n#![total]", "#![targets(\n    \"a\",\n    \"b\",\n)]\n#![never_panics]", "#![targets(\n    \"a\", // b\n)]\n#![never_panics]"],
                 failing=["", "#![total(derives)]", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
                          "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]", "#![doc = \"[a]\n#![total]\n\"]", "    \n" * 100, "#![doc(\"a\\\")]\n#![total]\n\")]"],
             )
