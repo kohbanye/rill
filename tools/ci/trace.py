@@ -11,9 +11,9 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ[^|]*?)\s*\|(.*?)\|?\s*$", re.I)
-WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\.\.|[–—])")
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\.\.|\s*[-–—/]\s*\d)")
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
-CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\.\.|[–—])(?!\s*,)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\.\.|\s*[-–—/]\s*\d)(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")

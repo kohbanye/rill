@@ -13,12 +13,12 @@ NOT_OURS = {".git", "third_party"}
 PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-COMMENT_EDGE = re.compile(r"/\*|\*/")
+COMMENT_EDGES = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 LINE_COMMENT = r"(?://|--)[^\n]*"
 RAW_TEXT = r'\b[bc]?r(\#*)".*?"\1'
 TEXT = r'"(?:\\.|[^"\\])*"'
 CHARACTER = r"'(?:\\.[^'\n]*|[^'\\\n])'"
-NOT_CODE = re.compile("|".join([LINE_COMMENT, r"/\*", RAW_TEXT, TEXT, CHARACTER]), re.S)
+NOT_CODE = re.compile("|".join([LINE_COMMENT, r"/\*|\{-", RAW_TEXT, TEXT, CHARACTER]), re.S)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^\s*#.*", re.M)
@@ -45,10 +45,10 @@ def files_under(directory, accept):
 
 
 def end_of_comment(text, start):
-    """Where the block comment ends that starts at `start`. Rattle's nest."""
-    depth = 0
-    for edge in COMMENT_EDGE.finditer(text, start):
-        depth += 1 if edge.group() == "/*" else -1
+    """Where the block comment ends that starts at `start`. Those of Rattle and of AnTT nest."""
+    depth, opening = 0, text[start : start + 2]
+    for edge in COMMENT_EDGES[opening].finditer(text, start):
+        depth += 1 if edge.group() == opening else -1
         if depth == 0:
             return edge.end()
     return len(text)
@@ -62,7 +62,7 @@ def code_of(source):
         found = NOT_CODE.search(text, at)
         if not found:
             return code + text[at:]
-        end = end_of_comment(text, found.start()) if found.group() == "/*" else found.end()
+        end = end_of_comment(text, found.start()) if found.group() in COMMENT_EDGES else found.end()
         skipped = text[found.start() : end]
         code += text[at : found.start()] + (skipped if skipped == '"Rattle"' else " " + "\n" * skipped.count("\n"))
         at = end
