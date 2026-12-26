@@ -1,7 +1,8 @@
 -- @req REQ-HTTP-025, REQ-WEB-008, REQ-DB-001
 -- What the calls since a question was posed say of it: how long the database has been silent, and whether epoll watches its socket.
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Some, cond, false, not, true, ◌&&◌, ◌||◌, ◌∷◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Some, cond, false, not, true, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.rill_db.types use Failed, TimedOut, wire-Lost as Reason
 from RattleGuarantees.Calls use is_named
 from RattleIntegers.Integer use negsuc, pos
 from Rattle.rill_server.specs.Conversations use clock_answer, first_reading, is_empty, on, reads_clock
@@ -23,8 +24,8 @@ pub record Tended : Type 0 where
   -- Of the two calls that arm, the one that adds the socket was the wrong one, or the one that changes what is there.
   pub is_there : Bool
   pub is_missing : Bool
-  -- epoll can't watch the socket.
-  pub is_refused : Bool
+  -- epoll can't watch the socket, and why.
+  pub refusal : Option ℕ
   -- The last wait reported the socket; and the server has read from it, or written to it, since.
   pub is_reported : Bool
   pub has_read : Bool
@@ -34,7 +35,7 @@ abbrev pub just_posed : Tended
 just_posed =
   record {
     since = None; is_waking = false; is_due = false; is_armed = false; sends = false; is_there = false; is_missing = false;
-    is_refused = false; is_reported = false; has_read = false; has_written = false
+    refusal = None; is_reported = false; has_read = false; has_written = false
   }
 
 -- `wait` seconds have passed at `now`. So it is for a clock that went back.
@@ -68,7 +69,7 @@ after_arming adds sends call it =
   let is_missing = it.is_missing || not adds && is_wrong in
   record it {
     is_armed = is_zero call; sends = sends; is_there = is_there; is_missing = is_missing;
-    is_refused = not (is_zero call) && (not is_wrong || is_there && is_missing)
+    refusal = elim call.result [ pos _ ↦ it.refusal | negsuc errno ↦ cond (not is_wrong || is_there && is_missing) (Some (suc errno)) it.refusal ]
   }
 
 -- Bytes that move start the time again. What epoll was told may no longer fit, so it has to be told again.
@@ -97,23 +98,28 @@ tended_since poller wait file it (call ∷ rest) = tended_since poller wait file
 abbrev pub has_tried : (sends : Bool) → Tended → Bool
 has_tried sends it = it.has_read && (not sends || it.has_written)
 
+abbrev pub is_watchable : Tended → Bool
+is_watchable it = elim it.refusal [ None ↦ true | Some _ ↦ false ]
+
 -- @req REQ-WEB-008, REQ-DB-004
 -- When the server woke, the database had been silent for `wait` seconds, and it still is once the server has tried the socket; or epoll
 -- can't watch it.
-abbrev pub is_given_up : (sends : Bool) → Tended → Bool
-is_given_up sends it = it.is_due && has_tried sends it || it.is_refused
+abbrev pub IsGivenUp : (sends : Bool) → Tended → Reason → Type 0
+IsGivenUp sends it reason =
+  ((it.is_due && has_tried sends it ≡ true) × (reason ≡ TimedOut)) ⊎ ((errno : ℕ) × (it.refusal ≡ Some errno) × (reason ≡ Failed errno))
 
 -- @req REQ-HTTP-025
 -- Between two waits, the server reads once and writes once for a question, so that no database keeps it from its clients. It writes
--- first if it can, so that nothing else that the database sends holds the question back.
+-- first if it can, so that nothing else that the database sends holds the question back. It does neither
+-- for a question that epoll can't watch.
 abbrev pub may_listen : (sends : Bool) → Tended → Bool
-may_listen sends it = not it.has_read && (not sends || it.has_written)
+may_listen sends it = is_watchable it && not it.has_read && (not sends || it.has_written)
 
 abbrev pub may_send : Tended → Bool
-may_send it = not it.has_written
+may_send it = is_watchable it && not it.has_written
 
 abbrev pub may_arm : (adds : Bool) → Tended → Bool
-may_arm adds it = not it.is_armed && not it.is_refused && not (cond adds it.is_there it.is_missing)
+may_arm adds it = not it.is_armed && is_watchable it && not (cond adds it.is_there it.is_missing)
 
 -- @req REQ-HTTP-025
 -- The server may wait: epoll watches for what the question needs, the server has turned to the socket if the last wait reported it,

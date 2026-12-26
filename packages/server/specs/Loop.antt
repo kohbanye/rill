@@ -255,10 +255,8 @@ writes_some call = is_named "write" call.request.name && elim call.request.argum
 abbrev pub watching : Peer → (writes is_done : Bool) → Peer
 watching peer writes is_done = cond is_done (record peer { is_watched = true; writes = writes; is_unwatched = false; is_muted = false }) (record peer { is_spent = true })
 
--- A client whose time was up is given up here, but its connection is closed only once the application is done with its request.
 abbrev pub muting : Peer → (is_done : Bool) → Peer
-muting peer is_done =
-  record peer { is_watched = is_done; is_unwatched = is_done; is_muted = is_done; is_spent = peer.is_spent || is_out peer || not is_done }
+muting peer is_done = cond is_done (record peer { is_unwatched = true; is_muted = true }) (record peer { is_spent = true })
 
 -- Where a call on the connection takes it, `Some None` if it is closed; and `None` for a call that is none of these.
 abbrev pub peer_next : Config → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
@@ -352,15 +350,7 @@ HasSentBefore service peer =
     × Answered service.config.limits service.config.body_limits (replies_to service peer) peer.input start written
     × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response))
 
--- The client can be sent nothing more, but its request goes on.
-abbrev pub IsAbandoned : Service → Peer → Type 0
-IsAbandoned service peer = ((start : ℕ) × (service.waits_at peer.accepted_at ≡ Some start)) × (peer.is_spent || is_out peer ≡ true)
-
-abbrev pub MayMute : Service → Peer → Type 0
-MayMute service peer = HasSentBefore service peer ⊎ IsAbandoned service peer
-
--- What a call on the connection needs, besides `peer_next`. A connection stays open until its request that waits is done, so there are
--- no more such requests than places. Only one that epoll can't be told to leave alone is closed before. The server waits for room to write only once it has tried to
+-- What a call on the connection needs, besides `peer_next`. The server waits for room to write only once it has tried to
 -- write.
 abbrev pub PeerPermits : Service → (poller file : ℕ) → Peer → Exchange → Type 0
 PeerPermits service poller file peer call =
@@ -369,8 +359,8 @@ PeerPermits service poller file peer call =
     × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service peer bytes)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
-    × (mutes poller file call ≡ true → MayMute service peer)
-    × (is_named "close" call.request.name ≡ true → MayClose service peer × ((service.waits_at peer.accepted_at ≡ None) ⊎ (peer.is_watched ≡ false)))
+    × (mutes poller file call ≡ true → (peer.is_spent ≡ false) × HasSentBefore service peer)
+    × (is_named "close" call.request.name ≡ true → MayClose service peer)
 
 -- ---- All connections
 
@@ -504,10 +494,9 @@ serve_next config made server call =
           ]
         ]))))
 
--- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it, or
--- can be sent nothing.
+-- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it.
 abbrev pub IsLeft : Service → Peer → Type 0
-IsLeft service peer = (peer.is_muted ≡ true) × MayMute service peer
+IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
@@ -521,9 +510,9 @@ MayWait service server call =
     × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false)
       × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
-      → (peer.is_watched ≡ true)
+      → (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
         × (IsLeft service peer
-          ⊎ ((peer.is_spent ≡ false) × (peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
+          ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
 
 -- @req REQ-HTTP-025
 -- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
@@ -579,12 +568,15 @@ next _ _ asking _ = None
 next _ _ (closing []) _ = None
 next _ _ (closing (file ∷ rest)) call = cond (on "close" file call) (Some (closing rest)) None
 
--- The server may turn to the application and its database: while it serves, once it has to read the clock again before it waits, and
--- before it closes what it has open.
+-- The server may turn to the application and its database while it serves, and before it closes what it has open.
 abbrev pub MayTurn : Stage → Type 0
-MayTurn (serving server) = server.now ≡ None
-MayTurn (closing _) = ⊤
+MayTurn (serving _) = ⊤
+MayTurn (closing (_ ∷ _)) = ⊤
 MayTurn _ = ⊥
+
+abbrev pub after_turning : Stage → Stage
+after_turning (serving server) = serving (record server { now = None })
+after_turning stage = stage
 
 -- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
 -- `Permits` allow, or are calls of the application in between, which the server knows nothing of.
@@ -596,7 +588,7 @@ pub data Steps (service : Service) (start : Stage) (before : List Exchange) : Li
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
     → Steps service start before calls stage → MayTurn stage → service.asks ≡ true → service.config.database ≡ Some address
     → IsAside address calls call
-    → Steps service start before (calls ++ [ call ]) stage
+    → Steps service start before (calls ++ [ call ]) (after_turning stage)
   interrupted : (calls : List Exchange) (stage : Stage) (address : Bytes) → Steps service start before calls stage
     → MayTurn stage → service.asks ≡ true → service.config.database ≡ Some address
     → Steps service start before calls asking

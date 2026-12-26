@@ -6,11 +6,11 @@ from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
 from Rattle.rill_http.specs.Interleaving use Finished
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
 from Rattle.rill_server.specs.Asides use AsidesOf
-from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on
+from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on, in_line
 from Rattle.rill_server.specs.Conversations use Config, Service, longest_wait
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, closing, is_late, next, peer_at, serving
-from Rattle.rill_server.specs.Tending use Tended, is_given_up, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
+from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, after_turning, asking, closing, is_late, next, peer_at, serving
+from Rattle.rill_server.specs.Tending use Tended, IsGivenUp, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
 from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
@@ -141,31 +141,40 @@ AllTended poller calls (caller ∷ rest) =
 abbrev pub IsLineHeld : (links free : List Link) → Waiting_ones → Type 0
 IsLineHeld links free callers = NoneInLine callers ⊎ ((free ≡ []) × (links ≡ [] → ⊥))
 
--- What the server itself does while these requests wait: none of its calls are of the application.
-abbrev pub service_from : Config → (links : List Link) → (poller : ℕ) → Waiting_ones → Finished_ones → (free : List Link) → (calls : List Exchange)
-  → Service
-service_from config links poller callers finished free calls =
-  record {
-    config = config; replies = from_served (served_of finished); asks = false; waits_at = waiting_at callers; may_arm_at = may_arm_for poller calls callers;
-    question_left = first_left poller calls callers; HasTended = IsLineHeld links free callers × AllTended poller calls callers
-  }
-
 abbrev pub poller_of : Stage → ℕ
 poller_of (serving server) = server.poller
 poller_of _ = 0
 
+abbrev pub HasConnection : Stage → Place → Type 0
+HasConnection (serving server) place = (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
+HasConnection _ _ = ⊥
+
+abbrev pub HasLeft : Stage → Place → Type 0
+HasLeft (serving server) place = HasConnection (serving server) place → ⊥
+HasLeft _ _ = ⊥
+
 -- @req REQ-HTTP-025
--- The application may take long, so the server reads the clock again before it waits.
-abbrev pub after_acting : Stage → Stage
-after_acting (serving server) = serving (record server { now = None })
-after_acting stage = stage
+-- The clients of all requests in line are still there. So no more requests wait than there are places and connections to the database.
+abbrev pub IsLinePresent : Stage → Waiting_ones → Type 0
+IsLinePresent _ [] = ⊤
+IsLinePresent stage (caller ∷ rest) =
+  elim caller.turned [ in_line ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
+
+-- What the server itself does while these requests wait: none of its calls are of the application.
+abbrev pub service_from : Config → (links : List Link) → Stage → Waiting_ones → Finished_ones → (free : List Link) → (calls : List Exchange) → Service
+service_from config links stage callers finished free calls =
+  record {
+    config = config; replies = from_served (served_of finished); asks = false; waits_at = waiting_at callers;
+    may_arm_at = may_arm_for (poller_of stage) calls callers; question_left = first_left (poller_of stage) calls callers;
+    HasTended = IsLineHeld links free callers × IsLinePresent stage callers × AllTended (poller_of stage) calls callers
+  }
 
 abbrev pub IsServing : Stage → Type 0
 IsServing (serving _) = ⊤
 IsServing _ = ⊥
 
 abbrev pub IsStopping : Stage → Type 0
-IsStopping (closing _) = ⊤
+IsStopping (closing (_ ∷ _)) = ⊤
 IsStopping _ = ⊥
 
 -- @req REQ-HTTP-006, REQ-WEB-008, REQ-HTTP-026
@@ -173,7 +182,7 @@ IsStopping _ = ⊥
 abbrev pub IsNextOn : Config → Waiting_ones → Finished_ones → Stage → Place → Request → Type 0
 IsNextOn config callers finished (serving server) place request =
   (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
-    × (peer.is_watched ≡ true) × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
+    × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
 IsNextOn _ _ _ _ _ _ = ⊥
 
 -- Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
@@ -182,14 +191,15 @@ abbrev pub rules_of : Config → (links : List Link) → Rules Place Stage
 rules_of config links = record {
   Calls = λ callers finished free calls stage call later.
     (next config (length calls) stage call ≡ Some later)
-      × Permits (service_from config links (poller_of stage) callers finished free calls) stage call
+      × Permits (service_from config links stage callers finished free calls) stage call
       × (IsStopping stage → callers ≡ []);
   MayBegin = IsNextOn config;
   MayAct = IsServing;
-  acted = after_acting;
+  acted = after_turning;
   MayListen = λ calls stage asked_at open_one. may_listen (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MaySend = λ calls stage asked_at open_one. may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
-  MayGiveUp = λ calls stage asked_at open_one. is_given_up (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MayGiveUp = λ calls stage asked_at open_one. IsGivenUp (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one);
+  HasLeft = HasLeft;
   IsStopping = IsStopping;
   Confined = AsidesOf config.database;
   midway = asking;
