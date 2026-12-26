@@ -37,8 +37,16 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and `tools/ci/wrong_versions_test.py` |
-| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tools/ci/wrong_versions.py` |
+| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live` and `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
+
+`tests/live` starts `examples/configured` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. To run them:
+
+```sh
+bazel build //examples/configured
+python3 tests/live/server_test.py
+python3 tests/live/fuzz.py --seed 1 --streams 5000
+```
 
 `trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
