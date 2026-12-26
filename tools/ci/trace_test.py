@@ -21,7 +21,7 @@ class CitedIn(unittest.TestCase):
         for text in (
             "", "REQ-WEB-99", "REQ-WEB-0011", "REQ-web-001", "req-web-001", "REQ_WEB-001", "REQ-WEB-001a", "REQ-AREA-NNN", "WEB-001",
             "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002", "REQ-DB-001 .. 003", "REQ-DB-001…003", "REQ-DB-001 to 003", "REQ-DB-001 to DB-003", "REQ-DB-001~003", "REQ-DB-001:003", "REQ-DB-001 to 003 for queries", "REQ-DB-001 and DB-002 for queries", "REQ-DB-001 – 003 for queries",
-            "REQ-DB-001 (request), REQ-DB-002 (response)", "REQ-DB-001 (request), REQ-DB-02", "REQ-DB-001 (request), DB-002 (response)", "REQ-DB-001–999 apply here", "REQ-DB-001–03", "REQ-DB-001 to DB-99", "REQ-DB-001→003", "REQ-DB-001 + DB-002", "REQ-DB-001; DB-002", "REQ-DB-001 through -003", "REQ-DB-001 and DB-002", "REQ-DB-001–DB-003",
+            "REQ-DB-001 (request), REQ-DB-002 (response)", "REQ-DB-001 (request), REQ-DB-02", "REQ-DB-001 (request), DB-002 (response)", "REQ-DB-001 (request), 002 (response)", "REQ-DB-001 (request, REQ-DB-002 (response)", "REQ-DB-001–999 apply here", "REQ-DB-001–03", "REQ-DB-001 to DB-99", "REQ-DB-001→003", "REQ-DB-001 + DB-002", "REQ-DB-001; DB-002", "REQ-DB-001 through -003", "REQ-DB-001 and DB-002", "REQ-DB-001–DB-003",
         ):
             tag = "{} {}".format(TAG, text).strip()
             self.assertEqual(cited_in("-- " + tag)[1], [tag])
@@ -44,8 +44,12 @@ class CitedIn(unittest.TestCase):
             self.assertEqual(len(cited_in(line.replace("@{}", "{}").format(TAG))[1]), 1)
         self.assertEqual(cited_in("-- {} REQ-DB-001 for the head (see REQ-DB-002).".format(TAG)), (["REQ-DB-001"], []))
 
+    def test_reads_a_comment_without_spaces(self):
+        self.assertEqual(cited_in("{-" + TAG + " REQ-DB-001-}"), (["REQ-DB-001"], []))
+        self.assertEqual(cited_in("{-" + TAG + " REQ-DB-001, REQ-DB-002-}"), (["REQ-DB-001", "REQ-DB-002"], []))
+
     def test_lets_numbers_follow(self):
-        for text in (": 2xx responses", ": 404 Not Found", " — 100 Continue", " — 404 (Not Found)", ": UTF-8 validation", ": SHA-256 of a file", " and SHA-256", " — 3-digit codes", " - 404 Not Found", " and 16 more", " - 1 byte"):
+        for text in (": 2xx responses", ": 404 Not Found", " — 100 Continue", " — 404 (Not Found)", ": UTF-8 validation", ": SHA-256 of a file", " and SHA-256", " — 3-digit codes", " - 404 Not Found", " and 16 more", " - 1 byte", " — 400, 413, 415 and 422", " — 405, not 404", " (as REQ-DB-002 (a) says)"):
             self.assertEqual(cited_in("-- {} REQ-DB-001{}".format(TAG, text)), (["REQ-DB-001"], []))
 
     def test_is_not_misled_by_an_address(self):
