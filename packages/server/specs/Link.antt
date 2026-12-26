@@ -1,0 +1,110 @@
+-- @req REQ-WEB-004, REQ-APP-002
+-- The server's one connection to the configured database, on which it asks what handlers want to know.
+from RattleGenerated.Prelude use Err, false, None, Ok, Option, Result, Some, cond, ⊤
+from Rattle.rill_db.specs.Pool use Departs, is_ready
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Session use AnsweredIn, AsksIn, Ends, Opened, Opens, socket_address
+from Rattle.rill_db.types use
+  query-Answer as Answer, replies-Status as Status, session-OpenFailure as OpenFailure, session-Session as Session, wire-QueryFailure as QueryFailure
+from Rattle.rill_server.specs.Asides use HasOutside
+from Rattle.rill_server.types use Failed, NoDatabase, NotOpened, link-AskFailure as AskFailure, link-Link as Link, link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub Told : Type 0
+Told = Result (Answer × Status) AskFailure
+
+abbrev pub address_of : Link → Bytes
+address_of link = socket_address link.server
+
+-- The socket at its session's number is connected to nothing but the link's address. The calls don't tell whether it is still the
+-- one that the link made. Only `unsafe` code can close that one behind the link's back.
+abbrev pub HasLink : Link → List Exchange → Type 0
+HasLink link calls = elim link.session [ None ↦ ⊤ | Some session ↦ HasOutside (address_of link) session.file calls ]
+
+abbrev pub SameLink : (old new : Link) → Type 0
+SameLink old new =
+  (new.server ≡ old.server) × (new.user ≡ old.user) × (new.database ≡ old.database) × (new.password ≡ old.password) × (new.rounds ≡ old.rounds)
+
+abbrev pub Opening : Link → (before after : List Exchange) → Result Session OpenFailure → Type 0
+Opening link = Opened link.server link.user link.database link.password link.rounds
+
+abbrev pub Connects : Link → (before calls : List Exchange) → Type 0
+Connects link = Opens link.server link.user link.database link.password link.rounds
+
+abbrev pub told_by : Result (Answer × Status) QueryFailure → Told
+told_by (Ok answer) = Ok answer
+told_by (Err failure) = Err (Failed failure)
+
+abbrev pub HasSession : (address : Bytes) → Result Session OpenFailure → List Exchange → Type 0
+HasSession address (Ok session) calls = HasOutside address session.file calls
+HasSession _ (Err _) _ = ⊤
+
+-- The session is the one that was there, or a new one if there was none.
+abbrev pub Reaches : (old : Link) (before after : List Exchange) → Result Session OpenFailure → Type 0
+Reaches old before after result =
+  ((session : Session) × (old.session ≡ Some session) × (result ≡ Ok session) × (before ≡ after))
+    ⊎ ((old.session ≡ None) × Opening old before after result)
+
+-- @req REQ-DB-004
+-- The next question gets the session only if it is outside a transaction, as far as the database said, and has not failed.
+abbrev pub IsPutBack : Session → (new : Link) (before after : List Exchange) → Type 0
+IsPutBack session new before after =
+  cond (is_ready session) ((new.session ≡ Some session) × (before ≡ after)) ((new.session ≡ None) × Ends session before after)
+
+-- @req REQ-WEB-008, REQ-DB-004
+-- The handler is told what the database answered to its question, on the connection that was there or on a new one.
+abbrev pub AnswersBy : (old new : Link) (before after : List Exchange) → Question → Told → Type 0
+AnswersBy old new before after question told =
+  SameLink old new
+    × (((reason : OpenFailure) × (told ≡ Err (NotOpened reason)) × (new.session ≡ None) × Reaches old before after (Err reason))
+      ⊎ ((session heard : Session) × (opened answered : List Exchange) × (result : Result (Answer × Status) QueryFailure)
+        × Reaches old before opened (Ok session)
+        × AnsweredIn session heard question.limit opened answered (ask question.statement.text question.statement.arguments question.limit) result
+        × (told ≡ told_by result) × IsPutBack heard new answered after))
+
+-- @req REQ-WEB-008, REQ-DB-004
+-- What it may have done at any time until the handler is told the answer: it opens a session if there is none, asks the
+-- question on it, and closes it if the next question must not get it.
+abbrev pub IsAnswering : Link → Question → (before calls : List Exchange) → Type 0
+IsAnswering link question before calls =
+  ((link.session ≡ None) × Connects link before calls)
+    ⊎ ((session : Session) × (opened : List Exchange) × Reaches link before opened (Ok session)
+      × (AsksIn session opened calls (ask question.statement.text question.statement.arguments question.limit)
+        ⊎ ((heard : Session) × (answered : List Exchange) × (result : Result (Answer × Status) QueryFailure)
+          × AnsweredIn session heard question.limit opened answered (ask question.statement.text question.statement.arguments question.limit) result
+          × (is_ready heard ≡ false) × Departs heard answered calls)))
+
+-- It takes leave of the database and closes the socket, if there is a session, and otherwise makes no call.
+abbrev pub HasEnded : Link → (before after : List Exchange) → Type 0
+HasEnded link before after = elim link.session [ None ↦ before ≡ after | Some session ↦ Ends session before after ]
+
+-- The same, at any moment on the way.
+abbrev pub IsEnding : Link → (before calls : List Exchange) → Type 0
+IsEnding link before calls = elim link.session [ None ↦ before ≡ calls | Some session ↦ Departs session before calls ]
+
+abbrev pub address_in : Option Link → Option Bytes
+address_in None = None
+address_in (Some link) = Some (address_of link)
+
+-- The server connects to no other database than the configured one.
+abbrev pub IsConfigured : Option Link → (database : Option Bytes) → Type 0
+IsConfigured link database = (address : Bytes) → address_in link ≡ Some address → database ≡ Some address
+
+abbrev pub HasLinkIn : Option Link → List Exchange → Type 0
+HasLinkIn None _ = ⊤
+HasLinkIn (Some link) calls = HasLink link calls
+
+-- @req REQ-APP-002
+-- It has not connected yet, so nothing that the program did before can have changed where its connection goes.
+abbrev pub IsUnopened : Option Link → Type 0
+IsUnopened None = ⊤
+IsUnopened (Some link) = link.session ≡ None
+
+-- As `AnswersBy`, for a server that may have no database.
+abbrev pub AnswersIn : (old new : Option Link) (before after : List Exchange) → Question → Told → Type 0
+AnswersIn None new before after _ told = (told ≡ Err NoDatabase) × (new ≡ None) × (after ≡ before)
+AnswersIn (Some old) new before after question told = (link : Link) × (new ≡ Some link) × AnswersBy old link before after question told
