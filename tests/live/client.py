@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
 PATIENCE = 60
+LONGEST_CONNECTION = 180
+MOST_UNREAD = 1 << 24
 GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
 STATUS_LINE = re.compile(rb"HTTP/1\.1 (\d{3}) [\t \x21-\x7e]*")
 FIELD = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[\t ]*((?:[\x21-\x7e](?:[\t \x21-\x7e]*[\x21-\x7e])?)?)[\t ]*")
@@ -41,12 +43,14 @@ def first_response(written, method):
         raise BadResponse("fields that the server never writes {!r}".format(lines))
     if not DATE.fullmatch(named.get(b"date", [b"Thu, 01 Jan 1970 00:00:00 GMT"])[0]):
         raise BadResponse("malformed Date {!r}".format(lines))
-    status, size, length = int(status[1]), end + 4, 0
-    if status >= 200 and method != b"HEAD":
-        stated = named.get(b"content-length", [b""])[0]
-        if not re.fullmatch(rb"\d{1,18}", stated):
-            raise BadResponse("no usable Content-Length {!r}".format(lines))
-        length = int(stated)
+    status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
+    if status != 100 and not 200 <= status <= 599:
+        raise BadResponse("unexpected status {}".format(status))
+    if stated is not None and (status == 100 or not re.fullmatch(rb"\d{1,9}", stated)):
+        raise BadResponse("unusable Content-Length {!r}".format(lines))
+    if stated is None and status != 100 and method != b"HEAD":
+        raise BadResponse("no Content-Length {!r}".format(lines))
+    length = 0 if status == 100 or method == b"HEAD" else int(stated)
     if len(written) < size + length:
         return None
     return Response(status, named.get(b"connection") == [b"close"], bytes(written[size : size + length])), size + length
@@ -57,6 +61,7 @@ class Connection:
         self.socket = socket.create_connection(("127.0.0.1", port), timeout=PATIENCE)
         self.socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.received = bytearray()
+        self.deadline = time.monotonic() + LONGEST_CONNECTION
 
     def __enter__(self):
         return self
@@ -74,6 +79,8 @@ class Connection:
             if found:
                 del self.received[: found[1]]
                 return found[0]
+            if len(self.received) > MOST_UNREAD or time.monotonic() > self.deadline:
+                raise BadResponse("no end: {!r}".format(bytes(self.received[:200])))
             try:
                 some = self.socket.recv(65536)
             except ConnectionResetError:
@@ -88,16 +95,18 @@ class Connection:
         self.send(request)
         return self.response(method)
 
-    def rest(self, methods=()):
-        """The final responses up to the end, where `methods` are those of the first requests."""
+    def rest(self, methods=(), most=10000):
+        """All responses up to the end, where `methods` are those of the first requests."""
         methods, found = iter(methods), []
         method = next(methods, b"GET")
         while True:
             response = self.response(method)
             if response is None:
                 return found
-            if response.status >= 200:
-                found.append(response)
+            found.append(response)
+            if len(found) > most:
+                raise BadResponse("more than {} responses, first {}".format(most, found[:5]))
+            if response.status != 100:
                 method = next(methods, b"GET")
 
 
@@ -129,8 +138,8 @@ class Server:
         self.process.kill()
         self.process.wait()
 
-    def exchange(self, *pieces, methods=(), pause=0.0, ends=True):
-        """The final responses to the pieces, until the server closes the connection."""
+    def exchange(self, *pieces, methods=(), most=10000, pause=0.0, ends=True):
+        """The responses to the pieces, until the server closes the connection."""
         with self.connect() as connection:
             try:
                 for piece in pieces:
@@ -142,4 +151,4 @@ class Server:
             except OSError as error:
                 if error.errno not in GONE:
                     raise
-            return connection.rest(methods)
+            return connection.rest(methods, most)

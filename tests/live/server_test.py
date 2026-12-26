@@ -177,13 +177,16 @@ class WithShortTimes(ServerTest):
             self.assertGreater(served_meanwhile, 0)
 
     def test_gives_a_client_that_sends_slowly_no_more_time(self):
+        started = time.monotonic()
         with self.server.connect() as connection, selectors.DefaultSelector() as pending:
-            started = time.monotonic()
             connection.send(b"GET / HTTP/1.1\r\nX: ")
             pending.register(connection.socket, selectors.EVENT_READ)
             while not pending.select(timeout=0.2):
                 self.assertLess(time.monotonic() - started, self.watchdog)
-                connection.send(b"a")
+                try:
+                    connection.send(b"a")
+                except OSError as error:
+                    self.assertIn(error.errno, GONE)
             self.assertGreaterEqual(time.monotonic() - started, self.seconds)
             self.assertEqual(connection.rest(), [refused(408)])
 
@@ -191,19 +194,21 @@ class WithShortTimes(ServerTest):
         requests = GET * 1000
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
-            started, sent, is_connected, blocked = time.monotonic(), 0, True, 0
-            while is_connected:
+            started, sent, was_blocked, served_meanwhile = time.monotonic(), 0, False, 0
+            while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
                     sent = (sent + idle.socket.send(requests[sent:])) % len(requests)
+                    was_blocked = False
                 except BlockingIOError:
-                    blocked += 1
+                    served_meanwhile += was_blocked
+                    was_blocked = True
                     time.sleep(0.05)
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
-                    is_connected = False
+                    break
                 self.assertEqual(other.ask(GET), GREETING)
-            self.assertGreater(blocked, 0)
+            self.assertGreater(served_meanwhile, 0)
 
 
 class StrictClient(unittest.TestCase):
@@ -212,6 +217,12 @@ class StrictClient(unittest.TestCase):
         for fields in (b"", b"Content-Length: -40\r\n", b"Content-Length: 0\r\ncontent-length: 14\r\n", b"Content-Length : 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"GET")
+
+        for head in (b"HTTP/1.1 101 Switching Protocols\r\n", b"HTTP/1.1 000 No\r\n", b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
+            with self.assertRaises(BadResponse):
+                first_response(head + b"\r\n", b"GET")
+        with self.assertRaises(BadResponse):
+            first_response(start + b"Content-Length: a\r\n\r\n", b"HEAD")
 
     def test_waits_for_the_whole_response(self):
         whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nDate: Sat, 26 Dec 2026 00:00:00 GMT\r\n\r\nab"

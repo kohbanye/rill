@@ -30,12 +30,15 @@ SIZE = re.compile(rb"[0-9A-Fa-f]+")
 EXTENSIONS = re.compile(rb"(?:[\t ]*;[\t ]*%s(?:[\t ]*=[\t ]*(?:%s|%s))?)*" % (TOKEN, TOKEN, QUOTED))
 
 
+CONTINUE = ()
+
+
 @dataclass
 class Expected:
-    """The method, target and body of each request that is answered in turn, whether the last of them ends the connection, and
-    the status of a refusal that follows them."""
+    """The method, target and body of each request that is answered in turn, or CONTINUE for a `100 Continue` before it.
+    Whether the last request ends the connection, and the status of a refusal that follows."""
 
-    requests: List[Tuple[bytes, bytes, bytes]] = field(default_factory=list)
+    answered: List[Tuple[bytes, ...]] = field(default_factory=list)
     closes: bool = False
     status: Optional[int] = None
     certain: bool = True
@@ -151,8 +154,8 @@ def dechunk(stream, at, most):
         at += length + 2
 
 
-def request_at(stream, at, most_body):
-    """The request that starts at `at`, where the next one starts, and whether the connection ends in between."""
+def request_at(stream, at, most_body, answered):
+    """Adds what is answered to the request at `at`. Gives where the next one starts, and whether the connection ends before."""
     while stream[at : at + 2] == b"\r\n":
         at += 2
     line, at = line_at(stream, at, REQUEST_LINE)
@@ -175,15 +178,18 @@ def request_at(stream, at, most_body):
         raise Refused(501)
     if not fits(method, target):
         raise Refused(400)
+    if length != "chunked" and length > most_body:
+        raise Refused(413)
+    if length and not is_http10 and b"100-continue" in elements(named(b"expect")):
+        answered.append(CONTINUE)
     if length == "chunked":
         body, at = dechunk(stream, at, most_body)
-    elif length > most_body:
-        raise Refused(413)
     elif at + length > len(stream):
         raise CutOff(certain=True)
     else:
         body, at = stream[at : at + length], at + length
-    return (method, target, body), at, is_http10 or b"close" in elements(named(b"connection"))
+    answered.append((method, target, body))
+    return at, is_http10 or b"close" in elements(named(b"connection"))
 
 
 def expect(stream, most_body):
@@ -191,8 +197,7 @@ def expect(stream, most_body):
     expected, at = Expected(), 0
     try:
         while not expected.closes and not EMPTY_LINES.fullmatch(stream, at):
-            request, at, expected.closes = request_at(stream, at, most_body)
-            expected.requests.append(request)
+            at, expected.closes = request_at(stream, at, most_body, expected.answered)
     except Refused as refused:
         expected.status = refused.status
     except CutOff as cut:

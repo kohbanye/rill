@@ -4,7 +4,8 @@
 The server is `echo_server`, so its answers show what it took for a request. For each stream, it has to answer the requests
 that are whole and valid, each once and in order, and no others. Then it closes the connection, after a refusal if one is
 due. It has to do the same when the stream comes in pieces. If the stream ends in the middle of a line, `reference.py`
-doesn't tell whether a refusal is due, and the server may do either.
+doesn't tell whether a refusal is due, and the server may do either. Most requests
+have a target of their own, so that a swapped or repeated answer shows. The answer to a HEAD shows nothing. The pieces are what the client writes; TCP may join them.
 
 It only sees what comes over TCP: nothing guides it to new branches of the parser, and all input stays far below the
 limits on heads.
@@ -17,7 +18,7 @@ import random
 import sys
 
 from client import BadResponse, Response, Server
-from reference import expect
+from reference import CONTINUE, expect
 
 MOST_BODY = 64
 REFUSED = Response(400, True, b"")
@@ -67,12 +68,12 @@ def chunked(random):
     for _ in range(random.randrange(4)):
         data = random.choice([b"a", b"hello", b"0\r\n\r\n", GET, bytes(random.randrange(1, 40))])
         size = random.choice([b"%x", b"%X", b"0%x"]) % len(data)
-        body += size + random.choice(EXTENSIONS) + b"\r\n" + data + b"\r\n"
+        body += size + random.choice(EXTENSIONS) + b"\r\n" + data + random.choice([b"\r\n"] * 30 + [b"\n", b"ab", b"\r\r", b""])
     trailers = random.choice([b""] * 6 + [b"A: b\r\n", b"Content-Length: 5\r\n", b"A : b\r\n"])
     return body + random.choice([b"0", b"0", b"00"]) + random.choice(EXTENSIONS) + b"\r\n" + trailers + b"\r\n"
 
 
-def request(random):
+def request(random, number):
     def usual(first, others, odds=10):
         return random.choice(others) if random.randrange(odds) == 0 else first
 
@@ -91,7 +92,7 @@ def request(random):
         fields.append((name, random.choice(NAMES[name])))
     random.shuffle(fields)
     lines = b"".join(spelled(random, name) + value + usual(b"\r\n", [b"\n", b" \r\n", b"\r\r\n"], 60) for name, value in fields)
-    line = usual(b"POST", METHODS) + b" " + usual(b"/", TARGETS) + b" " + usual(b"HTTP/1.1", VERSIONS) + b"\r\n"
+    line = usual(b"POST", METHODS) + b" " + usual(b"/%d" % number, TARGETS) + b" " + usual(b"HTTP/1.1", VERSIONS, 5) + b"\r\n"
     return usual(b"", [b"\r\n", b"\r\n\r\n", b"\n", b" "], 12) + line + lines + b"\r\n" + body
 
 
@@ -115,7 +116,7 @@ def damage(random, stream):
 
 
 def stream_of(random):
-    stream = b"".join(request(random) for _ in range(random.randrange(1, 5)))
+    stream = b"".join(request(random, number) for number in range(random.randrange(1, 5)))
     if random.randrange(2):
         stream = damage(random, stream)
     if random.randrange(10) == 0:
@@ -124,25 +125,30 @@ def stream_of(random):
 
 
 def in_pieces(random, stream):
-    cuts = sorted(random.randrange(len(stream) + 1) for _ in range(random.randrange(1, 6)))
+    if len(stream) < 2:
+        return [stream]
+    cuts = sorted(random.randrange(1, len(stream)) for _ in range(random.randrange(1, 6)))
     return [stream[start:end] for start, end in zip([0, *cuts], [*cuts, len(stream)]) if start < end]
 
 
 def fault(server, stream, pieces):
     """What the server does wrong with a stream, or None."""
     expected = expect(stream, MOST_BODY)
-    methods = [method for method, _, _ in expected.requests]
-    wanted = [
-        Response(200, False, b"" if method == b"HEAD" else method + b" " + target + b"\n" + body)
-        for method, target, body in expected.requests
-    ]
+    methods = [answered[0] for answered in expected.answered if answered != CONTINUE]
+    wanted = []
+    for answered in expected.answered:
+        if answered == CONTINUE:
+            wanted.append(Response(100, False, b""))
+        else:
+            method, target, body = answered
+            wanted.append(Response(200, False, b"" if method == b"HEAD" else method + b" " + target + b"\n" + body))
     if expected.closes:
         wanted[-1] = wanted[-1]._replace(closes=True)
     if expected.status:
         wanted.append(REFUSED._replace(status=expected.status))
     allowed = [wanted] if expected.certain else [wanted, wanted + [REFUSED]]
     for sent in ([stream], pieces):
-        found = server.exchange(*sent, methods=methods, pause=0.0 if len(sent) == 1 else 0.0005)
+        found = server.exchange(*sent, methods=methods, most=len(wanted) + 1, pause=0.0 if len(sent) == 1 else 0.0005)
         if found not in allowed:
             return "{} instead of {} when it came as {} pieces".format(found, wanted, len(sent))
         allowed = [found]
@@ -171,7 +177,7 @@ def main():
                 print("seed {}, stream {}: {}\n{!r}".format(arguments.seed, number, found, stream))
                 return 1
             expected = expect(stream, MOST_BODY)
-            served += len(expected.requests)
+            served += sum(answered != CONTINUE for answered in expected.answered)
             refused += expected.status is not None
     finally:
         server.stop()

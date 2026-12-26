@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
-CHECKED_DIRECTORIES = ["packages", "examples", "tools", "integration-tests", "benchmarks"]
+CHECKED_DIRECTORIES = ["packages", "examples", "experiments", "tests", "tools", "integration-tests", "benchmarks"]
 
 SKIPPED_PROOFS = re.compile(r"\b(proved\s*=\s*False|unproved\s*=)")
 AXIOM_LIST = re.compile(r"axioms\s*=\s*\[([^\]]*)\]", re.S)
