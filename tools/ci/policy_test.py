@@ -32,8 +32,8 @@ class PolicyTest(unittest.TestCase):
     def test_finds_stubs(self):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
-            passing=["// todo!()", "requires {\n    -- todo!()\n    a }", "todo != 1", "my_todo!()"],
-            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "--x; todo!()", "/*\n// */ todo!()"],
+            passing=["// todo!()", "todo != 1", "my_todo!()"],
+            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "-- x; todo!()", "/*\n// */ todo!()"],
         )
 
     def test_names_the_line(self):

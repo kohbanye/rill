@@ -13,7 +13,7 @@ REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/~&+;]|to|through|and|or)\s*(?:[A-Z]*-)?\d))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—→:/~&+;]|to|through|and|or)\s*(?:[A-Z]*-)?\d))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
@@ -47,12 +47,12 @@ class Report:
 
 
 def read_requirements(report):
-    requirements = {}
+    requirements, explains_methods = {}, False
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
         cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
         is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
-        explains_a_method = len(cells) == 3 and cells[0] in METHODS | {"Method"}
-        if "|" not in line or cells == HEADER or is_rule or explains_a_method:
+        explains_methods = "|" in line and (explains_methods or cells[0] == "Method")
+        if "|" not in line or cells == HEADER or is_rule or explains_methods:
             continue
         requirement_id, *cells = cells
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)
@@ -77,7 +77,7 @@ def searched_files():
             subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
         for name in files:
             path = Path(directory) / name
-            if (path.suffix in SEARCHED_SUFFIXES or name == "BUILD") and path not in (REQUIREMENTS, Path(__file__).resolve()):
+            if (path.suffix in SEARCHED_SUFFIXES or name == "BUILD") and path != Path(__file__).resolve():
                 yield path
 
 
@@ -86,6 +86,8 @@ def cited_in(line, is_prose=False):
     cited, malformed = [], []
     for tag in REQ_TAG.finditer(line):
         text = tag.group(1)
+        if is_prose and line[: tag.start()].endswith("`"):
+            text = text.split("`")[0] + "`"
         if is_prose and NAMES_THE_FORM.match(text):
             continue
         citation = CITATION.match(text)

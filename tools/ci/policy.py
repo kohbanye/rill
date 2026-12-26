@@ -14,7 +14,7 @@ PANIC_FREE_DEFAULT = re.compile(
     r"""(?:[ \t]*(?:#!\[\w+(?:\("[^"\n]*"\))?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*(?://|--(?=\s))(?!.*\*/).*", re.M)
+WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*\*/).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
