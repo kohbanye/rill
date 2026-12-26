@@ -21,7 +21,7 @@ class CitedIn(unittest.TestCase):
         for text in (
             "", "REQ-WEB-99", "REQ-WEB-0011", "REQ-web-001", "req-web-001", "REQ_WEB-001", "REQ-WEB-001a", "REQ-AREA-NNN", "WEB-001",
             "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002", "REQ-DB-001 .. 003", "REQ-DB-001…003", "REQ-DB-001 to 003", "REQ-DB-001 to DB-003", "REQ-DB-001~003", "REQ-DB-001:003", "REQ-DB-001 to 003 for queries", "REQ-DB-001 and DB-002 for queries", "REQ-DB-001 – 003 for queries",
-            "REQ-DB-001 (request) REQ-DB-002 (response)", "REQ-DB-001 (request) through 003 (response)", "REQ-DB-001 (request),", "REQ-DB-001; see DB-002", "REQ-DB-001 (request), REQ-DB-02", "REQ-DB-001 (request), DB-002 (response)", "REQ-DB-001 (request), 002 (response)", "REQ-DB-001 (request, REQ-DB-002 (response)", "REQ-DB-001–999 apply here", "REQ-DB-001–03", "REQ-DB-001 to DB-99", "REQ-DB-001→003", "REQ-DB-001->003", "REQ-DB-001 -> 003", "REQ-DB-001 -> DB-003", "REQ-DB-001 + DB-002", "REQ-DB-001; DB-002", "REQ-DB-001 through -003", "REQ-DB-001 and DB-002", "REQ-DB-001–DB-003",
+            "REQ-DB-001 (request) REQ-DB-002 (response)", "REQ-DB-001 (request) through 003 (response)", "REQ-DB-001 (request),", "REQ-DB-001; see DB-002", "REQ-DB-001 (request), REQ-DB-02", "REQ-DB-001 (request), DB-002 (response)", "REQ-DB-001 (request), 002 (response)", "REQ-DB-001, 002", "REQ-DB-001,002", "REQ-DB-001 (request, REQ-DB-002 (response)", "REQ-DB-001–999 apply here", "REQ-DB-001–03", "REQ-DB-001 to DB-99", "REQ-DB-001→003", "REQ-DB-001->003", "REQ-DB-001 -> 003", "REQ-DB-001 -> DB-003", "REQ-DB-001 + DB-002", "REQ-DB-001; DB-002", "REQ-DB-001 through -003", "REQ-DB-001 and DB-002", "REQ-DB-001–DB-003",
         ):
             tag = "{} {}".format(TAG, text).strip()
             self.assertEqual(cited_in("-- " + tag)[1], [tag])
@@ -47,12 +47,15 @@ class CitedIn(unittest.TestCase):
     def test_reads_a_list_with_remarks(self):
         self.assertEqual(cited_in("-- {} REQ-DB-001 (request), REQ-DB-002 (response)".format(TAG)), (["REQ-DB-001", "REQ-DB-002"], []))
 
+    def test_reads_past_many_parentheses(self):
+        self.assertEqual(cited_in(TAG + " REQ-DB-001 " + "(" * 2000 + ")" * 2000), (["REQ-DB-001"], []))
+
     def test_reads_a_comment_without_spaces(self):
         self.assertEqual(cited_in("{-" + TAG + " REQ-DB-001-}"), (["REQ-DB-001"], []))
         self.assertEqual(cited_in("{-" + TAG + " REQ-DB-001, REQ-DB-002-}"), (["REQ-DB-001", "REQ-DB-002"], []))
 
     def test_lets_numbers_follow(self):
-        for text in (": 2xx responses", ": 404 Not Found", " — 100 Continue", " — 404 (Not Found)", ": UTF-8 validation", ": SHA-256 of a file", " and SHA-256", " — 3-digit codes", " - 404 Not Found", " and 16 more", " - 1 byte", " — 400, 413, 415 and 422", " — 405, not 404", ": -0 decodes as zero", ": 01 is not JSON", " — -0 and 01", " (as REQ-DB-002 (a) says)", " for the head; see REQ-DB-002 for the target"):
+        for text in (": 2xx responses", ": 404 Not Found", " — 100 Continue", " — 404 (Not Found)", ": UTF-8 validation", ": SHA-256 of a file", " and SHA-256", " — 3-digit codes", " - 404 Not Found", " and 16 more", " - 1 byte", " — 400, 413, 415 and 422", " — 405, not 404", ": -0 decodes as zero", ": 01 is not JSON", " for more than 1,000 pieces", " — 1,001 bytes", " — -0 and 01", " (as REQ-DB-002 (a) says)", " for the head; see REQ-DB-002 for the target"):
             self.assertEqual(cited_in("-- {} REQ-DB-001{}".format(TAG, text)), (["REQ-DB-001"], []))
 
     def test_is_not_misled_by_an_address(self):
@@ -67,6 +70,8 @@ class CitedIn(unittest.TestCase):
         self.assertEqual(cited_in("`{0}` tags: `{0} REQ-AREA-NNN`, or `{0} REQ-...`".format(TAG), is_prose=True), ([], []))
         self.assertEqual(cited_in("See `{} REQ-DB-001` and `REQ-DB-002`.".format(TAG), is_prose=True), (["REQ-DB-001"], []))
         self.assertEqual(len(cited_in("`{} REQ-DB-001 REQ-DB-002`".format(TAG), is_prose=True)[1]), 1)
+        for line in ("See {}`REQ-DB-001` here.", "See `{}`REQ-DB-001` here."):
+            self.assertEqual(len(cited_in(line.format(TAG), is_prose=True)[1]), 1)
         for text in ("", " REQ-WEB-99", " WEB-001", " REQ.WEB.001", " REQ-AREA-NNN"):
             self.assertEqual(len(cited_in("-- " + TAG + text, is_prose=True)[1]), 1)
 

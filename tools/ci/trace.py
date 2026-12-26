@@ -24,11 +24,11 @@ WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?:(?<![\w@/])|(?<=//))@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
-LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d|\b" + AREA + r"-\d|(?:[,;&/]|\band|\bor)\s*0\d\d(?!\w)")
+LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d|\b" + AREA + r"-\d|(?:(?<!\d),|[;&/]|\band|\bor)\s*0\d\d(?!\w)")
 SEE_ALSO = re.compile(r"\bsee\s+" + REQUIREMENT_ID + ENDS)
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 REMARK = re.compile(r"\([^()]*\)")
-NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
+NAMES_THE_FORM = re.compile(r"`(?!\w)|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -91,8 +91,9 @@ def searched_files():
 
 
 def without_remarks(text):
-    shorter = REMARK.sub(" ", text)
-    return text if shorter == text else without_remarks(shorter)
+    while REMARK.search(text):
+        text = REMARK.sub(" ", text)
+    return text
 
 
 def cited_in(line, is_prose=False):
@@ -101,7 +102,7 @@ def cited_in(line, is_prose=False):
     for tag in REQ_TAG.finditer(line):
         text = without_remarks(tag.group(1))
         if is_prose and line[: tag.start()].endswith("`"):
-            text = text.split("`")[0] + "`"
+            text = re.match(r"[^`]*(?:`\w?)?", text).group()
         if is_prose and NAMES_THE_FORM.match(text):
             continue
         citation = CITATION.match(text)
