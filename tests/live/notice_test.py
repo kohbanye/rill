@@ -87,19 +87,19 @@ class NoticeTest(unittest.TestCase):
 
     def test_refuses_all_but_the_editor(self):
         with self.serving() as server, self.client(server) as client:
-            for sent, challenge in (
-                ([], NOT_SENT),
-                (["Basic " + self.token], NOT_SENT),
-                (["Bearer " + self.token] * 2, NOT_SENT),
-                (["Bearer"], NOT_SENT),
-                (["Bearer" + self.token], NOT_SENT),
-                (["BearerX " + self.token], NOT_SENT),
-                (["Bearer " + self.token[:-1]], NOT_VALID),
-                (["Bearer " + self.token + "0"], NOT_VALID),
-                (["Bearer " + self.token[:-1] + "g"], NOT_VALID),
-                (["Bearer g" + self.token[1:]], NOT_VALID),
+            for case, sent, challenge in (
+                ("nothing", [], NOT_SENT),
+                ("another scheme", ["Basic " + self.token], NOT_SENT),
+                ("twice", ["Bearer " + self.token] * 2, NOT_SENT),
+                ("no token", ["Bearer"], NOT_SENT),
+                ("no space", ["Bearer" + self.token], NOT_SENT),
+                ("a longer scheme", ["BearerX " + self.token], NOT_SENT),
+                ("one byte less", ["Bearer " + self.token[:-1]], NOT_VALID),
+                ("one byte more", ["Bearer " + self.token + "0"], NOT_VALID),
+                ("another last byte", ["Bearer " + self.token[:-1] + "g"], NOT_VALID),
+                ("another first byte", ["Bearer g" + self.token[1:]], NOT_VALID),
             ):
-                with self.subTest(sent=[value.replace(self.token, "TOKEN") for value in sent]):
+                with self.subTest(case):
                     body = content("mine")
                     client.putrequest("PUT", "/notice")
                     client.putheader("Content-Type", "application/json")
