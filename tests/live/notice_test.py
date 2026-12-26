@@ -91,8 +91,9 @@ class NoticeTest(unittest.TestCase):
                 ([], NOT_SENT),
                 (["Basic " + self.token], NOT_SENT),
                 (["Bearer " + self.token] * 2, NOT_SENT),
-                (["Bearer"], NOT_VALID),
-                (["Bearer" + self.token], NOT_VALID),
+                (["Bearer"], NOT_SENT),
+                (["Bearer" + self.token], NOT_SENT),
+                (["BearerX " + self.token], NOT_SENT),
                 (["Bearer " + self.token[:-1]], NOT_VALID),
                 (["Bearer " + self.token + "0"], NOT_VALID),
                 (["Bearer " + self.token[:-1] + "g"], NOT_VALID),
@@ -178,7 +179,7 @@ class NoticeTest(unittest.TestCase):
         with self.serving() as server, self.client(server) as client:
             status, fields, body = self.ask(client, "GET", "/openapi.json")
             self.assertEqual((status, fields["Content-Type"]), (200, "application/json"))
-            self.assertEqual(json.loads(body), DOCUMENT)
+            self.assertEqual(body, json.dumps(DOCUMENT, separators=(",", ":")).encode())
 
     def test_does_not_start_with_a_wrong_setting(self):
         for settings, told in (
