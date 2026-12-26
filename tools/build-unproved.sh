@@ -20,6 +20,8 @@ standard=(core os access heap global alloc std)
 own_libraries="filter('^//', kind('_library rule', deps($target))) except filter('[.]tests$', deps($target))"
 libraries=$(bazel query --order_output=deps "$own_libraries" | tac)
 direct=$(bazel query "labels(deps, $target)")
+main=$(bazel query "labels(root, $target)")
+main=${main#//}
 read -r -d "" -a libraries <<< "$libraries" || true
 read -r -d "" -a direct <<< "$direct" || true
 
@@ -35,4 +37,4 @@ for label in "${libraries[@]}"; do
 done
 "$rattle" build --unproved --crate-name "$name" --output "$output" \
   --library-crates "$(IFS=,; echo "${standard[*]}")" \
-  "${crates[@]}" "$name=$directory/src/main.rt,$(IFS=,; echo "${direct[*]##*:}")"
+  "${crates[@]}" "$name=${main/://},$(IFS=,; echo "${direct[*]##*:}")"

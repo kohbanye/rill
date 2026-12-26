@@ -36,6 +36,8 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header Connection "";
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
@@ -46,7 +48,7 @@ server {
 - `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
 - Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
 - Rill writes no `Date` field yet. nginx writes its own.
-- Rill gives an application the `X-Forwarded-*` fields as the client or proxy sent them, and does nothing with them itself.
+- Rill gives an application the `X-Forwarded-*` fields as the client or proxy sent them, and does nothing with them itself. An application may trust only fields that the proxy sets or removes. The `proxy_set_header` lines of a `location` replace all those of the blocks around it, so repeat here any that you set there.
 
 ## Under a supervisor
 
