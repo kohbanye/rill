@@ -10,6 +10,8 @@ back what it is told, and can go away and come back.
 import contextlib
 import json
 import secrets
+import signal
+import sys
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +25,9 @@ LIST = b"GET /notes HTTP/1.1\r\nHost: a\r\n\r\n"
 HEALTH = b"GET /health HTTP/1.1\r\nHost: a\r\n\r\n"
 ADDED = Response(204, False, b"")
 UNAVAILABLE = Response(503, False, b"")
+FULL = Response(409, False, b"")
 WAIT = 2
+PATIENCE = 60
 
 
 def add(text):
@@ -46,11 +50,11 @@ class NotesTest(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def serving(self):
-        """A server that has to run until the end of the test."""
+    def serving(self, wait=WAIT):
+        """A server that has to run until the end of the test. It gives up a database that is silent for `wait` seconds."""
         server = Server(
             NOTES, DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=self.password,
-            DB_WAIT_SECONDS=WAIT,
+            DB_WAIT_SECONDS=wait,
         )
         try:
             yield server
@@ -71,6 +75,13 @@ class NotesTest(unittest.TestCase):
     def assert_is_outside_transactions(self):
         states = self.database.ask("SELECT state FROM pg_stat_activity WHERE usename = 'notes'")
         self.assertEqual(states, "idle")
+
+    def wait_for_blocked(self, count):
+        """Until so many sessions of the servers wait for a lock."""
+        deadline = time.monotonic() + PATIENCE
+        blocked = "SELECT count(DISTINCT pid) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted"
+        while self.database.ask(blocked) != str(count):
+            self.assertLess(time.monotonic(), deadline)
 
     def test_keeps_notes(self):
         texts = ["a", "", "it's \"quoted\" \\ $1; DROP TABLE note", "日本語 🦀", "\n\t\x01", "x" * 1000]
@@ -103,15 +114,18 @@ class NotesTest(unittest.TestCase):
 
         def client(server, name):
             added = []
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + PATIENCE
             with server.connect() as connection:
                 for number in range(20):
                     text, response = "{} {}".format(name, number), UNAVAILABLE
                     while response == UNAVAILABLE:
                         self.assertLess(time.monotonic(), deadline)
                         response = connection.ask(add(text))
-                    self.assertIn(response.status, (204, 409))
-                    added += [text] if response == ADDED else []
+                    if response == ADDED:
+                        added.append(text)
+                    else:
+                        self.assertEqual(response, FULL)
+                        self.assertEqual(len(self.kept()), MOST_NOTES)
             return added
 
         with self.serving() as one, self.serving() as other, ThreadPoolExecutor(6) as clients:
@@ -120,10 +134,29 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(len(added), MOST_NOTES)
         self.assertCountEqual(self.kept(), added)
 
+    def test_adds_one_note_when_two_servers_have_counted_the_same(self):
+        """Both see room for one more, and none can add before both have counted."""
+        self.database.ask(
+            "INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES - 1),
+            "CREATE OR REPLACE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN NEW; END $$",
+            "CREATE TRIGGER waits BEFORE INSERT ON note FOR EACH ROW EXECUTE FUNCTION wait()",
+        )
+        with self.serving(PATIENCE) as one, self.serving(PATIENCE) as other, one.connect() as first, other.connect() as second:
+            with self.database.holding("SELECT pg_advisory_xact_lock(1)"):
+                first.send(add("new"))
+                second.send(add("new"))
+                self.wait_for_blocked(2)
+            answers = {first: first.response(), second: second.response()}
+            self.assertCountEqual(answers.values(), [ADDED, UNAVAILABLE])
+            for connection in answers:
+                self.assertEqual(connection.ask(add("newer")), FULL)
+        self.assertCountEqual(self.kept(), ["old"] * (MOST_NOTES - 1) + ["new"])
+
     def test_rolls_back_when_there_is_no_room(self):
         self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
         with self.serving() as server, server.connect() as connection:
-            self.assertEqual(connection.ask(add("new")), Response(409, False, b""))
+            self.assertEqual(connection.ask(add("new")), FULL)
             self.assert_is_outside_transactions()
             self.assertEqual(self.kept(), ["old"] * MOST_NOTES)
             self.database.ask("DELETE FROM note")
@@ -139,9 +172,12 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(self.kept(), ["after"])
 
     def test_tells_of_a_note_that_the_database_rolled_back(self):
-        """One fault shows at the INSERT, and one only at the COMMIT, after the INSERT was done."""
+        """One fault shows at the INSERT, and one only at the COMMIT, after the INSERT was done. A sequence keeps its next number
+        through a rollback, so it tells that its fault was reached."""
         self.database.ask(
-            "CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE 'refused'; END $$",
+            "DROP SEQUENCE IF EXISTS early, late", "CREATE SEQUENCE early", "CREATE SEQUENCE late",
+            "CREATE OR REPLACE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            " $$ BEGIN PERFORM nextval(TG_NAME::text::regclass); RAISE 'refused'; END $$",
             "CREATE TRIGGER early AFTER INSERT ON note FOR EACH ROW WHEN (NEW.text = 'early') EXECUTE FUNCTION refuse()",
             "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON note DEFERRABLE INITIALLY DEFERRED FOR EACH ROW"
             " WHEN (NEW.text = 'late') EXECUTE FUNCTION refuse()",
@@ -150,7 +186,9 @@ class NotesTest(unittest.TestCase):
             for text in ("early", "late"):
                 with self.subTest(text=text):
                     self.assertEqual(connection.ask(add(text)), UNAVAILABLE)
+                    self.assertEqual(self.database.ask("SELECT is_called FROM {}".format(text)), "t")
                     self.assertEqual(self.kept(), [])
+                    self.assert_is_outside_transactions()
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
 
@@ -193,19 +231,19 @@ class NotesTest(unittest.TestCase):
                 self.database.start()
 
     def test_gives_up_a_database_that_does_not_answer(self):
-        with self.serving() as server, server.connect() as connection, ThreadPoolExecutor(1) as other:
+        with self.serving() as server, server.connect() as connection:
             self.assert_lists(connection, [])
-            holding = other.submit(self.database.ask, "BEGIN; LOCK TABLE note; SELECT pg_sleep({}); COMMIT".format(3 * WAIT))
-            while self.database.ask("SELECT count(*) FROM pg_locks WHERE relation = 'note'::regclass AND granted") != "1":
-                self.assertFalse(holding.done())
-            started = time.monotonic()
-            self.assertEqual(connection.ask(add("lost")), UNAVAILABLE)
-            self.assertLess(time.monotonic() - started, 2 * WAIT)
-            holding.result()
+            with self.database.holding("LOCK TABLE note"):
+                started = time.monotonic()
+                connection.send(add("lost"))
+                self.wait_for_blocked(1)
+                self.assertEqual(connection.response(), UNAVAILABLE)
+                self.assertGreater(time.monotonic() - started, 0.9 * WAIT)
             self.assert_lists(connection, [])
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     unittest.main()

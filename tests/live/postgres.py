@@ -1,5 +1,7 @@
 """A PostgreSQL server of its own for a test, in a temporary directory, which nothing else uses."""
 
+import atexit
+import contextlib
 import os
 import secrets
 import shutil
@@ -30,12 +32,14 @@ def programs():
 
 class Postgres:
     """It listens on 127.0.0.1, and takes passwords by SCRAM-SHA-256 only. They are made anew for each one, and given to
-    programs in a way that other users can't see."""
+    programs in a way that other users can't see. Its owner asks it through a socket in its own directory, so never another
+    server that has taken the port."""
 
     def __init__(self):
         self.programs = programs()
         self.folder = Path(tempfile.mkdtemp(prefix="rill-postgres-"))
         self.process = None
+        atexit.register(self.remove)
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("PG")}
         password = secrets.token_hex(16)
         self.login = {"PGPASSWORD": password}
@@ -65,7 +69,7 @@ class Postgres:
             self.process = subprocess.Popen(
                 [
                     self.programs / "postgres", "-D", self.folder / "data", "-p", str(self.port), "-c", "listen_addresses=127.0.0.1",
-                    "-c", "unix_socket_directories=", "-c", "fsync=off",
+                    "-c", "unix_socket_directories={}".format(self.folder), "-c", "fsync=off",
                 ],
                 env=self.environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
@@ -94,12 +98,33 @@ class Postgres:
             if self.process and self.process.poll() is None:
                 self.stop()
         finally:
-            shutil.rmtree(self.folder)
+            shutil.rmtree(self.folder, ignore_errors=True)
+            atexit.unregister(self.remove)
+
+    def psql(self):
+        address = "host={} port={} user=owner dbname=postgres".format(self.folder, self.port)
+        return ["psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", address]
 
     def ask(self, *statements):
         """What `psql` prints for the statements, which its owner asks, each in a transaction of its own."""
-        address = "host=127.0.0.1 port={} user=owner dbname=postgres".format(self.port)
-        return self.run(
-            "psql", "--no-psqlrc", "--quiet", "--tuples-only", "--no-align", "--set=ON_ERROR_STOP=1", address,
-            given="".join(statement + ";\n" for statement in statements), **self.login,
-        ).strip()
+        return self.run(*self.psql(), given="".join(statement + ";\n" for statement in statements), **self.login).strip()
+
+    @contextlib.contextmanager
+    def holding(self, statement):
+        """A transaction that has done the statement, and is rolled back at the end."""
+        program, *arguments = self.psql()
+        session = subprocess.Popen(
+            [self.programs / program, *arguments], env=dict(self.environment, **self.login), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, encoding="utf-8",
+        )
+        try:
+            session.stdin.write("BEGIN;\n{};\n\\echo done\n".format(statement))
+            session.stdin.flush()
+            for line in session.stdout:
+                if line == "done\n":
+                    break
+            else:
+                raise RuntimeError("{} failed".format(statement))
+            yield
+        finally:
+            session.communicate(timeout=PATIENCE)
