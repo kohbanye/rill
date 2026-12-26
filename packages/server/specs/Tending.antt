@@ -20,8 +20,9 @@ pub record Tended : Type 0 where
   -- epoll will report the socket: for input, and for room to write as well if `sends`.
   pub is_armed : Bool
   pub sends : Bool
-  -- One of the two calls that arm was the wrong one. The other is to be tried.
-  pub is_mistaken : Bool
+  -- Of the two calls that arm, the one that adds the socket was the wrong one, or the one that changes what is there.
+  pub is_there : Bool
+  pub is_missing : Bool
   -- epoll can't watch the socket.
   pub is_refused : Bool
   -- The last wait reported the socket; and the server has read from it, or written to it, since.
@@ -32,8 +33,8 @@ pub record Tended : Type 0 where
 abbrev pub just_posed : Tended
 just_posed =
   record {
-    since = None; is_waking = false; is_due = false; is_armed = false; sends = false; is_mistaken = false; is_refused = false;
-    is_reported = false; has_read = false; has_written = false
+    since = None; is_waking = false; is_due = false; is_armed = false; sends = false; is_there = false; is_missing = false;
+    is_refused = false; is_reported = false; has_read = false; has_written = false
   }
 
 -- `wait` seconds have passed at `now`. So it is for a clock that went back.
@@ -52,36 +53,41 @@ abbrev pub after_waiting : (file : ℕ) → Exchange → Tended → Tended
 after_waiting file call it =
   let is_reported = is_reported_by file call in
   record it {
-    is_waking = true; is_armed = it.is_armed && not is_reported; is_mistaken = false; is_reported = is_reported; has_read = false;
+    is_waking = true; is_armed = it.is_armed && not is_reported; is_there = false; is_missing = false; is_reported = is_reported; has_read = false;
     has_written = false
   }
 
--- `ENOENT` or `EEXIST`: the socket is not there yet, or is there already.
-abbrev pub is_mistake : Exchange → Bool
-is_mistake call = elim call.result [ pos _ ↦ false | negsuc errno ↦ eqb errno 1 || eqb errno 16 ]
+-- `EEXIST` for the call that adds, and `ENOENT` for the other.
+abbrev pub is_mistake : (adds : Bool) → Exchange → Bool
+is_mistake adds call = elim call.result [ pos _ ↦ false | negsuc errno ↦ eqb errno (cond adds 16 1) ]
 
-abbrev pub after_arming : (sends : Bool) → Exchange → Tended → Tended
-after_arming sends call it =
+abbrev pub after_arming : (adds sends : Bool) → Exchange → Tended → Tended
+after_arming adds sends call it =
+  let is_wrong = is_mistake adds call in
+  let is_there = it.is_there || adds && is_wrong in
+  let is_missing = it.is_missing || not adds && is_wrong in
   record it {
-    is_armed = is_zero call; sends = sends; is_mistaken = is_mistake call;
-    is_refused = not (is_zero call) && (it.is_mistaken || not (is_mistake call))
+    is_armed = is_zero call; sends = sends; is_there = is_there; is_missing = is_missing;
+    is_refused = not (is_zero call) && (not is_wrong || is_there && is_missing)
   }
 
 -- Bytes that move start the time again. What epoll was told may no longer fit, so it has to be told again.
 abbrev pub after_moving : (is_silent_still reads : Bool) → Tended → Tended
 after_moving is_silent_still reads it =
   record it {
-    since = cond is_silent_still it.since None; is_due = is_silent_still && it.is_due; is_armed = false; is_mistaken = false; has_read = it.has_read || reads; has_written = it.has_written || not reads
+    since = cond is_silent_still it.since None; is_due = is_silent_still && it.is_due; is_armed = false; is_there = false; is_missing = false; has_read = it.has_read || reads; has_written = it.has_written || not reads
   }
 
 abbrev pub tended_by : (poller wait file : ℕ) → Exchange → Tended → Tended
 tended_by poller wait file call it =
   cond (reads_clock call) (elim (clock_answer call) [ Ok now ↦ at_reading wait now it | Err _ ↦ it ])
     (cond (waits poller call) (after_waiting file call it)
-      (cond (arms poller file false call) (after_arming false call it)
-        (cond (arms poller file true call) (after_arming true call it)
-          (cond (on "read" file call) (after_moving (is_empty (bytes_in file [ call ])) true it)
-            (cond (on "write" file call) (after_moving (is_empty (bytes_out file [ call ])) false it) it)))))
+      (cond (arms poller file true false call) (after_arming true false call it)
+        (cond (arms poller file true true call) (after_arming true true call it)
+          (cond (arms poller file false false call) (after_arming false false call it)
+            (cond (arms poller file false true call) (after_arming false true call it)
+              (cond (on "read" file call) (after_moving (is_empty (bytes_in file [ call ])) true it)
+                (cond (on "write" file call) (after_moving (is_empty (bytes_out file [ call ])) false it) it)))))))
 
 abbrev pub tended_since : (poller wait file : ℕ) → Tended → List Exchange → Tended
 tended_since _ _ _ it [] = it
@@ -98,15 +104,16 @@ abbrev pub is_given_up : (sends : Bool) → Tended → Bool
 is_given_up sends it = it.is_due && has_tried sends it || it.is_refused
 
 -- @req REQ-HTTP-025
--- Between two waits, the server reads once and writes once for a question, so that no database keeps it from its clients.
-abbrev pub may_listen : Tended → Bool
-may_listen it = not it.has_read
+-- Between two waits, the server reads once and writes once for a question, so that no database keeps it from its clients. It writes
+-- first if it can, so that nothing else that the database sends holds the question back.
+abbrev pub may_listen : (sends : Bool) → Tended → Bool
+may_listen sends it = not it.has_read && (not sends || it.has_written)
 
 abbrev pub may_send : Tended → Bool
 may_send it = not it.has_written
 
-abbrev pub may_arm : Tended → Bool
-may_arm it = not it.is_armed && not it.is_refused
+abbrev pub may_arm : (adds : Bool) → Tended → Bool
+may_arm adds it = not it.is_armed && not it.is_refused && not (cond adds it.is_there it.is_missing)
 
 -- @req REQ-HTTP-025
 -- The server may wait: epoll watches for what the question needs, the server has turned to the socket if the last wait reported it,

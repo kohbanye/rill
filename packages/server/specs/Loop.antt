@@ -35,8 +35,10 @@ pub record Peer : Type 0 where
   -- epoll watches the connection: for room to write if `writes`, and for input if not.
   pub is_watched : Bool
   pub writes : Bool
-  -- The application waits for the database to answer a request of this client, and epoll watches the connection for nothing. The
-  -- client's time does not run meanwhile.
+  -- epoll was told to watch the connection for nothing, and not told otherwise since.
+  pub is_unwatched : Bool
+  -- The same, and the server has written nothing since: the application waits for the database to answer a request of this client,
+  -- whose time does not run meanwhile.
   pub is_muted : Bool
   -- The client ended its input, or a call on the connection failed.
   pub is_spent : Bool
@@ -54,7 +56,7 @@ abbrev pub fresh : (accepted_at : ℕ) → Peer
 fresh accepted_at =
   record {
     accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; is_watched = false;
-    writes = false; is_muted = false; is_spent = false; has_read = false; has_written = false; is_still = false;
+    writes = false; is_unwatched = false; is_muted = false; is_spent = false; has_read = false; has_written = false; is_still = false;
     is_over = false; farewell = None
   }
 
@@ -180,7 +182,7 @@ abbrev pub after_write : Peer → (sent : Bytes) → (is_spent : Bool) → Peer
 after_write peer sent is_spent =
   let is_same = is_empty sent in
   let resting = record peer {
-    is_spent = is_spent; has_written = true;
+    is_muted = false; is_spent = is_spent; has_written = true;
     since = cond is_same peer.since None; is_over = is_same && peer.is_over;
     still_since = cond is_same peer.still_since None; is_still = is_same && peer.is_still
   } in
@@ -229,12 +231,15 @@ mutes poller file call =
   is_named "epoll_ctl_mod" call.request.name && same call.request.arguments [ poller, 3, file, 1 ]
     && same_parts call.request.sent [ event_once 0 file ]
 
--- epoll is to report input on `file` once, or room to write as well if `sends`.
-abbrev pub arms : (poller file : ℕ) → (sends : Bool) → Exchange → Bool
-arms poller file sends call =
-  (is_named "epoll_ctl_add" call.request.name && same call.request.arguments [ poller, 1, file, 1 ]
-      || is_named "epoll_ctl_mod" call.request.name && same call.request.arguments [ poller, 3, file, 1 ])
+-- epoll is to report input on `file` once, or room to write as well if `sends`. If `adds`, it does not watch the file yet.
+abbrev pub arms : (poller file : ℕ) → (adds sends : Bool) → Exchange → Bool
+arms poller file adds sends call =
+  is_named (cond adds "epoll_ctl_add" "epoll_ctl_mod") call.request.name && same call.request.arguments [ poller, cond adds 1 3, file, 1 ]
     && same_parts call.request.sent [ event_once (cond sends 5 1) file ]
+
+abbrev pub arms_any : (poller file : ℕ) → Exchange → Bool
+arms_any poller file call =
+  arms poller file true false call || arms poller file true true call || arms poller file false false call || arms poller file false true call
 
 abbrev pub is_zero : Exchange → Bool
 is_zero call = gave call.result 0
@@ -248,7 +253,12 @@ abbrev pub writes_some : Exchange → Bool
 writes_some call = is_named "write" call.request.name && elim call.request.arguments [ [ _, suc _ ] ↦ true | _ ↦ false ]
 
 abbrev pub watching : Peer → (writes is_done : Bool) → Peer
-watching peer writes is_done = cond is_done (record peer { is_watched = true; writes = writes; is_muted = false }) (record peer { is_spent = true })
+watching peer writes is_done = cond is_done (record peer { is_watched = true; writes = writes; is_unwatched = false; is_muted = false }) (record peer { is_spent = true })
+
+-- A client whose time was up is given up here, but its connection is closed only once the application is done with its request.
+abbrev pub muting : Peer → (is_done : Bool) → Peer
+muting peer is_done =
+  record peer { is_watched = is_done; is_unwatched = is_done; is_muted = is_done; is_spent = peer.is_spent || is_out peer || not is_done }
 
 -- Where a call on the connection takes it, `Some None` if it is closed; and `None` for a call that is none of these.
 abbrev pub peer_next : Config → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
@@ -257,10 +267,10 @@ peer_next config poller file peer call =
     (cond (writes_some call)
       (Some (Some (after_write (in_farewell peer) (bytes_out file [ call ]) (is_zero call || fails call))))
       (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
-        (cond (peer.is_watched && (peer.is_muted || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
-          (cond (peer.is_watched && (peer.is_muted || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
+        (cond (peer.is_watched && (peer.is_unwatched || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
+          (cond (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
             (cond (peer.is_watched && not peer.is_muted && mutes poller file call)
-              (Some (Some (record peer { is_muted = is_zero call; is_spent = peer.is_spent || not (is_zero call) })))
+              (Some (Some (muting peer (is_zero call))))
               (cond (is_named "close" call.request.name) (Some None) None))))))
 
 abbrev pub replies_to : Service → Peer → PlacedReplies
@@ -342,7 +352,15 @@ HasSentBefore service peer =
     × Answered service.config.limits service.config.body_limits (replies_to service peer) peer.input start written
     × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response))
 
--- What a call on the connection needs, besides `peer_next`. The server waits for room to write only once it has tried to
+-- The client can be sent nothing more, but its request goes on.
+abbrev pub IsAbandoned : Service → Peer → Type 0
+IsAbandoned service peer = ((start : ℕ) × (service.waits_at peer.accepted_at ≡ Some start)) × (peer.is_spent || is_out peer ≡ true)
+
+abbrev pub MayMute : Service → Peer → Type 0
+MayMute service peer = HasSentBefore service peer ⊎ IsAbandoned service peer
+
+-- What a call on the connection needs, besides `peer_next`. A connection stays open until its request that waits is done, so there are
+-- no more such requests than places. Only one that epoll can't be told to leave alone is closed before. The server waits for room to write only once it has tried to
 -- write.
 abbrev pub PeerPermits : Service → (poller file : ℕ) → Peer → Exchange → Type 0
 PeerPermits service poller file peer call =
@@ -351,8 +369,8 @@ PeerPermits service poller file peer call =
     × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service peer bytes)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
-    × (mutes poller file call ≡ true → (peer.is_spent ≡ false) × HasSentBefore service peer)
-    × (is_named "close" call.request.name ≡ true → MayClose service peer)
+    × (mutes poller file call ≡ true → MayMute service peer)
+    × (is_named "close" call.request.name ≡ true → MayClose service peer × ((service.waits_at peer.accepted_at ≡ None) ⊎ (peer.is_watched ≡ false)))
 
 -- ---- All connections
 
@@ -476,7 +494,7 @@ serve_next config made server call =
   cond (reads_clock call) (Some (after_clock server call))
     (cond (waits server.poller call) (Some (after_wait server call))
       (cond (accepts server.listener call) (Some (after_accept made server call))
-        (cond (arms server.poller (about call) false call || arms server.poller (about call) true call)
+        (cond (arms_any server.poller (about call) call)
           (Some (serving (record server { now = None })))
         (elim (peer_at server (about call)) [
           None ↦ None
@@ -486,9 +504,10 @@ serve_next config made server call =
           ]
         ]))))
 
--- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it.
+-- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it, or
+-- can be sent nothing.
 abbrev pub IsLeft : Service → Peer → Type 0
-IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
+IsLeft service peer = (peer.is_muted ≡ true) × MayMute service peer
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
@@ -502,9 +521,9 @@ MayWait service server call =
     × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false)
       × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
-      → (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
+      → (peer.is_watched ≡ true)
         × (IsLeft service peer
-          ⊎ ((peer.is_muted ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
+          ⊎ ((peer.is_spent ≡ false) × (peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
 
 -- @req REQ-HTTP-025
 -- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
@@ -513,7 +532,7 @@ abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
   (reads_clock call ≡ true → server.now ≡ None) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
     × (waits server.poller call ≡ true → MayWait service server call)
-    × ((sends : Bool) → arms server.poller (about call) sends call ≡ true → service.may_arm_at (about call) sends ≡ true)
+    × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → service.may_arm_at (about call) adds sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
       → reads_clock call || waits server.poller call || accepts server.listener call ≡ false
       → PeerPermits service server.poller (about call) peer call)
