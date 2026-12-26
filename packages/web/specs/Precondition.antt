@@ -1,0 +1,185 @@
+-- @req REQ-WEB-025
+-- Whether a request's `If-Match` and `If-None-Match` let its method be performed, from what the target resource has now
+-- (RFC 9110 §13.1.1, §13.1.2, §13.2). Dates are left out: a resource here has no modification date, and then
+-- `If-Unmodified-Since` has to be ignored (§13.1.4).
+from RattleGenerated.Prelude use [], Bool, cond, eqb, Err, false, List, None, not, Ok, Option, Result, Some, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_spec.specs.Bytes use all, between, Bytes, is_obs_text
+from Rattle.rill_spec.specs.ListRule use comma, trimmed_non_empty
+from Rattle.rill_web.specs.Dispatch use get, head, options
+
+pub record EntityTag : Type 0 where
+  pub is_weak : Bool
+  pub opaque : Bytes
+
+abbrev pub quote_mark : ℕ
+quote_mark = 34
+
+-- RFC 9110 §8.8.3, etagc.
+abbrev pub is_etagc : ℕ → Bool
+is_etagc byte = eqb byte 33 || between 35 126 byte || is_obs_text byte
+
+abbrev pub weak_mark : Bool → Bytes
+weak_mark true = [ 87, 47 ]
+weak_mark false = []
+
+-- The value of an `ETag` field for the tag.
+abbrev pub tag_text : EntityTag → Bytes
+tag_text tag = weak_mark tag.is_weak ++ [ quote_mark ] ++ tag.opaque ++ [ quote_mark ]
+
+-- What stands before the closing quotation mark, which has to be the last byte.
+abbrev pub closed : Bytes → Option Bytes
+closed [] = None
+closed (byte ∷ rest) =
+  cond (eqb byte quote_mark) (elim rest [ [] ↦ Some [] | _ ∷ _ ↦ None ])
+    (cond (is_etagc byte) (elim (closed rest) [ None ↦ None | Some more ↦ Some (byte ∷ more) ]) None)
+
+abbrev pub opened : Bool → Bytes → Option EntityTag
+opened _ [] = None
+opened is_weak (byte ∷ rest) =
+  cond (eqb byte quote_mark)
+    (elim (closed rest) [ None ↦ None | Some opaque ↦ Some (record { is_weak = is_weak; opaque = opaque }) ])
+    None
+
+-- `W/` is in upper case only.
+abbrev pub tag_of : Bytes → Option EntityTag
+tag_of [] = None
+tag_of (byte ∷ rest) =
+  cond (eqb byte 87)
+    (elim rest [ [] ↦ None | slash ∷ more ↦ cond (eqb slash 47) (opened true more) None ])
+    (opened false (byte ∷ rest))
+
+-- The parts between the commas outside quotation marks. An entity tag may hold commas, and a backslash in one escapes
+-- nothing.
+abbrev pub split_tags_from : (is_quoted : Bool) → Bytes → Bytes → List Bytes
+split_tags_from _ current [] = [ current ]
+split_tags_from is_quoted current (byte ∷ rest) =
+  cond (eqb byte comma && not is_quoted) (current ∷ split_tags_from false [] rest)
+    (split_tags_from (cond (eqb byte quote_mark) (not is_quoted) is_quoted) (current ++ [ byte ]) rest)
+
+-- Several fields are one list (RFC 9110 §5.3). No tag goes from one of them into the next, since the values would be
+-- joined with a space, which a tag can't hold.
+abbrev pub members_of : List Bytes → List Bytes
+members_of [] = []
+members_of (value ∷ rest) = trimmed_non_empty (split_tags_from false [] value) ++ members_of rest
+
+abbrev pub tags_of : List Bytes → Option (List EntityTag)
+tags_of [] = Some []
+tags_of (member ∷ rest) =
+  elim (tag_of member) [
+    None ↦ None
+  | Some tag ↦ elim (tags_of rest) [ None ↦ None | Some more ↦ Some (tag ∷ more) ]
+  ]
+
+-- What the fields of one name ask for. `any_tag` is `*`.
+pub data Condition : Type 0 where
+  absent : Condition
+  unreadable : Condition
+  any_tag : Condition
+  listed_tags : List EntityTag → Condition
+
+abbrev pub listed_condition : List Bytes → Condition
+listed_condition values = elim (tags_of (members_of values)) [ None ↦ unreadable | Some tags ↦ listed_tags tags ]
+
+abbrev pub is_star : Bytes → Bool
+is_star value = bytes_equal value [ 42 ]
+
+abbrev pub condition_of : List Bytes → Condition
+condition_of [] = absent
+condition_of (value ∷ rest) =
+  elim rest [
+    [] ↦ cond (is_star value) any_tag (listed_condition [ value ])
+  | next ∷ more ↦ listed_condition (value ∷ next ∷ more)
+  ]
+
+-- What the target resource has now.
+pub data Current : Type 0 where
+  missing : Current
+  untagged : Current
+  tagged : EntityTag → Current
+
+-- RFC 9110 §8.8.3.2.
+abbrev pub weakly_equal : EntityTag → EntityTag → Bool
+weakly_equal first second = bytes_equal first.opaque second.opaque
+
+abbrev pub strongly_equal : EntityTag → EntityTag → Bool
+strongly_equal first second = not first.is_weak && not second.is_weak && weakly_equal first second
+
+abbrev pub any_equal : (EntityTag → EntityTag → Bool) → EntityTag → List EntityTag → Bool
+any_equal _ _ [] = false
+any_equal equal tag (first ∷ rest) = equal tag first || any_equal equal tag rest
+
+abbrev pub exists_now : Current → Bool
+exists_now missing = false
+exists_now untagged = true
+exists_now (tagged _) = true
+
+abbrev pub has_one_of : (EntityTag → EntityTag → Bool) → List EntityTag → Current → Bool
+has_one_of _ _ missing = false
+has_one_of _ _ untagged = false
+has_one_of equal tags (tagged tag) = any_equal equal tag tags
+
+pub data Unmet : Type 0 where
+  condition_false : Unmet
+  condition_unreadable : Unmet
+
+abbrev pub unmet_status : Unmet → ℕ
+unmet_status condition_false = 412
+unmet_status condition_unreadable = 400
+
+abbrev pub holding : Bool → Result ⊤ Unmet
+holding holds = cond holds (Ok tt) (Err condition_false)
+
+-- RFC 9110 §13.1.1.
+abbrev pub if_match_check : Condition → Current → Result ⊤ Unmet
+if_match_check absent _ = Ok tt
+if_match_check unreadable _ = Err condition_unreadable
+if_match_check any_tag current = holding (exists_now current)
+if_match_check (listed_tags tags) current = holding (has_one_of strongly_equal tags current)
+
+-- RFC 9110 §13.1.2.
+abbrev pub if_none_match_check : Condition → Current → Result ⊤ Unmet
+if_none_match_check absent _ = Ok tt
+if_none_match_check unreadable _ = Err condition_unreadable
+if_none_match_check any_tag current = holding (not (exists_now current))
+if_none_match_check (listed_tags tags) current = holding (not (has_one_of weakly_equal tags current))
+
+pub record Preconditions : Type 0 where
+  pub if_match : Condition
+  pub if_none_match : Condition
+
+-- RFC 9110 §13.2.2: `If-Match` comes first.
+abbrev pub precondition_check : Preconditions → Current → Result ⊤ Unmet
+precondition_check conditions current =
+  elim (if_match_check conditions.if_match current) [
+    Err unmet ↦ Err unmet
+  | Ok _ ↦ if_none_match_check conditions.if_none_match current
+  ]
+
+abbrev pub if_match_name : Bytes
+if_match_name = [ 105, 102, 45, 109, 97, 116, 99, 104 ]
+
+abbrev pub if_none_match_name : Bytes
+if_none_match_name = [ 105, 102, 45, 110, 111, 110, 101, 45, 109, 97, 116, 99, 104 ]
+
+abbrev pub connect : Bytes
+connect = [ 67, 79, 78, 78, 69, 67, 84 ]
+
+abbrev pub trace : Bytes
+trace = [ 84, 82, 65, 67, 69 ]
+
+-- RFC 9110 §13.2.1: methods that neither select nor change a representation have no preconditions.
+abbrev pub has_no_preconditions : Bytes → Bool
+has_no_preconditions method = bytes_equal method connect || bytes_equal method options || bytes_equal method trace
+
+-- For GET and HEAD a false `If-None-Match` asks for a 304, which `Unmet` can't give, so there it is left unread.
+abbrev pub leaves_if_none_match : Bytes → Bool
+leaves_if_none_match method = has_no_preconditions method || bytes_equal method get || bytes_equal method head
+
+abbrev pub preconditions_of : RequestHead → Preconditions
+preconditions_of request = record {
+  if_match = cond (has_no_preconditions request.method) absent (condition_of (values_named if_match_name request.fields));
+  if_none_match =
+    cond (leaves_if_none_match request.method) absent (condition_of (values_named if_none_match_name request.fields))
+}
