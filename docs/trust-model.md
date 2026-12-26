@@ -6,21 +6,21 @@ What you have to trust to believe a Rill theorem, what Rill assumes, and what it
 
 | | Contents |
 |---|---|
-| **Proved by Rill** | The contracts of Rill's packages and of the application, down to the executable through Rattle's verified backend. A public function without a contract promises only memory safety and what its crate's defaults say; `tools/ci/partial.json` lists what the contracts leave out. |
+| **Proved by Rill** | The contracts of Rill's packages and of the application, down to the executable through Rattle's verified backend. A public function without a contract promises only memory safety and what its crate's defaults say; `tools/ci/trace.py` lists the requirements that no specification states, or only in part. |
 | **Reviewed by people** | Rill's and the application's `specs/` and `lemmas/`, `main`'s contract, route declarations, and the list of axioms in each verdict (empty by policy). |
 | **Trusted from Rattle** | AnTT's kernel, elaborator and cache; Rattle's front end; the semantics of MIR and the program logic; the standard library's contracts; the `rattle` executable; Bazel and its rules. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md). |
 | **Assumed about the environment** | The premises below. |
 
 ## Premises
 
-None of these is an axiom. Only E7 is written in Rill's theorems, as a hypothesis. The others say how a theorem's words relate to the world, and nothing checks them.
+None of these is an axiom. E7, and E4 for idempotency keys, are written in Rill's theorems as hypotheses. The others say how a theorem's words relate to the world. Nothing checks at run time that any of them holds.
 
 | ID | Premise | Affects | Where it stands |
 |---|---|---|---|
 | E1 | The kernel behaves as Rattle's Linux model says. | Everything | In Rattle's model, which every verdict rests on |
 | E2 | Bytes read from a socket are what the peer sent. | Authenticity without TLS; this is why the proxy link must be trusted | Here only. The theorems are about the bytes that the system calls gave |
 | E3 | The monotonic clock never goes back. | What the deadlines of REQ-HTTP-022 and REQ-HTTP-023 mean | Here only. They are proved of the clock's readings, whatever those are: `too_still` in `rill-server` counts a clock that went back as time that is up |
-| E4 | PostgreSQL honours the declared isolation level and constraints. | What a committed transaction means | Here only. The contracts of `rill-db` say what is sent and what is answered. REQ-DB-006, which would state this premise, has no specification yet |
+| E4 | PostgreSQL honours the declared isolation level and constraints. | What a committed transaction means | For the requests with one key (REQ-DB-007), hypotheses in `specs/Once.antt` of `rill-db`: such transactions take turns, the server tells of the row that is there, and a commit keeps it, also through a crash. For any other transaction, here only: REQ-DB-006 has no specification yet |
 | E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity | Here and in [deployment.md](deployment.md) |
 | E6 | A supervisor restarts the process after an abort. | Availability | Here and in [deployment.md](deployment.md) |
 | E7 | The kernel gives out no descriptor number that is still open (`GivesNew`). | That the server and the application's database connections never use each other's descriptors (REQ-APP-002), and that a new client is no other's (REQ-HTTP-025) | A hypothesis in `Asides` and in the lemmas `Separate` of `rill-server` and `Apart` of `rill-db` |
@@ -36,7 +36,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
 | What becomes of a transaction that a handler left open, or whose `COMMIT` got no answer | Rill proves that it closes the connection and commits nothing itself after the reply. PostgreSQL then rolls back what it has not committed yet, but it may have committed before its answer was lost | PostgreSQL, and reading the data again |
-| Timing side channels | Not expressible | Nothing: no code is written to take constant time |
+| Timing side channels | Not expressible | Little. In `rill-db`, the login compares the server's signature, and `base64` picks digits, without a branch on the secret. Nothing checks how long the compiled code takes |
 | Correctness across processes or with the database | Rattle verifies a single process | Premise E4 and idempotency |
 
 ## TLS

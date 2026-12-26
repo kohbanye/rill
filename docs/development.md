@@ -105,4 +105,4 @@ Rattle's threat model forbids sharing AnTT or Bazel caches with untrusted jobs. 
 
 ### Repository settings
 
-`main` takes only squash merges of pull requests that are up to date and pass `Requirements and policy`, `Verify (bazel build and test)` and CodeQL. The maintainer approves changes to requirements and specifications before they are merged; the settings don't require that approval. `.github/CODEOWNERS` lists the files that it is about, among others.
+`main` takes only squash merges of pull requests that are up to date and pass `Requirements and policy`, `Verify (bazel build and test)` and CodeQL. The maintainer approves changes to requirements and specifications before they are merged; the settings don't require that approval. `.github/CODEOWNERS` covers requirements, `specs/` and `lemmas/`, but not the public contracts in `src/`, so a pull request has to say if it changes one.
