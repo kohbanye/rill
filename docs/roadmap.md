@@ -36,6 +36,7 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 | S6 | Can AnTT decide route conflicts for a constant table, and how large can it be? | A 50-route table proves `NoConflict` automatically in acceptable time |
 | S7 | What does a sound and complete HTTP/1.1 head parser cost to prove? | A verified parser, with code and proof sizes recorded |
 | S8 | What is the baseline performance? | Requests per second of a minimal server at O3, next to Axum on the same machine |
+| S9 | How does an `async fn` handler's contract reach `main`, when its future is polled by the executor? | A server's `main` proves a property of one handler's responses |
 
 ### Results
 
