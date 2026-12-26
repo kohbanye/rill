@@ -277,42 +277,52 @@ class WithShortTimes(ServerTest):
 
 
 class WithDistinctTimes(ServerTest):
-    head_seconds, body_seconds = 2, 8
-    settings = dict(HEAD_SECONDS=head_seconds, BODY_SECONDS=body_seconds, MAX_WAIT_SECONDS=4)
+    head_seconds, idle_seconds, body_seconds = 5, 9, 14
+    slack = 15
+    settings = dict(HEAD_SECONDS=head_seconds, MAX_WAIT_SECONDS=idle_seconds, BODY_SECONDS=body_seconds)
 
-    def send_slowly(self, connection, data, seconds):
-        for byte in data:
-            connection.send(bytes([byte]))
-            time.sleep(seconds / len(data))
+    def send_at(self, pieces):
+        """Sends each piece at its second, and returns all responses."""
+        started = time.monotonic()
+        with self.server.connect() as connection:
+            for second, piece in pieces:
+                time.sleep(max(0, started + second - time.monotonic()))
+                connection.send(piece)
+                self.assertLess(time.monotonic() - started - second, 1.5, "this client was late itself")
+            return connection.rest(ends_after=1)
 
-    def seconds_until_refused(self, start):
+    def seconds_until_refused(self, start, goes_on):
         started = time.monotonic()
         with self.server.connect() as connection, selectors.DefaultSelector() as pending:
             connection.send(start)
             pending.register(connection.socket, selectors.EVENT_READ)
             while not pending.select(timeout=0.2):
-                self.assertLess(time.monotonic() - started, 60)
+                self.assertLess(time.monotonic() - started, self.body_seconds + self.slack)
                 try:
-                    connection.send(b"a")
+                    if goes_on:
+                        connection.send(b"a")
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
             seconds = time.monotonic() - started
             self.assertEqual(connection.rest(), [refused(408)])
             return seconds
 
-    def test_gives_the_body_its_own_time(self):
-        with self.server.connect() as connection:
-            request = post(b"a" * 20)
-            self.send_slowly(connection, request[:-20], 1)
-            self.send_slowly(connection, request[-20:], self.head_seconds + 2.5)
-            self.assertEqual(connection.response(), posted(b"a" * 20))
-            self.assertEqual(connection.end(), [])
-
-    def test_ends_the_time_of_a_head_and_of_a_body(self):
-        head = self.seconds_until_refused(b"GET / HTTP/1.1\r\nX: ")
-        self.assertGreaterEqual(head, self.head_seconds)
-        self.assertLess(head, self.body_seconds)
-        self.assertGreaterEqual(self.seconds_until_refused(post(bytes(1000))[:-1000]), self.body_seconds)
+    def test_keeps_the_times_of_a_head_a_pause_and_a_body_apart(self):
+        head, unfinished = post(b"abc")[:-3], post(bytes(1000))[:-1000]
+        with ThreadPoolExecutor(4) as clients:
+            # Head and body are each in time, but not within the time of a body together, and a pause is longer than that of a head.
+            in_time = clients.submit(self.send_at, [(0, head[:9]), (3, head[9:]), (9.5, b"a"), (14.5, b"bc")])
+            slow_head = clients.submit(self.seconds_until_refused, b"GET / HTTP/1.1\r\nX: ", goes_on=True)
+            pause = clients.submit(self.seconds_until_refused, unfinished + b"a", goes_on=False)
+            slow_body = clients.submit(self.seconds_until_refused, unfinished, goes_on=True)
+        self.assertEqual(in_time.result(), [posted(b"abc")])
+        for seconds, least, limit in (
+            (slow_head.result(), self.head_seconds, self.idle_seconds),
+            (pause.result(), self.idle_seconds, self.body_seconds),
+            (slow_body.result(), self.body_seconds, self.body_seconds + self.slack),
+        ):
+            self.assertGreaterEqual(seconds, least)
+            self.assertLess(seconds, limit)
 
 
 class StrictClient(unittest.TestCase):
