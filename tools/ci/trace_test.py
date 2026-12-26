@@ -20,7 +20,7 @@ class CitedIn(unittest.TestCase):
     def test_reports_what_is_no_list(self):
         for text in (
             "", "REQ-WEB-99", "REQ-WEB-0011", "REQ-web-001", "req-web-001", "REQ_WEB-001", "REQ-WEB-001a", "REQ-AREA-NNN", "WEB-001",
-            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002", "REQ-DB-001 .. 003", "REQ-DB-001…003", "REQ-DB-001 to 003", "REQ-DB-001 to DB-003", "REQ-DB-001–DB-003",
+            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002", "REQ-DB-001 .. 003", "REQ-DB-001…003", "REQ-DB-001 to 003", "REQ-DB-001 to DB-003", "REQ-DB-001~003", "REQ-DB-001 and DB-002", "REQ-DB-001–DB-003",
         ):
             tag = "{} {}".format(TAG, text).strip()
             self.assertEqual(cited_in("-- " + tag)[1], [tag])
@@ -33,6 +33,9 @@ class CitedIn(unittest.TestCase):
         self.assertEqual(len(cited_in("-- {}REQ-DB-001".format(TAG))[1]), 1)
         cited, malformed = cited_in("-- {0} REQ-DB-001 {0}REQ-DB-002".format(TAG))
         self.assertEqual((cited[0], len(malformed)), ("REQ-DB-001", 1))
+
+    def test_reads_a_tag_right_after_a_sentence(self):
+        self.assertEqual(cited_in("-- This.{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
 
     def test_is_not_misled_by_an_address(self):
         self.assertEqual(cited_in('b"user{}"'.format(TAG)), ([], []))
@@ -54,6 +57,7 @@ class ReadRequirements(unittest.TestCase):
                     ("| RQE-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a | Test |", 1), ("REQ-DB-001 | a | Test | v1 |", 0),
                     ("| REQ-DB-001 | a | test | v1 |", 1), ("| REQ-DB-001 | a | Test | V1 |", 1), ("\n| RQE-DB-001 | a | Test | v1 |", 1),
                     ("RQE-DB-001 | a | Test | v1 |", 1), ("| ID | a | Test | v1 |", 1), ("|| REQ-DB-001 | a | Test | v1 |", 1),
+                    ("| REQ-DB-001 | a \\| b | Test | v1 |", 0), ("| REQ-DB-001 | a \\| Test | v1 |", 1),
                     ("| REQ-DB-001 | a | Test | v1 ||", 1), ("| REQ-DB-001 | | Test | v1 |", 1), ("| Test | a | Test | v1 |", 1),
                 ):
                     table.write_text("| ID | Requirement | Method | Target |\n|---|---|---|---|\n" + row, encoding="utf-8")

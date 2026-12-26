@@ -33,7 +33,7 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
             passing=["// todo!()", "requires {\n    -- todo!()\n    a }", "todo != 1", "my_todo!()"],
-            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "--x; todo!()"],
+            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "--x; todo!()", "/*\n// */ todo!()"],
         )
 
     def test_names_the_line(self):
@@ -47,8 +47,9 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]"],
-                failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "#![doc = \"[a] b\"]\n#![total] // a"],
+                failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
+                         "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]"],
             )
 
     def test_finds_foreign_code(self):

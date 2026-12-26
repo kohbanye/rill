@@ -13,9 +13,9 @@ REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/]|to|through)\s*(?:[A-Z]+-)?\d))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/~&]|to|through|and|or)\s*(?:[A-Z]+-)?\d))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
-REQ_TAG = re.compile(r"(?<![\w@.])@req(?:\b|(?=REQ))(.*?)(?=(?<![\w@.])@req(?:\b|REQ)|$)")
+REQ_TAG = re.compile(r"(?<![\w@])@req(?:\b|(?=REQ))(.*?)(?=(?<![\w@])@req(?:\b|REQ)|$)")
 CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
@@ -48,7 +48,7 @@ class Report:
 def read_requirements(report):
     requirements = {}
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
-        cells = [cell.strip() for cell in re.sub(r"^\||\|$", "", line.strip()).split("|")]
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
         is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
         explains_a_method = len(cells) == 3 and cells[0] in METHODS | {"Method"}
         if "|" not in line or cells == HEADER or is_rule or explains_a_method:
