@@ -33,7 +33,7 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
             passing=["// todo!()", "todo != 1", "my_todo!()"],
-            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "-- x; todo!()", "/*\n// */ todo!()", "b\"https:\\\n//a\", todo!()"],
+            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "-- x; todo!()", "/*\n// */ todo!()", "{-\n// -} todo!()", "b\"https:\\\n//a\", todo!()"],
         )
 
     def test_refuses_linked_folders(self):
@@ -126,7 +126,7 @@ class PolicyTest(unittest.TestCase):
             passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "- uses: ./a", "# uses: a/b@v4",
                      "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
             failing=[
-                "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
+                "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "steps: [uses: a/b@v4]", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
                 "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, "- &a uses: a/b@v4", '- {name: "c #1", uses: a/b@v4}',
             ],
         )

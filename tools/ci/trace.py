@@ -14,7 +14,7 @@ HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?::|(?:[-–—→/~&+;]|to|through|and|or)\s*)(?:[A-Z]*-)?\d{3}(?!\w)))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?::|(?:[-–—→/~&+;]|to|through|and|or)\s*)(?:[A-Z]*-)?\d{1,3}(?!\w|\s+[A-Za-z])))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
@@ -63,8 +63,8 @@ def read_requirements(report):
         elif requirement_id in requirements:
             report.error("{}: {} is already defined at {}".format(
                 location, requirement_id, requirements[requirement_id]["location"]))
-        elif len(cells) != 3 or not cells[0]:
-            report.error("{}: {} needs the columns ID, requirement, method and target".format(location, requirement_id))
+        elif not line.startswith("| ") or not line.endswith(" |") or len(cells) != 3 or not cells[0]:
+            report.error("{}: {} needs the form | ID | requirement | method | target |".format(location, requirement_id))
         elif cells[1] not in METHODS or cells[2] not in TARGETS:
             report.error("{}: {} has an unknown method or target".format(location, requirement_id))
         else:
