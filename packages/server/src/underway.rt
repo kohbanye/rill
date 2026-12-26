@@ -1,0 +1,152 @@
+use rill_db::inquiry::{Inquiry, Progress};
+use rill_db::{Lost, QueryFailure, Statement, Status};
+
+use crate::link::{AskFailure, Link, Question, Told};
+
+ghost { from Rattle.std.specs.System.Io use Reads, Writes };
+ghost { from Rattle.rill_db.specs.Inquiry use is_sending };
+
+/// A question that the database has not answered yet, on the connection of `link`, which comes back with the answer. Like that, it
+/// has no `Drop`.
+pub struct OpenQuestion {
+    link: Link,
+    statement: Statement,
+    /// The status of the session when it was asked.
+    before: Status,
+    inquiry: Inquiry,
+    ghost holds_session: { link.session ≡ None },
+}
+
+pub enum Standing {
+    Waits(OpenQuestion),
+    Answered(Link, Told),
+}
+
+fn stand_at(link: Link, statement: Statement, before: Status, progress: Progress) -> Standing
+    requires { link.session ≡ None }
+    always io { specs.Own (λ _. ⊥) io.log }
+    ensures { result ≡ specs.stands_at link statement before progress }
+    ensures io { io.old ≡ io.new }
+{
+    match progress {
+        Progress::Underway(inquiry) => Standing::Waits(OpenQuestion { link, statement, before, inquiry }),
+        Progress::Back(session, answered) => {
+            let mut session = session;
+            if !statement.settles(before, &answered) {
+                session.give_up();
+            }
+            let mut link = link;
+            link.keep(session);
+            match answered {
+                Ok(answer) => Standing::Answered(link, Ok(answer)),
+                Err(failure) => Standing::Answered(link, Err(AskFailure::Failed(failure))),
+            }
+        }
+    }
+}
+
+impl Link {
+    /// Begins to ask the database, as `ask` does, but does not wait for the answer. It waits only to open a connection.
+    /// @req REQ-APP-002, REQ-WEB-008, REQ-DB-004
+    pub fn pose(self, question: Question) -> Standing
+        always io {
+            specs.Own (λ calls. specs.IsPosing self io.old calls
+              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_of result) ≡ specs.address_of self }
+        ensures io {
+            specs.Poses self io.old io.new question result
+              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old io.new × specs.HasStanding result io.new)
+        }
+    {
+        let mut link = self;
+        if link.has_given_up {
+            return Standing::Answered(link, Err(AskFailure::GivenUp));
+        }
+        let is_new = link.session.is_none();
+        let session = match link.take_session() {
+            Ok(session) => session,
+            Err(reason) => {
+                link.has_given_up = true;
+                return Standing::Answered(link, Err(AskFailure::NotOpened(reason)));
+            }
+        };
+        if is_new {
+            let _ = session.stop_waiting();
+        }
+        let Question { statement, limit } = question;
+        let before = session.status();
+        if !statement.fits(before) {
+            link.keep(session);
+            return Standing::Answered(link, Err(AskFailure::OutOfPlace));
+        }
+        let progress = session.pose(statement.text(), statement.arguments(), limit);
+        stand_at(link, statement, before, progress)
+    }
+}
+
+impl OpenQuestion {
+    /// The number of the socket to watch.
+    /// @req REQ-WEB-008
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now.inquiry.session.file }
+    {
+        self.inquiry.file()
+    }
+
+    /// Whether to watch for room to write as well as for input.
+    /// @req REQ-WEB-008
+    pub fn is_sending(&self) -> bool
+        ensures { result ≡ is_sending self.now.inquiry }
+    {
+        self.inquiry.is_sending()
+    }
+
+    /// Reads once what the database sent.
+    /// @req REQ-APP-002, REQ-WEB-008
+    pub fn listen(self) -> Standing
+        always io {
+            specs.Own (λ calls. Reads self.inquiry.session.file 16384 io.old calls
+              × (specs.HasOpen self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_of result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.ListensOnce self io.old io.new result
+              × (specs.HasOpen self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasStanding result io.new)
+        }
+    {
+        let OpenQuestion { link, statement, before, inquiry } = self;
+        let progress = inquiry.listen();
+        stand_at(link, statement, before, progress)
+    }
+
+    /// Writes once what is left of the question.
+    /// @req REQ-APP-002, REQ-WEB-008
+    pub fn send(self) -> Standing
+        requires { is_sending self.inquiry ≡ true }
+        always io {
+            specs.Own (λ calls. Writes self.inquiry.session.file self.inquiry.unsent io.old calls
+              × (specs.HasOpen self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_of result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.SendsOnce self io.old io.new result
+              × (specs.HasOpen self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasStanding result io.new)
+        }
+    {
+        let OpenQuestion { link, statement, before, inquiry } = self;
+        let progress = inquiry.send();
+        stand_at(link, statement, before, progress)
+    }
+
+    /// Waits no longer for the answer. The database may still do what was asked, even if that was to commit.
+    /// @req REQ-WEB-008, REQ-DB-004
+    pub fn give_up(self) -> Standing
+        always io { specs.Own (λ _. ⊥) io.log }
+        ensures { result ≡ specs.too_late self }
+        ensures io { io.old ≡ io.new }
+    {
+        let OpenQuestion { link, statement, before, inquiry } = self;
+        stand_at(link, statement, before, Progress::Back(inquiry.abandon(), Err(QueryFailure::Lost(Lost::TimedOut))))
+    }
+}
