@@ -1,0 +1,650 @@
+-- @req REQ-DB-004, REQ-HTTP-025, REQ-IO-004
+-- No two requests have the same socket to the database, nor does a free connection have that of a request, as long as the kernel gives no
+-- number that is still open.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, cond, ⊤
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use ℤ
+from RattleReordering.Proofs.Claims use named
+from Rattle.rill_db.specs.Inquiry use Inquiry, Leads, Listens, Posed, Progress, Sends, Stands
+from Rattle.rill_db.specs.Lemmas.Apart use ends_apart, listens_apart, not_opened_apart, opened_apart, sends_apart, stops_waiting_apart
+from Rattle.rill_db.specs.Pool use is_ready
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Apart use FailsApart, MadeApart
+from Rattle.rill_db.specs.Session use Ends, socket_address
+from Rattle.rill_db.specs.Transaction use fits_in, settled, shut
+from Rattle.rill_db.specs.Wire use goes_on, read_fails, write_fails
+from Rattle.rill_db.specs.Inquiry use StopsWaiting, would_wait
+from Rattle.rill_db.types use
+  Back, Broken, Closed, Failed, Lost, Malformed, NotSent, Over, TimedOut, Underway, query-Answer as Answer, query-Question as Asked,
+  replies-Status as Status, session-OpenFailure as OpenFailure, session-Session as Session, table-Statement as Statement, wire-Lost as Reason, wire-QueryFailure as QueryFailure
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
+from Rattle.rill_http.specs.Interleaving use Finished, Talk, told_with
+from Rattle.rill_db.specs.Apart use is_on, starts_with
+from Rattle.rill_server.specs.Accounts use IsAwake, IsStopping, Place, rules_of
+from Rattle.rill_server.specs.Conversations use Config, on, reads_clock
+from Rattle.rill_server.specs.Loop use
+  Peer, Server, Stage, about, accepts, after_peer, arms, arms_any, asking, bound, closing, created, ignores, listening, mutes, next, opening, pausing, peer_at, peer_next, polling, reads,
+  resuming, reusing, serve_next, serving, turning_away, waits, waking, watches, writes_some
+from Rattle.rill_server.specs.Lemmas.Asking use either
+from native.List use length
+from Rattle.rill_server.specs.Asides use is_plain, makes, strays
+from Rattle.rill_server.specs.Consulting use
+  AllUnopened, Caller, Consults, LeavesSessions, LetsGo, PosesIn, Turned, asks_more, asks_on, calls_own, freed, gives_up, has_nobody_to_answer, has_nobody_to_ask, hears,
+  in_line, is_letting_go, is_midway, is_told, joins_line, leaves_line, leaves_link, leaves_turned, lets_go, none_asked, replies_told, replies_unasked, tells, touches,
+  turned_by
+from Rattle.rill_server.specs.Lemmas.Linking use settled-file
+from Rattle.rill_server.specs.Lemmas.Separate use both, branch, earlier-new, leaves-strays, name_of, taken, watch_name, with_stays
+from Rattle.rill_server.specs.Lemmas.Sockets use
+  Differs, Distinct, Each, HeldAt, IsAmong, Works, distinct-in, distinct-out, each-in, each-out, each-with, ends-works, fails-works, keeps-works, made-works, rests, works, works-apart, works-then
+from Rattle.rill_server.specs.Lemmas.Underway use same_link
+from Rattle.rill_server.specs.Link use Clears, ClearsIn, IsPutBack, Reaches, Told, address_of
+from Rattle.rill_server.specs.Underway use ListensOnce, Poses, Readies, SendsOnce, WasPosed, answered_on, cut_off, given_up, link_of, stands_at
+from Rattle.rill_server.types use
+  Answered, GivenUp, NotOpened, OutOfPlace, Waits, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion, underway-Standing as Standing
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use GivesNew, closes
+from Rattle.std.specs.System.Io use Exchange, bytes_read, bytes_written
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- One question
+
+abbrev pub session_spot : Option Session → Option ℕ
+session_spot None = None
+session_spot (Some session) = Some session.file
+
+abbrev pub link_spot : Link → Option ℕ
+link_spot link = session_spot link.session
+
+abbrev pub standing_spot : Standing → Option ℕ
+standing_spot (Waits open_one) = Some open_one.inquiry.session.file
+standing_spot (Answered link _) = link_spot link
+
+abbrev pub HasPosed : Standing → Type 0
+HasPosed (Waits open_one) = WasPosed open_one.inquiry
+HasPosed (Answered _ _) = ⊤
+
+-- The question stands on the socket `file`.
+abbrev Of : (file : ℕ) → Standing → Type 0
+Of file standing = (standing_spot standing ≡ Some file) × HasPosed standing
+
+mod _ (link : Link) (statement : Statement) (before : Status) where
+  answered-of : (file : ℕ) (heard : Session) (result : Result (Answer × Status) QueryFailure) → heard.file ≡ file
+      → Of file (answered_on link statement before heard result)
+  answered-of file heard result is = (ap Some (settled-file statement before heard result ∙ is), tt)
+
+  led-of : (posed_on : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) (progress : Progress)
+      → Leads posed_on question limit input output progress → Of posed_on.file (stands_at link statement before progress)
+  led-of posed_on question limit input output (Underway inquiry) stands =
+      (ap (λ (it : Session). Some it.file) stands.0, (posed_on, question, limit, input, output, stands))
+  led-of posed_on _ _ _ _ (Back heard (Ok (answer, status))) over = answered-of posed_on.file heard (Ok (answer, status)) (ap (λ (it : Session). it.file) over.0)
+  led-of posed_on _ _ _ _ (Back heard (Err (Broken reason))) over = answered-of posed_on.file heard (Err (Broken reason)) (ap (λ (it : Session). it.file) over.0)
+  led-of posed_on _ _ _ _ (Back heard (Err (Lost Malformed))) over = answered-of posed_on.file heard (Err (Lost Malformed)) (ap (λ (it : Session). it.file) over.0)
+  led-of _ _ _ _ _ (Back _ (Err (Lost Closed))) over = absurd over
+  led-of _ _ _ _ _ (Back _ (Err (Lost TimedOut))) over = absurd over
+  led-of _ _ _ _ _ (Back _ (Err (Lost (Failed _)))) over = absurd over
+  led-of _ _ _ _ _ (Back _ (Err NotSent)) over = absurd over
+  led-of _ _ _ _ _ (Back _ (Err Over)) over = absurd over
+
+  follows-of : (inquiry : Inquiry) (call : Exchange) (fails : ℤ → Reason → Bool) (came went : Bytes) (progress : Progress) (goes : Bool)
+      → cond goes
+          ((old : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) → Stands old question limit inquiry input output
+            → Leads old question limit (input ++ came) (output ++ went) progress)
+          ((reason : Reason) × (fails call.result reason ≡ true) × (progress ≡ Back (shut inquiry.session) (Err (Lost reason))))
+      → WasPosed inquiry → Of inquiry.session.file (stands_at link statement before progress)
+  follows-of inquiry _ _ came went progress true leads (posed_on, question, limit, input, output, stands) =
+      subst (λ file. Of file (stands_at link statement before progress)) (sym (ap (λ (it : Session). it.file) stands.0))
+        (led-of posed_on question limit (input ++ came) (output ++ went) progress (leads posed_on question limit input output stands))
+  follows-of inquiry _ _ _ _ _ false (reason, _, is) _ =
+      subst (λ progress. Of inquiry.session.file (stands_at link statement before progress)) (sym is)
+        (answered-of inquiry.session.file (shut inquiry.session) (Err (Lost reason)) refl)
+
+  posed-of : (session : Session) (asked : Result (Bytes × Asked) ⊤) (progress : Progress) → Posed session asked progress
+      → Of session.file (stands_at link statement before progress)
+  posed-of session asked progress = by_state session.is_over asked
+    where
+      back : (failure : QueryFailure) → progress ≡ Back session (Err failure) → Of session.file (stands_at link statement before progress)
+      back failure is = subst (λ progress. Of session.file (stands_at link statement before progress)) (sym is) (answered-of session.file session (Err failure) refl)
+
+      by_state : (over : Bool) (asked : Result (Bytes × Asked) ⊤)
+          → cond over (progress ≡ Back session (Err Over))
+              (elim asked [ Err _ ↦ progress ≡ Back session (Err NotSent) | Ok (question, first) ↦ Leads session question first.limit [] [] progress ])
+          → Of session.file (stands_at link statement before progress)
+      by_state true _ = back Over
+      by_state false (Err _) = back NotSent
+      by_state false (Ok (question, first)) = led-of session question first.limit [] [] progress
+
+mod _ (address : Bytes) where
+  abbrev pub Goes_to : (spot : Option ℕ) (before after : List Exchange) → Standing → Type 0
+  Goes_to spot before after standing =
+    Works address spot before (standing_spot standing) after × HasPosed standing × (address_of (link_of standing) ≡ address)
+
+  goes-of : {file : ℕ} {spot : Option ℕ} {before after : List Exchange} (standing : Standing) → Works address spot before (Some file) after
+      → Of file standing → address_of (link_of standing) ≡ address → Goes_to spot before after standing
+  goes-of {file} {spot} {before} {after} _ goes (is, posed) same = (subst (λ to. Works address spot before to after) (sym is) goes, posed, same)
+
+  pub listens-goes : (one : OpenQuestion) (before after : List Exchange) (standing : Standing) → ListensOnce one before after standing
+      → WasPosed one.inquiry → address_of one.link ≡ address → Goes_to (Some one.inquiry.session.file) before after standing
+  listens-goes one before after _ (progress, listens, is) posed same =
+      subst (Goes_to (Some one.inquiry.session.file) before after) (sym is)
+        (goes-of (stands_at one.link one.statement one.before progress) (keeps-works address (listens_apart one.inquiry before after progress listens))
+          (follows-of one.link one.statement one.before one.inquiry listens.0.call read_fails (bytes_read listens.0.call) [] progress
+            (goes_on listens.0.call.result || would_wait listens.0.call.result) listens.1 posed)
+          (same_link one.link one.statement one.before progress ∙ same))
+
+  pub sends-goes : (one : OpenQuestion) (before after : List Exchange) (standing : Standing) → SendsOnce one before after standing
+      → WasPosed one.inquiry → address_of one.link ≡ address → Goes_to (Some one.inquiry.session.file) before after standing
+  sends-goes one before after _ (_, progress, sends, is) posed same =
+      subst (Goes_to (Some one.inquiry.session.file) before after) (sym is)
+        (goes-of (stands_at one.link one.statement one.before progress) (keeps-works address (sends_apart one.inquiry before after progress sends))
+          (follows-of one.link one.statement one.before one.inquiry sends.0.call write_fails [] (bytes_written sends.0.call) progress
+            (goes_on sends.0.call.result || would_wait sends.0.call.result) sends.1 posed)
+          (same_link one.link one.statement one.before progress ∙ same))
+
+  pub cuts-goes : (one : OpenQuestion) (reason : Reason) (calls : List Exchange) → address_of one.link ≡ address
+      → Goes_to (Some one.inquiry.session.file) calls calls (cut_off one reason)
+  cuts-goes one reason calls same =
+      goes-of (cut_off one reason) rests (answered-of one.link one.statement one.before one.inquiry.session.file (shut one.inquiry.session) (Err (Lost reason)) refl) same
+
+  reached-works : (link : Link) (before after : List Exchange) (result : Result Session OpenFailure) → address_of link ≡ address → Reaches link before after result
+      → elim result [ Ok session ↦ Works address (link_spot link) before (Some session.file) after | Err _ ↦ (link.session ≡ None) × Works address None before None after ]
+  reached-works link before after result _ (inl (session, was, is, same)) =
+      subst (λ (result : Result Session OpenFailure). elim result [ Ok session ↦ Works address (link_spot link) before (Some session.file) after | Err _ ↦ (link.session ≡ None) × Works address None before None after ]) (sym is)
+        (subst (λ (there : Option Session). Works address (session_spot there) before (Some session.file) after) (sym was)
+          (subst (Works address (Some session.file) before (Some session.file)) same rests))
+  reached-works link before after (Ok session) at (inr (none, opened)) =
+      subst (λ (there : Option Session). Works address (session_spot there) before (Some session.file) after) (sym none)
+        (made-works address session.file
+          (subst (λ address. MadeApart address session.file before after) at
+            (opened_apart link.server link.user link.database link.password link.rounds session before after opened)))
+  reached-works link before after (Err reason) at (inr (none, fails)) =
+      ( none,
+        fails-works address
+          (subst (λ address. FailsApart address before after) at
+            (not_opened_apart link.server link.user link.database link.password link.rounds before after reason fails)) )
+
+  readies-works : (link : Link) (session : Session) (before after : List Exchange) → Readies link session before after
+      → Works address (Some session.file) before (Some session.file) after
+  readies-works link session before after = by_session link.session
+    where
+      by_session : (there : Option Session)
+          → elim there [ Some _ ↦ before ≡ after | None ↦ (is_done : Bool) × StopsWaiting session.file before after is_done ]
+          → Works address (Some session.file) before (Some session.file) after
+      by_session (Some _) same = subst (Works address (Some session.file) before (Some session.file)) same rests
+      by_session None (is_done, stops) = keeps-works address (stops_waiting_apart session.file before after is_done stops)
+
+  pub poses-goes : (link : Link) (before after : List Exchange) (question : Question) (standing : Standing) → address_of link ≡ address
+      → Poses link before after question standing → Goes_to (link_spot link) before after standing
+  poses-goes link before after question standing at = by_state link.has_given_up
+    where
+      posed : (session : Session) (fits : Bool)
+          → cond fits
+              ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+                × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+              (standing ≡ Answered (record link { session = Some session }) (Err OutOfPlace))
+          → Works address (link_spot link) before (Some session.file) after → Goes_to (link_spot link) before after standing
+      posed session true (progress, poses, is) goes =
+          subst (Goes_to (link_spot link) before after) (sym is)
+            (goes-of (stands_at (record link { session = None }) question.statement session.status progress) goes
+              (posed-of (record link { session = None }) question.statement session.status session
+                (ask question.statement.text question.statement.arguments question.limit) progress poses)
+              (same_link (record link { session = None }) question.statement session.status progress ∙ at))
+      posed session false is goes = subst (Goes_to (link_spot link) before after) (sym is) (goes, tt, at)
+
+      by_state : (given_up : Bool)
+          → cond given_up ((standing ≡ Answered link (Err GivenUp)) × (before ≡ after))
+              (((reason : OpenFailure) × Reaches link before after (Err reason)
+                  × (standing ≡ Answered (record link { session = None; has_given_up = true }) (Err (NotOpened reason))))
+                ⊎ ((session : Session) × (opened : List Exchange) × Reaches link before opened (Ok session) × Readies link session opened after
+                  × cond (fits_in question.statement session.status)
+                      ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+                        × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+                      (standing ≡ Answered (record link { session = Some session }) (Err OutOfPlace))))
+          → Goes_to (link_spot link) before after standing
+      by_state true (is, same) =
+          subst (Goes_to (link_spot link) before after) (sym is) (subst (Works address (link_spot link) before (link_spot link)) same rests, tt, at)
+      by_state false (inl (reason, reaches, is)) =
+          let (none, goes) = reached-works link before after (Err reason) at reaches in
+          subst (Goes_to (link_spot link) before after) (sym is)
+            (subst (λ (there : Option Session). Works address (session_spot there) before None after) (sym none) goes, tt, at)
+      by_state false (inr (session, opened, reaches, readies, poses)) =
+          posed session (fits_in question.statement session.status) poses
+            (works-then address (reached-works link before opened (Ok session) at reaches) (readies-works link session opened after readies))
+
+  pub clears-works : (old new : Link) (before after : List Exchange) → Clears old new before after → address_of old ≡ address
+      → Works address (link_spot old) before (link_spot new) after × (address_of new ≡ address)
+  clears-works old new before after (same, _, clears) at = (by_session old.session clears, ap socket_address same.0 ∙ at)
+    where
+      to : (from : Option ℕ) (there : Option Session) → new.session ≡ there → Works address from before (session_spot there) after → Works address from before (link_spot new) after
+      to from _ is = subst (λ (it : Option Session). Works address from before (session_spot it) after) (sym is)
+
+      put_back : (session : Session) (ready : Bool) → cond ready ((new.session ≡ Some session) × (before ≡ after)) ((new.session ≡ None) × Ends session before after)
+          → Works address (Some session.file) before (link_spot new) after
+      put_back session true (is, same) = to (Some session.file) (Some session) is (subst (Works address (Some session.file) before (Some session.file)) same rests)
+      put_back session false (is, ends) = to (Some session.file) None is (ends-works address (ends_apart session before after ends))
+
+      by_session : (there : Option Session)
+          → elim there [ None ↦ (new.session ≡ None) × (before ≡ after) | Some session ↦ IsPutBack session new before after ]
+          → Works address (session_spot there) before (link_spot new) after
+      by_session None (is, same) = to None None is (subst (Works address None before None) same rests)
+      by_session (Some session) put = put_back session (is_ready session) put
+
+-- ---- All of them
+
+abbrev pub turned_spot : Turned → Option ℕ
+turned_spot in_line = None
+turned_spot (asks_on _ open_one) = Some open_one.inquiry.session.file
+turned_spot (is_told None _) = None
+turned_spot (is_told (Some link) _) = link_spot link
+
+abbrev pub caller_spots : {Place : Type 0} → List (Caller Place) → List (Option ℕ)
+caller_spots [] = []
+caller_spots (caller ∷ rest) = turned_spot caller.turned ∷ caller_spots rest
+
+abbrev pub link_spots : List Link → List (Option ℕ)
+link_spots [] = []
+link_spots (link ∷ rest) = link_spot link ∷ link_spots rest
+
+caller_spots-both : {Place : Type 0} (one other : List (Caller Place)) → caller_spots (one ++ other) ≡ caller_spots one ++ caller_spots other
+caller_spots-both [] _ = refl
+caller_spots-both (caller ∷ rest) other = ap (turned_spot caller.turned ∷◌) (caller_spots-both rest other)
+
+link_spots-both : (one other : List Link) → link_spots (one ++ other) ≡ link_spots one ++ link_spots other
+link_spots-both [] _ = refl
+link_spots-both (link ∷ rest) other = ap (link_spot link ∷◌) (link_spots-both rest other)
+
+mod _ (address : Bytes) where
+  -- The connection goes to the configured database, and the question is one that was posed.
+  abbrev pub TurnedFits : Turned → Type 0
+  TurnedFits in_line = ⊤
+  TurnedFits (asks_on _ open_one) = (address_of open_one.link ≡ address) × WasPosed open_one.inquiry
+  TurnedFits (is_told None _) = ⊤
+  TurnedFits (is_told (Some link) _) = address_of link ≡ address
+
+  abbrev pub CallerFits : {Place : Type 0} → Caller Place → Type 0
+  CallerFits caller = TurnedFits caller.turned
+
+  abbrev pub LinkFits : Link → Type 0
+  LinkFits link = address_of link ≡ address
+
+  -- All of these sockets are open, for the database, and no two are the same.
+  abbrev pub AreApart : List (Option ℕ) → List Exchange → Type 0
+  AreApart spots calls = GivesNew calls → Each (HeldAt address calls) spots × Distinct spots
+
+  -- One of them, and the others.
+  abbrev Picked : Option ℕ → List (Option ℕ) → List Exchange → Type 0
+  Picked spot others calls = GivesNew calls → IsAmong address spot others calls × Distinct others
+
+  pick : (earlier later : List (Option ℕ)) {spot : Option ℕ} {calls : List Exchange} → AreApart (earlier ++ spot ∷ later) calls → Picked spot (earlier ++ later) calls
+  pick earlier later {spot} {calls} apart new =
+      let (held, distinct) = apart new in
+      let (here, others) = each-out (HeldAt address calls) earlier later held in
+      let (far, rest) = distinct-out earlier later distinct in
+      ((here, others, far), rest)
+
+  place : (earlier later : List (Option ℕ)) {spot : Option ℕ} {calls : List Exchange} → Picked spot (earlier ++ later) calls → AreApart (earlier ++ spot ∷ later) calls
+  place earlier later {spot} {calls} picked new =
+      let ((here, others, far), rest) = picked new in
+      (each-in (HeldAt address calls) earlier later here others, distinct-in earlier later far rest)
+
+  goes : {from to : Option ℕ} {others : List (Option ℕ)} {before after : List Exchange} → Works address from before to after → ((new : GivesNew after) → GivesNew before)
+      → Picked from others before → Picked to others after
+  goes {from} {to} {others} work back picked new =
+      (works-apart address work others (λ old. (picked old).0) new, (picked (back new)).1)
+
+  works-new : {from : Option ℕ} {before : List Exchange} {to : Option ℕ} {after : List Exchange} → Works address from before to after → GivesNew after → GivesNew before
+  works-new rests new = new
+  works-new (works _ _ calls call more _ _) new = works-new more (earlier-new calls call new)
+
+  moves : {from to : Option ℕ} {others : List (Option ℕ)} {before after : List Exchange} → Works address from before to after
+      → Picked from others before → Picked to others after
+  moves work = goes work (works-new work)
+
+  rests-none : {others : List (Option ℕ)} {calls : List Exchange} → AreApart others calls → Picked None others calls
+  rests-none {others} apart new = let (held, distinct) = apart new in ((tt, held, each-with others (λ _ _ _. tt) held held), distinct)
+
+  others-apart : {spot : Option ℕ} {others : List (Option ℕ)} {calls : List Exchange} → Picked spot others calls → AreApart others calls
+  others-apart picked new = let ((_, others, _), rest) = picked new in (others, rest)
+
+  mod _ {Place : Type 0} where
+    -- The account of `callers` and of the connections that are `free` after `calls`.
+    pub record Holds_links (callers : List (Caller Place)) (free : List Link) (calls : List Exchange) : Type 0 where
+      pub callers_fit : Each CallerFits callers
+      pub links_fit : Each LinkFits free
+      pub apart : AreApart (caller_spots callers ++ link_spots free) calls
+
+    split : (earlier later : List (Caller Place)) (caller : Caller Place) (free : List Link)
+        → caller_spots (earlier ++ caller ∷ later) ++ link_spots free ≡ caller_spots earlier ++ turned_spot caller.turned ∷ (caller_spots later ++ link_spots free)
+    split earlier later caller free =
+        ap (◌++ link_spots free) (caller_spots-both earlier (caller ∷ later)) ∙ append_assoc (caller_spots earlier) (turned_spot caller.turned ∷ caller_spots later) (link_spots free)
+
+    joined : (earlier later : List (Caller Place)) (free : List Link)
+        → caller_spots (earlier ++ later) ++ link_spots free ≡ caller_spots earlier ++ (caller_spots later ++ link_spots free)
+    joined earlier later free =
+        ap (◌++ link_spots free) (caller_spots-both earlier later) ∙ append_assoc (caller_spots earlier) (caller_spots later) (link_spots free)
+
+    -- One caller, and the rest of the account.
+    pick_caller : (earlier later : List (Caller Place)) (caller : Caller Place) (free : List Link) {calls : List Exchange}
+        → Holds_links (earlier ++ caller ∷ later) free calls
+        → CallerFits caller × Each CallerFits (earlier ++ later) × Each LinkFits free
+          × Picked (turned_spot caller.turned) (caller_spots earlier ++ (caller_spots later ++ link_spots free)) calls
+    pick_caller earlier later caller free {calls} holds =
+        let (fits, others) = each-out CallerFits earlier later holds.callers_fit in
+        ( fits, others, holds.links_fit,
+          pick (caller_spots earlier) (caller_spots later ++ link_spots free) (subst (λ spots. AreApart spots calls) (split earlier later caller free) holds.apart) )
+
+    put_caller : (earlier later : List (Caller Place)) (caller : Caller Place) (free : List Link) {calls : List Exchange}
+        → CallerFits caller → Each CallerFits (earlier ++ later) → Each LinkFits free
+        → Picked (turned_spot caller.turned) (caller_spots earlier ++ (caller_spots later ++ link_spots free)) calls
+        → Holds_links (earlier ++ caller ∷ later) free calls
+    put_caller earlier later caller free {calls} fits others links picked = record {
+      callers_fit = each-in CallerFits earlier later fits others;
+      links_fit = links;
+      apart = subst (λ spots. AreApart spots calls) (sym (split earlier later caller free)) (place (caller_spots earlier) (caller_spots later ++ link_spots free) picked);
+    }
+
+    -- Its question goes on, whatever comes of it.
+    pub turns-on : (earlier later : List (Caller Place)) (talk other : Talk Place Question Told) (turned next : Turned) (free : List Link) {before after : List Exchange}
+        → (TurnedFits turned → Works address (turned_spot turned) before (turned_spot next) after × TurnedFits next)
+        → Holds_links (earlier ++ record { talk = talk; turned = turned } ∷ later) free before
+        → Holds_links (earlier ++ record { talk = other; turned = next } ∷ later) free after
+    turns-on earlier later talk other turned next free step holds =
+        let (fits, others, links, picked) = pick_caller earlier later (record { talk = talk; turned = turned }) free holds in
+        let (work, fits_next) = step fits in
+        put_caller earlier later (record { talk = other; turned = next }) free fits_next others links (moves work picked)
+
+    pub joins : (callers : List (Caller Place)) (talk : Talk Place Question Told) (free : List Link) {calls : List Exchange} → Holds_links callers free calls
+        → Holds_links (callers ++ [ record { talk = talk; turned = in_line } ]) free calls
+    joins callers talk free {calls} holds =
+        put_caller callers [] (record { talk = talk; turned = in_line }) free tt
+          (subst (Each CallerFits) (sym (append-nil callers)) holds.callers_fit) holds.links_fit (rests-none holds.apart)
+
+    -- It is done, and its connection is free.
+    pub leaves : (earlier later : List (Caller Place)) (caller : Caller Place) (free : List Link) (cleared : Option Link) {before after : List Exchange}
+        → (TurnedFits caller.turned → elim cleared [
+              None ↦ Works address (turned_spot caller.turned) before None after
+            | Some link ↦ Works address (turned_spot caller.turned) before (link_spot link) after × LinkFits link
+            ])
+        → Holds_links (earlier ++ caller ∷ later) free before → Holds_links (earlier ++ later) (free ++ freed cleared) after
+    leaves earlier later caller free None {before} {after} step holds =
+        let (fits, others, links, picked) = pick_caller earlier later caller free holds in
+        subst (λ free. Holds_links (earlier ++ later) free after) (sym (append-nil free)) (record {
+          callers_fit = others;
+          links_fit = links;
+          apart = subst (λ spots. AreApart spots after) (sym (joined earlier later free)) (others-apart {spot = None} (moves (step fits) picked));
+        })
+    leaves earlier later caller free (Some link) {before} {after} step holds =
+        let (fits, others, links, picked) = pick_caller earlier later caller free holds in
+        let (work, fits_link) = step fits in
+        let rest = caller_spots (earlier ++ later) ++ link_spots free in
+        let whole : caller_spots (earlier ++ later) ++ link_spots (free ++ [ link ]) ≡ rest ++ [ link_spot link ] =
+              ap (caller_spots (earlier ++ later) ++◌) (link_spots-both free [ link ]) ∙ sym (append_assoc (caller_spots (earlier ++ later)) (link_spots free) [ link_spot link ]) in
+        record {
+          callers_fit = others;
+          links_fit = each-in LinkFits free [] fits_link (subst (Each LinkFits) (sym (append-nil free)) links);
+          apart = subst (λ spots. AreApart spots after) (sym whole)
+            (place rest [] (subst (λ spots. Picked (link_spot link) spots after) (sym (joined earlier later free) ∙ sym (append-nil rest)) (moves work picked)));
+        }
+
+    -- The first in line takes a free connection.
+    pub takes_link : (earlier later : List (Caller Place)) (talk : Talk Place Question Told) (next : Turned) (free others : List Link) (link : Link) {before after : List Exchange}
+        → (LinkFits link → Works address (link_spot link) before (turned_spot next) after × TurnedFits next)
+        → Holds_links (earlier ++ record { talk = talk; turned = in_line } ∷ later) (free ++ link ∷ others) before
+        → Holds_links (earlier ++ record { talk = talk; turned = next } ∷ later) (free ++ others) after
+    takes_link earlier later talk next free others link {before} {after} step holds =
+        let (_, callers, links, picked) = pick_caller earlier later (record { talk = talk; turned = in_line }) (free ++ link ∷ others) holds in
+        let (fits, rest) = each-out LinkFits free others links in
+        let (work, fits_next) = step fits in
+        let front = caller_spots earlier ++ (caller_spots later ++ link_spots free) in
+        let around : (spots : List (Option ℕ)) (more : List Link) → link_spots more ≡ spots
+                → caller_spots earlier ++ (caller_spots later ++ link_spots (free ++ more)) ≡ front ++ spots =
+              λ spots more is.
+                ap (λ links. caller_spots earlier ++ (caller_spots later ++ links)) (link_spots-both free more ∙ ap (link_spots free ++◌) is)
+                  ∙ ap (caller_spots earlier ++◌) (sym (append_assoc (caller_spots later) (link_spots free) spots))
+                  ∙ sym (append_assoc (caller_spots earlier) (caller_spots later ++ link_spots free) spots) in
+        let there : AreApart (front ++ link_spot link ∷ link_spots others) before =
+              subst (λ spots. AreApart spots before) (around _ (link ∷ others) refl) (others-apart {spot = None} picked) in
+        put_caller earlier later (record { talk = talk; turned = next }) (free ++ others) fits_next callers rest
+          (subst (λ spots. Picked (turned_spot next) spots after) (sym (around _ others refl)) (moves work (pick front (link_spots others) there)))
+
+-- ---- The calls of the server itself
+
+abbrev IsPlain : Exchange → Type 0
+IsPlain call = is_plain call && not (is_named "connect" call.request.name) ≡ true
+
+plain_named : (name : String) (call : Exchange) → call.request.name ≡ name → IsPlain (record call { request = record call.request { name = name } }) → IsPlain call
+plain_named name call is plain = rw (is, plain) refl
+
+plain-peer : (config : Config) (poller file : ℕ) (peer : Peer) (call : Exchange) (later : Option Peer) → peer_next config poller file peer call ≡ Some later → IsPlain call
+plain-peer config poller file peer call later is =
+    elim (branch (reads call) _ _ later is) [
+    | inl (it, _) ↦ plain_named "read" call (name_of "read" call _ it) refl
+    | inr (_, is) ↦ elim (branch (writes_some call) _ _ later is) [
+      | inl (it, _) ↦ plain_named "write" call (name_of "write" call _ it) refl
+      | inr (_, is) ↦ elim (branch (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) _ _ later is) [
+        | inl (it, _) ↦ plain_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ (both (not peer.is_watched) _ it).1) refl
+        | inr (_, is) ↦ elim (branch (peer.is_watched && (peer.is_unwatched || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) _ _ later is) [
+          | inl (it, _) ↦ plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (both (peer.is_watched && (peer.is_unwatched || not peer.writes)) _ it).1) refl
+          | inr (_, is) ↦ elim (branch (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) _ _ later is) [
+            | inl (it, _) ↦ plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (both (peer.is_watched && (peer.is_unwatched || peer.writes)) _ it).1) refl
+            | inr (_, is) ↦ elim (branch (peer.is_watched && not peer.is_muted && mutes poller file call) _ _ later is) [
+              | inl (it, _) ↦ plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (both (peer.is_watched && not peer.is_muted) _ it).1) refl
+              | inr (_, is) ↦ plain_named "close" call (sym (named "close" call.request.name (taken (is_named "close" call.request.name) None later is).0)) refl
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+
+plain-arms : (poller file : ℕ) (call : Exchange) → arms_any poller file call ≡ true → IsPlain call
+plain-arms poller file call it =
+    elim (either (arms poller file true false call || arms poller file true true call || arms poller file false false call) (arms poller file false true call) it) [
+    | inr it ↦ plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ it) refl
+    | inl it ↦ elim (either (arms poller file true false call || arms poller file true true call) (arms poller file false false call) it) [
+      | inr it ↦ plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ it) refl
+      | inl it ↦ elim (either (arms poller file true false call) (arms poller file true true call) it) [
+        | inr it ↦ plain_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ it) refl
+        | inl it ↦ plain_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ it) refl
+        ]
+      ]
+    ]
+
+plain-serving : (config : Config) (made : ℕ) (server : Server) (call : Exchange) (later : Stage) → serve_next config made server call ≡ Some later → IsPlain call
+plain-serving config made server call later is =
+    elim (branch (reads_clock call) _ _ later is) [
+    | inl (it, _) ↦ plain_named "clock_gettime" call (name_of "clock_gettime" call _ it) refl
+    | inr (_, is) ↦ elim (branch (waits server.poller call) _ _ later is) [
+      | inl (it, _) ↦ plain_named "epoll_wait" call (watch_name "epoll_wait" call _ _ it) refl
+      | inr (_, is) ↦ elim (branch (accepts server.listener call) _ _ later is) [
+        | inl (it, _) ↦ plain_named "accept4" call (watch_name "accept4" call _ _ it) refl
+        | inr (_, is) ↦ elim (branch (arms_any server.poller (about call) call) _ _ later is) [
+          | inl (it, _) ↦ plain-arms server.poller (about call) call it
+          | inr (_, is) ↦ by_peer (peer_at server (about call)) is
+          ]
+        ]
+      ]
+    ]
+  where
+    by_later : (peer : Peer) (turned : Option (Option Peer)) → peer_next config server.poller (about call) peer call ≡ turned
+        → (elim turned as (λ _. Option Stage) [ None ↦ None | Some left ↦ Some (after_peer server (about call) left call) ]) ≡ Some later → IsPlain call
+    by_later _ None _ is = absurd (cc is)
+    by_later peer (Some left) turns _ = plain-peer config server.poller (about call) peer call left turns
+
+    by_peer : (there : Option Peer)
+        → (elim there as (λ _. Option Stage) [
+            None ↦ None
+          | Some peer ↦ elim (peer_next config server.poller (about call) peer call) [ None ↦ None | Some left ↦ Some (after_peer server (about call) left call) ]
+          ]) ≡ Some later
+        → IsPlain call
+    by_peer None is = absurd (cc is)
+    by_peer (Some peer) is = by_later peer (peer_next config server.poller (about call) peer call) refl is
+
+-- The server connects nothing, and makes no kind of call but those of `is_plain`.
+pub plain-next : (config : Config) (made : ℕ) (stage : Stage) (call : Exchange) (later : Stage) → next config made stage call ≡ Some later → IsPlain call
+plain-next _ _ asking _ _ is = absurd (cc is)
+plain-next _ _ (opening _) call later is = plain_named "socket" call (watch_name "socket" call _ _ (taken (makes "socket" [ 2, 526337, 0 ] [] call) _ later is).0) refl
+plain-next _ _ (created _ listener) call later is =
+    plain_named "setsockopt_reuseaddr" call (watch_name "setsockopt_reuseaddr" call _ _ (taken (makes "setsockopt_reuseaddr" [ listener, 1, 2, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call) _ later is).0) refl
+plain-next _ _ (reusing address listener) call later is = plain_named "bind" call (watch_name "bind" call _ _ (taken (makes "bind" [ listener, 1, 16 ] [ address ] call) _ later is).0) refl
+plain-next _ _ (bound listener) call later is = plain_named "listen" call (watch_name "listen" call _ _ (taken (makes "listen" [ listener, 1024 ] [] call) _ later is).0) refl
+plain-next _ _ (listening _) call later is = plain_named "epoll_create1" call (watch_name "epoll_create1" call _ _ (taken (makes "epoll_create1" [ 524288 ] [] call) _ later is).0) refl
+plain-next _ _ (polling listener poller) call later is =
+    plain_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ (taken (watches "epoll_ctl_add" 1 poller listener false call) _ later is).0) refl
+plain-next _ _ (waking _) call later is = plain_named "clock_gettime" call (name_of "clock_gettime" call _ (taken (reads_clock call) _ later is).0) refl
+plain-next config made (serving server) call later is = plain-serving config made server call later is
+plain-next _ _ (resuming server) call later is =
+    plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (taken (watches "epoll_ctl_mod" 3 server.poller server.listener false call) _ later is).0) refl
+plain-next _ _ (pausing server) call later is =
+    plain_named "epoll_ctl_mod" call (watch_name "epoll_ctl_mod" call _ _ (taken (ignores server.poller server.listener call) _ later is).0) refl
+plain-next _ _ (turning_away _ connection) call later is = plain_named "close" call (name_of "close" call _ (taken (on "close" connection call) _ later is).0) refl
+plain-next _ _ (closing []) _ _ is = absurd (cc is)
+plain-next _ _ (closing (file ∷ _)) call later is = plain_named "close" call (name_of "close" call _ (taken (on "close" file call) _ later is).0) refl
+
+-- ---- The account
+
+abbrev LeavesSpot : Exchange → Option ℕ → Type 0
+LeavesSpot _ None = ⊤
+LeavesSpot call (Some file) = touches file call ≡ false
+
+leaves-link : (call : Exchange) (link : Link) → leaves_link call link → LeavesSpot call (link_spot link)
+leaves-link call link leaves = by link.session refl
+  where
+    by : (there : Option Session) → link.session ≡ there → LeavesSpot call (session_spot there)
+    by None _ = tt
+    by (Some session) is = leaves session is
+
+leaves-turned : (call : Exchange) (turned : Turned) → leaves_turned call turned → LeavesSpot call (turned_spot turned)
+leaves-turned _ in_line _ = tt
+leaves-turned _ (asks_on _ _) leaves = leaves
+leaves-turned _ (is_told None _) _ = tt
+leaves-turned call (is_told (Some link) _) leaves = leaves-link call link leaves
+
+leaves-all : {Place : Type 0} (callers : List (Caller Place)) (free : List Link) (call : Exchange) → LeavesSessions callers free call
+    → Each (LeavesSpot call) (caller_spots callers ++ link_spots free)
+leaves-all [] [] _ _ = tt
+leaves-all {Place} [] (link ∷ free) call (this, rest) = (leaves-link call link this, leaves-all {Place = Place} [] free call rest)
+leaves-all (caller ∷ callers) free call (this, rest) = (leaves-turned call caller.turned this, leaves-all callers free call rest)
+
+mod _ (address : Bytes) where
+  untouched : (calls : List Exchange) (call : Exchange) → IsPlain call → (spot : Option ℕ) → HeldAt address calls spot → LeavesSpot call spot
+      → HeldAt address (calls ++ [ call ]) spot
+  untouched _ _ _ None _ _ = tt
+  untouched calls call plain (Some file) held leaves =
+      with_stays address file calls call (either_not (is_on file call || is_named "connect" call.request.name && starts_with file call.request.arguments) (closes file call) leaves)
+        (leaves-strays address file call plain) held
+    where
+      either_not : (one two : Bool) → one || two ≡ false → two ≡ false
+      either_not true _ never = absurd (cc never)
+      either_not false _ is = is
+
+  told-goes : (asked_at : ℕ) {spot : Option ℕ} {before after : List Exchange} (standing : Standing) → Goes_to address spot before after standing
+      → Works address spot before (turned_spot (turned_by asked_at standing)) after × TurnedFits address (turned_by asked_at standing)
+  told-goes _ (Waits _) (work, posed, at) = (work, (at, posed))
+  told-goes _ (Answered _ _) (work, _, at) = (work, at)
+
+  turned-goes : (asked_at : ℕ) {spot : Option ℕ} {before after : List Exchange} (standing : Standing) (turned : Turned) → turned ≡ turned_by asked_at standing
+      → Goes_to address spot before after standing → Works address spot before (turned_spot turned) after × TurnedFits address turned
+  turned-goes asked_at {spot} {before} {after} standing turned is goes_there =
+      subst (λ turned. Works address spot before (turned_spot turned) after × TurnedFits address turned) (sym is) (told-goes asked_at standing goes_there)
+
+  asks-goes : (link : Option Link) (failure : Told) (before after : List Exchange) (question : Question) (turned : Turned) → PosesIn link failure before after question turned
+      → TurnedFits address (is_told link failure) → Works address (turned_spot (is_told link failure)) before (turned_spot turned) after × TurnedFits address turned
+  asks-goes None failure before after _ turned (is, same) _ =
+      subst (λ turned. Works address None before (turned_spot turned) after × TurnedFits address turned) (sym is) (subst (Works address None before None) same rests, tt)
+  asks-goes (Some link) _ before after question turned (standing, poses, is) at =
+      turned-goes (length after) standing turned is (poses-goes address link before after question standing at poses)
+
+  abbrev Cleared : (spot : Option ℕ) (before after : List Exchange) → Option Link → Type 0
+  Cleared spot before after cleared =
+    elim cleared [ None ↦ Works address spot before None after | Some link ↦ Works address spot before (link_spot link) after × LinkFits address link ]
+
+  clears-goes : (link cleared : Option Link) (failure : Told) (before after : List Exchange) → ClearsIn link cleared before after
+      → TurnedFits address (is_told link failure) → Cleared (turned_spot (is_told link failure)) before after cleared
+  clears-goes None cleared _ before after (is, same) _ = subst (Cleared None before after) (sym is) (subst (Works address None before None) (sym same) rests)
+  clears-goes (Some old) cleared _ before after (new, is, clears) at =
+      subst (Cleared (link_spot old) before after) (sym is) (clears-works address old new before after clears at)
+
+  goes-free : (turned : Turned) (cleared : Option Link) (before after : List Exchange) → LetsGo turned cleared before after → TurnedFits address turned
+      → Cleared (turned_spot turned) before after cleared
+  goes-free in_line cleared before after (is, same) _ = subst (Cleared None before after) (sym is) (subst (Works address None before None) same rests)
+  goes-free (is_told link answer) cleared before after clears fits = clears-goes link cleared answer before after clears fits
+  goes-free (asks_on _ one) cleared before after (new, is, clears) (at, _) =
+      let (work, fits) = clears-works address (given_up one) new before after clears at in
+      subst (Cleared (Some one.inquiry.session.file) before after) (sym is)
+        (works-then address (cuts-goes address one TimedOut before at).0 work, fits)
+
+  mod _ (config : Config) (links : List Link) {Journal Waiting : Type 0} (moves_as : Moves Journal Question Told) (waits_for : Awaits Question Told Waiting)
+      (first : Journal) (before : List Exchange) (start : Stage) (fits : Each (LinkFits address) links) where
+    begun-holds : (links : List Link) → AllUnopened links → Each (LinkFits address) links → Holds_links address {Place = Place} [] links before
+    begun-holds links unopened fits = record { callers_fit = tt; links_fit = fits; apart = λ _. (held links unopened, distinct links unopened) }
+      where
+        none : (link : Link) → link.session ≡ None → link_spot link ≡ None
+        none _ is = ap session_spot is
+
+        held : (links : List Link) → AllUnopened links → Each (HeldAt address before) (link_spots links)
+        held [] _ = tt
+        held (link ∷ rest) (is, _, others) = (subst (HeldAt address before) (sym (none link is)) tt, held rest others)
+
+        no_other : (links : List Link) → AllUnopened links → Each (Differs None) (link_spots links)
+        no_other [] _ = tt
+        no_other (_ ∷ rest) (_, _, others) = (tt, no_other rest others)
+
+        distinct : (links : List Link) → AllUnopened links → Distinct (link_spots links)
+        distinct [] _ = tt
+        distinct (link ∷ rest) (is, _, others) = (subst (λ spot. Each (Differs spot) (link_spots rest)) (sym (none link is)) (no_other rest others), distinct rest others)
+
+    serves : (stage : Stage) → IsAwake stage → stage ≡ asking → ⊥
+    serves stage awake is = subst IsAwake is awake
+
+    stops : (stage : Stage) → IsStopping stage → stage ≡ asking → ⊥
+    stops stage stopping is = subst IsStopping is stopping
+
+    -- In every state between two steps, each request and each free connection has a socket of its own.
+    pub runs-apart : {callers : List (Caller Place)} {finished : List (Finished Place Question Told)} {last : Journal} {free : List Link} {calls : List Exchange} {stage : Stage}
+        → Consults moves_as waits_for links (rules_of config links) first before start callers finished last free calls stage → (stage ≡ asking → ⊥)
+        → Holds_links address callers free calls
+    runs-apart (none_asked unopened) _ = begun-holds links unopened fits
+    runs-apart (calls_own callers _ _ free calls stage later call runs _ (is, _, _, _, _) leaves_all) _ =
+        let holds = runs-apart runs (λ asks. absurd (cc (subst (λ stage. next config (length calls) stage call ≡ Some later) asks is))) in
+        let plain = plain-next config (length calls) stage call later is in
+        record {
+          callers_fit = holds.callers_fit;
+          links_fit = holds.links_fit;
+          apart = λ new.
+            let old = earlier-new calls call new in
+            let (held, distinct) = holds.apart old in
+            (each-with (caller_spots callers ++ link_spots free) (untouched calls call plain) held (leaves-all callers free call (leaves_all old)), distinct);
+        }
+    runs-apart (replies_unasked _ _ _ _ _ _ stage _ _ _ runs _ awake _ _ _) _ = runs-apart runs (serves stage awake)
+    runs-apart (joins_line callers _ _ _ free _ stage place request question runs _ awake _ _) _ =
+        joins address callers (record { place = place; request = request; told = []; question = question }) free (runs-apart runs (serves stage awake))
+    runs-apart (leaves_line earlier later _ _ free others calls after stage talk link standing runs _ awake _ _ poses _) _ =
+        takes_link address earlier later talk (turned_by (length after) standing) free others link
+          (λ at. told-goes (length after) standing (poses-goes address link calls after talk.question standing at poses)) (runs-apart runs (serves stage awake))
+    runs-apart (has_nobody_to_ask earlier later _ _ free _ stage talk runs _ awake _) _ =
+        turns-on address earlier later talk talk in_line _ free (λ _. (rests, tt)) (runs-apart runs (serves stage awake))
+    runs-apart (has_nobody_to_answer earlier later _ _ free _ stage talk runs _ awake _) _ =
+        turns-on address earlier later talk talk in_line _ free (λ _. (rests, tt)) (runs-apart runs (serves stage awake))
+    runs-apart (hears earlier later _ _ free calls after stage talk asked_at one standing runs _ awake _ listens _) _ =
+        turns-on address earlier later talk talk (asks_on asked_at one) (turned_by asked_at standing) free
+          (λ (at, posed). told-goes asked_at standing (listens-goes address one calls after standing listens posed at)) (runs-apart runs (serves stage awake))
+    runs-apart (tells earlier later _ _ free calls after stage talk asked_at one standing runs _ awake _ sends _) _ =
+        turns-on address earlier later talk talk (asks_on asked_at one) (turned_by asked_at standing) free
+          (λ (at, posed). told-goes asked_at standing (sends-goes address one calls after standing sends posed at)) (runs-apart runs (serves stage awake))
+    runs-apart (gives_up earlier later _ _ free calls stage talk asked_at one reason runs _ awake _) _ =
+        turns-on address earlier later talk talk (asks_on asked_at one) (turned_by asked_at (cut_off one reason)) free
+          (λ (at, _). told-goes asked_at (cut_off one reason) (cuts-goes address one reason calls at)) (runs-apart runs (serves stage awake))
+    runs-apart (asks_more earlier later _ _ _ free calls after stage talk link answer question turned runs awake _ poses _) _ =
+        turns-on address earlier later talk (record talk { told = told_with talk answer; question = question }) (is_told link answer) turned free
+          (asks-goes link answer calls after question turned poses) (runs-apart runs (serves stage awake))
+    runs-apart (replies_told earlier later _ _ _ free calls after stage talk link cleared answer _ runs awake _ _ clears _) _ =
+        leaves address earlier later (record { talk = talk; turned = is_told link answer }) free cleared (clears-goes link cleared answer calls after clears) (runs-apart runs (serves stage awake))
+    runs-apart (lets_go earlier later _ _ free calls after stage caller cleared runs stopping lets _) _ =
+        leaves address earlier later caller free cleared (goes-free caller.turned cleared calls after lets) (runs-apart runs (stops stage stopping))
+    runs-apart (is_midway _ _ _ _ _ _ _ _ _ _ _) never = absurd (never refl)
+    runs-apart (is_letting_go _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) never = absurd (never refl)
