@@ -20,7 +20,7 @@ class CitedIn(unittest.TestCase):
     def test_reports_what_is_no_list(self):
         for text in (
             "", "REQ-WEB-99", "REQ-WEB-0011", "REQ-web-001", "req-web-001", "REQ_WEB-001", "REQ-WEB-001a", "REQ-AREA-NNN", "WEB-001",
-            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002",
+            "REQ-DB-001,", "REQ-DB-001, REQ-WEB-99", "REQ-DB-001, REQ_WEB-001, REQ-DB-002", "REQ-DB-001 REQ-DB-002", "REQ-DB-001; REQ-DB-002", "REQ-DB-001/002", "REQ-DB-001.2", "REQ-DB-001..003", "REQ-DB-001–003", "REQ-DB-001 – 003", "REQ-DB-001 / 002", "REQ-DB-001 .. 003",
         ):
             tag = "{} {}".format(TAG, text).strip()
             self.assertEqual(cited_in("-- " + tag)[1], [tag])
@@ -45,12 +45,12 @@ class ReadRequirements(unittest.TestCase):
             table = Path(directory) / "requirements.md"
             with mock.patch.object(trace, "ROOT", Path(directory)), mock.patch.object(trace, "REQUIREMENTS", table):
                 for row, errors in (
-                    ("| REQ-DB-001 | a | Test | v1 |", 0), ("| REQ_DB-001 | a | Test | v1 |", 1), ("| REQ DB 001 | a | Test | v1 |", 1),
-                    ("| REQ-DB-001 | a | Test |", 1), ("| ID | Requirement | Method | Target |", 0),
+                    ("| REQ-DB-001 | a | Test | v1 |", 0), (" | REQ-DB-001 | a | Test | v1", 0), ("| REQ_DB-001 | a | Test | v1 |", 1),
+                    ("| RQE-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a | Test |", 1),
                 ):
-                    table.write_text(row, encoding="utf-8")
+                    table.write_text("| ID | Requirement | Method | Target |\n|---|---|---|---|\n" + row, encoding="utf-8")
                     report = trace.Report()
-                    trace.read_requirements(report)
+                    self.assertEqual(len(trace.read_requirements(report)), 1 - errors, row)
                     self.assertEqual(len(report.errors), errors, row)
 
 

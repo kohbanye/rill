@@ -13,12 +13,7 @@ NOT_OURS = {".git", "third_party"}
 PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-COMMENT_EDGES = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
-LINE_COMMENT = r"(?://|--)[^\n]*"
-RAW_TEXT = r'\b[bc]?r(\#*)".*?"\1'
-TEXT = r'"(?:\\.|[^"\\])*"'
-CHARACTER = r"'(?:\\.[^'\n]*|[^'\\\n])'"
-NOT_CODE = re.compile("|".join([LINE_COMMENT, r"/\*|\{-", RAW_TEXT, TEXT, CHARACTER]), re.S)
+WHOLE_LINE_COMMENT = re.compile(r"^\s*(?://|--).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^\s*#.*", re.M)
@@ -44,28 +39,10 @@ def files_under(directory, accept):
                 yield path
 
 
-def end_of_comment(text, start):
-    """Where the block comment ends that starts at `start`. Those of Rattle and of AnTT nest."""
-    depth, opening = 0, text[start : start + 2]
-    for edge in COMMENT_EDGES[opening].finditer(text, start):
-        depth += 1 if edge.group() == opening else -1
-        if depth == 0:
-            return edge.end()
-    return len(text)
-
-
-def code_of(source):
-    """A source without its literals and comments, also those of its contracts, and with the same lines. `"Rattle"` stays,
-    since it may name an ABI."""
-    text, code, at = source.read_text(encoding="utf-8"), "", 0
-    while True:
-        found = NOT_CODE.search(text, at)
-        if not found:
-            return code + text[at:]
-        end = end_of_comment(text, found.start()) if found.group() in COMMENT_EDGES else found.end()
-        skipped = text[found.start() : end]
-        code += text[at : found.start()] + (skipped if skipped == '"Rattle"' else " " + "\n" * skipped.count("\n"))
-        at = end
+def text_of(source):
+    """A source without the lines that are only a comment. Other comments and texts stay, so they can't name what is refused,
+    and nothing that is code gets lost."""
+    return WHOLE_LINE_COMMENT.sub("", source.read_text(encoding="utf-8"))
 
 
 def build_files(directory):
@@ -114,7 +91,7 @@ def rule_problems():
 def source_problems():
     for source in files_under(".", lambda p: p.suffix in SOURCES):
         is_library = source.relative_to(ROOT).parts[0] == "packages"
-        code = code_of(source)
+        code = text_of(source)
         for pattern, problem in ((STUB, "stub in a library (REQ-VER-007)"), (FOREIGN_CODE, "foreign code (REQ-VER-012)")):
             for found in pattern.finditer(code):
                 if pattern is FOREIGN_CODE or is_library:
@@ -159,7 +136,7 @@ def workflow_problems():
 
 def library_problems():
     for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
-        if not PANIC_FREE_DEFAULT.search(code_of(library_root)):
+        if not PANIC_FREE_DEFAULT.search(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
 

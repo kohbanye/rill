@@ -10,10 +10,12 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
-TABLE_ROW = re.compile(r"^\|\s*(REQ[^|]*?)\s*\|(.*?)\|?\s*$", re.I)
-WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\.\.|\s*[-–—/]\s*\d)")
+TABLE_ROW = re.compile(r"\s*\|(.*?)\|?\s*$")
+TABLE_HEADER = ["ID", "Requirement", "Method", "Target"]
+TABLE_RULE = re.compile(r"[\s|:-]+")
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\s*(?:\.\.|[-–—/]\s*\d))")
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
-CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\.\.|\s*[-–—/]\s*\d)(?!\s*,)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\s*(?:\.\.|[-–—/]\s*\d))(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
@@ -43,14 +45,19 @@ class Report:
 
 
 def read_requirements(report):
-    requirements = {}
+    requirements, is_table = {}, False
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
         row = TABLE_ROW.match(line)
         if not row:
+            is_table = False
+            continue
+        requirement_id, *cells = [cell.strip() for cell in row.group(1).split("|")]
+        if [requirement_id, *cells] == TABLE_HEADER:
+            is_table = True
+            continue
+        if not is_table or TABLE_RULE.fullmatch(line):
             continue
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)
-        requirement_id = row.group(1)
-        cells = [cell.strip() for cell in row.group(2).split("|")]
         if not re.fullmatch(REQUIREMENT_ID, requirement_id):
             report.error("{}: malformed requirement ID {!r}".format(location, requirement_id))
         elif requirement_id in requirements:
