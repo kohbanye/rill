@@ -10,8 +10,25 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
-TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
-REQ_TAG = re.compile(r"@req\s+(" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*)")
+HEADER = ["ID", "Requirement", "Method", "Target"]
+METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
+METHODS = {"Proof", "Test", "Review", "Operations"}
+TARGETS = {"v1", "later"}
+AREA = "(?:APP|CODEC|DB|DX|HTTP|IO|NFR|PROC|REL|RT|VER|WEB)"
+SHORT_ID = AREA + r"-\d{1,3}(?!\w)"
+NUMBER = r"\d{1,3}(?!\w)"
+RANGE = (r"(?:[-–—→:/~&+;]|->|\s*(?:to|through)\s+-?)" + NUMBER + r"|\s*(?:[-–—→:/~&+;]|->|to|through|and|or)\s*" + SHORT_ID
+         + r"|\s*(?:[-–—→/~&+;]|->|and|or)\s*0\d\d(?!\w)")
+ENDS = r"(?!\w|-(?!\})|[./]\w|\s*(?:\.\.|…)|" + RANGE + ")"
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
+TAG_START = r"(?:(?:(?<![\w@/])|(?<=//))@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
+REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
+LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d|\b" + AREA + r"-\d|(?:(?<!\d),|[;&/]|\band|\bor)\s*0\d\d(?!\w)")
+SEE_ALSO = re.compile(r"\bsee\s+" + REQUIREMENT_ID + ENDS)
+SENTENCE_END = re.compile(r"\.(?:\s|$)")
+REMARK = re.compile(r"\([^()]*\)")
+NAMES_THE_FORM = re.compile(r"`(?!\w)|\s+REQ-(?:AREA-NNN|\.\.\.)`")
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
 SPECIFICATION_SUFFIXES = {".antt", ".rt"}
@@ -38,21 +55,25 @@ class Report:
 
 
 def read_requirements(report):
-    requirements = {}
+    requirements, explains_methods = {}, False
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
-        row = TABLE_ROW.match(line)
-        if not row:
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
+        is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
+        explains_methods = "|" in line and (explains_methods or cells == METHODS_HEADER)
+        is_method = explains_methods and len(cells) == 3 and cells[0] in METHODS
+        if "|" not in line or cells in (HEADER, METHODS_HEADER) or is_rule or is_method:
             continue
+        requirement_id, *cells = cells
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)
-        requirement_id = row.group(1)
-        cells = [cell.strip() for cell in row.group(2).split("|")]
         if not re.fullmatch(REQUIREMENT_ID, requirement_id):
             report.error("{}: malformed requirement ID {!r}".format(location, requirement_id))
         elif requirement_id in requirements:
             report.error("{}: {} is already defined at {}".format(
                 location, requirement_id, requirements[requirement_id]["location"]))
-        elif len(cells) != 3:
-            report.error("{}: {} needs the columns ID, requirement, method and target".format(location, requirement_id))
+        elif not line.startswith("| ") or not line.endswith(" |") or len(cells) != 3 or not cells[0]:
+            report.error("{}: {} needs the form | ID | requirement | method | target |".format(location, requirement_id))
+        elif cells[1] not in METHODS or cells[2] not in TARGETS:
+            report.error("{}: {} has an unknown method or target".format(location, requirement_id))
         else:
             text, method, target = cells
             requirements[requirement_id] = {"text": text, "method": method, "target": target, "location": location}
@@ -61,14 +82,37 @@ def read_requirements(report):
 
 def searched_files():
     for directory, subdirectories, files in os.walk(ROOT):
-        subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES and not d.startswith("bazel-")]
+        if Path(directory) == ROOT:
+            subdirectories[:] = [d for d in subdirectories if d not in IGNORED_DIRECTORIES]
         for name in files:
             path = Path(directory) / name
-            if path.suffix in SEARCHED_SUFFIXES and path not in (REQUIREMENTS, Path(__file__).resolve()):
+            if (path.suffix in SEARCHED_SUFFIXES or name == "BUILD") and path != Path(__file__).resolve():
                 yield path
 
 
-def find_citations():
+def without_remarks(text):
+    while REMARK.search(text):
+        text = REMARK.sub(" ", text)
+    return text
+
+
+def cited_in(line, is_prose=False):
+    """The IDs that a line cites, and the tags in it that are not a list of IDs. Prose may also name the form of a tag."""
+    cited, malformed = [], []
+    for tag in REQ_TAG.finditer(line):
+        text = without_remarks(tag.group(1))
+        if is_prose and line[: tag.start()].endswith("`"):
+            text = re.match(r"[^`]*(?:`\w?)?", text).group()
+        if is_prose and NAMES_THE_FORM.match(text):
+            continue
+        citation = CITATION.match(text)
+        if not citation or LIKE_AN_ID.search(SENTENCE_END.split(SEE_ALSO.sub("", text[citation.end() :]))[0]):
+            malformed.append(tag.group().strip())
+        cited += re.findall(WHOLE_ID, citation.group() if citation else text)
+    return cited, malformed
+
+
+def find_citations(report):
     citations = []
     for path in searched_files():
         try:
@@ -76,9 +120,10 @@ def find_citations():
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(lines, 1):
-            for tag in REQ_TAG.finditer(line):
-                for requirement_id in re.findall(REQUIREMENT_ID, tag.group(1)):
-                    citations.append((requirement_id, path.relative_to(ROOT), line_number))
+            cited, malformed = cited_in(line, is_prose=path.suffix == ".md")
+            citations += [(requirement_id, path.relative_to(ROOT), line_number) for requirement_id in cited]
+            for tag in malformed:
+                report.error("{}:{}: {!r} is no list of requirement IDs".format(path.relative_to(ROOT), line_number, tag))
     return citations
 
 
@@ -90,7 +135,7 @@ def main():
 
     report = Report()
     requirements = read_requirements(report)
-    citations = find_citations()
+    citations = find_citations(report)
 
     for requirement_id, path, line_number in citations:
         if requirement_id not in requirements:
