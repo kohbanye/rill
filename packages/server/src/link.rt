@@ -25,8 +25,8 @@ pub enum AskFailure {
 
 pub type Told = Result<(Answer, Status), AskFailure>;
 
-/// The server's connection to the database. It is opened for the first question, and again for the next one after a failure
-/// or after a question that left a transaction open. It has no `Drop`: `close` ends it.
+/// The server's connection to the database. It is opened for the first question, and again for the first one of a request if
+/// `clear` closed it after an earlier one. It has no `Drop`: `close` ends it.
 ///
 /// All questions share the connection, whoever's request they are for. So what one of them changes for the session, itself or
 /// by a trigger, holds for the next ones: settings such as `search_path`, the role, temporary tables, advisory locks and `LISTEN`.
@@ -116,7 +116,34 @@ impl Link {
         }
     }
 
-    /// Asks the database, and waits for its answer.
+    fn keep(&mut self, session: Session)
+        requires { self.old.session ≡ None }
+        always io { specs.Own (λ _. ⊥) io.log }
+        ensures { specs.SameLink self.old self.new × (self.new.session ≡ Some session) }
+        ensures io { io.old ≡ io.new }
+    {
+        if let Some(other) = self.session.replace(session) {
+            other.close();
+        }
+    }
+
+    /// Makes the connection ready for the next request: it closes one that failed or that is still in a transaction, which the
+    /// database then rolls back.
+    /// @req REQ-APP-002, REQ-DB-004, REQ-DB-005
+    pub fn clear(&mut self)
+        always io {
+            specs.Own (λ calls. specs.IsClearing self.old io.old calls
+              × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
+        }
+        ensures io { specs.Clears self.old self.new io.old io.new }
+    {
+        if let Some(session) = self.session.take() {
+            self.put_back(session);
+        }
+    }
+
+    /// Asks the database, and waits for its answer. Until `clear`, all questions go to one connection, so they may be those of a
+    /// transaction. Once it has failed, the others fail too, and none of them is asked outside the transaction by mistake.
     /// @req REQ-APP-002, REQ-WEB-004, REQ-DB-004
     pub fn ask(&mut self, question: &Question) -> Told
         always io {
@@ -132,7 +159,7 @@ impl Link {
             Err(reason) => return Err(AskFailure::NotOpened(reason)),
         };
         let answered = session.ask(question.statement.text(), question.statement.arguments(), question.limit);
-        self.put_back(session);
+        self.keep(session);
         match answered {
             Ok(answer) => Ok(answer),
             Err(failure) => Err(AskFailure::Failed(failure)),
