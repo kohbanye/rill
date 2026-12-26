@@ -2,16 +2,16 @@
 
 Each phase delivers specifications, implementations, proofs and tests together, aimed at production quality.
 
-| Phase | Scope |
-|---|---|
-| 0 | Requirements, architecture, trust model, CI, and the experiments below |
-| 1 | `rill-io`, `rill-runtime` |
-| 2 | `rill-http`, `rill-protocol` (HTTP/1.1, then WebSocket) |
-| 3 | `rill-service`, `rill-web`; HTTP/2 |
-| 4 | `rill-codec`, `rill-db` |
-| 5 | Application specifications and proof generation support |
-| 6 | Performance, security audit, production trials |
-| 7 | Stable APIs and independent library releases |
+| Phase | Scope | So far |
+|---|---|---|
+| 0 | Requirements, architecture, trust model, CI, and the experiments below | All but some of the experiments |
+| 1 | `rill-io`, `rill-runtime` | Neither. `rill-server` has an event loop in one thread instead |
+| 2 | `rill-http` and the HTTP/1.1 protocol, then WebSocket | HTTP/1.1, with bodies that are read whole |
+| 3 | `rill-web`; HTTP/2 | `rill-web`, without `async` handlers |
+| 4 | `rill-codec`, `rill-db` | Both |
+| 5 | Application specifications and proof generation support | Specifications of the examples |
+| 6 | Performance, security audit, production trials | Nothing |
+| 7 | Stable APIs and independent library releases | Nothing |
 
 ## Phase 0
 
