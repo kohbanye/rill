@@ -1,5 +1,7 @@
-"""A process of `tests/live/echo_server`, and a client that sends it any bytes and reads its responses strictly."""
+"""A process of a server, by default `tests/live/echo_server`, and a client that sends it any bytes and reads its responses
+strictly."""
 
+import contextlib
 import errno
 import os
 import re
@@ -8,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections import namedtuple
 from datetime import datetime
@@ -25,6 +28,23 @@ FIELD = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):[\t ]*((?:[\x21-\x7e](?:[\t
 DATE = "%a, %d %b %Y %H:%M:%S GMT"
 
 Response = namedtuple("Response", "status closes body")
+
+
+@contextlib.contextmanager
+def uninterrupted():
+    """Puts SIGINT and SIGTERM off to the end, so that they can't leave a cleanup half done."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    came = []
+    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+        for number in came[:1]:
+            signal.raise_signal(number)
 
 
 class BadResponse(Exception):
@@ -63,13 +83,14 @@ def first_response(written, method):
     if b"date" in named and not is_date(named[b"date"][0].decode()):
         raise BadResponse("malformed Date {!r}".format(lines))
     status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
-    if status not in (100, 200) and not 400 <= status <= 599:
+    is_empty = status in (100, 204)
+    if status not in (100, 200, 204) and not 400 <= status <= 599:
         raise BadResponse("unexpected status {}".format(status))
-    if stated is not None and (status == 100 or (status, method) == (200, b"HEAD") or not re.fullmatch(rb"\d{1,9}", stated)):
+    if stated is not None and (is_empty or (status, method) == (200, b"HEAD") or not re.fullmatch(rb"\d{1,9}", stated)):
         raise BadResponse("unusable Content-Length {!r}".format(lines))
-    if stated is None and status != 100 and method != b"HEAD":
+    if stated is None and not is_empty and method != b"HEAD":
         raise BadResponse("no Content-Length {!r}".format(lines))
-    length = 0 if status == 100 or method == b"HEAD" else int(stated)
+    length = 0 if is_empty or method == b"HEAD" else int(stated)
     if len(written) < size + length:
         return None
     return Response(status, connection == b"close", bytes(written[size : size + length])), size + length
@@ -166,7 +187,8 @@ class Connection:
 
 
 class Server:
-    def __init__(self, **settings):
+    def __init__(self, program=SERVER, **settings):
+        self.program = program
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
         self.environment.update({"RILL_" + name: str(value) for name, value in settings.items()})
         for _ in range(5):
@@ -178,7 +200,7 @@ class Server:
         """Starts the server on a port that was free, which another process may take first."""
         with socket.create_server(("127.0.0.1", 0)) as probe:
             self.port = probe.getsockname()[1]
-        self.process = subprocess.Popen([SERVER], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
+        self.process = subprocess.Popen([self.program], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + PATIENCE
         try:
             while self.is_running() and time.monotonic() < deadline:
@@ -221,9 +243,10 @@ class Server:
 
     def stop(self):
         """Whether the server ran until now, and did not end by itself."""
-        was_running = self.is_running()
-        self.process.kill()
-        return self.process.wait() == -signal.SIGKILL and was_running
+        with uninterrupted():
+            was_running = self.is_running()
+            self.process.kill()
+            return self.process.wait() == -signal.SIGKILL and was_running
 
     def ends_well(self):
         """Whether the server still answered a new client, and ran until it was stopped."""
