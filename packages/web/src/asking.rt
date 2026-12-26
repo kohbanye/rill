@@ -4,6 +4,7 @@
 use core::marker::{Model, PhantomData};
 use rill_http::{Consult, Reply, Request, Step};
 
+use crate::access::{forbidden, unauthorized, Access};
 use crate::extract::Extract;
 use crate::openapi::{Endpoint, openapi};
 use crate::reply::IntoReply;
@@ -459,5 +460,132 @@ fn step<Question, Waiting, Output: IntoReply>(turn: Turn<Question, Waiting, Outp
     match turn {
         Turn::Poses(question, waiting) => Step::Asks(question, waiting),
         Turn::Gives(output) => Step::Replies(output.into_reply()),
+    }
+}
+
+/// A handler that may be called only for a principal that its own access control authenticated from the request and permits its
+/// operation, as `rill_web::Protected`, and that may ask questions before it replies. Whoever goes on with it has to show both
+/// again, for the request that it was asking for. Its replies are kept from caches.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+pub trait Protected<J, Question, Told>: Drop {
+    type Access: Access;
+    type Waiting: Drop;
+
+    ghost access: { Self → Self-Access };
+    ghost operation: { Self → Self-Access-Operation };
+    ghost reads: { ℕ };
+    ghost moves: { Self → Self-Access-Principal → List (List ℕ) → Moves J Question Told };
+    ghost waits: { Self → Self-Access-Principal → List (List ℕ) → Awaits Question Told Self-Waiting };
+
+    fn reads() -> usize
+        ensures { result ≡ specs.taken_count Self-Protected.reads };
+
+    fn operation(&self) -> <Self::Access as Access>::Operation
+        ensures { result ≡ Self-Protected.operation self.now };
+
+    fn begin(
+        &self,
+        journal: &mut J,
+        control: &Self::Access,
+        who: &<Self::Access as Access>::Principal,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> Step<Question, Self::Waiting>
+        requires own_access { control.now ≡ Self-Protected.access self.now }
+        requires authenticated { Self-Access-Access.authenticated control.now request.now.head ≡ Some who.now }
+        requires permitted {
+            Self-Access-Access.permits control.now who.now (Self-Protected.operation self.now) captures.now request.now
+              ≡ true
+        }
+        requires captures { length captures.now ≡ Self-Protected.reads }
+        ensures {
+            specs.Steps_on (Self-Protected.moves self.now who.now captures.now) (Self-Protected.waits self.now who.now captures.now)
+              request.now [] result journal.old journal.new
+        }
+        ensures uncached { specs.gives_uncached result };
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
+        requires {
+            (who : Self-Access-Principal) × (captures : List (List ℕ)) × (request : specs.Request)
+              × (before : List (Question × Told)) × (question : Question)
+              × (Self-Access-Access.authenticated (Self-Protected.access self.now) request.head ≡ Some who)
+              × (Self-Access-Access.permits (Self-Protected.access self.now) who (Self-Protected.operation self.now) captures request
+                  ≡ true)
+              × Self-Protected.waits self.now who captures waiting request before question
+        }
+        ensures {
+            (who : Self-Access-Principal) (captures : List (List ℕ)) (request : specs.Request)
+              (before : List (Question × Told)) (question : Question)
+              → Self-Protected.waits self.now who captures waiting request before question
+              → specs.Steps_on (Self-Protected.moves self.now who captures) (Self-Protected.waits self.now who captures) request
+                  (before ++ [ (question, told) ]) result journal.old journal.new
+        }
+        ensures uncached { specs.gives_uncached result };
+}
+
+/// A protected handler behind its access control, as `rill_web::Guard`: 401 with the challenge if no principal is authenticated,
+/// 403 if the policy does not permit the request, and otherwise what the handler does. A request that is refused here asks
+/// nothing and leaves the journal as it was.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[derive_where(Drop)]
+#[keyed_by(Protected)]
+pub struct Guard<J, Question, Told, H: Protected<J, Question, Told>> {
+    access: H::Access,
+    handler: H,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost pinned: { access ≡ H-Protected.access handler },
+}
+
+impl<J, Question, Told, H: Protected<J, Question, Told>> Guard<J, Question, Told, H> {
+    /// @req REQ-WEB-010, REQ-WEB-011
+    pub fn new(access: H::Access, handler: H) -> Guard<J, Question, Told, H>
+        requires { access ≡ H-Protected.access handler }
+        ensures { result ≡ (access, handler) }
+    {
+        Guard { access, handler, dialogue: PhantomData }
+    }
+}
+
+impl<J, Question, Told, H: Protected<J, Question, Told>> Model for Guard<J, Question, Told, H> {
+    ghost Value = { H-Access × H };
+    ghost Guard = { λ access handler dialogue. (access, handler) };
+}
+
+impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Told> for Guard<J, Question, Told, H> {
+    type Waiting = H::Waiting;
+
+    ghost reads = { H-Protected.reads };
+    ghost moves = {
+        λ guard captures.
+          specs.guarded_moves (H-Access-Access.authenticated guard.0)
+            (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures)
+            (H-Access-Access.challenge guard.0) (H-Access-Access.denial guard.0) (λ who. H-Protected.moves guard.1 who captures)
+    };
+    ghost waits = {
+        λ guard captures.
+          specs.guarded_waits (H-Access-Access.authenticated guard.0)
+            (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures)
+            (λ who. H-Protected.waits guard.1 who captures)
+    };
+
+    fn reads() -> usize {
+        H::reads()
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, H::Waiting> {
+        match self.access.authenticate(&request.head) {
+            None => Step::Replies(unauthorized(self.access.challenge(&request.head))),
+            Some(who) => {
+                if self.access.permits(&who, &self.handler.operation(), captures, request) {
+                    self.handler.begin(journal, &self.access, &who, captures, request)
+                } else {
+                    Step::Replies(forbidden(self.access.denial(&who, request)))
+                }
+            }
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Told) -> Step<Question, H::Waiting> {
+        self.handler.resume(journal, waiting, told)
     }
 }
