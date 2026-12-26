@@ -1,0 +1,98 @@
+-- @req REQ-HTTP-025, REQ-WEB-008, REQ-DB-001
+-- What the calls since a question was posed say of it: how long the database has been silent, and whether epoll watches its socket.
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Some, cond, false, not, true, ◌&&◌, ◌||◌, ◌∷◌
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos
+from Rattle.rill_server.specs.Conversations use clock_answer, first_reading, is_empty, on, reads_clock
+from Rattle.rill_server.specs.Loop use arms, holds_file, is_zero, reported, waits
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from native.Bool use eqb, leb, ltb
+from native.List use get_or
+
+pub record Tended : Type 0 where
+  -- The first reading of the clock since the question was posed, or since bytes last moved on its socket.
+  pub since : Option ℕ
+  -- At the last reading, and at the one before it, the database had been silent for too long.
+  pub is_late : Bool
+  pub was_late : Bool
+  -- epoll will report the socket: for input, and for room to write as well if `sends`.
+  pub is_armed : Bool
+  pub sends : Bool
+  -- epoll can't watch the socket.
+  pub is_refused : Bool
+  -- The last wait reported the socket; and the server has read from it, or written to it, since.
+  pub is_reported : Bool
+  pub has_read : Bool
+  pub has_written : Bool
+
+abbrev pub just_posed : Tended
+just_posed =
+  record {
+    since = None; is_late = false; was_late = false; is_armed = false; sends = false; is_refused = false; is_reported = false;
+    has_read = false; has_written = false
+  }
+
+-- `wait` seconds have passed at `now`. So it is for a clock that went back.
+abbrev pub is_silent : (wait since now : ℕ) → Bool
+is_silent wait since now = not (leb since now && ltb now (since + wait * 10 ^ 9))
+
+abbrev pub at_reading : (wait now : ℕ) → Tended → Tended
+at_reading wait now it =
+  let since = first_reading it.since now in
+  record it { since = Some since; is_late = is_silent wait since now; was_late = it.is_late }
+
+abbrev pub is_reported_by : (file : ℕ) → Exchange → Bool
+is_reported_by file call = elim call.result [ pos count ↦ holds_file (reported count (get_or call.received 0 [])) file | negsuc _ ↦ false ]
+
+abbrev pub after_waiting : (file : ℕ) → Exchange → Tended → Tended
+after_waiting file call it =
+  let is_reported = is_reported_by file call in
+  record it { is_armed = it.is_armed && not is_reported; is_reported = is_reported; has_read = false; has_written = false }
+
+-- `ENOENT` and `EEXIST` only tell the server to use the other of the two calls that arm.
+abbrev pub is_refusal : Exchange → Bool
+is_refusal call = elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 1 || eqb errno 16) ]
+
+abbrev pub after_arming : (sends : Bool) → Exchange → Tended → Tended
+after_arming sends call it = record it { is_armed = is_zero call; sends = sends; is_refused = is_refusal call }
+
+-- Bytes that move start the time again. What epoll was told may no longer fit, so it has to be told again.
+abbrev pub after_moving : (is_silent_still reads : Bool) → Tended → Tended
+after_moving is_silent_still reads it =
+  record it {
+    since = cond is_silent_still it.since None; is_late = is_silent_still && it.is_late; was_late = is_silent_still && it.was_late;
+    is_armed = false; has_read = it.has_read || reads; has_written = it.has_written || not reads
+  }
+
+abbrev pub tended_by : (poller wait file : ℕ) → Exchange → Tended → Tended
+tended_by poller wait file call it =
+  cond (reads_clock call) (elim (clock_answer call) [ Ok now ↦ at_reading wait now it | Err _ ↦ it ])
+    (cond (waits poller call) (after_waiting file call it)
+      (cond (arms poller file false call) (after_arming false call it)
+        (cond (arms poller file true call) (after_arming true call it)
+          (cond (on "read" file call) (after_moving (is_empty (bytes_in file [ call ])) true it)
+            (cond (on "write" file call) (after_moving (is_empty (bytes_out file [ call ])) false it) it)))))
+
+abbrev pub tended_since : (poller wait file : ℕ) → Tended → List Exchange → Tended
+tended_since _ _ _ it [] = it
+tended_since poller wait file it (call ∷ rest) = tended_since poller wait file (tended_by poller wait file call it) rest
+
+-- @req REQ-WEB-008, REQ-DB-004
+-- The database was silent for `wait` seconds, and the server has tried the socket since it last waited; or epoll can't watch it.
+abbrev pub is_given_up : Tended → Bool
+is_given_up it = it.is_late && (it.has_read || it.has_written) || it.is_refused
+
+-- @req REQ-HTTP-025
+-- The server may wait: epoll watches for what the question needs, and the server has turned to the socket if the last wait reported it,
+-- and has given the question up if its time was over when the server woke.
+abbrev pub is_tended : (sends : Bool) → Tended → Bool
+is_tended sends it =
+  it.is_armed && cond sends it.sends (not it.sends) && not it.was_late
+    && (not it.is_reported || it.has_read && (not sends || it.has_written))
+
+-- How many milliseconds are left at `now` until the question's time is over, rounded up.
+abbrev pub silence_left : (wait now : ℕ) → Tended → ℕ
+silence_left wait now it =
+  let since = first_reading it.since now in
+  cond (is_silent wait since now) 0 ((since + wait * 10 ^ 9 - now + 999999) / 1000000)
