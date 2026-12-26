@@ -187,6 +187,11 @@ class WithShortTimes(ServerTest):
     watchdog = 60
     settings = dict(HEAD_SECONDS=seconds, BODY_SECONDS=seconds, MAX_WAIT_SECONDS=seconds)
 
+    def assert_prompt(self, connection, target):
+        asked = time.monotonic()
+        self.assertEqual(connection.ask(get(target)), greeting(target))
+        self.assertLess(time.monotonic() - asked, self.seconds / 2)
+
     def test_gives_up_unfinished_requests_and_serves_others(self):
         starts = {b"GET / HT": [refused(408)], post(b"12345")[:-1]: [refused(408)], CHUNKED + b"5\r\n12": [refused(408)], b"": []}
         held_back = post(b"a").replace(b"\r\n\r\n", b"\r\nExpect: 100-continue\r\n\r\n")[:-1]
@@ -204,8 +209,7 @@ class WithShortTimes(ServerTest):
             while pending.get_map():
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 served += 1
-                target = b"/%d" % served
-                self.assertEqual(other.ask(get(target)), greeting(target))
+                self.assert_prompt(other, b"/%d" % served)
                 ended = pending.select(timeout=0.05)
                 if not ended:
                     served_meanwhile += len(pending.get_map()) == len(starts)
@@ -233,41 +237,32 @@ class WithShortTimes(ServerTest):
                 self.assertEqual(connection.rest(), [refused(408)])
 
     def test_drops_a_client_that_reads_nothing(self):
-        requests = GET * 1000
-        with self.server.connect() as idle, self.server.connect() as other:
+        def flood(connection):
+            try:
+                while True:
+                    connection.send(GET * 1000)
+            except OSError as error:
+                return time.monotonic(), error.errno
+
+        with self.server.connect() as idle, self.server.connect() as other, ThreadPoolExecutor(1) as sender:
             time.sleep(self.seconds / 2)
-            started = time.monotonic()
+            started, served = time.monotonic(), 0
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
             for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
                 idle.socket.setsockopt(socket.SOL_SOCKET, option, 4096)
-            idle.socket.setblocking(False)
-            sent, served = 0, 0
-            blocked_at, blocked_for, served_meanwhile = None, 0, 0
-            while True:
-                self.assertLess(time.monotonic() - started, self.watchdog)
-                try:
-                    sent = (sent + idle.socket.send(requests[sent:])) % len(requests)
-                    blocked_at = None
-                except BlockingIOError:
-                    self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
-                    now = time.monotonic()
-                    if blocked_at:
-                        blocked_for += now - blocked_at
-                        served_meanwhile += 1
-                    blocked_at = now
-                    time.sleep(0.05)
-                except OSError as error:
-                    dropped = time.monotonic()
-                    self.assertIn(error.errno, GONE)
-                    break
+            flooding = sender.submit(flood, idle)
+            while not flooding.done():
                 served += 1
-                self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
+                self.assert_prompt(other, b"/%d" % served)
                 with self.server.connect() as new:
-                    self.assertEqual(new.ask(get(b"/new/%d" % served)), greeting(b"/new/%d" % served))
+                    self.assert_prompt(new, b"/new/%d" % served)
                     self.assertEqual(new.end(), [])
+                time.sleep(0.05)
+            dropped, error = flooding.result()
+            self.assertIn(error, GONE)
             self.assertGreaterEqual(dropped - started, self.seconds)
-            self.assertGreaterEqual(blocked_for, self.seconds / 2)
-            self.assertGreaterEqual(served_meanwhile, 10)
+            self.assertLess(dropped - started, self.seconds + self.slack)
+            self.assertGreaterEqual(served, 10)
             self.assertEqual(other.end(), [])
 
 
