@@ -33,15 +33,22 @@ class PolicyTest(unittest.TestCase):
         self.check(
             policy.source_problems, "packages/low/src/a.rt",
             passing=["// todo!()", "requires {\n    -- todo!()\n    a }", "todo != 1", "my_todo!()"],
-            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()"],
+            failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "--x; todo!()"],
         )
+
+    def test_names_the_line(self):
+        source = self.root / "packages/low/src/a.rt"
+        source.parent.mkdir(parents=True)
+        source.write_text("a\n\n  // b\n\ntodo!()", encoding="utf-8")
+        [problem] = policy.source_problems()
+        self.assertIn("a.rt:5:", problem)
 
     def test_finds_libraries_that_may_panic(self):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![total]"],
-                failing=["", "// #![total]"],
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]"],
+                failing=["", "// #![total]", "/*\n#![total]\n*/"],
             )
 
     def test_finds_foreign_code(self):
@@ -112,7 +119,7 @@ class PolicyTest(unittest.TestCase):
                      "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
             failing=[
                 "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
-                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, '- {name: "c #1", uses: a/b@v4}',
+                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, "- &a uses: a/b@v4", '- {name: "c #1", uses: a/b@v4}',
             ],
         )
 

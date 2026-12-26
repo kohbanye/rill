@@ -10,13 +10,13 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 
-PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
+PANIC_FREE_DEFAULT = re.compile(r"(?:\s|#!\[[^\]]*\])*#!\[\s*(?:never_panics|total)\s*\]")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
-WHOLE_LINE_COMMENT = re.compile(r"^\s*(?://|--).*", re.M)
+WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*(?://|--(?=\s)).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
-USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
-WORKFLOW_COMMENT = re.compile(r"^\s*#.*", re.M)
+USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
+WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
@@ -136,7 +136,7 @@ def workflow_problems():
 
 def library_problems():
     for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
-        if not PANIC_FREE_DEFAULT.search(text_of(library_root)):
+        if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
 

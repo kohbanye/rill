@@ -10,12 +10,14 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
-TABLE_ROW = re.compile(r"\s*\|(.*?)\|?\s*$")
-TABLE_HEADER = ["ID", "Requirement", "Method", "Target"]
-TABLE_RULE = re.compile(r"[\s|:-]+")
-WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + r"(?![\w-]|[./]\w|\s*(?:\.\.|[-–—/]\s*\d))")
+TABLE_ROW = re.compile(r"\s*(?:\||(?=REQ[^|]*\|))(.*?)\|?\s*$")
+OTHER_ROWS = re.compile(r"\s*\|(?: (?:ID|Method|Proof|Test|Review|Operations) \||[\s|:-]+$)")
+METHODS = {"Proof", "Test", "Review", "Operations"}
+TARGETS = {"v1", "later"}
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—/]|to|through)\s*\d))"
+WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
-CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-]|[./]\w|\s*(?:\.\.|[-–—/]\s*\d))(?!\s*,)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*" + ENDS + r"(?!\s*,)")
 LIKE_AN_ID = re.compile(r"\bREQ[-_]|\breq[-_]\w+[-_]\d")
 SENTENCE_END = re.compile(r"\.(?:\s|$)")
 NAMES_THE_FORM = re.compile(r"`|\s+REQ-(?:AREA-NNN|\.\.\.)`")
@@ -45,18 +47,12 @@ class Report:
 
 
 def read_requirements(report):
-    requirements, is_table = {}, False
+    requirements = {}
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
         row = TABLE_ROW.match(line)
-        if not row:
-            is_table = False
+        if not row or OTHER_ROWS.match(line):
             continue
         requirement_id, *cells = [cell.strip() for cell in row.group(1).split("|")]
-        if [requirement_id, *cells] == TABLE_HEADER:
-            is_table = True
-            continue
-        if not is_table or TABLE_RULE.fullmatch(line):
-            continue
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)
         if not re.fullmatch(REQUIREMENT_ID, requirement_id):
             report.error("{}: malformed requirement ID {!r}".format(location, requirement_id))
@@ -65,6 +61,8 @@ def read_requirements(report):
                 location, requirement_id, requirements[requirement_id]["location"]))
         elif len(cells) != 3:
             report.error("{}: {} needs the columns ID, requirement, method and target".format(location, requirement_id))
+        elif cells[1] not in METHODS or cells[2] not in TARGETS:
+            report.error("{}: {} has an unknown method or target".format(location, requirement_id))
         else:
             text, method, target = cells
             requirements[requirement_id] = {"text": text, "method": method, "target": target, "location": location}
