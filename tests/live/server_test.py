@@ -59,11 +59,12 @@ class ByDefault(ServerTest):
     def test_keeps_a_connection_for_the_next_request(self):
         with self.server.connect() as connection:
             for number in range(1000):
-                self.assertEqual(connection.ask(get(b"/%d" % number)).body, b"GET /%d\n" % number)
+                self.assertEqual(connection.ask(get(b"/%d" % number)), greeting(b"/%d" % number))
+            self.assertEqual(connection.end(), [])
 
     def test_answers_pipelined_requests_in_order(self):
         stream = b"".join(get(b"/%d" % number) for number in range(5000))
-        self.assertEqual([answer.body for answer in self.server.exchange(stream)], [b"GET /%d\n" % number for number in range(5000)])
+        self.assertEqual(self.server.exchange(stream), [greeting(b"/%d" % number) for number in range(5000)])
 
     def test_closes_when_the_client_asks(self):
         last = GET.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
@@ -89,6 +90,7 @@ class ByDefault(ServerTest):
         with self.server.connect() as connection:
             self.assertEqual(connection.ask(head + b"\r\nExpect: 100-continue\r\n\r\n").status, 100)
             self.assertEqual(connection.ask(body), posted(b"hello"))
+            self.assertEqual(connection.end(), [])
 
     def test_reads_the_largest_body(self):
         largest = bytes(range(256)) * 8192
@@ -102,7 +104,9 @@ class ByDefault(ServerTest):
                 for number, connection in enumerate(connections):
                     connection.send(get(b"/%d/%d" % (turn, number)))
                 for number, connection in enumerate(connections):
-                    self.assertEqual(connection.response().body, b"GET /%d/%d\n" % (turn, number))
+                    self.assertEqual(connection.response(), greeting(b"/%d/%d" % (turn, number)))
+            for connection in connections:
+                self.assertEqual(connection.end(), [])
         finally:
             for connection in connections:
                 connection.socket.close()
@@ -205,7 +209,7 @@ class WithShortTimes(ServerTest):
         requests = GET * 1000
         with self.server.connect() as idle, self.server.connect() as other:
             idle.socket.setblocking(False)
-            started, sent, was_blocked, served_meanwhile = time.monotonic(), 0, False, 0
+            started, sent, was_blocked, served, served_meanwhile = time.monotonic(), 0, False, 0, 0
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
@@ -218,7 +222,9 @@ class WithShortTimes(ServerTest):
                 except OSError as error:
                     self.assertIn(error.errno, GONE)
                     break
-                self.assertEqual(other.ask(GET), GREETING)
+                served += 1
+                self.assertEqual(other.ask(get(b"/%d" % served)), greeting(b"/%d" % served))
+            self.assertEqual(other.end(), [])
             self.assertGreater(served_meanwhile, 0)
 
 
@@ -229,10 +235,11 @@ class StrictClient(unittest.TestCase):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"GET")
 
-        for head in (b"HTTP/1.1 101 Switching Protocols\r\n", b"HTTP/1.1 000 No\r\n", b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
+        for head in (b"HTTP/1.1 101 Switching Protocols\r\n", b"HTTP/1.1 000 No\r\n", b"HTTP/1.1 204 No\r\nContent-Length: 1\r\n",
+                     b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        for fields in (b"Content-Length: a\r\n", b"Connection: Close\r\n"):
+        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"HEAD")
 

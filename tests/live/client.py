@@ -47,9 +47,9 @@ def first_response(written, method):
     if not DATE.fullmatch(named.get(b"date", [b"Thu, 01 Jan 1970 00:00:00 GMT"])[0]):
         raise BadResponse("malformed Date {!r}".format(lines))
     status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
-    if status != 100 and not 200 <= status <= 599:
+    if status not in (100, 200) and not 400 <= status <= 599:
         raise BadResponse("unexpected status {}".format(status))
-    if stated is not None and (status == 100 or not re.fullmatch(rb"\d{1,9}", stated)):
+    if stated is not None and (status == 100 or (status, method) == (200, b"HEAD") or not re.fullmatch(rb"\d{1,9}", stated)):
         raise BadResponse("unusable Content-Length {!r}".format(lines))
     if stated is None and status != 100 and method != b"HEAD":
         raise BadResponse("no Content-Length {!r}".format(lines))
@@ -97,6 +97,11 @@ class Connection:
     def ask(self, request, method=b"GET"):
         self.send(request)
         return self.response(method)
+
+    def end(self):
+        """The responses that come although no more were asked for."""
+        self.socket.shutdown(socket.SHUT_WR)
+        return self.rest()
 
     def rest(self, methods=(), most=10000):
         """All responses up to the end, where `methods` are those of the first requests."""
