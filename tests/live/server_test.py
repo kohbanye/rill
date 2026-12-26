@@ -64,7 +64,12 @@ class ByDefault(ServerTest):
 
     def test_answers_pipelined_requests_in_order(self):
         stream = b"".join(get(b"/%d" % number) for number in range(5000))
-        self.assertEqual(self.server.exchange(stream), [greeting(b"/%d" % number) for number in range(5000)])
+        with self.server.connect() as connection:
+            for turn in range(2):
+                connection.send(stream)
+                for number in range(5000):
+                    self.assertEqual(connection.response(), greeting(b"/%d" % number))
+            self.assertEqual(connection.end(), [])
 
     def test_closes_when_the_client_asks(self):
         last = GET.replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
@@ -112,9 +117,10 @@ class ByDefault(ServerTest):
                 connection.socket.close()
 
     def test_takes_new_connections_after_many_others(self):
-        for _ in range(3000):
+        for number in range(3000):
             with self.server.connect() as connection:
-                self.assertEqual(connection.ask(GET), GREETING)
+                self.assertEqual(connection.ask(get(b"/%d" % number)), greeting(b"/%d" % number))
+                self.assertEqual(connection.end(), [])
 
 
 class WithSmallLimits(ServerTest):
