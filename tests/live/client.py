@@ -3,6 +3,7 @@
 import errno
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -109,7 +110,16 @@ class Connection:
                 return None
             self.received += some
 
+    def refuse_early_answers(self):
+        arrived = select.poll()
+        arrived.register(self.socket, select.POLLIN)
+        if any(events == select.POLLIN for _, events in arrived.poll(0)):
+            self.received += self.socket.recv(65536)
+        if self.received:
+            raise BadResponse("before its request: {!r}".format(bytes(self.received[:200])))
+
     def ask(self, request, method=b"GET"):
+        self.refuse_early_answers()
         self.send(request)
         return self.response(method)
 
@@ -126,6 +136,7 @@ class Connection:
             if len(found) == ends_after:
                 try:
                     if then:
+                        self.refuse_early_answers()
                         self.send(then)
                         ends_after, then = ends_after + 1, b""
                     else:

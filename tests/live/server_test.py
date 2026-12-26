@@ -14,7 +14,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from client import GONE, BadResponse, Response, Server, first_response
+from client import GONE, BadResponse, Connection, Response, Server, first_response
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 CHUNKED = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -295,8 +295,26 @@ class StrictClient(unittest.TestCase):
             self.assertIsNone(first_response(whole[:length], b"GET"))
         self.assertEqual(first_response(whole + b"HTTP", b"GET"), (Response(200, False, b"ab"), len(whole)))
 
+    def test_refuses_an_answer_before_its_request(self):
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        for is_read in (False, True):
+            with self.subTest(is_read=is_read), socket.create_server(("127.0.0.1", 0)) as listener:
+                listener.settimeout(5)
+                with Connection(listener.getsockname()[1]) as connection:
+                    other, _ = listener.accept()
+                    with other:
+                        other.sendall(answer * 2)
+                        time.sleep(0.1)
+                        if is_read:
+                            self.assertEqual(connection.response(), Response(200, False, b""))
+                        with self.assertRaises(BadResponse):
+                            connection.ask(GET)
+                        with self.assertRaises(BadResponse):
+                            connection.rest(ends_after=0, then=GET)
+
     def test_accepts_a_reset_only_after_a_response_that_closes(self):
         def answer_and_reset(listener, answer):
+            listener.settimeout(5)
             connection, _ = listener.accept()
             with connection:
                 connection.recv(1)
