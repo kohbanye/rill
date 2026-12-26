@@ -7,9 +7,9 @@ from Rattle.rill_http.specs.Interleaving use Finished
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
 from Rattle.rill_server.specs.Asides use AsidesOf
 from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on, in_line
-from Rattle.rill_server.specs.Conversations use Config, Service, longest_wait
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, longest_wait
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, after_turning, asking, closing, is_late, next, peer_at, serving
+from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, after_turning, asking, closing, is_late, next, peer_at, serving, waits
 from Rattle.rill_server.specs.Tending use Tended, IsGivenUp, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
 from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
@@ -149,6 +149,12 @@ abbrev pub HasConnection : Stage → Place → Type 0
 HasConnection (serving server) place = (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
 HasConnection _ _ = ⊥
 
+-- The database is asked for a request only while its client is there, as far as the server knows.
+abbrev pub MayPose : Stage → Place → Type 0
+MayPose (serving server) place =
+  (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at) × (peer.is_spent ≡ false)
+MayPose _ _ = ⊥
+
 abbrev pub HasLeft : Stage → Place → Type 0
 HasLeft (serving server) place = HasConnection (serving server) place → ⊥
 HasLeft _ _ = ⊥
@@ -160,14 +166,22 @@ IsLinePresent _ [] = ⊤
 IsLinePresent stage (caller ∷ rest) =
   elim caller.turned [ in_line ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
 
--- What the server itself does while these requests wait: none of its calls are of the application.
-abbrev pub service_from : Config → (links : List Link) → Stage → Waiting_ones → Finished_ones → (free : List Link) → (calls : List Exchange) → Service
-service_from config links stage callers finished free calls =
+-- @req REQ-HTTP-025
+-- All is done for the requests that wait that has to be done before the server waits.
+abbrev pub HasTended : (links : List Link) → Stage → Waiting_ones → (free : List Link) → (calls : List Exchange) → Type 0
+HasTended links stage callers free calls =
+  IsLineHeld links free callers × IsLinePresent stage callers × AllTended (poller_of stage) calls callers
+
+abbrev pub tasks_of : Stage → Waiting_ones → (calls : List Exchange) → Tasks
+tasks_of stage callers calls =
   record {
-    config = config; replies = from_served (served_of finished); asks = false; waits_at = waiting_at callers;
-    may_arm_at = may_arm_for (poller_of stage) calls callers; question_left = first_left (poller_of stage) calls callers;
-    HasTended = IsLineHeld links free callers × IsLinePresent stage callers × AllTended (poller_of stage) calls callers
+    waits_at = waiting_at callers; may_arm_at = may_arm_for (poller_of stage) calls callers;
+    question_left = first_left (poller_of stage) calls callers
   }
+
+-- What the server itself does while these requests wait: none of its calls are of the application.
+abbrev pub service_from : Config → Tasks → Finished_ones → Service
+service_from config tasks finished = record { config = config; replies = from_served (served_of finished); asks = false; tasks = tasks }
 
 abbrev pub IsServing : Stage → Type 0
 IsServing (serving _) = ⊤
@@ -185,13 +199,14 @@ IsNextOn config callers finished (serving server) place request =
     × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
 IsNextOn _ _ _ _ _ _ = ⊥
 
--- Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
+-- Without a database no request waits. Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
 -- turned to. Before a server that stops closes anything, it lets go of the requests that wait.
 abbrev pub rules_of : Config → (links : List Link) → Rules Place Stage
 rules_of config links = record {
   Calls = λ callers finished free calls stage call later.
     (next config (length calls) stage call ≡ Some later)
-      × Permits (service_from config links stage callers finished free calls) stage call
+      × Permits (service_from config (tasks_of stage callers calls) finished) stage call
+      × (waits (poller_of stage) call ≡ true → HasTended links stage callers free calls) × (links ≡ [] → callers ≡ [])
       × (IsStopping stage → callers ≡ []);
   MayBegin = IsNextOn config;
   MayAct = IsServing;
@@ -199,6 +214,7 @@ rules_of config links = record {
   MayListen = λ calls stage asked_at open_one. may_listen (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MaySend = λ calls stage asked_at open_one. may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MayGiveUp = λ calls stage asked_at open_one. IsGivenUp (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one);
+  MayPose = MayPose;
   HasLeft = HasLeft;
   IsStopping = IsStopping;
   Confined = AsidesOf config.database;
