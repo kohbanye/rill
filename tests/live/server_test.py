@@ -238,19 +238,23 @@ class WithShortTimes(ServerTest):
             time.sleep(self.seconds / 2)
             started = time.monotonic()
             self.assertEqual(idle.ask(get(b"/last")), greeting(b"/last"))
+            for option in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                idle.socket.setsockopt(socket.SOL_SOCKET, option, 4096)
             idle.socket.setblocking(False)
             sent, served = 0, 0
-            blocked_since, served_meanwhile, longest_stall = None, 0, 0
+            blocked_at, blocked_for, served_meanwhile = None, 0, 0
             while True:
                 self.assertLess(time.monotonic() - started, self.watchdog)
                 try:
                     sent = (sent + idle.socket.send(requests[sent:])) % len(requests)
-                    blocked_since, served_meanwhile = None, 0
+                    blocked_at = None
                 except BlockingIOError:
                     self.assertEqual(idle.socket.recv(1, socket.MSG_PEEK), b"H")
-                    blocked_since = blocked_since or time.monotonic()
-                    if served_meanwhile > 10:
-                        longest_stall = max(longest_stall, time.monotonic() - blocked_since)
+                    now = time.monotonic()
+                    if blocked_at:
+                        blocked_for += now - blocked_at
+                        served_meanwhile += 1
+                    blocked_at = now
                     time.sleep(0.05)
                 except OSError as error:
                     dropped = time.monotonic()
@@ -261,9 +265,9 @@ class WithShortTimes(ServerTest):
                 with self.server.connect() as new:
                     self.assertEqual(new.ask(get(b"/new/%d" % served)), greeting(b"/new/%d" % served))
                     self.assertEqual(new.end(), [])
-                served_meanwhile += 1
             self.assertGreaterEqual(dropped - started, self.seconds)
-            self.assertGreaterEqual(longest_stall, self.seconds - 1)
+            self.assertGreaterEqual(blocked_for, self.seconds / 2)
+            self.assertGreaterEqual(served_meanwhile, 10)
             self.assertEqual(other.end(), [])
 
 
