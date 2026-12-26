@@ -11,7 +11,9 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 TABLE_ROW = re.compile(r"^\|\s*(REQ-[^|\s]*)\s*\|(.*)\|\s*$")
-REQ_TAG = re.compile(r"@req\b((?:[\s,]*\bREQ-[\w-]*)*)", re.I)
+REQ_TAG = re.compile(r"(?<![\w@.])@req\b(.*?)(?=(?<![\w@.])@req\b|$)")
+CITATION = re.compile(r"\s+" + REQUIREMENT_ID + r"(?:\s*,\s*" + REQUIREMENT_ID + r")*(?![\w-])(?!\s*,)")
+LIKE_AN_ID = re.compile(r"\breq[-_][\w-]*", re.I)
 PLACEHOLDERS = {"REQ-", "REQ-AREA-NNN"}
 IGNORED_DIRECTORIES = {".git", "third_party"}
 SEARCHED_SUFFIXES = {".rt", ".rs", ".antt", ".bazel", ".bzl", ".py", ".sh", ".md", ".yml", ".yaml"}
@@ -69,15 +71,18 @@ def searched_files():
                 yield path
 
 
-def cited_in(line):
-    """The IDs that a line cites, and what stands in the place of one but isn't one."""
+def cited_in(line, is_prose=False):
+    """The IDs that a line cites, and the tags in it that are not a list of IDs. Prose may also name the form of a tag."""
     cited, malformed = [], []
     for tag in REQ_TAG.finditer(line):
-        for requirement_id in re.findall(r"[^\s,]+", tag.group(1)):
-            if re.fullmatch(REQUIREMENT_ID, requirement_id):
-                cited.append(requirement_id)
-            elif requirement_id not in PLACEHOLDERS:
-                malformed.append(requirement_id)
+        text = tag.group(1)
+        found = LIKE_AN_ID.findall(text)
+        cited += [requirement_id for requirement_id in found if re.fullmatch(REQUIREMENT_ID, requirement_id)]
+        if is_prose and set(found) <= PLACEHOLDERS:
+            continue
+        citation = CITATION.match(text)
+        if not citation or LIKE_AN_ID.search(text, citation.end()):
+            malformed.append(tag.group().strip())
     return cited, malformed
 
 
@@ -89,12 +94,10 @@ def find_citations(report):
         except (OSError, UnicodeDecodeError):
             continue
         for line_number, line in enumerate(lines, 1):
-            cited, malformed = cited_in(line)
+            cited, malformed = cited_in(line, is_prose=path.suffix == ".md")
             citations += [(requirement_id, path.relative_to(ROOT), line_number) for requirement_id in cited]
-            for text in malformed:
-                report.error("{}:{}: @req cites {!r}, which is no requirement ID".format(path.relative_to(ROOT), line_number, text))
-            if path.suffix in SPECIFICATION_SUFFIXES and "@req" in line and not cited and not malformed:
-                report.error("{}:{}: @req cites nothing".format(path.relative_to(ROOT), line_number))
+            for tag in malformed:
+                report.error("{}:{}: {!r} is no list of requirement IDs".format(path.relative_to(ROOT), line_number, tag))
     return citations
 
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ast
 import json
 import os
 import re
@@ -7,16 +8,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
-CHECKED_DIRECTORIES = ["packages", "examples", "tools", "integration-tests", "benchmarks"]
+CHECKED_DIRECTORIES = ["packages", "examples", "experiments", "tests", "tools"]
 
-SKIPPED_PROOFS = re.compile(r"\b(proved\s*=\s*False|unproved\s*=)")
-AXIOM_LIST = re.compile(r"axioms\s*=\s*\[([^\]]*)\]", re.S)
 PANIC_FREE_DEFAULT = re.compile(r"^\s*#!\[(never_panics|total)\]", re.M)
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'\bextern\b(?!\s*"Rattle")')
-FOREIGN_BUILD = re.compile(r"\b(cc_deps|rust_deps|shims)\s*=")
-PACKAGE_LABEL = re.compile(r'"//packages/([^":/]+)')
+COMMENT = r"//[^\n]*|/\*.*?\*/"
+RAW_TEXT = r'\bb?r(\#*)".*?"\1'
+TEXT = r'"(?:\\.|[^"\\])*"'
+CHARACTER = r"'(?:\\[^\n]*?|[^'\\\n])'"
+NOT_CODE = re.compile("|".join([COMMENT, RAW_TEXT, TEXT, CHARACTER]), re.S)
+PACKAGE_LABEL = re.compile(r"(?:@@?(?:rill)?)?//packages/([^:/]+)")
+USED_ACTION = re.compile(r"""(?<![\w-])["']?uses["']?\s*:\s*["']?([^\s"',}]+)""")
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
+BUILD_FILES = ("BUILD.bazel", "BUILD")
+SOURCES = {".rt", ".rs"}
 
 
 def files_under(directory, accept):
@@ -31,78 +37,112 @@ def files_under(directory, accept):
                 yield path
 
 
-def without_starlark_comments(text):
-    return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
+def code_of(source):
+    """A source without its comments and literals, but for `"Rattle"`, which may name an ABI. Its lines keep their numbers."""
+    def blank(found):
+        return found.group() if found.group() == '"Rattle"' else " " + "\n" * found.group().count("\n")
+
+    return NOT_CODE.sub(blank, source.read_text(encoding="utf-8"))
 
 
-def without_line_comment(line):
-    return line.split("//", 1)[0]
+def rattle_rules(build_file):
+    """The calls of Rattle's rules in a build file. Starlark's calls and literals are also Python's."""
+    for node in ast.walk(ast.parse(build_file.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id.startswith("rattle_"):
+            yield node
 
 
-def build_file_problems(build_file):
-    package = str(build_file.parent.relative_to(ROOT))
-    text = without_starlark_comments(build_file.read_text(encoding="utf-8"))
-    location = build_file.relative_to(ROOT)
-    if SKIPPED_PROOFS.search(text) and package not in POLICY["unproved_allowed"]:
-        yield "{}: skips proofs (REQ-VER-003)".format(location)
-    for axiom_list in AXIOM_LIST.findall(text):
-        for axiom in re.findall(r'"([^"]+)"', axiom_list):
-            if axiom not in POLICY["axioms_allowed"]:
-                yield "{}: axiom {} is not allowed (REQ-VER-004)".format(location, axiom)
+def is_literally(node, value):
+    return isinstance(node, ast.Constant) and node.value is value
 
 
-def foreign_problems():
+def rule_problems():
     for directory in CHECKED_DIRECTORIES:
-        for build_file in files_under(directory, lambda p: p.name in {"BUILD.bazel", "BUILD"}):
-            if FOREIGN_BUILD.search(without_starlark_comments(build_file.read_text(encoding="utf-8"))):
-                yield "{}: links foreign code (REQ-VER-012)".format(build_file.relative_to(ROOT))
-        for source in files_under(directory, lambda p: p.suffix == ".rt"):
-            for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-                if FOREIGN_CODE.search(without_line_comment(line)):
-                    yield "{}:{}: foreign code (REQ-VER-012)".format(source.relative_to(ROOT), line_number)
+        for build_file in files_under(directory, lambda p: p.name in BUILD_FILES):
+            package = str(build_file.parent.relative_to(ROOT))
+            for rule in rattle_rules(build_file):
+                location = "{}:{}".format(build_file.relative_to(ROOT), rule.lineno)
+                arguments = {argument.arg: argument.value for argument in rule.keywords}
+                if rule.args or None in arguments:
+                    yield "{}: name each argument, so that it can be checked".format(location)
+                is_proved = is_literally(arguments.get("proved", ast.Constant(True)), True) and "unproved" not in arguments
+                if not is_proved and package not in POLICY["unproved_allowed"]:
+                    yield "{}: skips proofs (REQ-VER-003)".format(location)
+                axioms = arguments.get("axioms", ast.List([]))
+                allowed = isinstance(axioms, ast.List) and all(
+                    isinstance(axiom, ast.Constant) and axiom.value in POLICY["axioms_allowed"] for axiom in axioms.elts
+                )
+                if not allowed:
+                    yield "{}: names an axiom that is not allowed (REQ-VER-004)".format(location)
+                if any(not is_literally(arguments.get(name, ast.Constant(None)), None) for name in ("cc_deps", "rust_deps", "shims")):
+                    yield "{}: links foreign code (REQ-VER-012)".format(location)
+
+
+def source_problems():
+    for directory in CHECKED_DIRECTORIES:
+        for source in files_under(directory, lambda p: p.suffix in SOURCES):
+            is_library = directory == "packages" and "src" in source.parts
+            code = code_of(source)
+            for pattern, problem in ((STUB, "stub in a library (REQ-VER-007)"), (FOREIGN_CODE, "foreign code (REQ-VER-012)")):
+                for found in pattern.finditer(code):
+                    if pattern is FOREIGN_CODE or is_library:
+                        yield "{}:{}: {}".format(source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1, problem)
+
+
+def dependencies(rule):
+    """The packages that a rule depends on, and whether all of its dependencies are written out."""
+    found, is_written_out = set(), True
+    for argument in rule.keywords:
+        if argument.arg in ("deps", "test_deps"):
+            for node in ast.walk(argument.value):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    label = PACKAGE_LABEL.match(node.value)
+                    found |= {label[1]} if label else set()
+                elif isinstance(node, ast.Name):
+                    is_written_out = False
+    return found, is_written_out
 
 
 def layer_problems():
     """@req REQ-NFR-010"""
     layers = {package: depth for depth, packages in enumerate(POLICY["layers"]) for package in packages}
-    for build_file in sorted((ROOT / "packages").glob("*/BUILD.bazel")):
+    for build_file in sorted(path for name in BUILD_FILES for path in (ROOT / "packages").glob("*/" + name)):
         package = build_file.parent.name
         location = build_file.relative_to(ROOT)
         if package not in layers:
             yield "{}: no layer in tools/ci/policy.json (REQ-NFR-010)".format(location)
             continue
-        for other in sorted(set(PACKAGE_LABEL.findall(without_starlark_comments(build_file.read_text(encoding="utf-8"))))):
-            if layers.get(other, len(layers)) >= layers[package]:
-                yield "{}: depends on {}, which is not in a layer below (REQ-NFR-010)".format(location, other)
+        for rule in rattle_rules(build_file):
+            others, is_written_out = dependencies(rule)
+            if not is_written_out:
+                yield "{}:{}: write the dependencies as a list of labels (REQ-NFR-010)".format(location, rule.lineno)
+            for other in sorted(others - {package}):
+                if layers.get(other, len(layers)) >= layers[package]:
+                    yield "{}:{}: depends on {}, which is not in a layer below (REQ-NFR-010)".format(location, rule.lineno, other)
 
 
 def workflow_problems():
     for workflow in sorted((ROOT / ".github" / "workflows").glob("*.y*ml")):
         for line_number, line in enumerate(workflow.read_text(encoding="utf-8").splitlines(), 1):
-            used = re.match(r"\s*(?:-\s*)?uses:\s*(\S+)", line)
-            if used and not used[1].startswith("./") and not PINNED_ACTION.fullmatch(used[1]):
-                yield "{}:{}: {} is not pinned to a commit (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number, used[1])
+            if line.lstrip().startswith("#"):
+                continue
+            for action in USED_ACTION.findall(line):
+                if not action.startswith("./") and not PINNED_ACTION.fullmatch(action):
+                    yield "{}:{}: {} is not pinned to a commit (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number, action)
 
 
 def library_problems():
     for library_root in sorted((ROOT / "packages").glob("*/src/lib.rt")):
         if not PANIC_FREE_DEFAULT.search(library_root.read_text(encoding="utf-8")):
             yield "{}: needs #![never_panics] or #![total] (REQ-VER-006)".format(library_root.relative_to(ROOT))
-    for source in files_under("packages", lambda p: p.suffix in {".rt", ".rs"} and "src" in p.parts):
-        for line_number, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-            if STUB.search(without_line_comment(line)):
-                yield "{}:{}: stub in a library (REQ-VER-007)".format(source.relative_to(ROOT), line_number)
 
 
 def main():
     problems = [
         problem
-        for directory in CHECKED_DIRECTORIES
-        for build_file in files_under(directory, lambda p: p.name in {"BUILD.bazel", "BUILD"})
-        for problem in build_file_problems(build_file)
+        for find in (library_problems, rule_problems, source_problems, layer_problems, workflow_problems)
+        for problem in find()
     ]
-    for find in (library_problems, foreign_problems, layer_problems, workflow_problems):
-        problems += find()
 
     prefix = "::error::" if os.environ.get("GITHUB_ACTIONS") else "error: "
     for problem in problems:

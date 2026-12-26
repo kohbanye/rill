@@ -50,7 +50,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
 | A library root without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in a library | REQ-VER-007 |
-| `extern`, but for `extern "Rattle"`, in a program or library, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
+| `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
 | A workflow that uses an action by a tag instead of a commit | REQ-NFR-008 |
 
