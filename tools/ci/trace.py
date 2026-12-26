@@ -11,9 +11,10 @@ REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
+METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
 TARGETS = {"v1", "later"}
-ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—→:/~&+;]|to|through|and|or)\s*(?:[A-Z]*-)?\d))"
+ENDS = r"(?![\w-]|[./]\w|\s*(?:\.\.|…|(?:[-–—→:/~&+;]|to|through|and|or)\s*(?:[A-Z]*-)?\d{3}(?!\w)))"
 WHOLE_ID = re.compile(r"(?<![\w-])" + REQUIREMENT_ID + ENDS)
 TAG_START = r"(?:(?<![\w@])@req(?:\b|(?=REQ))|@req(?=\s+REQ))"
 REQ_TAG = re.compile(TAG_START + "(.*?)(?=" + TAG_START + "|$)")
@@ -51,8 +52,9 @@ def read_requirements(report):
     for line_number, line in enumerate(REQUIREMENTS.read_text(encoding="utf-8").splitlines(), 1):
         cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", re.sub(r"^\||(?<!\\)\|$", "", line.strip()))]
         is_rule = all(re.fullmatch(r":?-+:?", cell) for cell in cells)
-        explains_methods = "|" in line and (explains_methods or cells[0] == "Method")
-        if "|" not in line or cells == HEADER or is_rule or explains_methods:
+        explains_methods = "|" in line and (explains_methods or cells == METHODS_HEADER)
+        is_method = explains_methods and len(cells) == 3 and cells[0] in METHODS
+        if "|" not in line or cells in (HEADER, METHODS_HEADER) or is_rule or is_method:
             continue
         requirement_id, *cells = cells
         location = "{}:{}".format(REQUIREMENTS.relative_to(ROOT), line_number)

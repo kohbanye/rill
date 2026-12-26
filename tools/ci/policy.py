@@ -11,12 +11,13 @@ POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="
 NOT_OURS = {".git", "third_party"}
 
 PANIC_FREE_DEFAULT = re.compile(
-    r"""(?:[ \t]*(?:#!\[\w+(?:\("[^"\n]*"\))?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
+    r"""(?:[ \t]*(?:#!\[\w+(?:\((?:"[^"\n]*"|\w+)\))?\][ \t]*)?(?://.*)?\n)*[ \t]*#!\[[ \t]*(?:never_panics|total)[ \t]*\][ \t]*(?://.*)?(?:\n|\Z)""")
 STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*\*/).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}]+)""", re.M)
+HIDDEN_KEY = re.compile(r"""^[ \t]*(?:-[ \t]+)*\?(?:[ \t]|$)|"[^"\n]*\\[^"\n]*"[ \t]*:""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
 PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -131,6 +132,9 @@ def workflow_problems():
 
     for workflow in sorted(files_under(".", is_workflow)):
         text = WORKFLOW_COMMENT.sub("", workflow.read_text(encoding="utf-8"))
+        for key in HIDDEN_KEY.finditer(text):
+            line_number = text.count("\n", 0, key.start()) + 1
+            yield "{}:{}: write the key plainly, without ? or an escape (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number)
         for used in USED_ACTION.finditer(text):
             if not used[1].startswith("./") and not PINNED_ACTION.fullmatch(used[1]):
                 line_number = text.count("\n", 0, used.start()) + 1
@@ -138,6 +142,10 @@ def workflow_problems():
 
 
 def library_problems():
+    for folder, subfolders, _ in os.walk(ROOT / "packages"):
+        for path in (Path(folder, name) for name in subfolders):
+            if path.is_symlink():
+                yield "{}: is a link to a folder, which is not checked (REQ-VER-006)".format(path.relative_to(ROOT))
     for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))

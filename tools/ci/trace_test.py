@@ -38,6 +38,10 @@ class CitedIn(unittest.TestCase):
         self.assertEqual(cited_in("-- This.{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
         self.assertEqual(cited_in("-- This{} REQ-DB-001".format(TAG)), (["REQ-DB-001"], []))
 
+    def test_lets_numbers_follow(self):
+        for text in (": 2xx responses", " and 16 more", " - 1 byte"):
+            self.assertEqual(cited_in("-- {} REQ-DB-001{}".format(TAG, text)), (["REQ-DB-001"], []))
+
     def test_is_not_misled_by_an_address(self):
         self.assertEqual(cited_in('b"user{}"'.format(TAG)), ([], []))
         self.assertEqual(cited_in('b"user{}.example"'.format(TAG)), ([], []))
@@ -59,7 +63,7 @@ class ReadRequirements(unittest.TestCase):
                     ("| REQ-DB-001 | a | Test | v1 |", 0), (" | REQ-DB-001 | a | Test | v1", 0), ("| REQ_DB-001 | a | Test | v1 |", 1),
                     ("| RQE-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a | Test |", 1), ("REQ-DB-001 | a | Test | v1 |", 0),
                     ("| REQ-DB-001 | a | test | v1 |", 1), ("| REQ-DB-001 | a | Test | V1 |", 1), ("\n| RQE-DB-001 | a | Test | v1 |", 1),
-                    ("RQE-DB-001 | a | Test | v1 |", 1), ("| ID | a | Test | v1 |", 1), ("| Test | Proof | v1 |", 1), ("|| REQ-DB-001 | a | Test | v1 |", 1),
+                    ("RQE-DB-001 | a | Test | v1 |", 1), ("| ID | a | Test | v1 |", 1), ("| Test | Proof | v1 |", 1), ("| Method | a | Test | v1 |", 1), ("|| REQ-DB-001 | a | Test | v1 |", 1),
                     ("| REQ-DB-001 | a \\| b | Test | v1 |", 0), ("| REQ-DB-001 | a \\| Test | v1 |", 1),
                     ("| REQ-DB-001 | a | Test | v1 ||", 1), ("| REQ-DB-001 | | Test | v1 |", 1), ("| Test | a | Test | v1 |", 1),
                 ):
@@ -67,6 +71,14 @@ class ReadRequirements(unittest.TestCase):
                     report = trace.Report()
                     self.assertEqual(len(trace.read_requirements(report)), 1 - errors, row)
                     self.assertEqual(len(report.errors), errors, row)
+
+    def test_finds_a_requirement_among_the_methods(self):
+        with tempfile.TemporaryDirectory() as directory:
+            table = Path(directory) / "requirements.md"
+            table.write_text("| Method | Meaning | Enforced by |\n|---|---|---|\n| Test | a | b |\n| REQ-DB-001 | a | Test | v1 |", encoding="utf-8")
+            with mock.patch.object(trace, "ROOT", Path(directory)), mock.patch.object(trace, "REQUIREMENTS", table):
+                report = trace.Report()
+                self.assertEqual((list(trace.read_requirements(report)), report.errors), (["REQ-DB-001"], []))
 
 
 if __name__ == "__main__":

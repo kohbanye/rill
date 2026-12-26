@@ -36,6 +36,11 @@ class PolicyTest(unittest.TestCase):
             failing=["todo!()", "todo! {}", "todo![]", "unimplemented !()", 'f("//", todo!())', "/* */ todo!()", "{-1}\ntodo!()", "a; // todo!()", "-- x; todo!()", "/*\n// */ todo!()"],
         )
 
+    def test_refuses_linked_folders(self):
+        (self.root / "packages/low").mkdir(parents=True)
+        (self.root / "packages/low/src").symlink_to(self.root)
+        self.assertEqual(len(list(policy.library_problems())), 1)
+
     def test_names_the_line(self):
         source = self.root / "packages/low/src/a.rt"
         source.parent.mkdir(parents=True)
@@ -47,8 +52,8 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/src/lib.rt", "packages/low/tests/a/src/lib.rt"):
             self.check(
                 policy.library_problems, path,
-                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a"],
-                failing=["", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
+                passing=["#![never_panics]", "//! A library.\n\n#![targets(\"a\")]\n#![ total ]", "// a\n#![targets(\"a\")] // c\n#![total]", "  \n#![total] // a", "#![total(derives)]\n#![never_panics]"],
+                failing=["", "#![total(derives)]", "// #![total]", "/*\n#![total]\n*/", "/* a */ // #![total]", "/* /* a */\n#![total]\n*/", "#![/* ] #![total] */ targets(\"a\")]", "#![/* ]\n#![total]\n*/ a]",
                          "#![targets(\"a\") // ] #![total]\n]", "#![doc = \"[a] #![total]\"]", "#![doc = \"[a]\n#![total]\n\"]", "    \n" * 100],
             )
 
@@ -122,7 +127,7 @@ class PolicyTest(unittest.TestCase):
                      "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
             failing=[
                 "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
-                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, "- &a uses: a/b@v4", '- {name: "c #1", uses: a/b@v4}',
+                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, "- &a uses: a/b@v4", "- ? uses\n  : a/b@v4", "- \"us\\u0065s\": a/b@v4", '- {name: "c #1", uses: a/b@v4}',
             ],
         )
 
