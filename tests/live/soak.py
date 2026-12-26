@@ -155,10 +155,13 @@ class Notes:
             return response == wanted
         if (response.status, response.closes) != (200, False):
             return False
-        notes = json.loads(response.body)
-        if not isinstance(notes, list) or any(not isinstance(note, dict) or note.keys() != {"text"} for note in notes):
+        try:
+            notes = json.loads(response.body.decode(), object_pairs_hook=tuple)
+        except ValueError:
             return False
-        listed = {note["text"] for note in notes}
+        if not isinstance(notes, list) or any(not isinstance(note, tuple) or [name for name, _ in note] != ["text"] for note in notes):
+            return False
+        listed = {text for ((_, text),) in notes}
         self.lists.append(listed)
         return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent
 
@@ -264,17 +267,27 @@ def turn(connections, load, times):
         if not came:
             raise Failure("{} clients got no reply in {} s".format(len(asked), PATIENCE))
         for number, _ in came:
-            ready.unregister(number)
-            connection, started, answers = asked.pop(number)
-            for wanted in answers:
-                response = connection.response()
+            connection, started, answers = asked[number]
+            while answers:
+                wanted, response = answers.pop(0), connection.response()
                 passed = time.monotonic() - started
                 if response is None or not load.is_right(response, wanted):
                     raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
                 times.add(passed)
                 longest = max(longest, passed)
+                if not connection.received:
+                    break
+            if not answers:
+                ready.unregister(number)
+                del asked[number]
     load.end_turn()
     return longest
+
+
+def waits_to_write(server):
+    folder = Path("/proc/{}/fdinfo".format(server.process.pid))
+    watched = [line.split() for file in folder.iterdir() for line in file.read_text().splitlines() if line.startswith("tfd:")]
+    return any(int(fields[fields.index("events:") + 1], 16) & select.EPOLLOUT for fields in watched)
 
 
 class Unread:
@@ -292,13 +305,16 @@ class Unread:
             self.sent += self.connection.socket.send(self.request[self.sent % len(self.request) :])
 
     def check_stalled(self):
-        if not self.server.unsent_to(self.connection):
-            raise Failure("no reply was held up by the client that reads nothing")
+        """Between turns no other client has a reply to come, so if the server waits for room to write, it is for this one."""
+        if not self.server.unsent_to(self.connection) or not waits_to_write(self.server):
+            raise Failure("the client that reads nothing has not held up a reply")
 
 
 def round_of(server, load, source, times):
     """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
     began = time.monotonic()
+    refused_by = began + STALL_SECONDS + SECONDS_TO_REFUSE
+    was_stalled = False
     next_visit = longest = 0
     unread = Unread(server, load.unread)
     stalled = [server.connect() for _ in range(2)]
@@ -309,6 +325,9 @@ def round_of(server, load, source, times):
         while time.monotonic() < began + ROUND_SECONDS:
             longest = max(longest, turn(connections, load, times))
             unread.ask_more()
+            if not was_stalled and time.monotonic() > began + ROUND_SECONDS / 2:
+                unread.check_stalled()
+                was_stalled = True
             if time.monotonic() >= next_visit:
                 started = time.monotonic()
                 got_reply = visit(server, load, source)
@@ -321,8 +340,10 @@ def round_of(server, load, source, times):
             check_ended(connection)
         unread.check_stalled()
         for connection in stalled:
-            connection.socket.settimeout(max(0.1, began + STALL_SECONDS + SECONDS_TO_REFUSE - time.monotonic()))
+            connection.socket.settimeout(max(0.1, refused_by - time.monotonic()))
             check(connection.rest(most=1), [refused(408)])
+        if time.monotonic() > refused_by:
+            raise Failure("a stalled request was refused more than {} s late".format(SECONDS_TO_REFUSE))
     finally:
         for connection in [unread.connection, *stalled, *connections]:
             connection.socket.close()
