@@ -28,10 +28,10 @@ PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
 NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-(?=\s)|/\*|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
-PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
+PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern(?:\s+\$<\w+>)?)\s+)*fn\s+(?:r#)?(\$?\w+)")
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
-OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
-CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
+OWNER = re.compile(r"(?:^|(?<=[\]{};]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b((?:[^{;\[]|\[(?:[^\[\]]|\[[^\]]*\])*\])*)\{", re.M)
+CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\s*(?:\*\s*)?(?:(?:r#)?\w+\*?)?\s*:?\s*\Z|\bfor\s+(?:\$<\w+>)?\s*\Z")
 GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
 OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
 BRACKETS = {"{": "}", "[": "]"}
@@ -377,13 +377,16 @@ def after_comment(text, start, marks):
     return start + 2
 
 
-def code_of(source):
-    """A source with a space for each comment and text, and the same lines."""
+def code_of(source, of_text=lambda text: " "):
+    """A source with a space for each comment and, unless it is told otherwise, each text, and the same lines."""
     text = source.read_text(encoding="utf-8")
+    if source.suffix == ".antt":
+        text = text.replace("{-", "{- ")
     kept, place = [], 0
     while found := NOT_CODE.search(text, place):
         end = after_comment(text, found.start(), COMMENTS[found[0]]) if found[0] in COMMENTS else found.end()
-        kept += [text[place : found.start()], " " + "\n" * text.count("\n", found.start(), end)]
+        is_comment = found[0].startswith(("//", "--", "/*", "{-"))
+        kept += [text[place : found.start()], " " if is_comment else of_text(found[0]), "\n" * text.count("\n", found.start(), end)]
         place = end
     return "".join(kept) + text[place:]
 
@@ -446,6 +449,71 @@ def contract_problems(packages=None):
                 yield "{}:{}: no clause says what the public function {} does (REQ-VER-001)".format(path, code.count("\n", 0, place) + 1, name)
     for name in sorted(excepted):
         yield "tools/ci/policy.json: `without_contract` lists {}, which has a contract or doesn't exist (REQ-VER-001)".format(name)
+
+
+def precondition_problems():
+    """The compiler doesn't tie a lemma to the clauses that it is about, so `preconditions.json` has their text. Whoever changes them has to
+    look at the lemma again. A `spec` has its precondition among others, so all of it is written there."""
+    here = "tools/ci/preconditions.json"
+    listed = {}
+    for entry in json.loads((ROOT / here).read_text(encoding="utf-8")):
+        if not entry["functions"] or not entry["met_by"] and not entry.get("not_shown", "").strip():
+            yield "{}: an entry has no function, or neither a lemma nor a reason (REQ-VER-008)".format(here)
+        for lemma in entry["met_by"]:
+            if not is_stated(lemma):
+                yield "{}: there is no lemma {} in a file that cites REQ-VER-008 (REQ-VER-008)".format(here, lemma)
+        for function in entry["functions"]:
+            if function in listed:
+                yield "{}: lists {} twice (REQ-VER-008)".format(here, function)
+            listed[function] = entry["requires"]
+    left = set(listed)
+    for source in chosen(lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",), ["packages"]):
+        code, path = code_of(source, in_figures), source.relative_to(ROOT)
+        for name, place in public_functions(code):
+            required = " ".join(text for word, text in clauses_of(code, place) if word in ("requires", "spec"))
+            function = "{}, {}".format(path, name)
+            if not required:
+                continue
+            left.discard(function)
+            where = "{}:{}".format(path, code.count("\n", 0, place) + 1)
+            if function not in listed:
+                yield "{}: {} names no lemma that the precondition of {} can be met (REQ-VER-008)".format(where, here, name)
+            elif listed[function] != required:
+                yield "{}: {} doesn't have the precondition of {}, so see whether its lemma is still about it (REQ-VER-008)".format(where, here, name)
+    for function in sorted(left):
+        yield "{}: lists {}, which has no precondition or doesn't exist (REQ-VER-008)".format(here, function)
+
+
+def clauses_of(code, place):
+    """The keyword and the text of each clause of the function named at this place, in code whose texts are `in_figures`."""
+    while True:
+        found = re.compile(r"[{;\[]|\Z").search(code, place)
+        clause = CLAUSE.search(code, place, found.start())
+        if found[0] != "[" and not (found[0] == "{" and clause):
+            return
+        end = after_bracket(code, found.start())
+        if found[0] == "{":
+            text = " ".join(code[found.start() : end].split())
+            yield re.match(r"\w+", clause[0])[0], re.sub(r"\$<([0-9a-f]+)>", lambda figures: bytes.fromhex(figures[1]).decode(), text)
+        place = end
+
+
+def in_figures(text):
+    """A text in quotes as something in which no pattern for code finds anything."""
+    return "$<{}>".format(text.encode().hex())
+
+
+def is_stated(lemma):
+    """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
+    path, name = lemma.split(", ")
+    module = re.fullmatch(r"(packages/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
+    if not module or not (ROOT / path).is_file() or not is_package(ROOT / module[1]):
+        return False
+    parent = ROOT / module[1] / {"proofs": "proofs/Lib.antt", "lemmas": "specs/Lemmas.antt"}[module[2]]
+    if not parent.is_file() or not re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M):
+        return False
+    cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*REQ-VER-008\b", (ROOT / path).read_text(encoding="utf-8"))
+    return bool(cites and re.search(r"^(?:pub )?{}\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
 
 
 def says_always(code, place):
@@ -555,7 +623,7 @@ def test_problems(packages=None):
 def main():
     problems = [
         problem
-        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, precondition_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

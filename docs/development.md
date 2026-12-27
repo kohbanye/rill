@@ -113,6 +113,7 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | Finding | Requirement |
 |---|---|
 | A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
+| A public function of `packages/` with a `requires` for which `tools/ci/preconditions.json` names neither a lemma that it can be met nor a reason why there is none; or a clause that isn't the one written there. After a change of a `requires`, see whether the lemma is still about it, and then change the text there. `tools/rill verify` doesn't look for this, so an application needs no such list | REQ-VER-008 |
 | A program in `examples/`, `templates/` or `apps/` without an `always` clause on its one `main`, or with `unconfined` in its sources: it would be proved and could still do anything | REQ-APP-002, REQ-APP-003 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
