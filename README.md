@@ -11,7 +11,7 @@ Rill is under development and not ready for production, and Rattle itself is a r
 - JSON in both directions, and forms and query strings as input, with derived conversions
 - a PostgreSQL client with queries, transactions and a connection pool. All handlers of a server share one connection for their questions, also for transactions. They can't use the pool yet
 
-[`examples/`](examples) has small servers. None of them uses access control, CORS, metrics, the log or the OpenAPI document yet.
+[`examples/`](examples) has small servers. `examples/notice` uses access control, CORS, metrics and the OpenAPI document. None of them uses the log, until the server can write it to standard output.
 
 These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
