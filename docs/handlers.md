@@ -169,6 +169,8 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | State that requests share | `examples/counter` |
 | A database, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
-| Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
+| Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
+
+Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
 
 Two things are still harder than they should be, so REQ-DX-002 is met only in part: names are spelled letter by letter, and the shape of JSON is written by hand though its code is derived.

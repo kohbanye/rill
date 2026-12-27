@@ -3,9 +3,11 @@
 
 mod access;
 pub mod asking;
+mod asking_group;
 mod describe;
 mod extract;
 mod form;
+mod group;
 mod header;
 mod json;
 mod logging;
@@ -27,6 +29,7 @@ pub use openapi::Endpoint;
 pub use describe::Description;
 pub use extract::{Answer, Body, Extract, FromHead, Number, Path, Query, Text, Track, Tracking, With};
 pub use form::Form;
+pub use group::{Behind, Secured, SecuredRoutes};
 pub use header::{single, FromHeader, Header};
 pub use json::Json;
 pub use precondition::{Current, EntityTag, Precondition, Unmet};
@@ -162,10 +165,9 @@ struct Whoami;
 impl Protected<u8> for Whoami {
     type Access = Keys;
 
-    ghost access = { λ _. record {} };
     ghost operation = { λ _. 0 };
     ghost reads = { 0 };
-    ghost acts = { λ _ who _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ who) };
+    ghost acts = { λ _ _ who _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ who) };
 
     fn reads() -> usize {
         0
@@ -464,6 +466,35 @@ fn guards_answer_401_403_or_the_handler()
     assert!(last == 99);
     assert!(denied.head.status == 403 && denied.head.fields.len() == 2);
     assert!(denied.head.fields[0].value.as_slice() == b"Bearer error=\"insufficient_scope\"");
+}
+
+#[cfg(test)]
+fn with_the_key(method: &[u8], target: &[u8]) -> Request {
+    let mut request = request(method, target);
+    request.head.fields.push(named(b"Authorization", b"Bearer s3cret"));
+    request
+}
+
+/// @req REQ-WEB-003, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-017
+#[test]
+fn a_group_is_behind_one_policy()
+    panics_only_if { ⊤ }
+{
+    let group = Secured::get(b"/me", Whoami, Secured::post(b"/me", Whoami, End));
+    let public = Route::get(b"/health", With(Health), Route::delete(b"/me", With(Health), End));
+    let router = Router::new(Behind::new(Keys, group, public));
+    let mut last = 99;
+    let stranger = router.respond(&mut last, &request(b"GET", b"/me"));
+    assert!(stranger.head.status == 401 && last == 99);
+    assert!(stranger.head.fields[0].value.as_slice() == b"Bearer realm=\"rill\"");
+    assert!(router.respond(&mut last, &request(b"HEAD", b"/me")).head.status == 401 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"POST", b"/me")).head.status == 403 && last == 99);
+    let refused = router.respond(&mut last, &request(b"PUT", b"/me"));
+    assert!(refused.head.status == 405 && last == 99);
+    assert!(refused.head.fields[0].value.as_slice() == b"GET, POST, DELETE, HEAD, OPTIONS");
+    assert!(router.respond(&mut last, &request(b"OPTIONS", b"/me")).head.status == 204 && last == 99);
+    assert!(router.respond(&mut last, &request(b"GET", b"/health")).head.status == 200 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"GET", b"/me")).head.status == 204 && last == 1);
 }
 
 /// @req REQ-WEB-013
@@ -1223,17 +1254,17 @@ impl asking::Protected<u8, u64, u64> for Known {
     type Access = Keys;
     type Waiting = ();
 
-    ghost access = { λ _. record {} };
+    ghost relies = { λ _ access. access ≡ record {} };
     ghost operation = { λ _. 0 };
     ghost reads = { 0 };
     ghost moves = {
-        λ _ who _ before _ turns move after.
+        λ _ _ who _ before _ turns move after.
           elim turns [
             [] ↦ (move ≡ asks who) × (after ≡ before)
           | _ ∷ _ ↦ (move ≡ replies (specs.status_reply 204)) × (after ≡ before)
           ]
     };
-    ghost waits = { λ _ who _ _ _ before question. (before ≡ []) × (question ≡ who) };
+    ghost waits = { λ _ _ who _ _ _ before question. (before ≡ []) × (question ≡ who) };
 
     fn reads() -> usize {
         0
@@ -1247,7 +1278,7 @@ impl asking::Protected<u8, u64, u64> for Known {
         rill_http::Step::Asks(*who as u64, ())
     }
 
-    fn resume(&self, last: &mut u8, waiting: (), told: u64) -> rill_http::Step<u64, ()> {
+    fn resume(&self, last: &mut u8, control: &Keys, waiting: (), told: u64) -> rill_http::Step<u64, ()> {
         rill_http::Step::Replies(Status::no_content().into_reply())
     }
 }
@@ -1274,6 +1305,29 @@ fn asks_only_for_those_who_are_admitted()
     let reply = consult(&router, &mut last, &allowed, &mut source, 1);
     assert!(matches!(reply, Some(reply) if reply.head.status == 204));
     assert!(source.0 == 1);
+}
+
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[test]
+fn a_group_that_asks_is_behind_one_policy()
+    panics_only_if { ⊤ }
+{
+    let group = asking::Secured::get(b"/me", Known, asking::Secured::post(b"/me", Known, End));
+    let public = asking::Route::get(b"/double/{n}", asking::Asking(Double), End);
+    let router = asking::Router::new(asking::Behind::new(Keys, group, public));
+    let mut source = Doubling(0);
+    let mut last = 0;
+    let reply = consult(&router, &mut last, &request(b"GET", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 401));
+    let reply = consult(&router, &mut last, &with_the_key(b"POST", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 403));
+    assert!(source.0 == 0);
+    let reply = consult(&router, &mut last, &with_the_key(b"GET", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 204));
+    assert!(source.0 == 1);
+    let reply = consult(&router, &mut last, &request(b"GET", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200));
+    assert!(source.0 == 2);
 }
 
 /// @req REQ-WEB-013, REQ-NFR-004
