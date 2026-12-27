@@ -1,6 +1,6 @@
 # Running a server
 
-Rill is not ready for production; see [README.md](../README.md). This page says how a Rill program expects to be run. It uses `examples/configured`, which reads its settings from the environment.
+Rill is not ready for production; see [README.md](../README.md). This page says how a Rill program expects to be run. It uses `examples/configured`, which reads its settings from the environment. CI runs that program with the settings below for nginx and systemd (`tests/live/deployment_test.py`).
 
 | | |
 |---|---|
