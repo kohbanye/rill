@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Measures the throughput and latency of the servers in one checkout of this repository, or in two to compare them. In each,
-build //tests/live/echo_server and //examples/notes first. docs/development.md says how to read the results."""
+build //tests/live/echo_server and //examples/notes first. docs/development.md says how to read the results.
+
+@req REQ-NFR-001
+"""
 
 import argparse
 import contextlib
@@ -17,7 +20,7 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-from generator import COMPILE, Exchange, Generator, LoadFailure, echo, on_cores
+from generator import COMPILE, Exchange, Generator, LoadFailure, echo, end_on_signals, on_cores
 
 from client import ROOT, Server
 from postgres import Postgres, programs
@@ -68,16 +71,14 @@ def processors(text):
 
 def chosen_cores(given):
     if given:
-        return Cores(*(processors(group) & os.sched_getaffinity(0) for group in given))
+        cores = Cores(*(processors(group) & os.sched_getaffinity(0) for group in given))
+        if not all(cores):
+            raise SystemExit("--cores {}: a list has no processor that this process may use".format(" ".join(given)))
+        return cores
     free = physical_cores()
     if len(free) < 3:
         raise SystemExit("the server, the generator and the database need a core each; --cores can make them share")
     return Cores({free[0]}, {free[1]}, set(free[2:6]))
-
-
-def seconds_run(process):
-    """How long the process, which has one thread, has been on a processor."""
-    return int(Path("/proc/{}/schedstat".format(process.pid)).read_text().split()[0]) / 1e9
 
 
 def output_of(*command):
@@ -137,9 +138,7 @@ class Bench:
             server.stop()
 
     def run(self, name, server, case, rate):
-        before = seconds_run(server.process)
-        result = self.generator.run(server.port, case.exchange, case.connections, rate, self.options.seconds, WARM_UP)
-        result["busy"] = (seconds_run(server.process) - before) / (self.options.seconds + WARM_UP)
+        result = self.generator.run(server, case.exchange, case.connections, rate, self.options.seconds, WARM_UP)
         self.runs.append(dict(result, server=name, case=case.name, connections=case.connections, rate=rate))
         return result
 
@@ -281,6 +280,7 @@ def main(arguments=None):
 
 
 if __name__ == "__main__":
+    end_on_signals()
     try:
         sys.exit(main())
     except LoadFailure as failure:

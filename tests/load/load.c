@@ -1,11 +1,13 @@
-/* load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP
+/* load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP SERVER
    Sends the request in the file REQUEST again and again to 127.0.0.1:PORT, and fails unless each reply is a 200 with exactly
    the body in the file BODY.
 
    With a RATE, request k is due k/RATE seconds after the start, whatever the server does. If no connection is free then, it
    waits for one. Its latency counts from when it was due, so a server that stands still can't hide the requests that it kept
    from being sent. RATE 0 asks again as soon as a reply is there: this finds the most that the server does, but its latencies
-   leave those requests out. */
+   leave those requests out.
+
+   SERVER is the process id of the server, which has one thread. `busy` is the share of SECONDS that it was on a processor. */
 
 #include "wire.h"
 
@@ -48,6 +50,16 @@ static struct bytes contents(const char *path) {
     return read;
 }
 
+static uint64_t time_on_processor(const char *process) {
+    char path[64];
+    uint64_t time = 0;
+    snprintf(path, sizeof path, "/proc/%s/schedstat", process);
+    FILE *file = fopen(path, "r");
+    check(file && fscanf(file, "%lu", &time) == 1, path);
+    fclose(file);
+    return time;
+}
+
 static size_t reply_room(void) {
     return body.size + 65536;
 }
@@ -64,6 +76,11 @@ static void add(struct numbers *numbers, uint64_t value) {
 static int ascending(const void *left, const void *right) {
     uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
     return (a > b) - (a < b);
+}
+
+static void sort(struct numbers numbers) {
+    if (numbers.count)
+        qsort(numbers.values, numbers.count, sizeof(uint64_t), ascending);
 }
 
 static double microseconds_at(struct numbers sorted, uint64_t per_thousand) {
@@ -123,20 +140,26 @@ static bool has_reply(uint32_t index) {
     if (!connection->is_asking)
         fail("a reply that nothing asked for");
     connection->received += count;
-    size_t head_size, size = message_size((struct bytes){connection->reply, connection->received}, &head_size);
-    if (size ? connection->received < size && size <= reply_room() : connection->received < reply_room())
+    struct frame frame;
+    if (!has_head((struct bytes){connection->reply, connection->received}, &frame)) {
+        if (connection->received == reply_room())
+            fail("a wrong reply");
         return false;
-    bool is_right = size && connection->received == size && connection->sent == request.size && size - head_size == body.size
-        && memcmp(connection->reply, "HTTP/1.1 200 ", 13) == 0 && memcmp(connection->reply + head_size, body.data, body.size) == 0;
-    if (!is_right)
+    }
+    if (memcmp(connection->reply, "HTTP/1.1 200 ", 13) != 0 || frame.is_malformed || frame.lengths != 1 || frame.body_size != body.size)
+        fail("a wrong reply");
+    if (connection->received < frame.head_size + body.size && connection->received < reply_room())
+        return false;
+    if (connection->received != frame.head_size + body.size || connection->sent != request.size
+        || memcmp(connection->reply + frame.head_size, body.data, body.size) != 0)
         fail("a wrong reply");
     connection->is_asking = false;
     return true;
 }
 
 int main(int count, char **arguments) {
-    if (count != 8)
-        fail("load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP");
+    if (count != 9)
+        fail("load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP SERVER");
     request = contents(arguments[2]);
     body = contents(arguments[3]);
     places = strtoul(arguments[4], NULL, 10);
@@ -151,9 +174,18 @@ int main(int count, char **arguments) {
     static struct epoll_event events[MOST_EVENTS];
     struct numbers latencies = {0}, lateness = {0};
     uint64_t start = clock_now(), asked = 0, replies = 0, unsent = 0;
+    uint64_t began = 0, ended = 0, busy = 0;
     bool was_held = false;
     while (true) {
         uint64_t now = clock_now() - start;
+        if (!began && now >= begin) {
+            began = now;
+            busy = time_on_processor(arguments[8]);
+        }
+        if (!ended && now >= end) {
+            ended = now;
+            busy = time_on_processor(arguments[8]) - busy;
+        }
         uint64_t due = rate > 0 ? asked / rate * SECOND : now;
         bool is_due = due < end && due <= now && now < end + PATIENCE;
         if (!is_due)
@@ -192,10 +224,10 @@ int main(int count, char **arguments) {
     while (rate > 0 && asked / rate * SECOND < end)
         unsent += asked++ / rate * SECOND >= begin;
 
-    qsort(latencies.values, latencies.count, sizeof(uint64_t), ascending);
-    qsort(lateness.values, lateness.count, sizeof(uint64_t), ascending);
+    sort(latencies);
+    sort(lateness);
     printf("{\"per_second\": %.1f, \"replies\": %zu, \"unsent\": %lu, \"p50\": %.1f, \"p99\": %.1f, \"p999\": %.1f, \"longest\": %.1f, "
-           "\"sent_late_p99\": %.1f}\n",
+           "\"sent_late_p99\": %.1f, \"busy\": %.3f}\n",
            replies * (double)SECOND / (end - begin), latencies.count, unsent, microseconds_at(latencies, 500), microseconds_at(latencies, 990),
-           microseconds_at(latencies, 999), microseconds_at(latencies, 1000), microseconds_at(lateness, 990));
+           microseconds_at(latencies, 999), microseconds_at(latencies, 1000), microseconds_at(lateness, 990), (double)busy / (ended - began));
 }

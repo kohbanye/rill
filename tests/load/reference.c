@@ -49,9 +49,9 @@ static bool read_more(int poller, struct connection *connection, uint32_t index)
     if (count <= 0)
         return count < 0 && errno == EAGAIN;
     request->size += count;
-    size_t head_size, size = message_size(*request, &head_size);
-    if (size && request->size >= size) {
-        answer(connection, head_size);
+    struct frame frame;
+    if (has_head(*request, &frame) && request->size >= frame.head_size + frame.body_size) {
+        answer(connection, frame.head_size);
         write_more(poller, connection, index, false);
     }
     return true;

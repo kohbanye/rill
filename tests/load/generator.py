@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 
 FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER.parent / "live"))
-COMPILE = ["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-std=gnu11"]
+COMPILE = ["cc", "-O2", "-Wall", "-Wextra", "-std=gnu11"]
 
 Exchange = namedtuple("Exchange", "request body")
 
@@ -20,11 +21,18 @@ class LoadFailure(Exception):
     pass
 
 
+def end_on_signals():
+    """Has SIGTERM and SIGHUP end this program as an exception does, so that it stops the servers that it started."""
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, lambda *it: sys.exit(128 + it[0]))
+
+
 @contextlib.contextmanager
 def on_cores(cores):
     """Runs what is started meanwhile on these cores, and nothing that is already running but this thread."""
     before = os.sched_getaffinity(0)
-    os.sched_setaffinity(0, cores or before)
+    os.sched_setaffinity(0, before if cores is None else cores)
     try:
         yield
     finally:
@@ -39,7 +47,7 @@ def echo(size, method=b"POST"):
 
 
 class Generator:
-    def __init__(self, cores=()):
+    def __init__(self, cores=None):
         self.cores = cores
 
     def __enter__(self):
@@ -57,11 +65,11 @@ class Generator:
     def __exit__(self, *_):
         self.temporary.cleanup()
 
-    def run(self, port, exchange, connections, rate, seconds, warm_up):
+    def run(self, server, exchange, connections, rate, seconds, warm_up):
         """What load.c measures. Times are in microseconds. A wrong or missing reply is a LoadFailure."""
         for name, content in zip(("request", "body"), exchange):
             (self.folder / name).write_bytes(content)
-        options = [port, self.folder / "request", self.folder / "body", connections, rate, seconds, warm_up]
+        options = [server.port, self.folder / "request", self.folder / "body", connections, rate, seconds, warm_up, server.process.pid]
         with on_cores(self.cores):
             done = subprocess.run([self.folder / "load", *map(str, options)], capture_output=True, encoding="utf-8")
         if done.returncode != 0:

@@ -47,15 +47,34 @@ static void watch(int poller, int change, int file, uint32_t index, bool wants_r
     check(epoll_ctl(poller, change, file, &event) == 0, "epoll_ctl");
 }
 
-/* The size of a message with a complete head, or 0. */
-static size_t message_size(struct bytes received, size_t *head_size) {
-    static const char field[] = "\r\ncontent-length:";
+struct frame {
+    size_t head_size, body_size;
+    int lengths;
+    bool is_malformed;
+};
+
+static bool starts_field(const char *line, const char *name) {
+    return strncasecmp(line, name, strlen(name)) == 0;
+}
+
+/* Whether the head is complete, and how it frames the body. */
+static bool has_head(struct bytes received, struct frame *frame) {
     const char *end = memmem(received.data, received.size, "\r\n\r\n", 4);
     if (!end)
-        return 0;
-    *head_size = end + 4 - received.data;
-    for (const char *line = received.data; line < end; line++)
-        if (strncasecmp(line, field, sizeof field - 1) == 0)
-            return *head_size + strtoull(line + sizeof field - 1, NULL, 10);
-    return *head_size;
+        return false;
+    *frame = (struct frame){.head_size = end + 4 - received.data};
+    for (const char *line = received.data; line < end; line = (const char *)memmem(line, end + 2 - line, "\r\n", 2) + 2) {
+        if (starts_field(line, "transfer-encoding:"))
+            frame->is_malformed = true;
+        if (!starts_field(line, "content-length:"))
+            continue;
+        const char *digits = line + strlen("content-length:");
+        digits += strspn(digits, " \t");
+        size_t count = strspn(digits, "0123456789");
+        const char *rest = digits + count + strspn(digits + count, " \t");
+        frame->is_malformed |= count == 0 || count > 12 || strncmp(rest, "\r\n", 2) != 0;
+        frame->body_size = strtoull(digits, NULL, 10);
+        frame->lengths++;
+    }
+    return true;
 }
