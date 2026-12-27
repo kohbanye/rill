@@ -80,7 +80,16 @@ order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦
 
 A type that is written and has a `String` says in its `_exists` that this is text: `is_text` of the field, or `Held is_text` of an `Option<String>`. A new type gets its lines in `specs/Impls.antt`, named after the trait and the type.
 
-The handler never sees a body that is no order. `Json` answers 415 if the Content-Type is not `application/json`, 400 if the body is no JSON, 413 if it is past a limit, and 422 if it is JSON but no order. `ReadsJson` in the contract says so.
+A client that sends no order gets an error from `Json`:
+
+| Status | For |
+|---|---|
+| 415 | A `Content-Type` that is missing, given twice or not `application/json`, or any `Content-Encoding` |
+| 400 | A body that is no JSON |
+| 413 | A body past a limit on its size, its depth or its number of values. If it is no JSON either, 400 is possible too, unless it is too long |
+| 422 | JSON that is no order |
+
+`ReadsJson` in the contract says so, for REQ-WEB-018 in [requirements.md](requirements.md). It is about the reply: that the handler isn't called then is how the code works, but not proved.
 
 ## 4. The routes
 
@@ -106,11 +115,13 @@ The build proves the rule, the conversions and the handler by itself. Only `main
 main-run-always known = own_steps λ _ held. rw (known.new.ensures.value, known.post-routes.ensures.value) at held
 ```
 
-`post-routes` is the call of `Route::post` whose result is `routes`. For another route, give it a line of its own in `main`:
+`post-routes` is the call of `Route::post` whose result is `routes`. A further route takes three changes. To answer `POST /quotes` like `/prices`, for example:
 
-- `let routes = Route::get(b"/health", With(Health), End);` before the line with `Route::post`, whose `End` becomes `routes`
-- one more entry at the end of `table`, since a route added earlier in `main` comes later in the table
-- `known.get-routes.ensures.value` after `known.post-routes.ensures.value`, in both proofs
+- In `main`, add `let routes = Route::post(b"/quotes", With(Price), End);` before the line for `/prices`, and in that line write `routes` for `End`.
+- In `table`, add a second entry after the one for `/prices`, with a path of its own. A route that `main` adds earlier comes later in the table.
+- In both proofs, write `known.post-routes-2.ensures.value, known.post-routes.ensures.value` where there was only the second. The later call has the number, and comes first.
+
+A handler of another form needs a contract of its own beside `prices`. For `GET /health` with the ready `Health` of `rill_web`, that is `is_alive` in `examples/notes/specs/Lib.antt`. The fact for a `Route::get` is `known.get-routes`.
 
 If the names differ, take the proof out for a moment: the error then lists all that is known.
 
