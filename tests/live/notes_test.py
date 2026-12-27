@@ -146,10 +146,10 @@ class NotesTest(unittest.TestCase):
         """Until so many sessions of the servers wait for a lock."""
         self.wait_until(count, "pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted")
 
-    def serve_until_answered(self, other, asking):
-        """How many requests the server answers on `other`, each at once, before there is an answer on `asking`."""
+    def serve_until_answered(self, other, *asking):
+        """How many requests the server answers on `other`, each at once, before there is an answer on any of `asking`."""
         count, deadline = 0, time.monotonic() + PATIENCE
-        while not select.select([asking.socket], [], [], 0)[0]:
+        while not select.select([one.socket for one in asking], [], [], 0)[0]:
             started = time.monotonic()
             self.assertLess(started, deadline)
             self.assertEqual(other.ask(HEALTH).status, 200)
@@ -385,10 +385,10 @@ class NotesTest(unittest.TestCase):
                     started = time.monotonic()
                     first.send(LIST)
                     queued.send(add("lost"))
-                    self.assertGreater(self.serve_until_answered(other, first), 1)
+                    self.assertGreater(self.serve_until_answered(other, first, queued), 1)
+                    self.assertGreater(time.monotonic() - started, 0.9 * WAIT)
                     self.assertEqual((first.response(), queued.response()), (UNAVAILABLE, UNAVAILABLE))
                     passed = time.monotonic() - started
-                    self.assertGreater(passed, 0.9 * WAIT)
                     self.assertLess(passed, WAIT + DELAY)
                     self.assertEqual(len(odd.connections), attempt)
 
@@ -423,6 +423,8 @@ class NotesTest(unittest.TestCase):
             asking.send(LIST)
             self.assertGreater(self.serve_until_answered(other, asking), 100)
             self.assertEqual(json.loads(asking.response().body), [])
+        with self.serving(PATIENCE) as server, server.connect() as alone:
+            self.assert_lists(alone, [])
 
 
 if __name__ == "__main__":
