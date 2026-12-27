@@ -421,7 +421,8 @@ def test_problems(packages=None):
         rules = [arguments for _, arguments in rules_of(build_file) if arguments]
         tested = {rule["crate"] for rule in rules if "crate" in rule}
         crates = [rule.get("name") for rule in rules if "crate" not in rule]
-        is_tested = any(tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)} for name in crates)
+        by_folder = {"//{}".format(package.as_posix())} if package.name in crates else set()
+        is_tested = bool(tested & by_folder) or any(tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)} for name in crates)
         for source in sorted(files_of(package, lambda p: p.suffix in SOURCES)):
             code, path = code_of(source), source.relative_to(ROOT)
             if TEST.search(code) and not is_tested:

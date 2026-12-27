@@ -57,7 +57,7 @@ class PolicyTest(unittest.TestCase):
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
         self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}"])
-        for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
+        for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
             self.check(policy.test_problems, source, **{"failing" if count else "passing": texts})

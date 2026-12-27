@@ -27,8 +27,9 @@ import policy  # noqa: E402
 
 APPS = ROOT / "apps"
 TEMPLATE = ROOT / "templates/service"
-TEST_NAME = re.compile(policy.TEST.pattern + r"(?:\s*#\s*\[[^\]]*\])*\s*(?:(?:pub|async|unsafe)\s+)*fn\s+(?:r#)?(\w+)")
-PASSED = re.compile(r"^ok +(?:.*::)?(\w+)$", re.M)
+TEST_NAME = re.compile(policy.TEST.pattern + r"(?:\s*#\s*\[[^\]]*\])*\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*fn\s+(?:r#)?(\w+)")
+# A test that writes to its output may leave its last line open.
+PASSED = re.compile(r"ok {6}(\S+)$", re.M)
 NAME = re.compile(r"[a-z]{2,40}")
 TAKEN = set(
     # Rust and Rattle
@@ -114,10 +115,15 @@ def problems_of(name, packages):
     return left_out + [problem for find in checks for problem in find(packages)]
 
 
-def state_of(packages):
-    """A hash of all files of these packages."""
-    state = hashlib.sha256()
-    for path in policy.chosen(lambda path: path.is_file(), packages=packages):
+def packages_of(name):
+    """The packages of an application, and those of this checkout that it is built from."""
+    return asked('filter("^//", deps(//apps/{}/...:*))'.format(name), "--output=package")
+
+
+def state_of(name, packages):
+    """A hash of these packages and all their files, and of what else is in the folder of the application."""
+    state = hashlib.sha256("\n".join(sorted(packages)).encode())
+    for path in sorted({*policy.chosen(Path.is_file, packages=packages), *policy.files_under("apps/" + name, Path.is_file)}):
         state.update("{}\n{}\n".format(path, hashlib.sha256(path.read_bytes()).hexdigest()).encode())
     return state.digest()
 
@@ -155,15 +161,19 @@ def outputs_of(program, events):
 
 def tests_that_did_not_run(name, events):
     """The names of tests in the sources that no log has as passed, such as those in a file that no `mod` names."""
-    passed = Counter()
+    ran = set()
     for event in events:
         for file in event.get("testResult", {}).get("testActionOutput", []):
             if file.get("name") == "test.log":
-                passed.update(PASSED.findall(path_of(file).read_text(encoding="utf-8", errors="replace")))
+                ran.update(PASSED.findall(path_of(file).read_text(encoding="utf-8", errors="replace")))
     sources = sorted(policy.files_under("apps/" + name, lambda path: path.suffix in policy.SOURCES))
-    missing = []
+    passed, missing = Counter(path.split("::")[-1] for path in ran), []
     for source in sources:
-        for test in TEST_NAME.findall(policy.code_of(source)):
+        code = policy.code_of(source)
+        names = TEST_NAME.findall(code)
+        if len(names) < len(policy.TEST.findall(code)):
+            missing.append("{}: one whose name isn't written out".format(source.relative_to(ROOT)))
+        for test in names:
             passed[test] -= 1
             if passed[test] < 0:
                 missing.append("{}: {}".format(source.relative_to(ROOT), test))
@@ -171,13 +181,14 @@ def tests_that_did_not_run(name, events):
 
 
 def verify_one(name):
+    """The verified executable of an application, and the state of the files that it is built from."""
     if (APPS / checked_name(name)).is_symlink() or not (APPS / name / "BUILD.bazel").is_file():
         raise Refused("there is no apps/{0}/BUILD.bazel: `tools/rill new {0}` makes one".format(name))
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
     if program not in asked('kind("^_binary rule$", {})'.format(everything)):
         raise Refused("apps/{0}/BUILD.bazel has no rattle_binary with the name {0}".format(name))
-    packages = asked('filter("^//", deps({}:*))'.format(everything), "--output=package")
-    before = state_of(packages)
+    packages = packages_of(name)
+    state = state_of(name, packages)
     problems = problems_of(name, packages)
     if problems:
         raise Refused("a build of it would not show what a verified application has to:\n" + "\n".join("  " + problem for problem in problems))
@@ -195,8 +206,6 @@ def verify_one(name):
     left_out = tests_that_did_not_run(name, results)
     if left_out:
         raise Refused("these tests didn't run. Does a `mod` name their file, or an attribute leave them out?\n" + "\n".join("  " + test for test in left_out))
-    if state_of(packages) != before:
-        raise Refused("its files changed meanwhile")
 
     if [output.name for output in outputs] != [name]:
         raise Refused("the build gave {} and not the executable {} alone".format(", ".join(map(str, outputs)) or "nothing", name))
@@ -204,25 +213,29 @@ def verify_one(name):
     verdict = executable.with_name(name + ".verdict")
     if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
         raise Refused("{} is not the program that the proofs are of".format(executable))
-    return executable
+    return executable, state
 
 
 def verify(name):
     names = applications() if name is None else [name]
     if not names:
         raise Refused("there is no application in apps/: `tools/rill new NAME` makes one")
-    failed = []
+    verified, failed = {}, []
     for each in names:
         try:
-            executable = verify_one(each)
+            verified[each] = verify_one(each)
         except Refused as reason:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, reason), file=sys.stderr)
-        else:
-            linked = Path("bazel-bin/apps", each, each)
-            shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
-            print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
-            print("Whether that is what you want is yours to read. docs/trust-model.md says what a proof rests on.")
+    for each, (executable, state) in verified.items():
+        if state_of(each, packages_of(each)) != state:
+            failed.append(each)
+            print("{} is NOT verified: its files changed meanwhile".format(each), file=sys.stderr)
+            continue
+        linked = Path("bazel-bin/apps", each, each)
+        shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
+        print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
+        print("Whether that is what you want is yours to read. docs/trust-model.md says what a proof rests on.")
     if len(names) > 1:
         print("{} of {} applications are verified".format(len(names) - len(failed), len(names)))
     return 1 if failed else 0

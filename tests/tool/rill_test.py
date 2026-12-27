@@ -24,7 +24,8 @@ for part, says, status in json.loads((here / "answers").read_text()):
         report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
         if report:
             Path(report[0]).write_text(says)
-            if (here / "saved").exists():
+            by = here / "saved-by"
+            if (here / "saved").exists() and (not by.exists() or by.read_text() in sys.argv):
                 Path((here / "saved").read_text()).write_text("saved")
         elif says:
             print(says)
@@ -187,20 +188,35 @@ class VerifyTest(ToolTest):
             rules.write('\nrattle_test(name = "shop_test", crate = ":shop")\n')
         (application / "src/more.rt").write_text("#[test]\nfn a() {}\n\n#[test]\n#[should_panic]\nfn b() {}\n\n// #[test] fn c() {}\n")
         self.says("shop", tests="//apps/shop:shop_test")
-        passed = ["ok      shop::more::a", "ok      shop::b", "2 passed, 0 failed"]
+        passed = ["writtenok      shop::more::a", "ok      shop::b", "2 passed, 0 failed"]
         self.fail("test", self.results(*passed), 0)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
         for lines in (passed[:1], ["ignored shop::b", *passed[:1]], []):
             self.fail("test", self.results(*lines), 0)
             self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
         (application / "src/other.rt").write_text("#[test]\nfn a() {}\n")
-        self.fail("test", self.results(*passed), 0)
+        self.fail("test", self.results(*passed, *passed), 0)
         self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: a")
+        for text, name in (("#[test]\npub(crate) fn d() {}\n", "d"), ("macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }\n", "one whose name")):
+            (application / "src/other.rt").write_text(text)
+            self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: " + name)
 
     def test_refuses_files_that_change_meanwhile(self):
         application = self.make()
-        (self.programs / "saved").write_text(str(application / "specs/Lib.antt"))
-        self.assertRefused(self.rill("verify", "shop"), "its files changed meanwhile")
+        (application / "new").mkdir()
+        for file in ("specs/Lib.antt", "new/BUILD.bazel"):
+            (self.programs / "saved").write_text(str(application / file))
+            self.assertRefused(self.rill("verify", "shop"), "shop is NOT verified: its files changed meanwhile")
+
+    def test_refuses_one_that_changes_while_another_is_verified(self):
+        self.make("bank")
+        self.make()
+        (self.programs / "saved").write_text(str(self.root / "apps/bank/specs/Lib.antt"))
+        (self.programs / "saved-by").write_text("//apps/shop:shop")
+        done = self.rill("verify")
+        self.assertIn("bank is NOT verified: its files changed meanwhile", done.stderr)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("1 of 2", done.stdout)
 
     def test_refuses_what_a_build_would_not_show(self):
         for file, old, new, reason in (
