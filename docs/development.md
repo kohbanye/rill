@@ -113,6 +113,7 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | Finding | Requirement |
 |---|---|
 | A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
+| A public function of `packages/` with a `requires` for which `tools/ci/preconditions.json` names neither a lemma that it can be met nor a reason why there is none; or a clause that isn't the one written there. After a change of a `requires`, see whether the lemma is still about it, and then change the text there. `tools/rill verify` doesn't look for this, so an application needs no such list | REQ-VER-008 |
 | A program in `examples/`, `templates/` or `apps/` without an `always` clause on its one `main`, or with `unconfined` in its sources: it would be proved and could still do anything | REQ-APP-002, REQ-APP-003 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
@@ -120,6 +121,7 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | The root of a library in `packages/` without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in such a library | REQ-VER-007 |
 | `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
+| An `impl` of `Query` with type or const parameters, which would have a text for each instance. It reads the source, so it finds the mistake and not an impl that a macro, a renamed import or the path of another module hides. An `impl` with parameters of another trait of this name needs the trait's module before it, as in `search::Query` | REQ-DB-002 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
 | Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
 | A workflow that uses an action by a tag instead of a commit, an action that isn't one of [GitHub's own](https://github.com/actions), or a runner such as `ubuntu-latest` | REQ-NFR-008 |
