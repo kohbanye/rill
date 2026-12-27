@@ -7,6 +7,7 @@ the server decides nothing, since it depends on the machine.
 @req REQ-NFR-001
 """
 
+import os
 import signal
 import socket
 import subprocess
@@ -25,6 +26,7 @@ from client import Server
 EVERYWHERE = "0-4095"
 PERIOD = 0.5
 STOPPED = 0.1
+PATIENCE = 60
 
 Served = namedtuple("Served", "port process")
 
@@ -71,12 +73,13 @@ class LoadTest(unittest.TestCase):
             self.server.process.send_signal(signal.SIGCONT)
 
     def test_latencies_count_the_requests_that_a_stopped_server_kept_waiting(self):
-        most = self.load(echo(0), connections=16, rate=0)["per_second"]
-        rate, seconds, stops, is_over = int(most / 10), 4, [], threading.Event()
+        """With one connection, only one request of each stop was sent already. That is too few for the 99th percentile."""
+        most = self.load(echo(0), rate=0)["per_second"]
+        rate, seconds, stops, is_over = max(1000, int(most / 10)), 4, [], threading.Event()
         stopping = threading.Thread(target=self.stop_now_and_then, args=(is_over, stops))
         stopping.start()
         try:
-            result = self.load(echo(0), connections=16, rate=rate, seconds=seconds)
+            result = self.load(echo(0), rate=rate, seconds=seconds)
         finally:
             is_over.set()
             stopping.join()
@@ -115,7 +118,8 @@ class LoadTest(unittest.TestCase):
     def test_replies_without_one_plain_length_fail(self):
         for fields in (
             b"", b"Content-Length: 6\r\nContent-Length: 7\r\n", b"Content-Length: 6junk\r\n", b"Content-Length: \r\n",
-            b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n",
+            b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", b"Content-Length: 6\r\n 7\r\n",
+            b"Content-Length: 6\r\nContent-Length : 9\r\n", b"Content-Length: 6\r\nTransfer-Encoding : chunked\r\n",
         ):
             with self.subTest(fields=fields):
                 self.reply_with(b"HTTP/1.1 200 OK\r\n" + fields + b"\r\nGET /\n")
@@ -135,12 +139,26 @@ class LoadTest(unittest.TestCase):
             encoding="utf-8", start_new_session=True,
         )
         with script:
-            while not script.stdout.readline().startswith("reference"):
-                self.assertIsNone(script.poll())
-            self.assertGreater(len(in_session(script.pid)), 1)
-            script.terminate()
-            script.communicate()
-        self.assertEqual(in_session(script.pid), [])
+            try:
+                while not script.stdout.readline().startswith("reference"):
+                    self.assertIsNone(script.poll())
+                self.assertGreater(len(in_session(script.pid)), 1)
+                script.terminate()
+                script.wait(PATIENCE)
+                self.assertEqual(in_session(script.pid), [])
+            finally:
+                for process in in_session(script.pid):
+                    os.kill(process, signal.SIGKILL)
+
+    def test_a_server_that_ended_by_itself_fails(self):
+        bench = measure.Bench(None, self.generator, measure.Cores(None, None, None))
+        with self.assertRaisesRegex(LoadFailure, "ended by itself"):
+            with bench.serving(self.generator.reference) as server:
+                server.process.kill()
+                server.process.wait()
+
+    def test_only_what_is_due_within_the_run_is_asked(self):
+        self.assertEqual(self.load(echo(0), rate=100, seconds=1.01)["replies"], 101)
 
     def test_another_status_fails(self):
         self.serve(Server())

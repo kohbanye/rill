@@ -22,7 +22,7 @@ from pathlib import Path
 
 from generator import COMPILE, Exchange, Generator, LoadFailure, echo, end_on_signals, on_cores
 
-from client import ROOT, Server
+from client import ROOT, Server, uninterrupted
 from postgres import Postgres, programs
 
 ECHO = "bazel-bin/tests/live/echo_server/echo_server"
@@ -130,12 +130,17 @@ class Bench:
 
     @contextlib.contextmanager
     def serving(self, program, **settings):
-        with on_cores(self.cores.server):
-            server = Server(program, **settings)
+        server = None
         try:
+            with uninterrupted(), on_cores(self.cores.server):
+                server = Server(program, **settings)
             yield server
-        finally:
-            server.stop()
+        except BaseException:
+            if server:
+                server.stop()
+            raise
+        if not server.stop():
+            raise LoadFailure("{} ended by itself".format(program))
 
     def run(self, name, server, case, rate):
         result = self.generator.run(server, case.exchange, case.connections, rate, self.options.seconds, WARM_UP)
@@ -178,18 +183,17 @@ def row(name, case, rate, runs):
     )
     if not rate:
         return text
-    if not keeps_up(rate, runs):
+    if any(run["unsent"] for run in runs):
         return text + " | does not keep up"
-    return text + " | " + ", ".join("{} {} us".format(title, spread(runs, key)) for title, key in (("p50", "p50"), ("p99", "p99"), ("p99.9", "p999")))
-
-
-def keeps_up(rate, runs):
-    return all(not run["unsent"] and run["per_second"] >= rate * KEEPS_UP for run in runs)
+    falls_behind = any(run["per_second"] < rate * KEEPS_UP for run in runs)
+    return text + " | " + ", ".join("{} {} us".format(title, spread(runs, key)) for title, key in (("p50", "p50"), ("p99", "p99"), ("p99.9", "p999"))) + (
+        " | falls behind" if falls_behind else ""
+    )
 
 
 def comparison(rate, first, second):
     """Calls the servers different only if there are enough runs, and none of the one is within the range of the other's."""
-    if rate and not (keeps_up(rate, first) and keeps_up(rate, second)):
+    if any(run["unsent"] for run in first + second):
         return "  second against first: not compared"
     parts = []
     for key in ("p50", "p99") if rate else ("per_second",):
@@ -216,7 +220,7 @@ def measure_echo(bench, checkouts, cases):
 
 
 def measure_notes(bench, checkouts, cases):
-    with on_cores(bench.cores.database):
+    with uninterrupted(), on_cores(bench.cores.database):
         database = Postgres()
     with contextlib.ExitStack() as stack:
         stack.callback(database.remove)
@@ -242,12 +246,10 @@ def parsed(arguments):
     parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
     parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
-    parser.add_argument("--output", type=Path, help="a new file for the conditions and all runs, as JSON")
+    parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
-    if len(options.checkouts) > 2 or options.repeats < 1 or options.seconds <= 0:
-        parser.error("it takes one or two checkouts, and at least one run of some length")
-    if options.output and options.output.exists():
-        parser.error("{} exists already".format(options.output))
+    if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 3600:
+        parser.error("it takes one or two checkouts, and at least one run, of up to an hour")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
     if not options.echoes and not options.notes:
@@ -274,7 +276,8 @@ def main(arguments=None):
     is_steady = abs(drift) <= MOST_DRIFT
     under.update(load_after=os.getloadavg(), drift=drift, steady=is_steady)
     if options.output:
-        options.output.write_text(json.dumps(dict(under, runs=bench.runs), indent=1))
+        with options.output as file:
+            json.dump(dict(under, runs=bench.runs), file, indent=1)
     print("the reference changed by {:+.1%} meanwhile{}".format(drift, "" if is_steady else ": the machine was not steady, so measure again"))
     return 0 if is_steady else 1
 

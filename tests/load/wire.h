@@ -47,6 +47,8 @@ static void watch(int poller, int change, int file, uint32_t index, bool wants_r
     check(epoll_ctl(poller, change, file, &event) == 0, "epoll_ctl");
 }
 
+static const char NAME[] = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
 struct frame {
     size_t head_size, body_size;
     int lengths;
@@ -63,7 +65,10 @@ static bool has_head(struct bytes received, struct frame *frame) {
     if (!end)
         return false;
     *frame = (struct frame){.head_size = end + 4 - received.data};
-    for (const char *line = received.data; line < end; line = (const char *)memmem(line, end + 2 - line, "\r\n", 2) + 2) {
+    const char *line = received.data;
+    while ((line = (const char *)memmem(line, end + 2 - line, "\r\n", 2) + 2) < end) {
+        size_t name = strspn(line, NAME);
+        frame->is_malformed |= name == 0 || line[name] != ':';
         if (starts_field(line, "transfer-encoding:"))
             frame->is_malformed = true;
         if (!starts_field(line, "content-length:"))

@@ -50,6 +50,13 @@ static struct bytes contents(const char *path) {
     return read;
 }
 
+static uint64_t nanoseconds(const char *seconds) {
+    double value = atof(seconds);
+    if (!(value >= 0 && value <= 86400))
+        fail("not a number of seconds in a day");
+    return value * SECOND + 0.5;
+}
+
 static uint64_t time_on_processor(const char *process) {
     char path[64];
     uint64_t time = 0;
@@ -165,8 +172,10 @@ int main(int count, char **arguments) {
     places = strtoul(arguments[4], NULL, 10);
     if (!places)
         fail("no connections");
-    double rate = atof(arguments[5]);
-    uint64_t begin = atof(arguments[7]) * SECOND, end = begin + atof(arguments[6]) * SECOND;
+    uint64_t rate = strtoull(arguments[5], NULL, 10);
+    uint64_t begin = nanoseconds(arguments[7]), end = begin + nanoseconds(arguments[6]);
+    if (begin == end)
+        fail("a run of no length");
     poller = epoll_create1(0);
     check(poller >= 0, "epoll_create1");
     connect_all(atoi(arguments[1]));
@@ -186,19 +195,19 @@ int main(int count, char **arguments) {
             ended = now;
             busy = time_on_processor(arguments[8]) - busy;
         }
-        uint64_t due = rate > 0 ? asked / rate * SECOND : now;
+        uint64_t due = rate ? asked * SECOND / rate : now;
         bool is_due = due < end && due <= now && now < end + PATIENCE;
         if (!is_due)
             was_held = false;
         else if (!idle_count)
             was_held = true;
         for (int burst = 0; is_due && idle_count && burst < MOST_EVENTS; burst++) {
-            if (rate > 0 && due >= begin && !was_held)
+            if (rate && due >= begin && !was_held)
                 add(&lateness, now - due);
             ask(due);
             asked++;
             now = clock_now() - start;
-            due = rate > 0 ? asked / rate * SECOND : now;
+            due = rate ? asked * SECOND / rate : now;
             is_due = due < end && due <= now;
         }
         if (now >= end && idle_count == places && !is_due)
@@ -221,8 +230,8 @@ int main(int count, char **arguments) {
             rest(index);
         }
     }
-    while (rate > 0 && asked / rate * SECOND < end)
-        unsent += asked++ / rate * SECOND >= begin;
+    while (rate && asked * SECOND / rate < end)
+        unsent += asked++ * SECOND / rate >= begin;
 
     sort(latencies);
     sort(lateness);
