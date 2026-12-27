@@ -50,6 +50,15 @@ class VerifyTest(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stdout)
         self.assertIn(NAME + " is verified", verified.stdout)
 
+        below = APPLICATION / "checks"
+        (below / "src").mkdir(parents=True)
+        (below / "BUILD.bazel").write_text('load("@rattle//bazel:rules.bzl", "rattle_library")\n\nrattle_library(name = "checks")\n')
+        (below / "src/lib.rt").write_text("#![never_panics]\n")
+        hidden = rill("verify", NAME, path=self.path_with_settings("build --deleted_packages=apps/{}/checks\n".format(NAME)))
+        self.assertEqual(hidden.returncode, 1, hidden.stdout)
+        self.assertIn("the build refused it", hidden.stdout)
+        shutil.rmtree(below)
+
         source = APPLICATION / "src/main.rt"
         text = source.read_text(encoding="utf-8")
         self.assertEqual(text.count("total > MOST_TOTAL"), 1)

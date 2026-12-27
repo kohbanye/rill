@@ -67,8 +67,9 @@ class ToolTest(unittest.TestCase):
         self.answer(**{
             name + "_programs": ('kind("^_binary rule$", //apps/{}/...)'.format(name), ("//apps/{0}:{0}".format(name), 0)),
             name + "_packages": ("deps(//apps/{}/...:*)".format(name), ("\n".join(["apps/" + name, *packages]), 0)),
+            name + "_rules": ("kind(rule, //apps/{}/...) except".format(name), ("//apps/{0}:{0}\n//apps/{0}/more:more".format(name), 0)),
             name + "_tests": ("tests(//apps/{}/...)".format(name), (tests, 0)),
-            name + "_build": (" //apps/{0}:{0} //apps/{0}/...".format(name), (self.report(name, "apps/{0}/{0}".format(name)), 0)),
+            name + "_build": (" //apps/{0}:{0} //apps/{0}/more:more".format(name), (self.report(name, "apps/{0}/{0}".format(name)), 0)),
             "test": ("test --build", ("", 0)),
         })
         return self.root / "out/apps" / name / name
@@ -130,6 +131,10 @@ class NewTest(ToolTest):
         self.assertEqual((application / "BUILD.bazel").read_text(), "mine")
         (self.root / "apps/other").symlink_to("nowhere")
         self.assertRefused(self.rill("new", "other"), "exists already")
+        (self.root / "apps").rename(self.root / "elsewhere")
+        (self.root / "apps").symlink_to("elsewhere")
+        self.assertRefused(self.rill("new", "bank"), "apps is a link")
+        self.assertFalse((self.root / "elsewhere/bank").exists())
 
     def test_makes_nothing_of_a_template_that_is_not_whole(self):
         (self.root / "templates/service/proofs/Lib.antt").unlink()
@@ -153,7 +158,7 @@ class VerifyTest(ToolTest):
         self.assertIn("shop is verified", done.stdout)
         [build] = [call.split() for call in self.calls() if call.startswith("build")]
         self.assertEqual(build[:5], ["build", "--build", "--run_validations", "--output_groups=default", "--build_tests_only=false"])
-        self.assertEqual(build[-2:], ["//apps/shop:shop", "//apps/shop/..."])
+        self.assertEqual(build[-2:], ["//apps/shop:shop", "//apps/shop/more:more"])
         self.assertFalse([call for call in self.calls() if call.startswith("test")])
 
     def test_runs_each_test_whatever_the_settings_of_bazel_leave_out(self):
@@ -243,7 +248,7 @@ class VerifyTest(ToolTest):
 
     def test_takes_the_verdict_of_bazel(self):
         self.make()
-        for key, reason in (("shop_programs", "`bazel query"), ("shop_packages", "`bazel query"), ("shop_tests", "`bazel query"),
+        for key, reason in (("shop_programs", "`bazel query"), ("shop_packages", "`bazel query"), ("shop_tests", "`bazel query"), ("shop_rules", "`bazel query"),
                             ("shop_build", "the build refused it")):
             with self.subTest(key):
                 before = self.answers[key]

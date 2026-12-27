@@ -36,7 +36,7 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 
 `tools/rill` makes and verifies applications in `apps/` (REQ-DX-003). `tools/rill new NAME` copies `templates/service`. `tools/rill verify NAME`, or without a name for all in `apps/`,
 
-1. looks for what `policy.py` refuses in our own code, such as `proved = False`, an axiom, `unconfined` or a `#[test]` without a `rattle_test`, in the packages of the application and those of this checkout that it is built from
+1. looks for what `policy.py` refuses in our own code, such as `proved = False`, an axiom, `unconfined` or a `#[test]` that nothing runs, in the packages of the application and those of this checkout that it is built from
 2. builds everything in its folder with its proofs, also if `user.bazelrc` turns these off, and runs each of its tests
 3. checks in Bazel's report on this build that it made the program `NAME`, which is the one that the proofs are of, and that it lists no axioms
 

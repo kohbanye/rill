@@ -10,8 +10,10 @@ From the root of a checkout of Rill, choose a name of lower-case letters, here `
 
 ```sh
 tools/rill new shop
-tools/rill verify shop && bazel-bin/apps/shop/shop
+tools/rill verify shop
 ```
+
+It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
 
 Then, from another terminal:
 

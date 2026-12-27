@@ -55,6 +55,7 @@ BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
 TEST = re.compile(r"#\s*\[\s*test\s*\]")
+IGNORED = re.compile(r"#\s*\[\s*ignore\b")
 UNCONFINED = re.compile(r"\bunconfined\b")
 MAIN = re.compile(r"\bfn\s+main\b")
 PLAIN_MAIN = re.compile(r"\s*\(\s*\)\s*(?:->\s*\w+\s+)?(?=\w|\{)")
@@ -411,14 +412,19 @@ def program_problems(packages=None):
 
 
 def test_problems(packages=None):
-    """A build checks the proofs of a test but doesn't run it, and nothing says that a rule is missing."""
+    """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
-        package = build_file.parent
-        if re.search(r"^rattle_test\(", build_file.read_text(encoding="utf-8"), re.M):
-            continue
-        for source in sorted(files_of(package.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
-            if TEST.search(code_of(source)):
-                yield "{}: has a test, but {} has no rattle_test that runs it".format(source.relative_to(ROOT), build_file.relative_to(ROOT))
+        package = build_file.parent.relative_to(ROOT)
+        rules = [arguments for _, arguments in rules_of(build_file) if arguments]
+        tested = {rule["crate"] for rule in rules if "crate" in rule}
+        crates = [rule.get("name") for rule in rules if "crate" not in rule]
+        untested = [name for name in crates if not tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)}]
+        for source in sorted(files_of(package, lambda p: p.suffix in SOURCES)):
+            code, path = code_of(source), source.relative_to(ROOT)
+            if TEST.search(code) and (untested or not crates):
+                yield "{}: has a test, but {} has no rattle_test with the crate {}".format(path, build_file.relative_to(ROOT), ", ".join(map(str, untested)) or "that it is in")
+            if IGNORED.search(code):
+                yield "{}: `#[ignore]` leaves out a test".format(path)
 
 
 def main():
