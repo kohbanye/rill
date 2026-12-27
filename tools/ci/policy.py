@@ -21,7 +21,7 @@ STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|-\}|\")).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
-PINNED_ACTION = re.compile(r"[\w./-]+@[0-9a-f]{40}")
+PINNED_ACTION = re.compile(r"actions/[\w-]+(?:/[\w-]+)*@[0-9a-f]{40}")
 PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
@@ -184,10 +184,10 @@ def token_problems(name, entries):
 
 
 def action_problems(name, entries):
-    """Actions of this repository are refused too, since nothing here reads what those use."""
+    """Only GitHub's own actions are allowed: nothing here reads what others use, or those of this repository."""
     for path, value in entries:
         if path[-1] == "uses" and not PINNED_ACTION.fullmatch(value):
-            yield "{}: {} is not an action of another repository, pinned to a commit (REQ-NFR-008)".format(name, value)
+            yield "{}: {} is not an action of github.com/actions, pinned to a commit (REQ-NFR-008)".format(name, value)
 
 
 def runner_problems(name, entries):

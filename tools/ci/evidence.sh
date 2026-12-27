@@ -9,8 +9,15 @@ cd "$(dirname "$0")/../.."
 mkdir "$output" "$output/bin" "$output/verdicts"
 
 bazel_bin=$(bazel info bazel-bin)
-for build_file in examples/*/BUILD.bazel; do
-  name=$(basename "$(dirname "$build_file")")
+programs=$(bazel query 'kind("^_binary rule", //examples/...)' | sort)
+expected=$(for folder in examples/*/; do name=$(basename "$folder"); echo "//examples/$name:$name"; done | sort)
+if [ "$programs" != "$expected" ]; then
+  echo "::error::examples/ needs one program for each folder, named like it: expected" $expected "but found" $programs >&2
+  exit 1
+fi
+
+for folder in examples/*/; do
+  name=$(basename "$folder")
   verdict=$bazel_bin/examples/$name/$name.verdict
   [ -s "$verdict" ] || { echo "::error::examples/$name has no verified executable" >&2; exit 1; }
   cp "$verdict" "$output/bin/$name"

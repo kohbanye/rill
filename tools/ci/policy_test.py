@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """@req REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
 import json
+import os
 import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -188,11 +190,20 @@ class ReleaseTest(unittest.TestCase):
             for new in (pinned + ",latest", pinned + "x", pinned[:-1], action + "@v4", '"' + pinned + ',latest"'):
                 self.assertNotEqual(self.problems_after(pinned, new), [], new)
         step = "      - name: Verification policy\n"
-        commit = "a/b@" + "0" * 40
-        for used in ("uses: " + commit, "Uses: {} # v4".format(commit)):
+        commit = "actions/a@" + "0" * 40
+        for used in ("uses: " + commit, "uses: actions/a/b@" + "0" * 40, "Uses: {} # v4".format(commit)):
             self.assertEqual(self.problems_after(step, "      - {}\n".format(used) + step), [])
-        for used in ("Uses: a/b@v4", "uses: a/b", "uses: ./tools/a", "uses: docker://a:latest", "uses:\n          " + commit, "'uses': " + commit, "{uses: a/b@v4}"):
+        for used in ("Uses: actions/a@v4", "uses: actions/a", "uses: ./tools/a", "uses: ./tools/" + commit, "uses: ./" + commit, "uses: kohbanye/rill/tools/a@" + "0" * 40, "uses: actions/../a@" + "0" * 40, "uses: docker://a:latest", "uses:\n          " + commit, "'uses': " + commit, "{uses: a/b@v4}"):
             self.assertNotEqual(self.problems_after(step, "      - {}\n".format(used) + step), [], used)
+
+    def test_publish_finds_a_release_of_the_tag(self):
+        [script] = [part for part in self.text.split("run: |\n") if "released=$(" in part]
+        script = script.split("\n\n")[0]
+        for listed, status, passes in (("v1.0.0-rc.1\nv11.0.0", 0, True), ("", 0, True), ("v0.1.0\nv1.0.0", 0, False), ("v1.0.0", 0, False), ("", 1, False)):
+            fake = 'gh() { case "$2" in */commits/*) echo built ;; *) echo "$LISTED"; return "$STATUS" ;; esac; }\n'
+            names = {"PATH": os.environ["PATH"], "GH_REPO": "a/b", "TAG": "v1.0.0", "GITHUB_SHA": "built", "LISTED": listed, "STATUS": str(status)}
+            ran = subprocess.run(["bash", "--norc", "-e", "-c", fake + script], env=names, stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertEqual(ran.returncode == 0, passes, (listed, status, ran.stderr))
 
     def test_allows_other_keys_named_permissions(self):
         limit = "    timeout-minutes: 360\n"

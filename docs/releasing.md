@@ -1,6 +1,6 @@
 # Releasing
 
-There has been no release yet. What Rill releases is its source, at a tag. The executables that come with it are those of `examples/`, as samples with evidence of how they were built. The build and the tests cover the whole repository, which `build-info.txt` says as `built_and_tested=//...`.
+There has been no release yet. What Rill releases is its source, at a tag. The executables that come with it are those of `examples/`, one for each folder and named like it, as samples with evidence of how they were built. The build and the tests cover the whole repository, which `build-info.txt` says as `built_and_tested=//...`.
 
 A person releases Rill by pushing a tag such as `v1.0.0` or `v1.0.0-rc.1`, and `release.yml` builds, checks and attests it. The result is a draft, which a person publishes. A version with a suffix, such as `-rc.1`, is marked as a prerelease.
 
