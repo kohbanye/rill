@@ -444,6 +444,7 @@ class ReleaseTest(ToolTest):
         self.make()
         self.output = self.root.parent / "shop-1"
         (self.root / ".gitignore").write_text("/out")
+        (self.root / ".bazelversion").write_text("1\n")
         (self.root / "third_party/rattle").mkdir(parents=True)
         self.git(self.root, "init", "--quiet")
         self.link(self.git(self.compiler.parents[1], "rev-parse", "HEAD"))
@@ -586,6 +587,21 @@ class ReleaseTest(ToolTest):
         done = self.rill("release", "shop", self.output)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("\ntests_passed=//apps/shop:shop_test\n", (self.output / "build-info.txt").read_text())
+
+    def test_releases_only_with_the_bazel_of_the_commit(self):
+        self.answer(version=("--version", ("bazel 2", 0)))
+        self.assertRefused(self.rill("release", "shop", self.output), "a release needs Bazel 1, and this is bazel 2")
+        self.assertNothingLeft()
+
+    def test_runs_no_hook_of_the_user(self):
+        hook = self.root.parent / "hooks/post-checkout"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\necho build > user.bazelrc\n")
+        hook.chmod(0o755)
+        (self.root / ".git/info/exclude").write_text("/user.bazelrc\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=str(hook.parent)):
+            self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+        self.assertEqual((self.programs / "settings").read_text(), "[]None")
 
     def test_releases_no_other_submodule(self):
         (self.root / "apps/shop/checks").mkdir()
