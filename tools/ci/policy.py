@@ -26,12 +26,13 @@ PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
-NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-\s(?:\{-.*?-\}|.)*?-\}|/\*(?:/\*.*?\*/|.)*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
+NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-(?=\s)|/\*|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
 PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
 OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
 BRACKETS = {"{": "}", "[": "]"}
+COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
 CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps", "tags"}
@@ -53,6 +54,7 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
+TEST = re.compile(r"#\s*\[\s*test\s*\]")
 UNCONFINED = re.compile(r"\bunconfined\b")
 MAIN = re.compile(r"\bfn\s+main\b")
 PLAIN_MAIN = re.compile(r"\s*\(\s*\)\s*(?:->\s*\w+\s+)?(?=\w|\{)")
@@ -81,7 +83,7 @@ def files_of(package, accept):
     """The files of one Bazel package, without those of the packages in folders below it."""
     for path in files_under(package, accept):
         between = path.relative_to(ROOT / package).parents
-        if not any((ROOT / package / folder / name).is_file() for folder in between if folder != Path(".") for name in BUILD_FILES):
+        if not any(is_package(ROOT / package / folder) for folder in between if folder != Path(".")):
             yield path
 
 
@@ -94,16 +96,21 @@ def chosen(accept, folders=(".",), packages=None):
     return sorted({path for path in found if any((ROOT / folder) in path.parents for folder in folders)})
 
 
-def build_files(directory):
-    return sorted(files_under(directory, lambda p: p.name in BUILD_FILES))
+def is_package(folder):
+    return any((folder / name).is_file() for name in BUILD_FILES)
 
 
-def link_problems(folders, requirement, packages=None):
-    for folder in folders if packages is None else [package for package in packages if any((ROOT / it) in (ROOT / package / "x").parents for it in folders)]:
-        for parent, subfolders, _ in os.walk(ROOT / folder):
-            for path in (Path(parent, name) for name in subfolders):
-                if path.is_symlink():
-                    yield "{}: is a link to a folder, which is not checked ({})".format(path.relative_to(ROOT), requirement)
+def link_problems(packages=None):
+    """The folders behind a link, into which no other check here looks, in our libraries and programs or in these packages."""
+    links = set()
+    for base in [ROOT / folder for folder in (("packages", *PROGRAMS) if packages is None else packages)]:
+        links.update(path for path in (base, *base.parents) if ROOT in path.parents and path.is_symlink())
+        for parent, subfolders, _ in os.walk(base):
+            links.update(path for path in (Path(parent, name) for name in subfolders) if path.is_symlink())
+            if packages is not None:
+                subfolders[:] = [name for name in subfolders if not is_package(Path(parent, name))]
+    for path in sorted(links):
+        yield "{}: is a link to a folder, which is not checked (REQ-VER-006, REQ-APP-003)".format(path.relative_to(ROOT))
 
 
 def rules_of(build_file):
@@ -165,12 +172,12 @@ def packages_in(value):
     return set().union(*map(packages_in, value)) if isinstance(value, (list, tuple, dict)) else set()
 
 
-def layer_problems():
+def layer_problems(packages=None):
     """@req REQ-NFR-010"""
     layers = {package: depth for depth, packages in enumerate(POLICY["layers"]) for package in packages}
     if len(layers) < sum(map(len, POLICY["layers"])):
         yield "tools/ci/policy.json: a package is in two layers (REQ-NFR-010)"
-    for build_file in build_files("packages"):
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, ["packages"], packages):
         package = build_file.relative_to(ROOT / "packages").parts[0]
         location = build_file.relative_to(ROOT)
         if package not in layers:
@@ -290,7 +297,6 @@ def job_problems():
 
 
 def library_problems(packages=None):
-    yield from link_problems(["packages"], "REQ-VER-006", packages)
     for library_root in chosen(lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"), ["packages"], packages):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))
@@ -305,9 +311,25 @@ def after_bracket(code, start):
     return len(code)
 
 
+def after_comment(text, start, marks):
+    """The end of the comment that starts here, with those inside it. One that never ends is not left out."""
+    depth = 0
+    for mark in marks.finditer(text, start):
+        depth += 1 if mark[0] in COMMENTS else -1
+        if not depth:
+            return mark.end()
+    return start + 2
+
+
 def code_of(source):
     """A source with a space for each comment and text, and the same lines."""
-    return NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+    text = source.read_text(encoding="utf-8")
+    kept, place = [], 0
+    while found := NOT_CODE.search(text, place):
+        end = after_comment(text, found.start(), COMMENTS[found[0]]) if found[0] in COMMENTS else found.end()
+        kept += [text[place : found.start()], " " + "\n" * text.count("\n", found.start(), end)]
+        place = end
+    return "".join(kept) + text[place:]
 
 
 def has_contract(code, place, wanted=("ensures", "always", "spec")):
@@ -377,7 +399,6 @@ def says_always(code, place):
 
 def program_problems(packages=None):
     """A program may be proved and still promise nothing: its `main` has to say what holds at any time."""
-    yield from link_problems(PROGRAMS, "REQ-APP-003", packages)
     for source in chosen(lambda p: p.suffix in SOURCES, PROGRAMS, packages):
         path, code = source.relative_to(ROOT), code_of(source)
         for found in UNCONFINED.finditer(code):
@@ -389,10 +410,21 @@ def program_problems(packages=None):
             yield "{}: needs one `fn main()`, which returns nothing or a type of one name, with an `always` clause on what the program may have done at any time (REQ-APP-003)".format(path)
 
 
+def test_problems(packages=None):
+    """A build checks the proofs of a test but doesn't run it, and nothing says that a rule is missing."""
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
+        package = build_file.parent
+        if re.search(r"^rattle_test\(", build_file.read_text(encoding="utf-8"), re.M):
+            continue
+        for source in sorted(files_of(package.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
+            if TEST.search(code_of(source)):
+                yield "{}: has a test, but {} has no rattle_test that runs it".format(source.relative_to(ROOT), build_file.relative_to(ROOT))
+
+
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, contract_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, contract_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

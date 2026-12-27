@@ -43,7 +43,22 @@ class PolicyTest(unittest.TestCase):
     def test_refuses_linked_folders(self):
         (self.root / "packages/low").mkdir(parents=True)
         (self.root / "packages/low/src").symlink_to(self.root)
-        self.assertEqual(len(list(policy.library_problems())), 1)
+        self.assertEqual(len(list(policy.link_problems())), 1)
+        (self.root / "packages/low/tests").mkdir()
+        (self.root / "packages/low/tests/BUILD").write_text("")
+        (self.root / "packages/low/tests/src").symlink_to(self.root)
+        (self.root / "linked").symlink_to("packages")
+        for packages, count in ((["packages/low"], 1), (["packages/low/tests"], 1), (["linked/low/tests"], 2), ([], 0)):
+            self.assertEqual(len(list(policy.link_problems(packages))), count, packages)
+
+    def test_finds_tests_that_nothing_runs(self):
+        build_file = self.root / "apps/a/BUILD"
+        build_file.parent.mkdir(parents=True)
+        build_file.write_text('rattle_binary(\n    name = "a",\n)')
+        source = "apps/a/src/a.rt"
+        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}"])
+        build_file.write_text('rattle_test(\n    name = "a_test",\n)')
+        self.check(policy.test_problems, source, passing=["#[test]\nfn a() {}"])
 
     def test_names_the_line(self):
         source = self.root / "packages/low/src/a.rt"
@@ -91,14 +106,14 @@ class PolicyTest(unittest.TestCase):
                 "fn a() {}", "pub(crate) fn a() {}", "// pub fn a() {}", "trait A {\n    fn a();\n}", "impl A for B {\n    fn a() {}\n}",
                 "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
                 "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
-                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
+                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "/* /* /* */ */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
             ],
             failing=[
                 "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
                 "pub fn a() panics_only_if { x } {}", "pub fn a() {}\npub fn b() ensures { x } {}", "pub const unsafe fn a() {}", 'pub extern "Rattle" fn a() {}',
                 "#[inline] pub fn r#a() {}", "pub fn a(spec: &[u8]) -> usize {}", "pub fn a(r#always: u8) {}", "pub fn $name() {}", "pub async fn a() canceled { x } {}", "pub fn a() spec defaults { x } {}",
                 "pub trait A {\n    fn a()\n        ensures {\n            x -- }\n        };\n    fn b();\n}",
-                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
+                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() /* /* /* b */ */ ensures { x } */ {}", "/* b\npub fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
                 'const A: &[u8] = br#"{"b\\"}"#;\npub fn a() {}\nconst B: &str = "";', "#[c] pub trait A {\n    fn a();\n}", "pub trait A {} pub trait B { fn a(); }", '#[doc = "https://a"] pub fn a() {}',
                 "impl A for B {} // c\npub trait A {\n    fn a();\n}", "impl A for B { const C: char = '}'; }\npub trait A {\n    fn a();\n}", "impl A { pub fn a() {} }", "pub trait A {\n    fn a();\n    fn b() ensures { x };\n}",
                 "pub trait A: B {\n    ghost b: { x };\n    fn a() {\n    }\n}", "macro_rules! A {\n    () => {\n        pub fn a() {}\n    };\n}",

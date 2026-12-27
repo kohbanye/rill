@@ -8,11 +8,14 @@ An application is a folder of your own files. Git shows it like any other new fo
 
 import argparse
 import filecmp
+import json
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci"))
@@ -29,14 +32,14 @@ TAKEN = set(
     " gen ghost global heap if impl in invariant io let loop macro match mod move mut never old os override priv proc pub raw ref requires result"
     " return safe self spec specs static std struct super test trait true try type typeof union unsafe unsized use virtual where while yield"
     # AnTT
-    " abbrev absurd access at auto data elim from goal grind hiding infix infixl infixr instance lemmas module open pattern postulate prelude proofs"
+    " abbrev absurd access at auto data deriving elim from goal grind hiding infix infixl infixr instance lemmas module open pattern postulate prelude proofs"
     " record refl renaming rewrite rw sym then types variable with".split()
 )
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
-WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default")
+WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default", "--build_tests_only=false")
 ALL_TESTS = ("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=", "--test_lang_filters=", "--test_filter=", "--flaky_test_attempts=1",
-             "--runs_per_test=1", "--build_tests_only=false")
+             "--runs_per_test=1")
 
 
 class Refused(Exception):
@@ -50,11 +53,12 @@ def bazel(*arguments, **options):
         raise Refused("there is no `bazel` on the PATH: see Setup in docs/development.md") from None
 
 
-def told(*arguments):
-    answer = bazel(*arguments, stdout=subprocess.PIPE)
+def asked(*arguments):
+    """The lines that a query answers."""
+    answer = bazel("query", *arguments, stdout=subprocess.PIPE)
     if answer.returncode:
-        raise Refused("`bazel {}` failed, with the reason above".format(" ".join(arguments)))
-    return answer.stdout
+        raise Refused("`bazel query {}` failed, with the reason above".format(" ".join(arguments)))
+    return answer.stdout.splitlines()
 
 
 def checked_name(name):
@@ -97,31 +101,55 @@ def applications():
 
 def problems_of(name):
     """What policy.py wouldn't accept in the application, or in anything of this checkout that it is built from."""
-    packages = told("query", 'filter("^//", deps(//apps/{}/...))'.format(name), "--output=package").split()
-    checks = (policy.rule_problems, policy.source_problems, policy.library_problems, policy.contract_problems, policy.program_problems)
-    return [problem for find in checks for problem in find(packages)]
+    packages = asked('filter("^//", deps(//apps/{}/...:*))'.format(name), "--output=package")
+    folders = {file.parent.relative_to(ROOT).as_posix() for file in policy.files_under("apps/" + name, lambda path: path.name in policy.BUILD_FILES)}
+    left_out = ["{}: is left out by the settings of Bazel, such as --deleted_packages or .bazelignore".format(folder) for folder in sorted(folders - set(packages))]
+    checks = (policy.link_problems, policy.rule_problems, policy.source_problems, policy.library_problems, policy.contract_problems, policy.program_problems,
+              policy.layer_problems, policy.test_problems)
+    return left_out + [problem for find in checks for problem in find(packages)]
+
+
+def built(program, *others):
+    """The files that Bazel gives for this program after it has built all. They come from its report on this very build,
+    since a query could answer for other settings and so name files of an earlier build."""
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder, "events")
+        if bazel("build", *WHOLE_BUILD, "--build_event_json_file={}".format(report), "--build_event_json_file_path_conversion", program, *others).returncode:
+            raise Refused("the build refused it, with the reason above")
+        events = [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()] if report.is_file() else []
+    completed = [event["completed"] for event in events if event["id"].get("targetCompleted", {}).get("label") == program and "completed" in event]
+    if len(completed) != 1 or not completed[0].get("success"):
+        raise Refused("Bazel doesn't report that it built {}".format(program))
+    sets = {event["id"]["namedSet"]["id"]: event["namedSetOfFiles"] for event in events if "namedSet" in event["id"]}
+    waiting = [each["id"] for group in completed[0].get("outputGroup", []) for each in group.get("fileSets", [])]
+    seen, files = set(), set()
+    while waiting:
+        each = waiting.pop()
+        if each not in seen:
+            seen.add(each)
+            files.update(file.get("uri", "") for file in sets[each].get("files", []))
+            waiting += [below["id"] for below in sets[each].get("fileSets", [])]
+    return sorted(Path(unquote(urlsplit(file).path)) for file in files)
 
 
 def verify_one(name):
     if (APPS / checked_name(name)).is_symlink() or not (APPS / name / "BUILD.bazel").is_file():
         raise Refused("there is no apps/{0}/BUILD.bazel: `tools/rill new {0}` makes one".format(name))
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
-    if told("query", 'kind("^_binary rule$", {})'.format(everything)).split().count(program) != 1:
+    if program not in asked('kind("^_binary rule$", {})'.format(everything)):
         raise Refused("apps/{0}/BUILD.bazel has no rattle_binary with the name {0}".format(name))
     problems = problems_of(name)
     if problems:
         raise Refused("a build of it would not show what a verified application has to:\n" + "\n".join("  " + problem for problem in problems))
 
-    if bazel("build", *WHOLE_BUILD, program, everything).returncode:
-        raise Refused("the build refused it, with the reason above")
-    tests = told("query", "tests({})".format(everything)).split()
+    outputs = built(program, everything)
+    tests = asked("tests({})".format(everything))
     if tests and bazel("test", *WHOLE_BUILD, *ALL_TESTS, *tests).returncode:
         raise Refused("a test failed")
 
-    outputs = told("cquery", "--output=files", program).split()
-    if [Path(output).name for output in outputs] != [name]:
-        raise Refused("the build gave {} and not the executable {} alone".format(", ".join(outputs) or "nothing", name))
-    executable = Path(told("info", "execution_root").strip(), outputs[0])
+    if [output.name for output in outputs] != [name]:
+        raise Refused("the build gave {} and not the executable {} alone".format(", ".join(map(str, outputs)) or "nothing", name))
+    executable = outputs[0]
     verdict = executable.with_name(name + ".verdict")
     if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
         raise Refused("{} is not the program that the proofs are of".format(executable))

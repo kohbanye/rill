@@ -4,23 +4,37 @@
 @req REQ-DX-003, REQ-DX-002
 """
 
+import os
 import random
 import shutil
 import string
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "trial" + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
 APPLICATION = ROOT / "apps" / NAME
+# With these a plain `bazel build` succeeds and leaves what an earlier one has built.
+FORGOTTEN = "build --build_tests_only --nobuild --norun_validations --output_groups=code\n"
 
 
-def rill(*arguments):
-    return subprocess.run([ROOT / "tools/rill", *arguments], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+def rill(*arguments, path=os.environ["PATH"]):
+    return subprocess.run([ROOT / "tools/rill", *arguments], env=dict(os.environ, PATH=path), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
 
 
 class VerifyTest(unittest.TestCase):
+    def path_with_settings(self, settings):
+        """A PATH where `bazel` has these settings, as if they were in user.bazelrc."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        Path(folder.name, "bazelrc").write_text(settings)
+        program = Path(folder.name, "bazel")
+        program.write_text('#!/bin/sh\nexec "{}" --bazelrc="{}/bazelrc" "$@"\n'.format(shutil.which("bazel"), folder.name))
+        program.chmod(0o755)
+        return "{}:{}".format(folder.name, os.environ["PATH"])
+
     def clean_up(self):
         shutil.rmtree(APPLICATION)
         if not any(APPLICATION.parent.iterdir()):
@@ -40,7 +54,10 @@ class VerifyTest(unittest.TestCase):
         text = source.read_text(encoding="utf-8")
         self.assertEqual(text.count("total > MOST_TOTAL"), 1)
         source.write_text(text.replace("total > MOST_TOTAL", "total >= MOST_TOTAL"), encoding="utf-8")
-        broken = rill("verify", NAME)
+        path = self.path_with_settings(FORGOTTEN)
+        plain = subprocess.run(["bazel", "build", "//apps/{0}:{0}".format(NAME)], cwd=ROOT, env=dict(os.environ, PATH=path))
+        self.assertEqual(plain.returncode, 0)
+        broken = rill("verify", NAME, path=path)
         self.assertEqual(broken.returncode, 1, broken.stdout)
         self.assertIn("`quote` has goals", broken.stdout)
         self.assertIn(NAME + " is NOT verified: the build refused it", broken.stdout)

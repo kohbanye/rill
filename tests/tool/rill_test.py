@@ -21,7 +21,11 @@ with open(here / "calls", "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\\n")
 for part, says, status in json.loads((here / "answers").read_text()):
     if part in " ".join(sys.argv[1:]):
-        print(says)
+        report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
+        if report:
+            Path(report[0]).write_text(says)
+        elif says:
+            print(says)
         sys.exit(status)
 sys.exit("nothing to say to " + " ".join(sys.argv[1:]))
 """
@@ -47,18 +51,27 @@ class ToolTest(unittest.TestCase):
         self.answers.update(changes)
         (self.programs / "answers").write_text(json.dumps([[part, *answer] for part, answer in self.answers.values()]))
 
-    def says(self, name, packages="", tests=""):
-        out = "out/apps/{0}/{0}".format(name)
+    def report(self, name, *outputs, success=True):
+        """The events of a build, of which the last output is in a set inside another."""
+        files = [{"files": [{"uri": (self.root / "out" / output).as_uri()}]} for output in outputs]
+        for number in range(1, len(files)):
+            files[number - 1]["fileSets"] = [{"id": str(number)}]
+        events = [{"id": {"namedSet": {"id": str(number)}}, "namedSetOfFiles": each} for number, each in enumerate(files)]
+        groups = [{"name": "default", "fileSets": [{"id": "0"}]}] if files else []
+        completed = {"success": True, "outputGroup": groups} if success else {}
+        events += [{"id": {"targetCompleted": {"label": "//apps/{}:other".format(name)}}, "completed": {}}, {"id": {"started": {}}},
+                   {"id": {"targetCompleted": {"label": "//apps/{0}:{0}".format(name)}}, "completed": completed}]
+        return "\n".join(map(json.dumps, events))
+
+    def says(self, name, packages=(), tests=""):
         self.answer(**{
             name + "_programs": ('kind("^_binary rule$", //apps/{}/...)'.format(name), ("//apps/{0}:{0}".format(name), 0)),
-            name + "_packages": ("deps(//apps/{}/...)".format(name), ("apps/{}\n{}".format(name, packages), 0)),
+            name + "_packages": ("deps(//apps/{}/...:*)".format(name), ("\n".join(["apps/" + name, *packages]), 0)),
             name + "_tests": ("tests(//apps/{}/...)".format(name), (tests, 0)),
-            name + "_outputs": ("cquery --output=files //apps/{0}:{0}".format(name), (out, 0)),
-            "root": ("info execution_root", (str(self.root), 0)),
-            "build": ("build --build", ("", 0)),
+            name + "_build": (" //apps/{0}:{0} //apps/{0}/...".format(name), (self.report(name, "apps/{0}/{0}".format(name)), 0)),
             "test": ("test --build", ("", 0)),
         })
-        return self.root / out
+        return self.root / "out/apps" / name / name
 
     def fail(self, key, says=None, status=1):
         part, (before, _) = self.answers[key]
@@ -139,16 +152,17 @@ class VerifyTest(ToolTest):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("shop is verified", done.stdout)
         [build] = [call.split() for call in self.calls() if call.startswith("build")]
-        self.assertEqual(build, ["build", "--build", "--run_validations", "--output_groups=default", "//apps/shop:shop", "//apps/shop/..."])
+        self.assertEqual(build[:5], ["build", "--build", "--run_validations", "--output_groups=default", "--build_tests_only=false"])
+        self.assertEqual(build[-2:], ["//apps/shop:shop", "//apps/shop/..."])
         self.assertFalse([call for call in self.calls() if call.startswith("test")])
 
     def test_runs_each_test_whatever_the_settings_of_bazel_leave_out(self):
         self.make()
-        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:more_test")
+        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:more test")
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
         [test] = [call for call in self.calls() if call.startswith("test")]
         self.assertIn("--test_tag_filters= ", test)
-        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:more_test"))
+        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:more test"))
         for status in (1, 3, 4):
             self.fail("test", status=status)
             self.assertRefused(self.rill("verify", "shop"), "a test failed")
@@ -165,6 +179,7 @@ class VerifyTest(ToolTest):
             ("src/main.rt", "    always io", "    requires io", "`always` clause"),
             ("src/main.rt", "fn main()", "fn main() -> always { 7 }\nfn other()", "`always` clause"),
             ("src/main.rt", "fn main()", 'extern "C" { fn exit(); }\nfn main()', "foreign code"),
+            ("src/main.rt", "fn main()", "#[test]\nfn a() {}\n\nfn main()", "has no rattle_test"),
         ):
             with self.subTest(new):
                 application = self.make()
@@ -181,37 +196,55 @@ class VerifyTest(ToolTest):
         (application / "src").rename(application / "elsewhere")
         (application / "src").symlink_to("elsewhere")
         self.assertRefused(self.rill("verify", "shop"), "apps/shop/src: is a link to a folder")
+        (application / "src").unlink()
+        (application / "elsewhere").rename(application / "src")
+        (self.root / "mine").mkdir()
+        (self.root / "mine/BUILD.bazel").write_text("")
+        (self.root / "linked").symlink_to("mine")
+        self.says("shop", packages=["linked"])
+        self.assertRefused(self.rill("verify", "shop"), "linked: is a link to a folder")
         application.rename(self.root / "shop")
         application.symlink_to(self.root / "shop")
         self.assertRefused(self.rill("verify", "shop"), "there is no apps/shop/BUILD.bazel")
 
+    def test_refuses_a_package_that_bazel_does_not_see(self):
+        application = self.make()
+        (application / "checks").mkdir()
+        (application / "checks/BUILD.bazel").write_text("")
+        self.assertRefused(self.rill("verify", "shop"), "apps/shop/checks: is left out")
+        self.says("shop", packages=["apps/shop/checks"])
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
+
     def test_looks_at_what_the_application_is_built_from_and_at_nothing_else(self):
         self.make()
         for path, text, reason in (
-            ("mine/BUILD.bazel", 'rattle_library(name = "mine", proved = False)', "mine/BUILD.bazel:1: skips proofs"),
-            ("packages/low/src/lib.rt", "pub fn a() ensures { ⊤ } {}", "packages/low/src/lib.rt: needs #![never_panics]"),
-            ("packages/low/src/a.rt", "pub fn a() {}", "no clause says what the public function a does"),
+            ("my own/BUILD.bazel", 'rattle_library(name = "mine", proved = False)', "my own/BUILD.bazel:1: skips proofs"),
+            ("packages/codec/BUILD.bazel", 'rattle_library(name = "rill_codec", deps = ["//packages/http:rill_http"])', "not in a layer below"),
+            ("packages/codec/src/lib.rt", "pub fn a() ensures { ⊤ } {}", "packages/codec/src/lib.rt: needs #![never_panics]"),
+            ("packages/codec/src/a.rt", "pub fn a() {}", "no clause says what the public function a does"),
         ):
             with self.subTest(path):
-                file, package = self.root / path, "/".join(path.split("/")[: 1 if path.startswith("mine") else 2])
+                file, package = self.root / path, "/".join(path.split("/")[: 1 if path.startswith("my own") else 2])
                 file.parent.mkdir(parents=True, exist_ok=True)
                 (self.root / package / "BUILD.bazel").write_text("")
                 file.write_text(text, encoding="utf-8")
                 self.says("shop")
                 self.assertEqual(self.rill("verify", "shop").returncode, 0)
-                self.says("shop", packages=package)
+                self.says("shop", packages=[package])
                 self.assertRefused(self.rill("verify", "shop"), reason)
                 file.unlink()
                 (self.root / package / "BUILD.bazel").write_text("")
                 below = self.root / package / "tests/below/BUILD.bazel"
                 below.parent.mkdir(parents=True, exist_ok=True)
                 below.write_text('rattle_library(name = "below", proved = False)')
+                if not (below.parent / "src").is_symlink():
+                    (below.parent / "src").symlink_to(self.root)
                 self.assertEqual(self.rill("verify", "shop").returncode, 0)
 
     def test_takes_the_verdict_of_bazel(self):
         self.make()
         for key, reason in (("shop_programs", "`bazel query"), ("shop_packages", "`bazel query"), ("shop_tests", "`bazel query"),
-                            ("build", "the build refused it"), ("shop_outputs", "`bazel cquery"), ("root", "`bazel info")):
+                            ("shop_build", "the build refused it")):
             with self.subTest(key):
                 before = self.answers[key]
                 self.fail(key)
@@ -224,8 +257,10 @@ class VerifyTest(ToolTest):
         for key, says, reason in (
             ("shop_programs", "//apps/shop:other", "no rattle_binary with the name shop"),
             ("shop_programs", "", "no rattle_binary with the name shop"),
-            ("shop_outputs", "out/apps/shop/shop\nout/apps/shop/shop.verdict.axioms", "shop.verdict.axioms and not"),
-            ("shop_outputs", "", "nothing and not"),
+            ("shop_build", self.report("shop", "apps/shop/shop", "apps/shop/shop.verdict.axioms"), "shop.verdict.axioms and not"),
+            ("shop_build", self.report("shop"), "nothing and not"),
+            ("shop_build", self.report("shop", success=False), "doesn't report that it built"),
+            ("shop_build", "", "doesn't report that it built"),
         ):
             with self.subTest(says):
                 before = self.answers[key]
