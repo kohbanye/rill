@@ -766,11 +766,12 @@ class RepositoryTest(ToolTest):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"
         compiler.parent.mkdir(parents=True)
         compiler.touch()
-        for number, settings in enumerate(("build --jobs=4", "build --jobs=4\n# common --override_module=rattle=/old\ncommon:old --override_module=rattle=/old\ncommon --color=yes # --override_module=rattle=/old\n")):
+        for number, settings in enumerate(("build --jobs=4", "build --jobs=4\n# common --override_module=rattle=/old\ncommon:old --override_module=rattle=/old\ncommon --color=yes # --override_module=rattle=/old\n",
+                                             "common --override_module=rattle=/old\ncommon --override_module=rattle=\n")):
             (self.of_rill / "user.bazelrc").write_text(settings)
             folder = self.root.parent / str(number)
             self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
-            self.assertEqual((folder / "user.bazelrc").read_text(), "{}\ncommon --override_module=rattle={}\n".format(settings.rstrip("\n"), compiler.parents[1]))
+            self.assertEqual((folder / "user.bazelrc").read_text(), '{}\ncommon "--override_module=rattle={}"\n'.format(settings.rstrip("\n"), compiler.parents[1]))
 
     def test_makes_a_repository_from_another_with_its_settings(self):
         self.make()
@@ -783,9 +784,12 @@ class RepositoryTest(ToolTest):
             self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
             self.assertEqual((other / "user.bazelrc").read_text(), settings)
             shutil.rmtree(other)
-        (self.root / "user.bazelrc").write_text("common --override_module=rattle=%workspace%/rattle")
-        self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
-        self.assertEqual((other / "user.bazelrc").read_text(), "common --override_module=rattle={}/rattle".format(self.root))
+        for name in ("%workspace%/rattle", "rattle"):
+            settings = "common --package_path=%workspace%:/opt\ncommon --override_module=rattle={}\n".format(name)
+            (self.root / "user.bazelrc").write_text(settings)
+            self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
+            self.assertEqual((other / "user.bazelrc").read_text(), settings + 'common "--override_module=rattle={}/rattle"\n'.format(self.root))
+            shutil.rmtree(other)
 
     def test_takes_a_test_only_for_the_repository_that_it_is_in(self):
         application = self.make()
