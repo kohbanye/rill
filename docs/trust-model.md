@@ -32,7 +32,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | Property | Why | Covered by |
 |---|---|---|
 | Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, and the server's timeouts |
-| What a system call does that never returns, as when the process is killed during it | `always io` holds after each system call that completes, so it covers only those that have returned | Nothing. For example, the kernel may already have sent bytes of such a call |
+| What a system call does that never returns, as when the process is killed during it | `always io` is about system calls that have returned. Rattle also proves that an unfinished call keeps to it with some reply, which may be an error. That limits which call is made, but not the bytes that it sends | Nothing |
 | Latency and throughput | No notion of time in the logic | `tests/live` fails if a small load gets no answer within a generous bound. `tests/load` measures both under recorded conditions, when someone runs it. Targets, and measuring them continuously, are planned (REQ-NFR-001) |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
