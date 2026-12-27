@@ -1,0 +1,638 @@
+//! Structured Fields (RFC 9651): the values of fields whose definition says that they are an Item.
+#![total]
+#![targets("x86_64-linux")]
+
+use core::marker::Model;
+use rill_codec::FromText;
+
+ghost { from Rattle.rill_structured.types use Unescaped };
+
+/// `size`, or what is as far below zero. Zero is never negative, also if it was sent as `-0`.
+/// @req REQ-CODEC-014
+#[derive(Drop)]
+pub struct Signed {
+    pub is_negative: bool,
+    pub size: u64,
+}
+
+/// A value without its parameters (RFC 9651 §3.3).
+/// @req REQ-CODEC-014
+#[derive(Drop)]
+pub enum BareItem {
+    Integer(Signed),
+    /// In thousandths: `4.5` is 4500 of them.
+    Decimal(Signed),
+    /// A String, without its quotation marks and with `\"` and `\\` read as the characters that they stand for.
+    Text(String),
+    Token(Vec<u8>),
+    /// A Byte Sequence, decoded.
+    Octets(Vec<u8>),
+    Boolean(bool),
+    /// Seconds from 1970-01-01T00:00:00Z, without leap seconds.
+    Date(Signed),
+    /// A Display String, decoded.
+    DisplayText(String),
+}
+
+/// What stands behind a value, as `;name=value`. One without a value is `Boolean(true)`.
+/// @req REQ-CODEC-014
+#[derive(Drop)]
+pub struct Parameter {
+    pub name: Vec<u8>,
+    pub value: BareItem,
+}
+
+/// A value and its parameters. No two of them have one name: the last one that was sent counts, in the place of the first.
+/// @req REQ-CODEC-014
+#[derive(Drop)]
+pub struct Item {
+    pub value: BareItem,
+    pub parameters: Vec<Parameter>,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Class {
+    Spaces,
+    Digits,
+    KeyBytes,
+    TokenBytes,
+    Base64,
+    Shown,
+    Padding,
+}
+
+#[derive(Clone, Copy, Drop)]
+enum Reading {
+    Unescaped,
+    AfterPercent,
+    AfterDigit(u8),
+}
+
+/// What was read, and what stands behind it.
+#[derive(Drop)]
+struct Read<'a, T: Drop> {
+    value: T,
+    rest: &'a [u8],
+}
+
+impl<'a, T: Drop> Model for Read<'a, T> {
+    ghost Value = { T × List ℕ };
+    ghost Read = { λ value rest. (value, rest.now) };
+}
+
+fn between(low: u8, high: u8, byte: u8) -> bool
+    ensures { result ≡ specs.between low high byte }
+{
+    low <= byte && byte <= high
+}
+
+fn is_digit(byte: u8) -> bool
+    ensures { result ≡ specs.is_digit byte }
+{
+    between(48, 57, byte)
+}
+
+fn is_alpha(byte: u8) -> bool
+    ensures { result ≡ specs.is_alpha byte }
+{
+    between(65, 90, byte) || between(97, 122, byte)
+}
+
+fn is_tchar(byte: u8) -> bool
+    ensures { result ≡ specs.is_tchar byte }
+{
+    is_digit(byte) || is_alpha(byte) || byte == 33 || between(35, 39, byte) || byte == 42 || byte == 43 || byte == 45 || byte == 46
+        || byte == 94 || byte == 95 || byte == 96 || byte == 124 || byte == 126
+}
+
+fn belongs(class: Class, byte: u8) -> bool
+    ensures { result ≡ specs.belongs class byte }
+{
+    match class {
+        Class::Spaces => byte == b' ',
+        Class::Digits => is_digit(byte),
+        Class::KeyBytes => between(97, 122, byte) || is_digit(byte) || byte == b'_' || byte == b'-' || byte == b'.' || byte == b'*',
+        Class::TokenBytes => is_tchar(byte) || byte == b':' || byte == b'/',
+        Class::Base64 => is_alpha(byte) || is_digit(byte) || byte == b'+' || byte == b'/',
+        Class::Padding => byte == b'=',
+        Class::Shown => between(32, 126, byte) && byte != b'"',
+    }
+}
+
+fn run(class: Class, text: &[u8]) -> usize
+    ensures { result ≡ specs.run class text.now }
+    ensures within { result ≤ length text.now }
+{
+    let mut count = 0;
+    for &byte in text {
+        if !belongs(class, byte) {
+            return count;
+        }
+        count += 1;
+    }
+    count
+}
+
+fn front(class: Class, text: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.front class text.now }
+{
+    &text[..run(class, text)]
+}
+
+fn behind(class: Class, text: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.behind class text.now }
+{
+    &text[run(class, text)..]
+}
+
+fn string_from(text: &[u8]) -> Option<Read<'_, Vec<u8>>>
+    ensures { result ≡ specs.string_from text.now }
+{
+    let mut out = Vec::new();
+    let mut left = text;
+    'scan: loop {
+        let Some((byte, rest)) = left.split_first() else { return None };
+        if *byte == b'"' {
+            return Some(Read { value: out, rest });
+        }
+        if *byte == b'\\' {
+            let Some((next, more)) = rest.split_first() else { return None };
+            if *next != b'"' && *next != b'\\' {
+                return None;
+            }
+            out.push(*next);
+            left = more;
+        } else {
+            if !between(32, 126, *byte) {
+                return None;
+            }
+            out.push(*byte);
+            left = rest;
+        }
+    }
+}
+
+fn decimal(digits: &[u8]) -> u64
+    requires { specs.all specs.is_digit digits.now ≡ true }
+    requires { specs.decimal digits.now < 1000000000000000 }
+    ensures { result ≡ specs.decimal digits.now }
+{
+    let mut total = 0;
+    for &digit in digits {
+        total = total * 10 + (digit - 48) as u64;
+    }
+    total
+}
+
+fn thousandths(whole: &[u8], part: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.thousandths whole.now part.now }
+{
+    let mut digits = Vec::new();
+    digits.extend_from_slice(whole);
+    digits.extend_from_slice(part);
+    if part.len() == 1 {
+        digits.extend_from_slice(b"00");
+    } else if part.len() == 2 {
+        digits.push(48);
+    }
+    digits
+}
+
+fn signed(is_negative: bool, digits: &[u8]) -> Signed
+    requires { specs.all specs.is_digit digits.now ≡ true }
+    requires { length digits.now ≤ 15 }
+    ensures { result ≡ specs.signed is_negative digits.now }
+{
+    let size = decimal(digits);
+    Signed { is_negative: is_negative && size != 0, size }
+}
+
+fn integer_of<'a>(is_negative: bool, whole: &[u8], left: &'a [u8]) -> Option<Read<'a, BareItem>>
+    requires { specs.all specs.is_digit whole.now ≡ true }
+    ensures { result ≡ specs.integer_of is_negative whole.now left.now }
+{
+    if whole.len() > 15 {
+        return None;
+    }
+    Some(Read { value: BareItem::Integer(signed(is_negative, whole)), rest: left })
+}
+
+fn decimal_of<'a>(is_negative: bool, whole: &[u8], part: &[u8], left: &'a [u8]) -> Option<Read<'a, BareItem>>
+    requires { specs.all specs.is_digit whole.now ≡ true }
+    requires { specs.all specs.is_digit part.now ≡ true }
+    ensures { result ≡ specs.decimal_of is_negative whole.now part.now left.now }
+{
+    if whole.len() > 12 || part.len() < 1 || 3 < part.len() {
+        return None;
+    }
+    let digits = thousandths(whole, part);
+    Some(Read { value: BareItem::Decimal(signed(is_negative, digits.as_slice())), rest: left })
+}
+
+fn number_from(is_negative: bool, text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.number_from is_negative text.now }
+{
+    let whole = front(Class::Digits, text);
+    if whole.is_empty() {
+        return None;
+    }
+    let left = behind(Class::Digits, text);
+    match left.split_first() {
+        None => integer_of(is_negative, whole, left),
+        Some((byte, rest)) => {
+            if *byte == b'.' {
+                decimal_of(is_negative, whole, front(Class::Digits, rest), behind(Class::Digits, rest))
+            } else {
+                integer_of(is_negative, whole, left)
+            }
+        }
+    }
+}
+
+fn number_in(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.number_in text.now }
+{
+    let Some((byte, rest)) = text.split_first() else { return None };
+    if *byte == b'-' { number_from(true, rest) } else { number_from(false, text) }
+}
+
+fn date_in(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.as_date (specs.number_in text.now) }
+{
+    match number_in(text) {
+        Some(Read { value: BareItem::Integer(seconds), rest }) => Some(Read { value: BareItem::Date(seconds), rest }),
+        _ => None,
+    }
+}
+
+fn value(byte: u8) -> u8
+    ensures { result ≡ specs.value byte }
+{
+    if between(65, 90, byte) {
+        byte - 65
+    } else if between(97, 122, byte) {
+        byte - 71
+    } else if between(48, 57, byte) {
+        byte + 4
+    } else if byte == 43 {
+        62
+    } else if byte == 47 {
+        63
+    } else {
+        64
+    }
+}
+
+fn octets_of(digits: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.octets_of digits.now }
+{
+    let mut out = Vec::new();
+    let mut left = digits;
+    while left.len() >= 4 {
+        let (a, b, c, d) = (value(left[0]), value(left[1]), value(left[2]), value(left[3]));
+        if a > 63 || b > 63 || c > 63 || d > 63 {
+            return None;
+        }
+        out.push(a * 4 + b / 16);
+        out.push(b % 16 * 16 + c / 4);
+        out.push(c % 4 * 64 + d);
+        left = &left[4..];
+    }
+    if left.len() == 0 {
+        return Some(out);
+    }
+    if left.len() == 1 {
+        return None;
+    }
+    let (a, b) = (value(left[0]), value(left[1]));
+    if a > 63 || b > 63 {
+        return None;
+    }
+    out.push(a * 4 + b / 16);
+    if left.len() == 3 {
+        let c = value(left[2]);
+        if c > 63 {
+            return None;
+        }
+        out.push(b % 16 * 16 + c / 4);
+    }
+    Some(out)
+}
+
+fn octets_from(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.octets_from text.now }
+{
+    let left = behind(Class::Base64, text);
+    let left = if run(Class::Padding, left) == (4 - run(Class::Base64, text) % 4) % 4 { behind(Class::Padding, left) } else { left };
+    match (octets_of(front(Class::Base64, text)), left.split_first()) {
+        (Some(octets), Some((byte, rest))) => {
+            if *byte == b':' {
+                Some(Read { value: BareItem::Octets(octets), rest })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn low_hex(byte: u8) -> Option<u8>
+    ensures { result ≡ specs.low_hex byte }
+{
+    if is_digit(byte) {
+        Some(byte - 48)
+    } else if between(97, 102, byte) {
+        Some(byte - 87)
+    } else {
+        None
+    }
+}
+
+fn shown_from(text: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.shown_from Unescaped text.now }
+{
+    let mut out = Vec::new();
+    let mut state = Reading::Unescaped;
+    for &byte in text {
+        state = match state {
+            Reading::Unescaped => {
+                if byte == b'%' {
+                    Reading::AfterPercent
+                } else {
+                    out.push(byte);
+                    Reading::Unescaped
+                }
+            }
+            Reading::AfterPercent => match low_hex(byte) {
+                None => return None,
+                Some(high) => Reading::AfterDigit(high),
+            },
+            Reading::AfterDigit(high) => match low_hex(byte) {
+                None => return None,
+                Some(low) => {
+                    out.push(high * 16 + low);
+                    Reading::Unescaped
+                }
+            },
+        };
+    }
+    match state {
+        Reading::Unescaped => Some(out),
+        _ => None,
+    }
+}
+
+fn display_from(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.display_from text.now }
+{
+    let Some((byte, rest)) = behind(Class::Shown, text).split_first() else { return None };
+    if *byte != b'"' {
+        return None;
+    }
+    let Some(shown) = shown_from(front(Class::Shown, text)) else { return None };
+    match String::from_text(shown) {
+        None => None,
+        Some(shown) => Some(Read { value: BareItem::DisplayText(shown), rest }),
+    }
+}
+
+fn percent_from(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.percent_from text.now }
+{
+    let Some((byte, rest)) = text.split_first() else { return None };
+    if *byte == b'"' { display_from(rest) } else { None }
+}
+
+fn text_from(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.as_text (specs.string_from text.now) }
+{
+    let Some(Read { value, rest }) = string_from(text) else { return None };
+    match String::from_text(value) {
+        None => None,
+        Some(value) => Some(Read { value: BareItem::Text(value), rest }),
+    }
+}
+
+fn boolean_from(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.boolean_from text.now }
+{
+    let Some((byte, rest)) = text.split_first() else { return None };
+    if *byte == b'1' {
+        Some(Read { value: BareItem::Boolean(true), rest })
+    } else if *byte == b'0' {
+        Some(Read { value: BareItem::Boolean(false), rest })
+    } else {
+        None
+    }
+}
+
+fn copied(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(text);
+    out
+}
+
+fn bare_item(text: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.bare_item text.now }
+{
+    let Some((byte, rest)) = text.split_first() else { return None };
+    if *byte == b'-' || is_digit(*byte) {
+        number_in(text)
+    } else if *byte == b'"' {
+        text_from(rest)
+    } else if is_alpha(*byte) || *byte == b'*' {
+        Some(Read { value: BareItem::Token(copied(front(Class::TokenBytes, text))), rest: behind(Class::TokenBytes, text) })
+    } else if *byte == b':' {
+        octets_from(rest)
+    } else if *byte == b'?' {
+        boolean_from(rest)
+    } else if *byte == b'@' {
+        date_in(rest)
+    } else if *byte == b'%' {
+        percent_from(rest)
+    } else {
+        None
+    }
+}
+
+fn parameter_value(left: &[u8]) -> Option<Read<'_, BareItem>>
+    ensures { result ≡ specs.parameter_value left.now }
+{
+    match left.split_first() {
+        Some((byte, rest)) if *byte == b'=' => bare_item(rest),
+        _ => Some(Read { value: BareItem::Boolean(true), rest: left }),
+    }
+}
+
+fn parameter_in(text: &[u8]) -> Option<Read<'_, Parameter>>
+    ensures { result ≡ specs.parameter_in text.now }
+{
+    let Some((byte, _)) = text.split_first() else { return None };
+    if !between(97, 122, *byte) && *byte != b'*' {
+        return None;
+    }
+    match parameter_value(behind(Class::KeyBytes, text)) {
+        None => None,
+        Some(Read { value, rest }) => Some(Read { value: Parameter { name: copied(front(Class::KeyBytes, text)), value }, rest }),
+    }
+}
+
+fn parameters_in(text: &[u8]) -> Option<Read<'_, Vec<Parameter>>>
+    ensures { result ≡ specs.parameters_in specs.most_parameters text.now }
+{
+    let mut out = Vec::new();
+    let mut left = text;
+    'scan: loop {
+        let Some((byte, rest)) = left.split_first() else { return Some(Read { value: out, rest: left }) };
+        if *byte != b';' || out.len() == 256 {
+            return Some(Read { value: out, rest: left });
+        }
+        let Some(Read { value, rest }) = parameter_in(behind(Class::Spaces, rest)) else { return None };
+        out.push(value);
+        left = rest;
+    }
+}
+
+fn settled(parameters: Vec<Parameter>) -> Vec<Parameter>
+    ensures { result ≡ specs.settled [] parameters }
+{
+    let mut done = Vec::new();
+    for parameter in parameters {
+        done = settled_with(done, parameter);
+    }
+    done
+}
+
+fn is_same(one: &[u8], other: &[u8]) -> bool
+    ensures { result ≡ specs.same_bytes one.now other.now }
+{
+    one == other
+}
+
+fn settled_with(done: Vec<Parameter>, parameter: Parameter) -> Vec<Parameter>
+    ensures { result ≡ specs.settled_with done parameter }
+{
+    let mut out = Vec::new();
+    let mut waiting = Some(parameter);
+    for held in done {
+        waiting = match waiting {
+            None => {
+                out.push(held);
+                None
+            }
+            Some(parameter) => {
+                if is_same(held.name.as_slice(), parameter.name.as_slice()) {
+                    out.push(parameter);
+                    None
+                } else {
+                    out.push(held);
+                    Some(parameter)
+                }
+            }
+        };
+    }
+    if let Some(parameter) = waiting {
+        out.push(parameter);
+    }
+    out
+}
+
+/// Reads the value of a field that is an Item. `None` if it isn't one: RFC 9651 §4.2 has the whole field ignored then, or the message refused.
+///
+/// `text` is all that the field holds. If a request has the field more than once, look for that before: RFC 9651 §4.2 joins the values with commas,
+/// and `"a` and `b"` would be one string then, but lets a reader refuse a value that is no Item by itself.
+///
+/// An item with more than 256 parameters is refused too, though it is valid: RFC 9651 §3.1.2 asks for no more, and each is compared with those
+/// before it. There is no limit on the length. A field whose definition gives no meaning to a parameter should ignore it, so that others can be added later.
+/// @req REQ-CODEC-014
+pub fn item(text: &[u8]) -> Option<Item>
+    ensures { result ≡ specs.item text.now }
+{
+    let Some(Read { value, rest }) = bare_item(behind(Class::Spaces, text)) else { return None };
+    let Some(Read { value: parameters, rest }) = parameters_in(rest) else { return None };
+    if !behind(Class::Spaces, rest).is_empty() {
+        return None;
+    }
+    Some(Item { value, parameters: settled(parameters) })
+}
+
+/// @req REQ-CODEC-014
+#[test]
+fn reads_each_bare_item()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(value_of(b"42"), Some(BareItem::Integer(Signed { is_negative: false, size: 42 }))));
+    assert!(matches!(value_of(b"-999999999999999"), Some(BareItem::Integer(Signed { is_negative: true, size: 999999999999999 }))));
+    assert!(matches!(value_of(b"-0"), Some(BareItem::Integer(Signed { is_negative: false, size: 0 }))));
+    assert!(matches!(value_of(b"007"), Some(BareItem::Integer(Signed { is_negative: false, size: 7 }))));
+    assert!(matches!(value_of(b"4.5"), Some(BareItem::Decimal(Signed { is_negative: false, size: 4500 }))));
+    assert!(matches!(value_of(b"-0.125"), Some(BareItem::Decimal(Signed { is_negative: true, size: 125 }))));
+    assert!(matches!(value_of(b"\"hello \\\"\\\\world\""), Some(BareItem::Text(text)) if text.as_str() == "hello \"\\world"));
+    assert!(matches!(value_of(b"\"\""), Some(BareItem::Text(text)) if text.is_empty()));
+    assert!(matches!(value_of(b"foo123/456"), Some(BareItem::Token(token)) if token.as_slice() == b"foo123/456"));
+    assert!(matches!(value_of(b":aGVsbG8=:"), Some(BareItem::Octets(octets)) if octets.as_slice() == b"hello"));
+    assert!(matches!(value_of(b":aGVsbG8:"), Some(BareItem::Octets(octets)) if octets.as_slice() == b"hello"));
+    assert!(matches!(value_of(b"?1"), Some(BareItem::Boolean(true))));
+    assert!(matches!(value_of(b"@1659578233"), Some(BareItem::Date(Signed { is_negative: false, size: 1659578233 }))));
+    assert!(matches!(value_of(b"%\"f%c3%bcr\""), Some(BareItem::DisplayText(text)) if text.as_str() == "für"));
+}
+
+/// @req REQ-CODEC-014
+#[test]
+fn refuses_what_is_no_item()
+    panics_only_if { ⊤ }
+{
+    let refused: &[&[u8]] = &[
+        b"", b"  ", b"1000000000000000", b"1234567890123.1", b"1.", b"1.2345", b"-", b"--1", b".5", b"\"a", b"\"a\\\"", b"\"a\\b\"", b"\"a\tb\"", b"\"\xc3\xa9\"",
+        b":a:", b":aGVsbG8==:", b":aGV sbG8=:", b":aGVsbG8=", b"?2", b"?", b"@1.5", b"@", b"%\"%C3%BC\"", b"%\"%ff\"", b"%\"%c\"", b"%a", b"(1 2)", b"1, 2", b"1 2",
+        b"1 ;a", b"1;", b"1;A", b"1;a=", b"1;a=1.", b"\ta", b"1\t",
+    ];
+    for text in refused {
+        assert!(item(text).is_none());
+    }
+}
+
+/// @req REQ-CODEC-014
+#[test]
+fn reads_the_parameters_of_an_item()
+    panics_only_if { ⊤ }
+{
+    let Some(Item { value: BareItem::Text(text), parameters }) = item(b"  \"abc\"; v=1;ok; v=\"2;3\";*x-y_z.0=?0  ") else { panic!() };
+    assert!(text.as_str() == "abc");
+    let [version, ok, last] = parameters.as_slice() else { panic!() };
+    assert!(version.name.as_slice() == b"v" && matches!(&version.value, BareItem::Text(text) if text.as_str() == "2;3"));
+    assert!(ok.name.as_slice() == b"ok" && matches!(ok.value, BareItem::Boolean(true)));
+    assert!(last.name.as_slice() == b"*x-y_z.0" && matches!(last.value, BareItem::Boolean(false)));
+}
+
+/// @req REQ-CODEC-014
+#[test]
+fn limits_how_many_parameters_an_item_has()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(item(with_parameters(256).as_slice()), Some(Item { parameters, .. }) if parameters.len() == 256));
+    assert!(item(with_parameters(257).as_slice()).is_none());
+}
+
+/// `1` and so many parameters, of which no two have the same name.
+#[cfg(test)]
+fn with_parameters(count: u32) -> Vec<u8> {
+    let mut text = Vec::new();
+    text.push(b'1');
+    for number in 0..count {
+        text.extend_from_slice(b";a");
+        text.push(b'a' + (number / 26 % 26) as u8);
+        text.push(b'a' + (number % 26) as u8);
+    }
+    text
+}
+
+#[cfg(test)]
+fn value_of(text: &[u8]) -> Option<BareItem> {
+    match item(text) {
+        None => None,
+        Some(Item { value, .. }) => Some(value),
+    }
+}

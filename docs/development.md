@@ -32,9 +32,32 @@ bazel build //examples/hello
 
 Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in `user.bazelrc`, which is not checked in.
 
+## Applications
+
+`tools/rill` makes and verifies applications in `apps/` (REQ-DX-003). `tools/rill new NAME` copies `templates/service`. `tools/rill verify NAME`, or without a name for all in `apps/`,
+
+1. looks for what `policy.py` refuses in our own code, such as `proved = False`, an axiom, `unconfined` or a `#[test]` that nothing runs, in the packages of the application and those of this checkout that it is built from
+2. builds everything in its folder with its proofs, also if `user.bazelrc` turns these off, and runs the tests that have their rule there. Each `#[test]` in its sources has to pass
+3. checks in Bazel's report on this build that it made the program `NAME`, which is the one that the proofs are of, and that it lists no axioms
+
+`verify` names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want.
+
+While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays.
+
+`tools/rill release NAME FOLDER` verifies an application for others to use, and leaves its executable in a new folder, with the evidence that `release.yml` collects for our examples (REQ-VER-010): the hashes, the log of the build, the axioms, and the commits of this checkout and of Rattle. It publishes nothing. It builds a fresh clone of the commit that is checked out, with the pinned Rattle and without your settings or anything built before, so it downloads the toolchain again and takes some minutes. `--jobs` limits how much runs at once. It refuses a checkout with changes that aren't committed. The log names folders of your machine: read it before you publish it. To try all this, use `--rehearsal`, which builds in this checkout, with your settings and what is built already, and marks the result as no release.
+
+### In a repository of its own
+
+`tools/rill new NAME --repository FOLDER` makes a Git repository in a new folder, with the application in `apps/`, and Rill as the submodule `rill`, at the commit that is checked out here. Commit its files yourself, after the first `verify`, which makes `MODULE.bazel.lock`. There, `rill/tools/rill` works on the `apps/` of that repository, with the same commands:
+
+- `verify` checks the application, and what it uses of Rill, by the same rules. `packages/` of that repository may hold libraries of its own, for which only the rule on layers doesn't hold, since `tools/ci/policy.json` lists those of Rill.
+- `release` clones that repository and its Rill, and records the commits of both.
+
+The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and add the line `common --override_module=rattle=` at the end of `user.bazelrc`, which takes back what is named before. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
+
 ## Building without proofs
 
-While you work on the code of a program, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
+While you work on the code of a program that isn't in `apps/`, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
 
 ```sh
 directory=$(mktemp -d)
@@ -49,12 +72,12 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
-| `ci.yml`, job `build` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, a build without proofs, and `tests/outside` |
+| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py`, the tests of the scripts in `tools/ci`, and `tests/tool/rill_test.py` |
+| `ci.yml`, job `build` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, a build without proofs, `tests/tool/verify_test.py`, and `tests/outside` |
 | `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
-| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.sh`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
+| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.py`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 Only a run on `main` writes the Bazel cache. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
 
@@ -72,7 +95,7 @@ python3 tests/live/fuzz.py --seed 1 --streams 5000
 python3 tests/live/soak.py --minutes 3
 ```
 
-`tests/outside` is a Bazel module of its own that uses `rill_codec` and no other library but those below it (REQ-NFR-010). `bazel run //:outside` in that folder builds and checks its program. `bazel build //...` in the root folder leaves it out.
+`tests/outside` is a Bazel module of its own, with a program for each library of `packages/` that names no other one, so that Bazel brings only those below it (REQ-NFR-010). `tools/ci/outside.py` builds, checks and runs them, and fails unless each library has exactly one. `bazel build //...` in the root folder leaves it out.
 
 `soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. With `--notes` the server has 8 connections to the database. Then an insert may be refused with 503 if others ran at the same time, but its note must be in no list and not in the table, and the test fails if fewer than a tenth of the inserts succeed. It prints how many were refused. With `--connections 1` as well, none may be. CI runs it for 3 minutes for each server, and for 2 with one connection. Before a release, run it for 8 hours, once for each server:
 
@@ -90,12 +113,14 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | Finding | Requirement |
 |---|---|
 | A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
+| A program in `examples/`, `templates/` or `apps/` without an `always` clause on its one `main`, or with `unconfined` in its sources: it would be proved and could still do anything | REQ-APP-002, REQ-APP-003 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
 | The root of a library in `packages/` without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in such a library | REQ-VER-007 |
 | `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
+| An `impl` of `Query` with type or const parameters, which would have a text for each instance. It reads the source, so it finds the mistake and not an impl that a macro, a renamed import or the path of another module hides. An `impl` with parameters of another trait of this name needs the trait's module before it, as in `search::Query` | REQ-DB-002 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
 | Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
 | A workflow that uses an action by a tag instead of a commit, an action that isn't one of [GitHub's own](https://github.com/actions), or a runner such as `ubuntu-latest` | REQ-NFR-008 |

@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
+MODULE = "rill"
 
 TEXT = r'"[^"\\\n]*"'
 VALUE = r"(?:" + TEXT + r"|\w+)"
@@ -26,12 +27,15 @@ PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
-NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-\s(?:\{-.*?-\}|.)*?-\}|/\*(?:/\*.*?\*/|.)*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
+NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-(?=\s)|/\*|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
 PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
 OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
+GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
+OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
 BRACKETS = {"{": "}", "[": "]"}
+COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
 CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps", "tags"}
@@ -52,6 +56,14 @@ COLLECTING_JOB = """
 """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
+PROGRAMS = ("examples", "templates", "apps")
+ATTRIBUTE = re.compile(r"\s*#\s*!?\s*\[")
+ATTRIBUTE_NAME = re.compile(r"\s*(?:r#)?(\w*(?:\s*::\s*\w+)*)\s*")
+FUNCTION = re.compile(r"\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*fn\s+(?:r#)?(\w+)")
+NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
+UNCONFINED = re.compile(r"\bunconfined\b")
+MAIN = re.compile(r"\bfn\s+main\b")
+PLAIN_MAIN = re.compile(r"\s*\(\s*\)\s*(?:->\s*\w+\s+)?(?=\w|\{)")
 
 
 def files_under(directory, accept):
@@ -59,8 +71,7 @@ def files_under(directory, accept):
     if not base.is_dir():
         return
     for parent, subdirectories, names in os.walk(base):
-        if Path(parent) == ROOT:
-            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS]
+        subdirectories[:] = [d for d in subdirectories if Path(parent, d).relative_to(ROOT).as_posix() not in NOT_OURS]
         for name in names:
             path = Path(parent) / name
             if accept(path):
@@ -73,31 +84,72 @@ def text_of(source):
     return WHOLE_LINE_COMMENT.sub("", source.read_text(encoding="utf-8"))
 
 
-def build_files(directory):
-    return sorted(files_under(directory, lambda p: p.name in BUILD_FILES))
+def files_of(package, accept):
+    """The files of one Bazel package, without those of the packages in folders below it."""
+    for path in files_under(package, accept):
+        between = path.relative_to(ROOT / package).parents
+        if not any(is_package(ROOT / package / folder) for folder in between if folder != Path(".")):
+            yield path
+
+
+def chosen(accept, folders=(".",), packages=None):
+    """The files below these folders, or, if packages are given, those of these packages alone, which lie below the folders."""
+    if packages is None:
+        found = (path for folder in folders for path in files_under(folder, accept))
+    else:
+        found = (path for package in packages for path in files_of(package, accept))
+    return sorted({path for path in found if any((ROOT / folder) in path.parents for folder in folders)})
+
+
+def is_package(folder):
+    return any((folder / name).is_file() for name in BUILD_FILES)
+
+
+def is_ignored(build_file):
+    return build_file.name == "BUILD" and build_file.with_name("BUILD.bazel").is_file()
+
+
+def link_problems(packages=None):
+    """The folders behind a link, into which no other check here looks, in our libraries and programs or in these packages."""
+    links = set()
+    for base in [ROOT / folder for folder in (("packages", *PROGRAMS) if packages is None else packages)]:
+        links.update(path for path in (base, *base.parents) if ROOT in path.parents and path.is_symlink())
+        for parent, subfolders, _ in os.walk(base):
+            links.update(path for path in (Path(parent, name) for name in subfolders) if path.is_symlink())
+            if packages is not None:
+                subfolders[:] = [name for name in subfolders if not is_package(Path(parent, name))]
+    for path in sorted(links):
+        yield "{}: is a link to a folder, which is not checked (REQ-VER-006, REQ-APP-003)".format(path.relative_to(ROOT))
 
 
 def rules_of(build_file):
     """The line and arguments of each rule in a build file, where the arguments are None if this can't check the statement.
     Starlark's calls and literals are also Python's."""
-    for statement in ast.parse(build_file.read_text(encoding="utf-8")).body:
+    try:
+        statements = ast.parse(build_file.read_text(encoding="utf-8")).body
+    except (OSError, SyntaxError, ValueError) as error:
+        yield getattr(error, "lineno", None) or 1, None
+        return
+    for statement in statements:
         call = statement.value if isinstance(statement, ast.Expr) else None
         name = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else None
         try:
             values = [ast.literal_eval(value) for value in call.args] if name else []
             arguments = {argument.arg: ast.literal_eval(argument.value) for argument in call.keywords} if name else {}
-        except ValueError:
+        except (TypeError, ValueError):
             yield statement.lineno, None
             continue
-        if name == "load" and values[:1] == [RATTLE_RULES] and set(values[1:]) <= CHECKED_RULES and not arguments:
+        if name == "load" and values[:1] == [RATTLE_RULES] and all(value in list(CHECKED_RULES) for value in values[1:]) and not arguments:
             continue
         is_checked = name in CHECKED_RULES and not values and set(arguments) <= CHECKED_ARGUMENTS | PLAIN_ARGUMENTS
         yield statement.lineno, arguments if is_checked else None
 
 
-def rule_problems():
-    for build_file in build_files("."):
+def rule_problems(packages=None):
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         package = str(build_file.parent.relative_to(ROOT))
+        if is_ignored(build_file):
+            yield "{}: Bazel ignores it, since there is a BUILD.bazel beside it".format(build_file.relative_to(ROOT))
         for line_number, arguments in rules_of(build_file):
             location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
             if arguments is None:
@@ -118,14 +170,54 @@ def rule_problems():
                 yield "{}: links foreign code (REQ-VER-012)".format(location)
 
 
-def source_problems():
-    for source in files_under(".", lambda p: p.suffix in SOURCES):
+def source_problems(packages=None):
+    for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
         is_library = source.relative_to(ROOT).parts[0] == "packages"
         code = text_of(source)
         for pattern, problem in ((STUB, "stub in a library (REQ-VER-007)"), (FOREIGN_CODE, "foreign code (REQ-VER-012)")):
             for found in pattern.finditer(code):
                 if pattern is FOREIGN_CODE or is_library:
                     yield "{}:{}: {}".format(source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1, problem)
+
+
+def parameters_at(code, start):
+    """The parameters between the angle brackets that open here, and where the code goes on. An arrow closes none, nor does an operator
+    in other brackets."""
+    opened, begin, parameters = [], start + 1, []
+    for mark in re.compile(r"[-=]>|[<>(){}\[\],]").finditer(code, start):
+        if mark[0] in ("<", "(", "{", "["):
+            opened.append(mark[0])
+        elif mark[0] == ">" and opened[-1] == "<":
+            opened.pop()
+        elif mark[0] in (")", "}", "]"):
+            while opened and opened.pop() != {")": "(", "}": "{", "]": "["}[mark[0]]:
+                pass
+        if not opened or opened == ["<"] and mark[0] == ",":
+            parameters.append(code[begin : mark.start()].strip())
+            begin = mark.end()
+        if not opened:
+            return parameters, mark.end()
+    return parameters, len(code)
+
+
+def may_be_of_database(path):
+    """Whether a `Query` that is named with this path before it can be that of rill-db. Nothing here follows imports, so it can unless
+    the path names another module."""
+    names = re.findall(r"\w+", path)
+    return not names or names[-1] in ("rill_db", "self", "super", "crate")
+
+
+def query_problems(packages=None):
+    """A query with parameters has a text for each instance. This finds it where it is written out, not what a macro, a renamed import or
+    the path of another module hides."""
+    for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
+        code = code_of(source)
+        for found in GENERIC_IMPL.finditer(code):
+            parameters, end = parameters_at(code, found.end())
+            query = OF_QUERY.match(code, end)
+            if query and may_be_of_database(query[1]) and any(parameter and not parameter.startswith("'") for parameter in parameters):
+                yield "{}:{}: a `Query` with type or const parameters has more than one text; if it is another trait, name it with its module (REQ-DB-002)".format(
+                    source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1)
 
 
 def packages_in(value):
@@ -136,12 +228,12 @@ def packages_in(value):
     return set().union(*map(packages_in, value)) if isinstance(value, (list, tuple, dict)) else set()
 
 
-def layer_problems():
+def layer_problems(packages=None):
     """@req REQ-NFR-010"""
     layers = {package: depth for depth, packages in enumerate(POLICY["layers"]) for package in packages}
     if len(layers) < sum(map(len, POLICY["layers"])):
         yield "tools/ci/policy.json: a package is in two layers (REQ-NFR-010)"
-    for build_file in build_files("packages"):
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, ["packages"], packages):
         package = build_file.relative_to(ROOT / "packages").parts[0]
         location = build_file.relative_to(ROOT)
         if package not in layers:
@@ -260,12 +352,8 @@ def job_problems():
             yield "{}: is missing".format(name)
 
 
-def library_problems():
-    for folder, subfolders, _ in os.walk(ROOT / "packages"):
-        for path in (Path(folder, name) for name in subfolders):
-            if path.is_symlink():
-                yield "{}: is a link to a folder, which is not checked (REQ-VER-006)".format(path.relative_to(ROOT))
-    for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
+def library_problems(packages=None):
+    for library_root in chosen(lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"), ["packages"], packages):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
@@ -279,13 +367,34 @@ def after_bracket(code, start):
     return len(code)
 
 
-def has_contract(code, place):
-    """Whether what comes before the body of the function named at this place has a clause on what it does, and not only on
+def after_comment(text, start, marks):
+    """The end of the comment that starts here, with those inside it. One that never ends is not left out."""
+    depth = 0
+    for mark in marks.finditer(text, start):
+        depth += 1 if mark[0] in COMMENTS else -1
+        if not depth:
+            return mark.end()
+    return start + 2
+
+
+def code_of(source):
+    """A source with a space for each comment and text, and the same lines."""
+    text = source.read_text(encoding="utf-8")
+    kept, place = [], 0
+    while found := NOT_CODE.search(text, place):
+        end = after_comment(text, found.start(), COMMENTS[found[0]]) if found[0] in COMMENTS else found.end()
+        kept += [text[place : found.start()], " " + "\n" * text.count("\n", found.start(), end)]
+        place = end
+    return "".join(kept) + text[place:]
+
+
+def has_contract(code, place, wanted=("ensures", "always", "spec")):
+    """Whether what comes before the body of the function named at this place has such a clause on what it does, and not only one on
     when it may be called."""
     while True:
         found = re.compile(r"[{;\[]|\Z").search(code, place)
         clause = CLAUSE.search(code, place, found.start())
-        if found[0] == "{" and clause and clause[1]:
+        if found[0] == "{" and clause and clause[1] in wanted:
             return True
         if found[0] != "[" and not (found[0] == "{" and clause):
             return False
@@ -293,6 +402,7 @@ def has_contract(code, place):
 
 
 def type_named_in(header):
+    header = header.replace("->", "")
     while re.search(r"<[^<>]*>", header):
         header = re.sub(r"<[^<>]*>", "", header)
     return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
@@ -314,10 +424,13 @@ def public_functions(code):
         yield name, place
 
 
-def contract_problems():
+def contract_problems(packages=None):
     excepted = set(POLICY["without_contract"])
-    for source in sorted(files_under("packages", lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",))):
-        code = NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+    sources = chosen(lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",), ["packages"], packages)
+    if packages is not None:
+        excepted = {entry for entry in excepted if ROOT / entry.split(", ")[0] in sources}
+    for source in sources:
+        code = code_of(source)
         path = source.relative_to(ROOT)
         if code.count("{") != code.count("}"):
             yield "{}: its braces can't be told apart from those in comments and texts (REQ-VER-001)".format(path)
@@ -335,10 +448,114 @@ def contract_problems():
         yield "tools/ci/policy.json: `without_contract` lists {}, which has a contract or doesn't exist (REQ-VER-001)".format(name)
 
 
+def says_always(code, place):
+    """Whether a `main` has an `always` clause. It may return nothing or a type of one name, so that no type passes for a clause."""
+    header = PLAIN_MAIN.match(code, place)
+    return bool(header) and has_contract(code, header.end(), ("always",))
+
+
+def program_problems(packages=None):
+    """A program may be proved and still promise nothing: its `main` has to say what holds at any time."""
+    for source in chosen(lambda p: p.suffix in SOURCES, PROGRAMS, packages):
+        path, code = source.relative_to(ROOT), code_of(source)
+        for found in UNCONFINED.finditer(code):
+            yield "{}:{}: `unconfined` lets a function do any input and output, whatever is proved (REQ-APP-002)".format(path, code.count("\n", 0, found.start()) + 1)
+        if source.parent.name != "src" or source.stem != "main":
+            continue
+        mains = [found for found in MAIN.finditer(code) if code.count("{", 0, found.start()) == code.count("}", 0, found.start())]
+        if source.suffix != ".rt" or len(mains) != 1 or not says_always(code, mains[0].end()):
+            yield "{}: needs one `fn main()`, which returns nothing or a type of one name, with an `always` clause on what the program may have done at any time (REQ-APP-003)".format(path)
+        elif not NEVER_PANICS.search(code, 0, mains[0].start()):
+            yield "{}: `main` needs #[never_panics] (REQ-APP-004)".format(path)
+
+
+def whole_label(label, build_file):
+    """The label with its package and name, as it is meant in this build file."""
+    label = re.sub(r"^@@?(?:{})?(?=//)".format(re.escape(MODULE)), "", label)
+    if label.startswith("@"):
+        return label
+    if not label.startswith("//"):
+        return "//{}:{}".format(build_file.parent.relative_to(ROOT).as_posix(), label.lstrip(":"))
+    return label if ":" in label else "{}:{}".format(label, label.rsplit("/", 1)[-1])
+
+
+def crates_of(build_file, tested):
+    """The crates that a build file has, or those that it has a test of."""
+    rules = [arguments for _, arguments in rules_of(build_file) if arguments]
+    names = [rule["crate"] for rule in rules if "crate" in rule] if tested else [rule.get("name") for rule in rules if "crate" not in rule]
+    return {whole_label(name, build_file) for name in names if isinstance(name, str)}
+
+
+def parts_of(code, start):
+    """What is between the commas in the brackets that open here, and where the code goes on, or None if they don't close."""
+    closing, begin, parts = [], start + 1, []
+    for index in range(start, len(code)):
+        character = code[index]
+        if character in "([{":
+            closing.append(")]}"["([{".index(character)])
+        elif character in ")]}" and character != closing.pop():
+            return None
+        if not closing or len(closing) == 1 and character == ",":
+            parts.append(code[begin:index])
+            begin = index + 1
+        if not closing:
+            return parts, index + 1
+    return None
+
+
+def names_of(attribute):
+    """The name of an attribute, or for a `cfg_attr` those of the attributes that it may give."""
+    names, waiting = set(), [attribute]
+    while waiting:
+        each = waiting.pop()
+        name = ATTRIBUTE_NAME.match(each)
+        if name[1] == "cfg_attr" and each[name.end():]:
+            waiting += parts_of(each, name.end())[0][1:]
+        else:
+            names.add(name[1])
+    return names
+
+
+def marked(code):
+    """The names of the attributes that stand before one item, and where that starts. An attribute that doesn't close
+    counts as that of a test, since it may have been meant so, and the compiler may never see this file."""
+    end = 0
+    while first := ATTRIBUTE.search(code, end):
+        names, attribute, end = set(), first, first.end()
+        while attribute:
+            closed = parts_of(code, attribute.end() - 1)
+            if not closed:
+                names, end = names | {"test"}, attribute.end()
+                break
+            end = closed[1]
+            names |= names_of(code[attribute.end():end - 1])
+            attribute = ATTRIBUTE.match(code, end)
+        yield names, end
+
+
+def tests_of(code):
+    """The name of each test, or None for one whose name isn't written out."""
+    functions = [FUNCTION.match(code, start) for names, start in marked(code) if "test" in names]
+    return [function and function[1] for function in functions]
+
+
+def test_problems(packages=None):
+    """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
+    tested = set().union(*(crates_of(file, True) for file in chosen(lambda p: p.name in BUILD_FILES and not is_ignored(p))))
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
+        is_tested = tested & crates_of(build_file, False)
+        for source in sorted(files_of(build_file.parent.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
+            code, path = code_of(source), source.relative_to(ROOT)
+            if tests_of(code) and not is_tested:
+                yield "{}: has a test, but there is no rattle_test of a crate in {}".format(path, build_file.relative_to(ROOT))
+            if any("ignore" in names for names, _ in marked(code)):
+                yield "{}: `#[ignore]` leaves out a test".format(path)
+
+
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, contract_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

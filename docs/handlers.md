@@ -9,10 +9,8 @@ A verified build proves that the program does what its specification says. So th
 From the root of a checkout of Rill, choose a name of lower-case letters, here `shop`:
 
 ```sh
-mkdir -p apps && cp -r templates/service apps/shop
-sed -i 's/Rattle\.service\./Rattle.shop./' apps/shop/specs/*.antt apps/shop/proofs/*.antt
-sed -i 's/"service"/"shop"/' apps/shop/BUILD.bazel
-bazel build //apps/shop && bazel-bin/apps/shop/shop
+tools/rill new shop
+tools/rill run shop
 ```
 
 Then, from another terminal:
@@ -21,7 +19,19 @@ Then, from another terminal:
 curl -i -H 'Content-Type: application/json' -d '{"price": 3, "quantity": 4}' http://127.0.0.1:8080/prices
 ```
 
-It answers `{"total":12}`. An application in a repository of its own, outside a checkout of Rill, is untried.
+It answers `{"total":12}`. Ctrl-C ends the server.
+
+`run` builds in seconds and proves nothing. This one builds with the proofs, which takes longer:
+
+```sh
+tools/rill verify shop
+```
+
+It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
+
+To have the application in a repository of its own instead, use `tools/rill new shop --repository ../shop`. Then work in that folder, where the tool is `rill/tools/rill`. [development.md](development.md) says more.
+
+`tools/rill new` copies the template to `apps/shop` under the new name. The files are yours: Git shows them as new, and nothing ignores or commits them.
 
 | File | Holds |
 |---|---|
@@ -161,14 +171,28 @@ A goal that stays open means one of three things:
 
 Don't weaken the specification to close a goal, unless it was wrong. `dev` gives no verdict: only `bazel build` does.
 
-## 8. Where to go on
+## 8. Several connections to the database
+
+`Link::several` gives the server as many connections as `RILL_DB_CONNECTIONS` says, 8 if it is left out. Each request that asks has one to itself until its reply, so transactions of several requests are open at once. In a serializable transaction, as in `examples/notes`, PostgreSQL may then refuse one because of another. It keeps nothing of that one. The handler is told an error, and has to say what the client gets: `examples/notes` ends the transaction and answers 503. The server doesn't ask again by itself.
+
+- **How often:** this depends on how often requests touch the same rows. It is often if many clients add to one table all the time. In a soak test in which clients added to the table of `examples/notes` and read it for 8 hours without a pause, 16.8 million of 31.7 million inserts got 503. A note that was added while no other was got none.
+- **Sending again:** a request that PostgreSQL refused for this reason has changed nothing, so the client may send it again. But a 503 can also mean that the answer to the `COMMIT` was lost, and then it may have been done. If doing it twice is harmful, give each request a key, as REQ-DB-007 in [requirements.md](requirements.md) says.
+- **One connection:** with `RILL_DB_CONNECTIONS=1` one transaction of the server follows the other, and they don't refuse each other. A request then waits until those before it have their replies. Another server or program on the same tables can still get in the way, and so can what the database still does for a connection that was given up.
+
+## 9. Where to go on
 
 | For | See |
 |---|---|
-| Parts of the path as arguments | `examples/users` |
+| Parts of the path, and what `main` sets up, as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
-| A database, and texts in JSON | `examples/notes` |
+| A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
-| Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
+| A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
+| The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
+| Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
+
+A handler that takes `State` should say in its contract what it does with the value, if it matters that two routes might get each other's: the router's table shows the value only as far as the contract does.
+
+Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
 
 REQ-DX-002 is met only in part: the shape of JSON is written by hand, though its code is derived.

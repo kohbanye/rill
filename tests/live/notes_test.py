@@ -339,6 +339,30 @@ class NotesTest(unittest.TestCase):
                 self.assertEqual(json.loads(one.response().body), [])
             self.wait_until(3, "pg_stat_activity WHERE usename = 'notes'")
 
+    def test_goes_on_with_several_transactions_at_once(self):
+        """Each handler waits in the middle of its own transaction, and goes on with its own note. The database may refuse some,
+        which can then be sent again."""
+        with contextlib.ExitStack() as opened:
+            server = opened.enter_context(self.serving(PATIENCE, DB_CONNECTIONS=3))
+            adding = {"note {}".format(name): opened.enter_context(server.connect()) for name in range(5)}
+            other = opened.enter_context(server.connect())
+            with self.database.holding("LOCK TABLE note"):
+                for text, one in adding.items():
+                    one.send(add(text))
+                self.wait_for_blocked(3)
+                self.wait_until(3, "pg_stat_activity WHERE usename = 'notes' AND xact_start IS NOT NULL")
+                self.assertEqual(other.ask(HEALTH).status, 200)
+                self.assertEqual(select.select([one.socket for one in adding.values()], [], [], 0)[0], [])
+            answers = {text: one.response() for text, one in adding.items()}
+            added = [text for text, answer in answers.items() if answer == ADDED]
+            refused = [text for text, answer in answers.items() if answer == UNAVAILABLE]
+            self.assertEqual(len(added) + len(refused), len(adding), answers)
+            self.assertGreater(len(added), 0)
+            self.assertCountEqual(self.kept(), added)
+            for text in refused:
+                self.assertEqual(adding[text].ask(add(text)), ADDED)
+            self.assertCountEqual(self.kept(), adding)
+
     def test_refuses_to_start_with_more_connections_than_places(self):
         with self.assertRaisesRegex(RuntimeError, "status 2"), self.serving(DB_CONNECTIONS=995):
             pass

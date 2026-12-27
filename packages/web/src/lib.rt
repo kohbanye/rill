@@ -3,9 +3,12 @@
 
 mod access;
 pub mod asking;
+mod asking_group;
+pub mod asynchronous;
 mod describe;
 mod extract;
 mod form;
+mod group;
 mod header;
 mod json;
 mod logging;
@@ -14,10 +17,14 @@ mod middleware;
 mod openapi;
 mod precondition;
 mod probes;
-mod record;
 mod reply;
 mod router;
+mod running;
+mod sharing;
+mod sides;
 mod state;
+mod talk;
+mod versioned;
 
 pub use access::{Access, Guard, Protected};
 pub use logging::{Log, Logged, LoggedWaiting, Logs};
@@ -27,24 +34,29 @@ pub use openapi::Endpoint;
 pub use describe::Description;
 pub use extract::{Answer, Body, Extract, FromHead, Number, Path, Query, Text, Track, Tracking, With};
 pub use form::Form;
+pub use group::{Behind, Secured, SecuredRoutes};
 pub use header::{single, FromHeader, Header};
 pub use json::Json;
 pub use precondition::{Current, EntityTag, Precondition, Unmet};
 pub use probes::{probes, Check, Health, Ready};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{pattern, End, Handle, Route, Router, Routes, Segment};
-pub use record::{Mark, Record};
+pub use rill_spec::{Mark, Record};
+pub use sharing::{Holds, Sharing, State, Supplied};
 pub use state::{Client, History, Machine, Shared};
+pub use versioned::{Revalidated, RevalidatedWaiting, Storage, Versioned};
 
 #[cfg(test)]
 use core::marker::Model;
+#[cfg(test)]
+use std::sync::Arc;
 #[cfg(test)]
 use rill_http::{consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, Source};
 
 ghost { from Rattle.rill_http.specs use leaving_journal };
 ghost { from Rattle.rill_http.specs.Dialogue use asks, replies };
 ghost { from Rattle.rill_codec.types use Boolean, Number };
-ghost { from Rattle.rill_codec.specs.Conversions use natural_in };
+ghost { from Rattle.rill_codec.specs.Conversions use is_text, natural_in };
 ghost { from Rattle.rill_codec.specs.Forms use option_in };
 
 #[cfg(test)]
@@ -162,10 +174,9 @@ struct Whoami;
 impl Protected<u8> for Whoami {
     type Access = Keys;
 
-    ghost access = { λ _. record {} };
     ghost operation = { λ _. 0 };
     ghost reads = { 0 };
-    ghost acts = { λ _ who _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ who) };
+    ghost acts = { λ _ _ who _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ who) };
 
     fn reads() -> usize {
         0
@@ -454,6 +465,37 @@ fn guards_answer_401_403_or_the_handler()
     assert!(denied.head.fields[0].value.as_slice() == b"Bearer error=\"insufficient_scope\"");
 }
 
+#[cfg(test)]
+fn with_the_key(method: &[u8], target: &[u8]) -> Request
+    requires { specs.is_request_head (specs.request_head method.now target.now 1 1 []) ≡ true }
+{
+    let mut request = request(method, target);
+    request.head.fields.push(named(b"Authorization", b"Bearer s3cret"));
+    request
+}
+
+/// @req REQ-WEB-003, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-017
+#[test]
+fn a_group_is_behind_one_policy()
+    panics_only_if { ⊤ }
+{
+    let group = Secured::get(b"/me", Whoami, Secured::post(b"/me", Whoami, End));
+    let public = Route::get(b"/health", With(Health), Route::delete(b"/me", With(Health), End));
+    let router = Router::new(Behind::new(Keys, group, public));
+    let mut last = 99;
+    let stranger = router.respond(&mut last, &request(b"GET", b"/me"));
+    assert!(stranger.head.status == 401 && last == 99);
+    assert!(stranger.head.fields[0].value.as_slice() == b"Bearer realm=\"rill\"");
+    assert!(router.respond(&mut last, &request(b"HEAD", b"/me")).head.status == 401 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"POST", b"/me")).head.status == 403 && last == 99);
+    let refused = router.respond(&mut last, &request(b"PUT", b"/me"));
+    assert!(refused.head.status == 405 && last == 99);
+    assert!(refused.head.fields[0].value.as_slice() == b"GET, POST, DELETE, HEAD, OPTIONS");
+    assert!(router.respond(&mut last, &request(b"OPTIONS", b"/me")).head.status == 204 && last == 99);
+    assert!(router.respond(&mut last, &request(b"GET", b"/health")).head.status == 200 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"GET", b"/me")).head.status == 204 && last == 1);
+}
+
 /// @req REQ-WEB-013
 #[test]
 fn limits_refuse_long_bodies()
@@ -700,9 +742,12 @@ fn describes_each_kind_of_argument()
     );
     let mut description = Description::new();
     <Body as Extract>::describe(0, &mut description);
-    for name in ["Authorization", "accept", "content-type", "Cookie", "X-Try", "x-try"] {
-        description.header(rill_codec::Property { name: String::from(name), is_required: true, schema: rill_codec::Json::Boolean(true) });
-    }
+    description.header(anything("Authorization"));
+    description.header(anything("accept"));
+    description.header(anything("content-type"));
+    description.header(anything("Cookie"));
+    description.header(anything("X-Try"));
+    description.header(anything("x-try"));
     assert!(
         description.into_operation().as_slice()
             == b"{\"parameters\":[{\"name\":\"x-try\",\"in\":\"header\",\"required\":true,\"schema\":true}],\
@@ -745,8 +790,72 @@ fn describes_each_kind_of_argument()
                   {\"minLength\":1,\"pattern\":\"^[^/\\\\\\\\]*$\",\"not\":{\"enum\":[\".\",\"..\"]}}]}}]}"
     );
     let mut description = Description::new();
-    description.body("application/json", true, rill_codec::Json::Number(String::from("01")));
-    assert!(description.into_operation().as_slice() == b"{}");
+    <Paged as FromHead>::describe(0, &mut description);
+    <Paged as Handle<()>>::describe(&mut description);
+    assert!(
+        description.into_operation().as_slice()
+            == b"{\"parameters\":[{\"name\":\"page\",\"in\":\"query\",\"required\":true,\"schema\":true},\
+                  {\"name\":\"size\",\"in\":\"query\",\"required\":true,\"schema\":true},\
+                  {\"name\":\"q\",\"in\":\"query\",\"required\":true,\"schema\":true}]}"
+    );
+}
+
+#[cfg(test)]
+fn anything(name: &str) -> rill_codec::Property
+    ensures { result ≡ specs.property_of name.now true (Boolean true) }
+    ensures valid { is_text name.now }
+{
+    let name = String::from(name);
+    let _ = name.as_str();
+    rill_codec::Property { name, is_required: true, schema: rill_codec::Json::Boolean(true) }
+}
+
+/// Describes itself by hand.
+#[cfg(test)]
+#[derive(Drop)]
+struct Paged;
+
+#[cfg(test)]
+impl FromHead for Paged {
+    ghost taken = { 0 };
+    ghost read = { λ _ _. Ok (record {}) };
+    ghost tells = {
+        λ _ before after.
+          after ≡ specs.with_query (specs.property_of [ 115, 105, 122, 101 ] true (Boolean true))
+            (specs.with_query (specs.property_of [ 112, 97, 103, 101 ] true (Boolean true)) before)
+    };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Paged, Reply> {
+        Ok(Paged)
+    }
+
+    fn describe(first: usize, out: &mut Description) {
+        out.query(anything("page"));
+        out.query(anything("size"));
+    }
+}
+
+#[cfg(test)]
+impl Handle<()> for Paged {
+    ghost reads = { 0 };
+    ghost acts = { λ _ _. leaving_journal (λ _ reply. reply ≡ specs.status_reply 204) };
+    ghost tells = { λ before after. after ≡ specs.with_query (specs.property_of [ 113 ] true (Boolean true)) before };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn handle(&self, journal: &mut (), captures: &[Vec<u8>], request: &Request) -> Reply {
+        Status::no_content().into_reply()
+    }
+
+    fn describe(out: &mut Description) {
+        out.query(anything("q"));
+    }
 }
 
 #[cfg(test)]
@@ -1224,17 +1333,17 @@ impl asking::Protected<u8, u64, u64> for Known {
     type Access = Keys;
     type Waiting = ();
 
-    ghost access = { λ _. record {} };
+    ghost relies = { λ _ access. access ≡ record {} };
     ghost operation = { λ _. 0 };
     ghost reads = { 0 };
     ghost moves = {
-        λ _ who _ before _ turns move after.
+        λ _ _ who _ before _ turns move after.
           elim turns [
             [] ↦ (move ≡ asks who) × (after ≡ before)
           | _ ∷ _ ↦ (move ≡ replies (specs.status_reply 204)) × (after ≡ before)
           ]
     };
-    ghost waits = { λ _ who _ _ _ before question. (before ≡ []) × (question ≡ who) };
+    ghost waits = { λ _ _ who _ _ _ before question. (before ≡ []) × (question ≡ who) };
 
     fn reads() -> usize {
         0
@@ -1248,7 +1357,7 @@ impl asking::Protected<u8, u64, u64> for Known {
         rill_http::Step::Asks(*who as u64, ())
     }
 
-    fn resume(&self, last: &mut u8, waiting: (), told: u64) -> rill_http::Step<u64, ()> {
+    fn resume(&self, last: &mut u8, control: &Keys, waiting: (), told: u64) -> rill_http::Step<u64, ()> {
         rill_http::Step::Replies(Status::no_content().into_reply())
     }
 }
@@ -1275,6 +1384,29 @@ fn asks_only_for_those_who_are_admitted()
     let reply = consult(&router, &mut last, &allowed, &mut source, 1);
     assert!(matches!(reply, Some(reply) if reply.head.status == 204));
     assert!(source.0 == 1);
+}
+
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[test]
+fn a_group_that_asks_is_behind_one_policy()
+    panics_only_if { ⊤ }
+{
+    let group = asking::Secured::get(b"/me", Known, asking::Secured::post(b"/me", Known, End));
+    let public = asking::Route::get(b"/double/{n}", asking::Asking(Double), End);
+    let router = asking::Router::new(asking::Behind::new(Keys, group, public));
+    let mut source = Doubling(0);
+    let mut last = 0;
+    let reply = consult(&router, &mut last, &request(b"GET", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 401));
+    let reply = consult(&router, &mut last, &with_the_key(b"POST", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 403));
+    assert!(source.0 == 0);
+    let reply = consult(&router, &mut last, &with_the_key(b"GET", b"/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 204));
+    assert!(source.0 == 1);
+    let reply = consult(&router, &mut last, &request(b"GET", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200));
+    assert!(source.0 == 2);
 }
 
 /// @req REQ-WEB-013, REQ-NFR-004
@@ -1511,4 +1643,589 @@ fn no_reply_of_a_guard_is_for_a_cache()
     assert!(guard_keeps_from_caches(b"GET", b"", 401) && asking_guard_keeps_from_caches(b"GET", b"", 401));
     assert!(guard_keeps_from_caches(b"POST", b"Bearer s3cret", 403) && asking_guard_keeps_from_caches(b"POST", b"Bearer s3cret", 403));
     assert!(guard_keeps_from_caches(b"GET", b"Bearer s3cret", 204) && asking_guard_keeps_from_caches(b"GET", b"Bearer s3cret", 204));
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Page {
+    is_stored: bool,
+}
+
+#[cfg(test)]
+fn page(is_stored: bool) -> Result<Versioned<Vec<u8>>, Missing> {
+    let Some(tag) = EntityTag::strong(router::owned(b"v1")) else {
+        return Err(Missing(Vec::new()));
+    };
+    let page = Versioned::new(tag, router::owned(b"text"));
+    Ok(if is_stored { page.stored_by_client() } else { page })
+}
+
+#[cfg(test)]
+impl Answer for Page {
+    type Input = ();
+    type Output = Result<Versioned<Vec<u8>>, Missing>;
+
+    ghost outputs = { λ _ _ _ _. ⊤ };
+
+    fn answer(&self, input: (), request: &Request) -> Result<Versioned<Vec<u8>>, Missing> {
+        page(self.is_stored)
+    }
+}
+
+#[cfg(test)]
+fn field_of(reply: &Reply, name: &[u8]) -> Vec<u8>
+    panics_only_if { ⊤ }
+{
+    for field in reply.head.fields.as_slice() {
+        if field.name.as_slice() == name {
+            return router::owned(field.value.as_slice());
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(test)]
+fn one(name: &[u8], value: &[u8]) -> Vec<Field>
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    ensures { result ≡ [ specs.field name.now value.now ] }
+{
+    also(Vec::new(), name, value)
+}
+
+#[cfg(test)]
+fn also(fields: Vec<Field>, name: &[u8], value: &[u8]) -> Vec<Field>
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    ensures { result ≡ fields ++ [ specs.field name.now value.now ] }
+{
+    let mut longer = fields;
+    longer.push(named(name, value));
+    longer
+}
+
+#[cfg(test)]
+fn asking_with(method: &[u8], target: &[u8], fields: Vec<Field>) -> Request
+    requires { specs.is_request_head (specs.request_head method.now target.now 1 1 fields) ≡ true }
+{
+    let head = RequestHead { method: router::owned(method), target: router::owned(target), major: 1, minor: 1, fields };
+    Request { head, body: Vec::new() }
+}
+
+#[cfg(test)]
+fn answered(is_stored: bool, asked: &Request) -> Reply
+    panics_only_if { ⊤ }
+{
+    let pages = Route::get(b"/page", With(Page { is_stored }), Route::post(b"/page", With(Page { is_stored }), End));
+    Revalidated(Router::new(pages)).respond(&mut (), asked)
+}
+
+#[cfg(test)]
+fn health_answered(asked: &Request) -> Reply
+    panics_only_if { ⊤ }
+{
+    Revalidated(Router::new(Route::get(b"/health", With(Health), End))).respond(&mut (), asked)
+}
+
+/// @req REQ-WEB-026
+#[test]
+fn a_client_with_the_same_version_gets_no_content()
+    panics_only_if { ⊤ }
+{
+    let first = answered(true, &asking_with(b"GET", b"/page", Vec::new()));
+    assert!(first.head.status == 200 && first.body.as_slice() == b"text");
+    assert!(field_of(&first, b"ETag").as_slice() == b"\"v1\"");
+    assert!(field_of(&first, b"Cache-Control").as_slice() == b"private, no-cache");
+    assert!(field_of(&first, b"Content-Type").as_slice() == b"application/octet-stream");
+    let same = answered(true, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v0\", W/\"v1\"")));
+    assert!(same.head.status == 304 && same.body.is_empty() && same.head.fields.len() == 2);
+    assert!(same.head.reason.as_slice() == b"Not Modified");
+    assert!(field_of(&same, b"ETag").as_slice() == b"\"v1\"");
+    assert!(field_of(&same, b"Cache-Control").as_slice() == b"private, no-cache");
+    assert!(answered(true, &asking_with(b"HEAD", b"/page", one(b"if-none-match", b"*"))).head.status == 304);
+}
+
+/// @req REQ-WEB-026
+#[test]
+fn any_other_reply_stays_as_it_is()
+    panics_only_if { ⊤ }
+{
+    assert!(answered(true, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v2\""))).head.status == 200);
+    assert!(answered(true, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"v1"))).head.status == 200);
+    assert!(answered(true, &asking_with(b"POST", b"/page", one(b"If-None-Match", b"\"v1\""))).head.status == 200);
+    assert!(health_answered(&asking_with(b"GET", b"/health", one(b"If-None-Match", b"*"))).head.status == 200);
+    assert!(answered(true, &asking_with(b"GET", b"/none", one(b"If-None-Match", b"*"))).head.status == 404);
+}
+
+/// @req REQ-WEB-026
+#[test]
+fn if_match_comes_before_if_none_match()
+    panics_only_if { ⊤ }
+{
+    let other = answered(false, &asking_with(b"GET", b"/page", also(one(b"If-None-Match", b"\"v1\""), b"If-Match", b"\"v2\"")));
+    assert!(other.head.status == 412 && field_of(&other, b"Cache-Control").as_slice() == b"no-store");
+    assert!(answered(false, &asking_with(b"GET", b"/page", also(one(b"If-None-Match", b"\"v1\""), b"If-Match", b"v1"))).head.status == 400);
+    let both = answered(false, &asking_with(b"GET", b"/page", also(one(b"If-None-Match", b"\"v1\""), b"If-Match", b"\"v1\"")));
+    assert!(both.head.status == 304 && field_of(&both, b"Cache-Control").as_slice() == b"no-store");
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Dated;
+
+#[cfg(test)]
+impl<J> Respond<J> for Dated {
+    ghost acts = { λ _ _ _ _ _. ⊤ };
+
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply {
+        let mut fields = Vec::new();
+        fields.push(Field { name: router::owned(b"ETag"), value: router::owned(b"\"v1\"") });
+        fields.push(Field { name: router::owned(b"Vary"), value: router::owned(b"Accept") });
+        fields.push(Field { name: router::owned(b"Content-Digest"), value: router::owned(b"sha-256=:AA==:") });
+        fields.push(Field { name: router::owned(b"Last-Modified"), value: router::owned(b"Sun, 27 Dec 2026 00:00:00 GMT") });
+        Reply { head: ResponseHead { status: 200, reason: Vec::new(), fields }, body: Vec::new() }
+    }
+}
+
+/// @req REQ-WEB-026
+#[test]
+fn a_date_that_decides_first_leaves_the_reply_alone()
+    panics_only_if { ⊤ }
+{
+    let service = Revalidated(Dated);
+    let same = service.respond(&mut (), &asking_with(b"GET", b"/", one(b"If-None-Match", b"\"v1\"")));
+    assert!(same.head.status == 304 && same.head.fields.len() == 3);
+    assert!(field_of(&same, b"Vary").as_slice() == b"Accept" && field_of(&same, b"Content-Digest").is_empty());
+    let unchanged = also(one(b"If-None-Match", b"\"v1\""), b"If-Unmodified-Since", b"Sat, 26 Dec 2026 00:00:00 GMT");
+    assert!(service.respond(&mut (), &asking_with(b"GET", b"/", unchanged)).head.status == 200);
+    let other = also(one(b"If-Match", b"\"v2\""), b"If-Unmodified-Since", b"Sat, 26 Dec 2026 00:00:00 GMT");
+    assert!(service.respond(&mut (), &asking_with(b"GET", b"/", other)).head.status == 412);
+}
+
+/// Replies with a version of its principal's own.
+#[cfg(test)]
+#[derive(Drop)]
+struct Profile;
+
+#[cfg(test)]
+impl Protected<u8> for Profile {
+    type Access = Keys;
+
+    ghost operation = { λ _. 0 };
+    ghost reads = { 0 };
+    ghost acts = { λ _ _ _ _ _ _ _ _. ⊤ };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn operation(&self) -> u8 {
+        0
+    }
+
+    fn handle(&self, last: &mut u8, control: &Keys, who: &u8, captures: &[Vec<u8>], request: &Request) -> Reply {
+        match EntityTag::weak(router::owned(b"one")) {
+            None => Status::not_found().into_reply(),
+            Some(tag) => Versioned::new(tag, router::owned(b"profile")).into_reply(),
+        }
+    }
+}
+
+/// @req REQ-WEB-008, REQ-WEB-026
+#[test]
+fn a_guarded_reply_is_revalidated_and_never_stored()
+    panics_only_if { ⊤ }
+{
+    let service = Revalidated(Router::new(Route::get(b"/me", Guard::new(Keys, Profile), End)));
+    let mut last = 0;
+    let stranger = service.respond(&mut last, &asking_with(b"GET", b"/me", one(b"If-None-Match", b"\"one\"")));
+    assert!(stranger.head.status == 401);
+    let first = service.respond(&mut last, &asking_with(b"GET", b"/me", one(b"Authorization", b"Bearer s3cret")));
+    assert!(first.head.status == 200 && field_of(&first, b"Cache-Control").as_slice() == b"no-store");
+    let again = also(one(b"Authorization", b"Bearer s3cret"), b"If-None-Match", b"\"one\"");
+    let same = service.respond(&mut last, &asking_with(b"GET", b"/me", again));
+    assert!(same.head.status == 304 && field_of(&same, b"Cache-Control").as_slice() == b"no-store");
+    assert!(field_of(&same, b"ETag").as_slice() == b"W/\"one\"");
+}
+
+#[cfg(test)]
+fn pages() -> Router<(), Route<(), With<Page>, End>> {
+    Router::new(Route::get(b"/page", With(Page { is_stored: true }), End))
+}
+
+#[cfg(test)]
+fn one_origin() -> CorsPolicy
+    ensures { specs.is_cors_policy result ≡ true }
+{
+    let mut origins = Vec::new();
+    origins.push(router::owned(b"https://rill.test"));
+    CorsPolicy {
+        origins,
+        methods: router::owned(b"GET"),
+        headers: router::owned(b"If-Match, If-None-Match"),
+        exposed: router::owned(b"ETag"),
+        credentials: false,
+        max_age: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+fn script_gets(is_inside: bool, name: &[u8], value: &[u8]) -> Reply
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    panics_only_if { ⊤ }
+{
+    let asked = asking_with(b"GET", b"/page", also(one(b"Origin", b"https://rill.test"), name, value));
+    if is_inside {
+        Cors::new(one_origin(), Revalidated(pages())).respond(&mut (), &asked)
+    } else {
+        Revalidated(Cors::new(one_origin(), pages())).respond(&mut (), &asked)
+    }
+}
+
+#[cfg(test)]
+fn script_may_ask(is_inside: bool) -> bool
+    panics_only_if { ⊤ }
+{
+    let from = also(one(b"Origin", b"https://rill.test"), b"Access-Control-Request-Method", b"GET");
+    let asked = asking_with(b"OPTIONS", b"/page", also(from, b"Access-Control-Request-Headers", b"if-none-match"));
+    let reply = if is_inside {
+        Cors::new(one_origin(), Revalidated(pages())).respond(&mut (), &asked)
+    } else {
+        Revalidated(Cors::new(one_origin(), pages())).respond(&mut (), &asked)
+    };
+    reply.head.status == 204 && field_of(&reply, b"Access-Control-Allow-Headers").as_slice() == b"If-Match, If-None-Match"
+}
+
+/// @req REQ-WEB-013, REQ-WEB-026
+#[test]
+fn a_script_may_ask_with_a_version()
+    panics_only_if { ⊤ }
+{
+    assert!(script_may_ask(true) && script_may_ask(false));
+}
+
+/// @req REQ-WEB-013, REQ-WEB-026
+#[test]
+fn a_script_reads_every_reply_of_revalidated_only_inside_cors()
+    panics_only_if { ⊤ }
+{
+    let kept = script_gets(true, b"If-None-Match", b"\"v1\"");
+    assert!(kept.head.status == 304 && field_of(&kept, b"Vary").as_slice() == b"Origin");
+    assert!(field_of(&kept, b"Access-Control-Allow-Origin").as_slice() == b"https://rill.test");
+    assert!(field_of(&kept, b"Access-Control-Expose-Headers").as_slice() == b"ETag");
+    let refused = script_gets(true, b"If-Match", b"\"v2\"");
+    assert!(refused.head.status == 412 && field_of(&refused, b"Access-Control-Allow-Origin").as_slice() == b"https://rill.test");
+    let kept = script_gets(false, b"If-None-Match", b"\"v1\"");
+    assert!(kept.head.status == 304 && field_of(&kept, b"Vary").as_slice() == b"Origin");
+    assert!(field_of(&kept, b"Access-Control-Allow-Origin").as_slice() == b"https://rill.test");
+    let refused = script_gets(false, b"If-Match", b"\"v2\"");
+    assert!(refused.head.status == 412 && field_of(&refused, b"Access-Control-Allow-Origin").is_empty());
+}
+
+/// @req REQ-NFR-004, REQ-WEB-026
+#[test]
+fn metrics_count_what_the_client_gets_if_they_are_outside()
+    panics_only_if { ⊤ }
+{
+    let same = asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v1\""));
+    let outer = Metered(Revalidated(pages()));
+    let mut metrics = Metrics::new(());
+    assert!(outer.respond(&mut metrics, &same).head.status == 304);
+    assert!(metrics.tally.redirections == 1 && metrics.tally.successes == 0);
+}
+
+#[cfg(test)]
+fn metered_inside(metrics: &mut Metrics<()>, asked: &Request) -> u16
+    panics_only_if { ⊤ }
+{
+    Revalidated(Metered(pages())).respond(metrics, asked).head.status
+}
+
+/// @req REQ-NFR-004, REQ-WEB-026
+#[test]
+fn metrics_count_what_the_router_gives_if_they_are_inside()
+    panics_only_if { ⊤ }
+{
+    let mut metrics = Metrics::new(());
+    assert!(metered_inside(&mut metrics, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v1\""))) == 304);
+    assert!(metrics.tally.redirections == 0 && metrics.tally.successes == 1);
+    assert!(metered_inside(&mut metrics, &asking_with(b"GET", b"/metrics", one(b"If-None-Match", b"*"))) == 200);
+}
+
+/// Asks once, and then replies with a version.
+#[cfg(test)]
+#[derive(Drop)]
+struct Fetched;
+
+#[cfg(test)]
+impl<J> asking::Ask<J, u64, u64> for Fetched {
+    type Input = Number;
+    type Output = Result<Versioned<Vec<u8>>, Missing>;
+    type Waiting = ();
+
+    ghost poses = { λ _ n _ turns before question after. (turns ≡ []) × (question ≡ n) × (after ≡ before) };
+    ghost outputs = { λ _ _ _ _ before _ after. after ≡ before };
+    ghost waits = { λ _ _ _ _ before _. before ≡ [] };
+
+    fn begin(&self, journal: &mut J, input: Number, request: &Request) -> asking::Turn<u64, (), Result<Versioned<Vec<u8>>, Missing>> {
+        let Number(n) = input;
+        asking::Turn::Poses(n, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> asking::Turn<u64, (), Result<Versioned<Vec<u8>>, Missing>> {
+        asking::Turn::Gives(page(true))
+    }
+}
+
+#[cfg(test)]
+fn fetched(name: &[u8], value: &[u8], most: usize) -> u16
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    panics_only_if { ⊤ }
+{
+    let router = asking::Router::new(asking::Route::get(b"/page/{n}", asking::Asking(Fetched), End));
+    let service = Cors::new(one_origin(), Revalidated(router));
+    match consult(&service, &mut (), &asking_with(b"GET", b"/page/1", one(name, value)), &mut Doubling(0), most) {
+        None => 0,
+        Some(reply) => reply.head.status,
+    }
+}
+
+/// @req REQ-WEB-013, REQ-WEB-026
+#[test]
+fn a_reply_after_a_question_is_revalidated()
+    panics_only_if { ⊤ }
+{
+    assert!(fetched(b"If-None-Match", b"\"v1\"", 0) == 0);
+    assert!(fetched(b"If-None-Match", b"\"v1\"", 1) == 304);
+    assert!(fetched(b"If-None-Match", b"\"v2\"", 1) == 200);
+    assert!(fetched(b"If-Match", b"\"v2\"", 1) == 412);
+}
+
+/// @req REQ-NFR-004, REQ-WEB-026
+#[test]
+fn metrics_count_what_a_client_gets_after_a_question()
+    panics_only_if { ⊤ }
+{
+    let service = Metered(Revalidated(asking::Router::new(asking::Route::get(b"/page/{n}", asking::Asking(Fetched), End))));
+    let mut metrics = Metrics::new(());
+    let asked = asking_with(b"GET", b"/page/1", one(b"If-None-Match", b"\"v1\""));
+    let reply = consult(&service, &mut metrics, &asked, &mut Doubling(0), 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 304));
+    assert!(metrics.tally.redirections == 1 && metrics.tally.successes == 0);
+}
+
+/// What an application set up: a text that is shared, and a number that is copied.
+#[cfg(test)]
+#[derive(Drop)]
+struct Settings {
+    name: Arc<Vec<u8>>,
+    most: u64,
+}
+
+#[cfg(test)]
+impl Holds<Arc<Vec<u8>>> for Settings {
+    ghost held = { λ settings. settings.name };
+
+    fn held(&self) -> Arc<Vec<u8>> {
+        self.name.clone()
+    }
+}
+
+#[cfg(test)]
+impl Holds<u64> for Settings {
+    ghost held = { λ settings. settings.most };
+
+    fn held(&self) -> u64 {
+        self.most
+    }
+}
+
+#[cfg(test)]
+fn settings(name: &[u8], most: u64) -> Settings
+    ensures { result ≡ record { name = name.now; most = most } }
+{
+    Settings { name: Arc::new(router::owned(name)), most }
+}
+
+/// Gives the name that it was set up with.
+#[cfg(test)]
+#[derive(Drop)]
+struct Name;
+
+#[cfg(test)]
+impl Answer for Name {
+    type Input = State<Arc<Vec<u8>>>;
+    type Output = Vec<u8>;
+
+    ghost outputs = { λ _ name _ output. output ≡ name };
+
+    fn answer(&self, input: State<Arc<Vec<u8>>>, request: &Request) -> Vec<u8> {
+        let State(name) = input;
+        router::owned(name.as_slice())
+    }
+}
+
+/// Puts a number in the journal if it isn't more than the most, and gives the name.
+#[cfg(test)]
+#[derive(Drop)]
+struct Put;
+
+#[cfg(test)]
+impl Track<u64> for Put {
+    type Input = (State<Arc<Vec<u8>>>, (State<u64>, Path<u64>));
+    type Output = Vec<u8>;
+
+    ghost outputs = {
+        λ _ input _ before output after.
+          let (name, (most, n)) = input in (output ≡ name) × (after ≡ cond (leb n most) n before)
+    };
+
+    fn answer(&self, last: &mut u64, input: (State<Arc<Vec<u8>>>, (State<u64>, Path<u64>)), request: &Request) -> Vec<u8> {
+        let (State(name), (State(most), Path(n))) = input;
+        if n <= most {
+            *last = n;
+        }
+        router::owned(name.as_slice())
+    }
+}
+
+/// Asks about the number that it was set up with.
+#[cfg(test)]
+#[derive(Drop)]
+struct AskMost;
+
+#[cfg(test)]
+impl<J> asking::Ask<J, u64, u64> for AskMost {
+    type Input = State<u64>;
+    type Output = Vec<u8>;
+    type Waiting = ();
+
+    ghost poses = { λ _ most _ turns before question after. (turns ≡ []) × (question ≡ most) × (after ≡ before) };
+    ghost outputs = {
+        λ _ _ _ turns before body after. elim turns [ [] ↦ ⊥ | turn ∷ _ ↦ (body ≡ [ turn.1 % 256 ]) × (after ≡ before) ]
+    };
+    ghost waits = { λ _ _ _ _ before _. before ≡ [] };
+
+    fn begin(&self, journal: &mut J, input: State<u64>, request: &Request) -> asking::Turn<u64, (), Vec<u8>> {
+        let State(most) = input;
+        asking::Turn::Poses(most, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> asking::Turn<u64, (), Vec<u8>> {
+        let mut body = Vec::new();
+        body.push((told % 256) as u8);
+        asking::Turn::Gives(body)
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-008
+#[test]
+fn hands_a_handler_what_the_application_set_up()
+    panics_only_if { ⊤ }
+{
+    let one = settings(b"one", 5);
+    let two = settings(b"two", 9);
+    let named_two = Route::get(b"/two", With(Sharing(&two, Name)), End);
+    let named_one = Route::get(b"/one", With(Sharing(&one, Name)), named_two);
+    let router = Router::new(Route::put(b"/last/{n}", Tracking(Sharing(&one, Put)), named_one));
+    let mut last = 0;
+    assert!(router.respond(&mut last, &request(b"GET", b"/one")).body.as_slice() == b"one");
+    assert!(router.respond(&mut last, &request(b"GET", b"/two")).body.as_slice() == b"two");
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/5")).body.as_slice() == b"one" && last == 5);
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/6")).body.as_slice() == b"one" && last == 5);
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/x")).head.status == 400 && last == 5);
+}
+
+/// @req REQ-WEB-003, REQ-WEB-004
+#[test]
+fn hands_a_handler_that_asks_what_the_application_set_up()
+    panics_only_if { ⊤ }
+{
+    let routes = asking::Route::get(b"/most", asking::Asking(Sharing(settings(b"", 21), AskMost)), End);
+    let mut source = Doubling(0);
+    let reply = consult(&asking::Router::new(routes), &mut (), &request(b"GET", b"/most"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200 && reply.body.as_slice() == &[42]));
+}
+
+/// An access that also holds what the application set up for the handlers behind it.
+#[cfg(test)]
+#[derive(Drop)]
+struct Office<A> {
+    access: A,
+    settings: Settings,
+}
+
+#[cfg(test)]
+impl<A: Access> Access for Office<A> {
+    type Principal = A::Principal;
+    type Operation = A::Operation;
+
+    ghost authenticated = { λ office. A-Access.authenticated office.access };
+    ghost permits = { λ office. A-Access.permits office.access };
+    ghost denial = { λ office. A-Access.denial office.access };
+    ghost challenge = { λ office. A-Access.challenge office.access };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<A::Principal> {
+        self.access.authenticate(head)
+    }
+
+    fn permits(&self, who: &A::Principal, operation: &A::Operation, captures: &[Vec<u8>], request: &Request) -> bool {
+        self.access.permits(who, operation, captures, request)
+    }
+
+    fn denial(&self, who: &A::Principal, request: &Request) -> Option<Vec<u8>> {
+        self.access.denial(who, request)
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        self.access.challenge(head)
+    }
+}
+
+#[cfg(test)]
+impl<A: Access> Holds<u64> for Office<A> {
+    ghost held = { λ office. office.settings.most };
+
+    fn held(&self) -> u64 {
+        self.settings.held()
+    }
+}
+
+/// Puts the number of its access value in the journal.
+#[cfg(test)]
+#[derive(Drop)]
+struct Reset;
+
+#[cfg(test)]
+impl Protected<u64> for Reset {
+    type Access = Office<Keys>;
+
+    ghost operation = { λ _. 0 };
+    ghost reads = { 0 };
+    ghost acts = { λ _ office _ _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ office.settings.most) };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn operation(&self) -> u8 {
+        0
+    }
+
+    fn handle(&self, last: &mut u64, control: &Office<Keys>, who: &u8, captures: &[Vec<u8>], request: &Request) -> Reply {
+        *last = control.held();
+        Status::no_content().into_reply()
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-011
+#[test]
+fn a_protected_handler_takes_what_its_access_value_holds()
+    panics_only_if { ⊤ }
+{
+    let office = Office { access: Keys, settings: settings(b"", 7) };
+    let router = Router::new(Behind::new(office, Secured::get(b"/reset", Reset, End), End));
+    let mut last = 0;
+    assert!(router.respond(&mut last, &request(b"GET", b"/reset")).head.status == 401 && last == 0);
+    let mut allowed = request(b"GET", b"/reset");
+    allowed.head.fields.push(named(b"Authorization", b"Bearer s3cret"));
+    assert!(router.respond(&mut last, &allowed).head.status == 204 && last == 7);
 }
