@@ -1,0 +1,371 @@
+//! Handlers that are `async fn`s, with the questions and answers of `rill-server`.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use rill_db::{Statement, Table, insert};
+use rill_db::transaction::{Isolation, begin, commit, has_begun};
+use rill_server::{Config, Link, Question, Told, run_asking};
+use rill_web::End;
+use rill_web::asking::{Asking, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
+
+use rill_db::query::{Answer, Rows};
+use rill_db::Status;
+use rill_http::{Reply, Request, RequestHead, Source, consult};
+use std::cell::Cell;
+use std::future::{Future, pending};
+use std::task::{Context, Waker};
+
+/// Begins a transaction, and commits it only if it began. The reply says whether it did.
+/// @req REQ-WEB-004, REQ-WEB-008
+#[derive(Drop)]
+pub struct Probe;
+
+impl Policy for Probe {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+
+    ghost asks = { specs.asks_probe };
+    ghost gives = { specs.gives_probe };
+}
+
+fn plainly(statement: Statement) -> Question
+    ensures { result ≡ specs.plainly statement }
+{
+    Question { statement, limit: 0 }
+}
+
+fn is_begun(told: &Told) -> bool
+    ensures { result ≡ specs.is_begun told.now }
+{
+    match told {
+        Ok((answer, status)) => has_begun(answer, *status),
+        Err(_) => false,
+    }
+}
+
+pub async fn probe(start: Start<Probe>) -> Replied<Probe>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let told = talk.ask(plainly(begin(Isolation::Serializable))).await;
+    if !is_begun(&told) {
+        return talk.reply(b"0".to_vec());
+    }
+    let _ = talk.ask(plainly(commit())).await;
+    talk.reply(b"1".to_vec())
+}
+
+#[derive(Drop)]
+pub struct Unruled;
+
+impl Policy for Unruled {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+}
+
+pub async fn waits_for_nobody(start: Start<Unruled>) -> Replied<Unruled> {
+    let ((), talk) = start.begin();
+    pending::<()>().await;
+    talk.reply(b"1".to_vec())
+}
+
+#[derive(Drop)]
+pub struct Abandoned;
+
+impl Policy for Abandoned {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+}
+
+/// Serves the probe, and never panics.
+/// @req REQ-APP-004
+#[partial]
+#[never_panics]
+pub fn serve(config: &Config, link: Link, port: u16) -> u8
+    requires { (specs.is_config config.now ≡ true) × specs.IsConfigured (Some link) config.now.database × specs.IsUnopened (Some link) }
+    ensures { result ≡ 1 }
+    always io { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| probe(start))), End));
+    let mut link = Some(link);
+    let code = run_asking(config, &router, &mut (), &mut link, port);
+    if let Some(link) = link {
+        link.close();
+    }
+    code
+}
+
+#[partial]
+fn poll_once<F: Future<Output = Told> + Drop>(future: F)
+    requires { specs.Waits_calmly F-Future F-Drop future }
+    ensures { F-Future.reaches future future Poll.Pending → (now : F) × (last : _) × F-Future.reaches future now last × F-Drop.dropped now }
+    panics_only_if { ⊥ }
+{
+    let mut future = Box::pin(future);
+    let _ = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+}
+
+/// Asks, and doesn't wait for the answer: nothing is open afterwards, or this question.
+/// @req REQ-RT-008
+#[partial]
+pub fn give_up(talk: &mut Talk<Abandoned>, question: Question)
+    requires { talk.old.0.1 ≡ None }
+    ensures { (talk.new.0.1 ≡ None) ⊎ (talk.new.0.1 ≡ Some question) }
+{
+    poll_once(talk.ask(question));
+}
+
+#[partial]
+pub async fn drops_its_question(start: Start<Abandoned>) -> Replied<Abandoned> {
+    let ((), mut talk) = start.begin();
+    give_up(&mut talk, plainly(commit()));
+    loop {
+        pending::<()>().await;
+    }
+}
+
+#[derive(Drop, rill_db::Row)]
+pub struct Word {
+    pub text: String,
+}
+
+impl Table for Word {
+    ghost name = { specs.word_table };
+    ghost sound = { refl };
+
+    fn name() -> &'static str {
+        "word"
+    }
+}
+
+fn keep(text: &str, limit: u32) -> Question
+    panics_only_if { ⊥ }
+{
+    Question { statement: insert(Word { text: String::from(text) }), limit }
+}
+
+/// Says of each answer whether it is that a transaction began.
+pub async fn asks_twice(start: Start<Abandoned>) -> Replied<Abandoned> {
+    let ((), mut talk) = start.begin();
+    let first = talk.ask(keep("a", 1)).await;
+    let second = talk.ask(keep("b", 2)).await;
+    let output = match (is_begun(&first), is_begun(&second)) {
+        (true, false) => b"first".to_vec(),
+        (false, true) => b"second".to_vec(),
+        _ => b"alike".to_vec(),
+    };
+    talk.reply(output)
+}
+
+type Kept = Cell<Option<Replied<Abandoned>>>;
+
+/// Replies, but ends with the `Replied` of the call before. The first call has none and waits. Each call's reply is its own.
+#[partial]
+pub async fn swaps_its_reply(start: Start<Abandoned>, kept: &Kept) -> Replied<Abandoned> {
+    let ((), talk) = start.begin();
+    let earlier = kept.replace(None);
+    let output = if earlier.is_some() { b"2".to_vec() } else { b"1".to_vec() };
+    kept.set(Some(talk.reply(output)));
+    if let Some(earlier) = earlier {
+        return earlier;
+    }
+    loop {
+        pending::<()>().await;
+    }
+}
+
+/// Ends with the `Replied` of the call before, and has not replied. The first call replies, and waits.
+#[partial]
+pub async fn passes_on_a_reply(start: Start<Abandoned>, kept: &Kept) -> Replied<Abandoned> {
+    if let Some(earlier) = kept.replace(None) {
+        return earlier;
+    }
+    let ((), talk) = start.begin();
+    kept.set(Some(talk.reply(b"1".to_vec())));
+    loop {
+        pending::<()>().await;
+    }
+}
+
+/// A database that keeps the questions, and begins transactions or not.
+#[derive(Drop)]
+pub struct Database {
+    begins: bool,
+    asked: Vec<Question>,
+}
+
+impl Source<Question, Told> for Database {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: Question) -> Told {
+        self.asked.push(question);
+        let (tag, status) = if self.begins && self.asked.len() == 1 { (b"BEGIN".to_vec(), Status::Open) } else { (Vec::new(), Status::Idle) };
+        Ok((Answer::Table(Rows { columns: Vec::new(), rows: Vec::new(), tag, is_cut: false }), status))
+    }
+}
+
+fn request() -> Request {
+    Request {
+        head: RequestHead { method: b"GET".to_vec(), target: b"/".to_vec(), major: 1, minor: 1, fields: Vec::new() },
+        body: Vec::new(),
+    }
+}
+
+#[partial]
+pub fn consult_probe(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| probe(start))), End));
+    consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_waiting(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| waits_for_nobody(start))), End));
+    consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_dropping(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| drops_its_question(start))), End));
+    consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_repeating(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| asks_twice(start))), End));
+    consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_swapping_twice(database: &mut Database) -> (Option<Reply>, Option<Reply>)
+    panics_only_if { ⊤ }
+{
+    let kept = Cell::new(None);
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| swaps_its_reply(start, &kept))), End));
+    let first = consult(&router, &mut (), &request(), database, 3);
+    (first, consult(&router, &mut (), &request(), database, 3))
+}
+
+#[partial]
+pub fn consult_passing_on_twice(database: &mut Database) -> (Option<Reply>, Option<Reply>)
+    panics_only_if { ⊤ }
+{
+    let kept = Cell::new(None);
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| passes_on_a_reply(start, &kept))), End));
+    let first = consult(&router, &mut (), &request(), database, 3);
+    (first, consult(&router, &mut (), &request(), database, 3))
+}
+
+#[cfg(test)]
+fn is_reply(reply: &Option<Reply>, status: u16, body: &[u8]) -> bool {
+    match reply {
+        Some(reply) => reply.head.status == status && reply.body.as_slice() == body,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+fn is_keeping(question: &Question, text: &str, limit: u32) -> bool {
+    match question.statement.arguments() {
+        [Some(argument)] => argument.as_str() == text && question.limit == limit,
+        _ => false,
+    }
+}
+
+/// @req REQ-WEB-004
+#[test]
+#[partial]
+fn commits_what_it_began()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_probe(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(database.asked.len() == 2);
+    assert!(database.asked[0].statement.text() == "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    assert!(database.asked[1].statement.text() == "COMMIT");
+}
+
+/// @req REQ-WEB-004
+#[test]
+#[partial]
+fn ends_after_a_transaction_that_did_not_begin()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: false, asked: Vec::new() };
+    let reply = consult_probe(&mut database);
+    assert!(is_reply(&reply, 200, b"0"));
+    assert!(database.asked.len() == 1);
+}
+
+/// @req REQ-WEB-004
+#[test]
+#[partial]
+fn fails_a_handler_that_waits_for_something_else()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_waiting(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 500));
+    assert!(database.asked.is_empty());
+}
+
+/// @req REQ-WEB-004, REQ-RT-008
+#[test]
+#[partial]
+fn may_ask_a_question_that_its_handler_dropped()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_dropping(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 500));
+    assert!(database.asked.len() == 1);
+}
+
+/// @req REQ-WEB-004
+#[test]
+#[partial]
+fn passes_on_each_question_and_each_answer()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_repeating(&mut database);
+    assert!(is_reply(&reply, 200, b"first"));
+    assert!(database.asked.len() == 2);
+    assert!(is_keeping(&database.asked[0], "a", 1));
+    assert!(is_keeping(&database.asked[1], "b", 2));
+    assert!(database.asked[0].statement.text() == database.asked[1].statement.text());
+}
+
+/// @req REQ-WEB-004
+#[test]
+#[partial]
+fn gives_what_was_replied_through_its_own_talk()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let (first, second) = consult_swapping_twice(&mut database);
+    assert!(matches!(first, Some(reply) if reply.head.status == 500));
+    assert!(is_reply(&second, 200, b"2"));
+    let (first, second) = consult_passing_on_twice(&mut database);
+    assert!(matches!(first, Some(reply) if reply.head.status == 500));
+    assert!(matches!(second, Some(reply) if reply.head.status == 500));
+}
