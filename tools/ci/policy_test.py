@@ -57,11 +57,14 @@ class PolicyTest(unittest.TestCase):
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
         self.check(policy.test_problems, source, passing=[
-            "fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}"
+            "fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}",
+            "#[test::skip] fn a() {}", "#[cfg_attr] #[cfg_attr()] fn a() {}"
         ], failing=[
             "#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}",
             "#[cfg_attr({}test{}, inline, test)] fn a() {{}}".format("all(" * 9, ")" * 9), "#[cfg_attr(test, cfg_attr(unix, test))] fn a() {}",
-            "#[doc(a[b])] #[inline] #[test] fn a() {}", "$(#[$a:meta])* #[test] fn a() {}"
+            "#[doc(a[b])] #[inline] #[test] fn a() {}", "$(#[$a:meta])* #[test] fn a() {}",
+            "#[cfg(test)\n#[test] fn a() {}", "mod b { #[cfg(test] #[test] fn a() {} }", "#[inline] #[cfg(test #[test] fn a() {}",
+            "#[{}test{}] fn a() {{}}".format("cfg_attr(a, " * 1100, ")" * 1100)
         ])
         for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))

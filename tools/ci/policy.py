@@ -55,7 +55,7 @@ BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
 ATTRIBUTE = re.compile(r"\s*#\s*!?\s*\[")
-ATTRIBUTE_NAME = re.compile(r"\s*(?:r#)?(\w*)\s*")
+ATTRIBUTE_NAME = re.compile(r"\s*(?:r#)?(\w*(?:\s*::\s*\w+)*)\s*")
 FUNCTION = re.compile(r"\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*fn\s+(?:r#)?(\w+)")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
@@ -444,36 +444,43 @@ def crates_of(build_file, tested):
 
 
 def parts_of(code, start):
-    """What is between the commas in the brackets that open here, and where the code goes on."""
-    depth, begin, parts = 0, start + 1, []
+    """What is between the commas in the brackets that open here, and where the code goes on, or None if they don't close."""
+    closing, begin, parts = [], start + 1, []
     for index in range(start, len(code)):
-        depth += (code[index] in "([{") - (code[index] in ")]}")
-        if depth == 0 or depth == 1 and code[index] == ",":
+        character = code[index]
+        if character in "([{":
+            closing.append(")]}"["([{".index(character)])
+        elif character in ")]}" and character != closing.pop():
+            return None
+        if not closing or len(closing) == 1 and character == ",":
             parts.append(code[begin:index])
             begin = index + 1
-        if depth == 0:
+        if not closing:
             return parts, index + 1
-    return parts, len(code)
+    return None
 
 
 def names_of(attribute):
     """The name of an attribute, or for a `cfg_attr` those of the attributes that it may give."""
-    name = ATTRIBUTE_NAME.match(attribute)
-    if name[1] != "cfg_attr":
-        return {name[1]}
-    return set().union(*map(names_of, parts_of(attribute, name.end())[0][1:]))
+    names, waiting = set(), [attribute]
+    while waiting:
+        each = waiting.pop()
+        name = ATTRIBUTE_NAME.match(each)
+        if name[1] == "cfg_attr" and each[name.end():]:
+            waiting += parts_of(each, name.end())[0][1:]
+        else:
+            names.add(name[1])
+    return names
 
 
 def marked(code):
-    """The names of the attributes that stand before one item, and where that starts."""
+    """The names of the attributes that stand before one item, and where that starts. Behind an attribute that doesn't close
+    it goes on, since the compiler may never see this file."""
     end = 0
-    while True:
-        first = attribute = ATTRIBUTE.search(code, end)
-        if not first:
-            return
-        names = set()
-        while attribute:
-            _, end = parts_of(code, attribute.end() - 1)
+    while first := ATTRIBUTE.search(code, end):
+        names, attribute, end = set(), first, first.end()
+        while attribute and (closed := parts_of(code, attribute.end() - 1)):
+            end = closed[1]
             names |= names_of(code[attribute.end():end - 1])
             attribute = ATTRIBUTE.match(code, end)
         yield names, end
