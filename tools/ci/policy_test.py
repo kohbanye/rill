@@ -56,20 +56,27 @@ class PolicyTest(unittest.TestCase):
         build_file.parent.mkdir(parents=True)
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
-        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}"])
+        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}"])
         for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
             self.check(policy.test_problems, source, **{"failing" if count else "passing": texts})
         build_file.write_text('rattle_binary(name = "a")')
-        below = self.root / "apps/a/tests/BUILD"
-        below.parent.mkdir()
+        below = self.root / "tests/a/BUILD"
+        below.parent.mkdir(parents=True)
         for crate, count in (("//apps/a", 0), ("@rill//apps/a:a", 0), (":a", 1)):
             below.write_text('rattle_test(name = "a_test", crate = "{}")'.format(crate))
-            for packages in (None, ["apps/a"], ["apps/a", "apps/a/tests"]):
+            for packages in (None, ["apps/a"]):
                 self.check(lambda: policy.test_problems(packages), source, **{"failing" if count else "passing": texts})
         build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = ":a")')
         self.check(policy.test_problems, source, passing=["// #[ignore]"], failing=["#[test]\n#[ignore]\nfn a() {}", '#[ignore = "slow"] fn a() {}'])
+
+    def test_refuses_a_build_file_that_it_can_not_read(self):
+        self.check(policy.rule_problems, "apps/a/BUILD", failing=["rattle_binary("])
+        unfinished = self.root / "tests/a/BUILD"
+        unfinished.parent.mkdir(parents=True)
+        unfinished.write_text("rattle_test(")
+        self.assertEqual(list(policy.test_problems(["apps/a"])), [])
 
     def test_names_the_line(self):
         source = self.root / "packages/low/src/a.rt"

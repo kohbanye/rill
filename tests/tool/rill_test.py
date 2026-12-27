@@ -73,7 +73,7 @@ class ToolTest(unittest.TestCase):
         log = self.programs / "test.log"
         log.write_text("\n".join(lines))
         files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
-        return json.dumps({"id": {"testResult": {"label": package + ":shop_test"}}, "testResult": {"testActionOutput": files}})
+        return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"testActionOutput": files}})
 
     def says(self, name, packages=(), tests=""):
         self.answer(**{
@@ -214,7 +214,11 @@ class VerifyTest(ToolTest):
         results = [self.results("ok      a::works", package="//" + package) for package in packages]
         self.fail("test", "\n".join(results), 0)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
-        self.fail("test", "\n".join([results[0]] * 2), 0)
+        again = application / "one/checks/BUILD"
+        again.parent.mkdir()
+        again.write_text('rattle_test(name = "a_test", crate = "//apps/shop/one:a")\n')
+        self.says("shop", packages=[*packages, "apps/shop/one/checks"], tests="//apps/shop/one:a_test")
+        self.fail("test", "\n".join([results[0], self.results("ok      a::works", package="//apps/shop/one/checks")]), 0)
         self.assertRefused(self.rill("verify", "shop"), "apps/shop/two/src/lib.rt: works")
 
     def test_refuses_files_that_change_meanwhile(self):
@@ -223,6 +227,11 @@ class VerifyTest(ToolTest):
         for file in ("specs/Lib.antt", "new/BUILD.bazel"):
             (self.programs / "saved").write_text(str(application / file))
             self.assertRefused(self.rill("verify", "shop"), "shop is NOT verified: its files changed meanwhile")
+
+    def test_takes_a_build_file_of_either_name(self):
+        application = self.make()
+        (application / "BUILD.bazel").rename(application / "BUILD")
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
 
     def test_refuses_a_change_that_is_taken_back(self):
         application = self.make()
@@ -253,7 +262,7 @@ class VerifyTest(ToolTest):
             ("src/main.rt", "    always io", "    requires io", "`always` clause"),
             ("src/main.rt", "fn main()", "fn main() -> always { 7 }\nfn other()", "`always` clause"),
             ("src/main.rt", "fn main()", 'extern "C" { fn exit(); }\nfn main()', "foreign code"),
-            ("src/main.rt", "fn main()", "#[test]\nfn a() {}\n\nfn main()", "has no rattle_test"),
+            ("src/main.rt", "fn main()", "#[test]\nfn a() {}\n\nfn main()", "there is no rattle_test"),
         ):
             with self.subTest(new):
                 application = self.make()
@@ -279,7 +288,7 @@ class VerifyTest(ToolTest):
         self.assertRefused(self.rill("verify", "shop"), "linked: is a link to a folder")
         application.rename(self.root / "shop")
         application.symlink_to(self.root / "shop")
-        self.assertRefused(self.rill("verify", "shop"), "there is no apps/shop/BUILD.bazel")
+        self.assertRefused(self.rill("verify", "shop"), "there is no BUILD.bazel in apps/shop")
 
     def test_refuses_a_package_that_bazel_does_not_see(self):
         application = self.make()
@@ -360,7 +369,7 @@ class VerifyTest(ToolTest):
     def test_says_what_is_missing(self):
         self.assertRefused(self.rill("verify"), "no application")
         self.assertRefused(self.rill("verify", ""), "is no name")
-        self.assertRefused(self.rill("verify", "shop"), "there is no apps/shop/BUILD.bazel")
+        self.assertRefused(self.rill("verify", "shop"), "there is no BUILD.bazel in apps/shop")
         self.make()
         python = Path(shutil.which("python3")).resolve()
         only_python = self.programs.parent / "only"

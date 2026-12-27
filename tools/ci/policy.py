@@ -54,7 +54,7 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
-TEST = re.compile(r"#\s*\[\s*test\s*\]")
+TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\([^\]]*,\s*test\s*\))\s*\]")
 IGNORED = re.compile(r"#\s*\[\s*ignore\b")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
@@ -118,7 +118,12 @@ def link_problems(packages=None):
 def rules_of(build_file):
     """The line and arguments of each rule in a build file, where the arguments are None if this can't check the statement.
     Starlark's calls and literals are also Python's."""
-    for statement in ast.parse(build_file.read_text(encoding="utf-8")).body:
+    try:
+        statements = ast.parse(build_file.read_text(encoding="utf-8")).body
+    except SyntaxError as error:
+        yield error.lineno, None
+        return
+    for statement in statements:
         call = statement.value if isinstance(statement, ast.Expr) else None
         name = call.func.id if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) else None
         try:
@@ -431,14 +436,13 @@ def crates_of(build_file, tested):
 
 def test_problems(packages=None):
     """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
-    near = [file for folder in packages or ["."] for file in files_under(folder, lambda p: p.name in BUILD_FILES)]
-    tested = set().union(*(crates_of(file, True) for file in near))
+    tested = set().union(*(crates_of(file, True) for file in chosen(lambda p: p.name in BUILD_FILES)))
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         is_tested = tested & crates_of(build_file, False)
         for source in sorted(files_of(build_file.parent.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
             code, path = code_of(source), source.relative_to(ROOT)
             if TEST.search(code) and not is_tested:
-                yield "{}: has a test, but {} or a package below has no rattle_test of its crate".format(path, build_file.relative_to(ROOT))
+                yield "{}: has a test, but there is no rattle_test of a crate in {}".format(path, build_file.relative_to(ROOT))
             if IGNORED.search(code):
                 yield "{}: `#[ignore]` leaves out a test".format(path)
 
