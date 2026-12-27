@@ -26,10 +26,17 @@ libraries=$(bazel query --order_output=deps "deps($target) intersect (set($used)
 direct=$(bazel query "labels(deps, $target)")
 main=$(bazel query "labels(root, $target)")
 main=${main#//}
+rule=$(bazel query --output=build "$target")
+sizes=()
+for size in stack_size table_space; do
+  bytes=$(sed -n "s/^  $size = \"\(.*\)\",\$/\1/p" <<< "$rule")
+  [ -z "$bytes" ] || sizes+=("--${size/_/-}" "$bytes")
+done
 read -r -d "" -a libraries <<< "$libraries" || true
 read -r -d "" -a direct <<< "$direct" || true
 
-bazel build --output_groups=code "${standard[@]/#/@rattle//library/}" "${libraries[@]}"
+# Settings of the user must not leave out this build, or it would link what an earlier one has made.
+bazel build --build --analyze --build_tag_filters= --build_tests_only=false --remote_download_outputs=all --output_groups=code,-default "${standard[@]/#/@rattle//library/}" "${libraries[@]}"
 bin=$(bazel info bazel-bin)
 rattle=$base/external/rattle+/build/rattle
 
@@ -39,6 +46,6 @@ for label in "${libraries[@]}"; do
   path=${label#//}
   crates+=("${label##*:}=$bin/${path/://}.rti")
 done
-"$rattle" build --unproved --crate-name "$name" --output "$output" \
+"$rattle" build --unproved --crate-name "$name" --output "$output" "${sizes[@]}" \
   --library-crates "$(IFS=,; echo "${standard[*]}")" \
   "${crates[@]}" "$name=${main/://},$(IFS=,; echo "${direct[*]##*:}")"

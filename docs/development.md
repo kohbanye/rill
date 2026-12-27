@@ -40,11 +40,13 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 2. builds everything in its folder with its proofs, also if `user.bazelrc` turns these off, and runs the tests that have their rule there. Each `#[test]` in its sources has to pass
 3. checks in Bazel's report on this build that it made the program `NAME`, which is the one that the proofs are of, and that it lists no axioms
 
-It names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want. What it doesn't do yet is to run an application without proofs, release one, or make one in a repository of its own.
+`verify` names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want.
+
+While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays. What the tool doesn't do yet is to release an application, or make one in a repository of its own.
 
 ## Building without proofs
 
-While you work on the code of a program, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
+While you work on the code of a program that isn't in `apps/`, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
 
 ```sh
 directory=$(mktemp -d)

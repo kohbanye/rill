@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Tests what `tools/rill` does with files and with the answers of Bazel, for which a small script stands in here.
 
-@req REQ-DX-003
+@req REQ-DX-003, REQ-DX-005
 """
 
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -33,6 +35,10 @@ for part, says, status in json.loads((here / "answers").read_text()):
             print(says)
         sys.exit(status)
 sys.exit("nothing to say to " + " ".join(sys.argv[1:]))
+"""
+BUILD = """#!/bin/sh
+echo "$1" > "$(dirname "$0")/asked"
+cp "$(dirname "$0")/program" "$2"
 """
 
 
@@ -384,6 +390,132 @@ class VerifyTest(ToolTest):
         only_python.mkdir()
         (only_python / "python3").symlink_to(python)
         self.assertRefused(self.rill("verify", "shop", path=str(only_python)), "there is no `bazel`")
+
+
+class RunTest(ToolTest):
+    def program(self, text):
+        """What the build without proofs gives here."""
+        for name, content in (("build-unproved.sh", BUILD), ("program", text)):
+            (self.root / "tools" / name).write_text(content)
+            (self.root / "tools" / name).chmod(0o755)
+
+    def start(self, there=True):
+        """Starts a program that says where it is, and gives the process of the tool and that folder."""
+        self.make()
+        process = subprocess.Popen([self.root / "tools/rill", "run", "shop"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8")
+        self.addCleanup(process.stdout.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        number, place = process.stdout.readline().rstrip("\n").split(" ", 1)
+        self.assertTrue(Path(place).is_file() or not there)
+        return process, int(number), Path(place).parent
+
+    def assertGone(self, number, folder=None):
+        self.assertFalse(folder and folder.exists())
+        status = Path("/proc", str(number), "status")
+        self.assertTrue(not status.exists() or "State:\tZ" in status.read_text())
+
+    def test_runs_the_program_and_leaves_nothing(self):
+        self.make()
+        self.program('#!/bin/sh\necho "$0"\necho "$@"\nexit 7\n')
+        for _ in range(2):
+            done = self.rill("run", "shop", "--port", "80 80")
+            self.assertEqual(done.returncode, 7)
+            place, arguments = done.stdout.split("\n", 1)
+            self.assertEqual(arguments, "--port 80 80\n")
+            self.assertFalse(Path(place).parent.exists())
+            self.assertIn("NOTHING IS PROVED", done.stderr)
+        self.assertEqual((self.root / "tools/asked").read_text().strip(), str(self.root / "apps/shop"))
+
+    def test_ends_the_program_with_itself(self):
+        self.program('#!/bin/sh\necho $$ "$0"\nexec sleep 100\n')
+        for sent in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sent):
+                process, number, folder = self.start()
+                process.send_signal(sent)
+                self.assertEqual(process.wait(timeout=30), 128 + sent)
+                self.assertGone(number, folder)
+                shutil.rmtree(self.root / "apps")
+                shutil.rmtree(self.root / "out")
+
+    def test_ends_a_program_that_does_not_want_to(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
+        process, number, folder = self.start()
+        process.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=30), 130)
+        self.assertGone(number, folder)
+
+    def test_ends_a_build_and_what_it_started(self):
+        self.program("")
+        (self.root / "tools/build-unproved.sh").write_text('#!/bin/sh\nsleep 100 &\necho $! "$0"\nsleep 100\necho built\n')
+        process, number, _ = self.start()
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=30), 128 + signal.SIGTERM)
+        self.assertGone(number)
+        self.assertEqual(process.stdout.read(), "")
+
+    def test_ends_what_has_a_group_of_its_own(self):
+        self.program('#!/bin/sh\ntimeout 100 sh -c \'echo $$ "$0"; sleep 100; :\' "$0" &\nsleep 0.5\n')
+        process, number, folder = self.start(there=False)
+        self.assertEqual(process.wait(timeout=30), 0)
+        self.assertGone(number, folder)
+
+    def test_ends_a_program_whose_first_thread_has_ended(self):
+        self.program('#!/usr/bin/env python3\nimport ctypes, os, sys, threading, time\nthreading.Thread(target=time.sleep, args=(100,)).start()\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\nctypes.CDLL(None).pthread_exit(None)\n')
+        process, number, folder = self.start()
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=30), 130)
+        self.assertGone(number, folder)
+
+    def test_starts_nothing_that_it_could_not_end(self):
+        self.make()
+        self.program("#!/bin/sh\necho started\n")
+        code = "import os, runpy, sys; vars(os).pop('pidfd_open', None); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        done = subprocess.run(["python3", "-c", code, self.root / "tools/rill", "run", "shop"], capture_output=True, encoding="utf-8")
+        self.assertRefused(done, "has no pidfd")
+        self.assertEqual(done.stdout, "")
+        self.assertFalse((self.root / "tools/asked").exists())
+
+    def test_says_that_a_folder_may_not_run_programs(self):
+        self.make()
+        self.program("")
+        (self.root / "tools/program").chmod(0o644)
+        self.assertRefused(self.rill("run", "shop"), "set TMPDIR")
+
+    def test_runs_nothing_behind_a_link(self):
+        self.make()
+        self.program("#!/bin/sh\necho started\n")
+        (self.root / "apps").rename(self.root / "elsewhere")
+        (self.root / "apps").symlink_to("elsewhere")
+        done = self.rill("run", "shop")
+        self.assertRefused(done, "behind a link")
+        self.assertEqual(done.stdout, "")
+
+    def test_ends_what_the_program_leaves(self):
+        self.program('#!/bin/sh\nsleep 100 &\necho $! "$0"\nexit 7\n')
+        process, number, folder = self.start(there=False)
+        self.assertEqual(process.wait(timeout=30), 7)
+        self.assertGone(number, folder)
+
+    def test_says_how_the_program_ended(self):
+        self.make()
+        self.program("#!/bin/sh\nkill -9 $$\n")
+        for before in ("", 'trap "" CHLD; '):
+            done = subprocess.run(["sh", "-c", before + 'exec "$0" run shop', self.root / "tools/rill"], capture_output=True)
+            self.assertEqual(done.returncode, 128 + signal.SIGKILL)
+
+    def test_runs_nothing_that_was_not_built(self):
+        self.program("#!/bin/sh\necho started\n")
+        self.assertRefused(self.rill("run", "shop"), "there is no BUILD.bazel in apps/shop")
+        self.make()
+        (self.root / "tools/build-unproved.sh").write_text("#!/bin/sh\nexit 1\n")
+        done = self.rill("run", "shop")
+        self.assertRefused(done, "the build failed")
+        self.assertNotIn("started", done.stdout)
 
 
 if __name__ == "__main__":

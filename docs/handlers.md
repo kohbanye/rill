@@ -10,10 +10,8 @@ From the root of a checkout of Rill, choose a name of lower-case letters, here `
 
 ```sh
 tools/rill new shop
-tools/rill verify shop
+tools/rill run shop
 ```
-
-It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
 
 Then, from another terminal:
 
@@ -21,7 +19,17 @@ Then, from another terminal:
 curl -i -H 'Content-Type: application/json' -d '{"price": 3, "quantity": 4}' http://127.0.0.1:8080/prices
 ```
 
-It answers `{"total":12}`. An application in a repository of its own, outside a checkout of Rill, is untried.
+It answers `{"total":12}`. Ctrl-C ends the server.
+
+`run` builds in seconds and proves nothing. This one builds with the proofs, which takes longer:
+
+```sh
+tools/rill verify shop
+```
+
+It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
+
+An application in a repository of its own, outside a checkout of Rill, is untried.
 
 `tools/rill new` copies the template to `apps/shop` under the new name. The files are yours: Git shows them as new, and nothing ignores or commits them.
 
