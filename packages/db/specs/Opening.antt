@@ -19,7 +19,7 @@ from Rattle.rill_db.specs.Base64 use encoded
 from Rattle.rill_db.specs.Session use Gives, is_descriptor, login_most, login_with, making, socket_address
 from Rattle.rill_db.specs.Wire use Holds, goes_on, read_fails, write_fails
 from Rattle.rill_db.types use
-  BadName, Begun, Challenged, Continue, Failed, Finished, Idle, Login as LoginReply, Lost, Malformed, NoRandomBytes, NotLoggedIn, Open, SaslContinue,
+  BadName, Begun, Challenged, Closed, Continue, Error, Failed, Finished, Idle, Login as LoginReply, Lost, Malformed, NoRandomBytes, NotLoggedIn, Notice, Open, SaslContinue,
   Underway, Unexpected, Unreachable, login-Login as Login, login-Stage as Stage, opening-Headway as HeadwayWith, opening-Opening as OpeningWith, opening-Work as Work,
   replies-Reply as Reply, scram-Rounds as Rounds, session-OpenFailure as OpenFailure, session-Server as Server, session-Session as Session,
   wire-Lost as Reason
@@ -58,9 +58,10 @@ is_working opening = elim opening.work [ None ↦ false | Some _ ↦ true ]
 abbrev pub is_speaking : Opening → Bool
 is_speaking opening = not (is_empty opening.unsent)
 
--- The most rounds that one step computes.
+-- The most rounds that one step computes. The first round of all is computed when the challenge is read, perhaps between the same two
+-- waits as the first step, which makes 1024.
 abbrev pub most_rounds : ℕ
-most_rounds = 1024
+most_rounds = 1023
 
 -- The work before any round is computed, all but the first of which are then missing.
 abbrev pub first_work : Login → (password message : Bytes) → Challenge → Work
@@ -96,13 +97,31 @@ is_premature [] _ = false
 is_premature (_ ∷ _) [] = false
 is_premature (_ ∷ _) (kind ∷ _) = not (eqb kind 69 || eqb kind 78)
 
+-- The database can send this without having read what was said to it last.
+abbrev pub comes_unasked : Reply → Bool
+comes_unasked (Error _) = true
+comes_unasked (Notice _) = true
+comes_unasked _ = false
+
+-- Before each message but these was taken, all that there was to say until then was sent. `said` is that.
+abbrev pub Is_orderly : Login → Stage → (said output : Bytes) → List Reply → Type 0
+Is_orderly _ _ _ _ [] = ⊤
+Is_orderly login stage said output (reply ∷ more) =
+  ((comes_unasked reply ≡ true) ⊎ ((later : Bytes) × (said ++ later ≡ output)))
+    × elim (next login stage reply).0 [
+        Err _ ↦ ⊤
+      | Ok Finished ↦ ⊤
+      | Ok (Continue after) ↦ Is_orderly login after (said ++ (next login stage reply).1) output more
+      ]
+
 mod _ (server : Server) (user database : Bytes) (login : Login) (file : ℕ) where
   -- These messages have been taken, and all that there was to say to them was said but `unsent`.
   abbrev pub Has_taken : (input output : Bytes) → List Reply → (unsent unread : Bytes) → Type 0
   Has_taken input output replies unsent unread =
     Holds (login_most server) input replies unread × (output ++ unsent ≡ startup user database ++ said_to login Begun replies)
+      × Is_orderly login Begun (startup user database) output replies
 
-  -- No whole message is left but the challenge whose answer is being computed.
+  -- No whole message is left, but for the challenge whose answer is being computed and what came right after it.
   abbrev pub Rests : Opening → Type 0
   Rests opening =
     elim opening.work [
@@ -143,9 +162,15 @@ mod _ (server : Server) (user database : Bytes) (login : Login) (file : ℕ) whe
 abbrev pub given_over : Opening → Session
 given_over opening = record { file = opening.file; unread = opening.unread; most = opening.most; is_over = true; status = Idle }
 
+-- Only a connection that was made can be closed by the other side, or fail with EPIPE, 32, or ECONNRESET, 104.
+abbrev pub shows_connection : Reason → Bool
+shows_connection Closed = true
+shows_connection (Failed error) = eqb error 32 || eqb error 104
+shows_connection _ = false
+
 -- As long as nothing could be sent, there may be no connection at all.
 abbrev pub failure_of : Opening → Reason → OpenFailure
-failure_of opening reason = cond opening.is_connected (Lost reason) Unreachable
+failure_of opening reason = cond (opening.is_connected || shows_connection reason) (Lost reason) Unreachable
 
 abbrev pub cut_short : Opening → Reason → Headway
 cut_short opening reason = Failed (given_over opening) (failure_of opening reason)
