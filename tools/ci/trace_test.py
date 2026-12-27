@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-PROC-007"""
+"""@req REQ-PROC-007, REQ-VER-009"""
 import tempfile
 import unittest
 from pathlib import Path
@@ -105,6 +105,22 @@ class ReadRequirements(unittest.TestCase):
             with mock.patch.object(trace, "ROOT", Path(directory)), mock.patch.object(trace, "REQUIREMENTS", table):
                 report = trace.Report()
                 self.assertEqual((list(trace.read_requirements(report)), report.errors), (["REQ-DB-001"], []))
+
+
+class WrongVersions(unittest.TestCase):
+    def count(self, stated=("REQ-DB-001",), tried=(), excepted=(), reason="a reason"):
+        return len(list(trace.wrong_version_problems(list(stated), set(tried), dict.fromkeys(excepted, reason))))
+
+    def test_wants_one_or_a_reason(self):
+        self.assertEqual(self.count(tried=["REQ-DB-001"]), 0)
+        self.assertEqual(self.count(excepted=["REQ-DB-001"]), 0)
+        self.assertEqual(self.count(tried=["REQ-DB-002"]), 1)
+        for reason in (None, "", " "):
+            self.assertEqual(self.count(excepted=["REQ-DB-001"], reason=reason), 1)
+
+    def test_refuses_a_reason_that_is_not_needed(self):
+        self.assertEqual(self.count(tried=["REQ-DB-001"], excepted=["REQ-DB-001"]), 1)
+        self.assertEqual(self.count(stated=[], excepted=["REQ-DB-001"]), 1)
 
 
 if __name__ == "__main__":
