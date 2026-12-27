@@ -220,9 +220,13 @@ class UnderSystemd(CleansUp):
         checked = subprocess.run(verify, capture_output=True, encoding="utf-8", timeout=PATIENCE)
         self.assertEqual((checked.returncode, self.name in checked.stderr), (0, False), checked.stderr)
         sudo("systemctl", "daemon-reload")
-        self.addCleanup(sudo, "systemctl", "reset-failed", self.name)
-        self.addCleanup(sudo, "systemctl", "stop", self.name)
+        self.addCleanup(self.stop)
         sudo("systemctl", "start", self.name)
+
+    def stop(self):
+        sudo("systemctl", "stop", self.name)
+        if self.state("ActiveState") == "failed":
+            sudo("systemctl", "reset-failed", self.name)
 
     def state(self, name):
         return sudo("systemctl", "show", "--property", name, "--value", self.name).strip()
