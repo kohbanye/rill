@@ -170,6 +170,8 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | A database, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
-| Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
+| Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
+
+Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
 
 REQ-DX-002 is met only in part: the shape of JSON is written by hand, though its code is derived.

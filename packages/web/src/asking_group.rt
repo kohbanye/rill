@@ -1,0 +1,340 @@
+use core::marker::{Model, PhantomData};
+use rill_http::{Request, Step};
+
+use crate::access::Access;
+use crate::asking::{guarded, here, later, Place, Protected, Routes};
+use crate::describe::Description;
+use crate::openapi::Endpoint;
+use crate::router::{capture_into, copy_pattern, matches, owned, pattern, same, split_captures, End, Segment};
+
+ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Moves };
+
+/// The routes of a group whose handlers are all `asking::Protected`, as `rill_web::SecuredRoutes`.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+pub trait SecuredRoutes<J, Question, Told, A: Access>: Drop {
+    type Waiting: Drop;
+
+    ghost entries: { Self → A → List (specs.SecuredEntry A-Principal A-Operation (Moves J Question Told)) };
+    ghost relies: { Self → A → Type 0 };
+    ghost waits: { Self → A → (method : List ℕ) → (path : List (List ℕ)) → Awaits Question Told Self-Waiting };
+
+    fn begin(
+        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>>
+        requires relied { Self-SecuredRoutes.relies self.now control.now }
+        requires accepted {
+            specs.accepted
+              (specs.routes_of
+                (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                    (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)))
+              ≡ true
+        }
+        requires going {
+            specs.Looked_up
+              (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now))
+              request.now method.now path.now
+        }
+        ensures {
+            specs.Finds
+              (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now))
+              (Self-SecuredRoutes.waits self.now control.now method.now path.now) method.now path.now request.now [] result
+              journal.old journal.new
+        };
+
+    fn resume(&self, journal: &mut J, control: &A, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
+        requires relied { Self-SecuredRoutes.relies self.now control.now }
+        requires accepted {
+            specs.accepted
+              (specs.routes_of
+                (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                    (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)))
+              ≡ true
+        }
+        requires asked {
+            (method : List ℕ) × (path : List (List ℕ)) × (request : specs.Request) × (before : List (Question × Told))
+              × (question : Question)
+              × specs.Looked_up
+                  (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now))
+                  request method path
+              × Self-SecuredRoutes.waits self.now control.now method path waiting request before question
+        }
+        ensures {
+            (method : List ℕ) (path : List (List ℕ)) (request : specs.Request) (before : List (Question × Told))
+              (question : Question) → Self-SecuredRoutes.waits self.now control.now method path waiting request before question
+              → specs.Finds
+                  (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now))
+                  (Self-SecuredRoutes.waits self.now control.now method path) method path request (before ++ [ (question, told) ])
+                  (Some result) journal.old journal.new
+        };
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
+        ensures {
+            out.new ≡ out.old ++ specs.methods_for
+              (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)) path.now
+        };
+
+    /// @req REQ-WEB-015
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>)
+        ensures {
+            (endpoints : List specs.Endpoint) × (out.new ≡ out.old ++ endpoints)
+              × specs.Describes
+                  (specs.routes_of
+                    (specs.asking_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)))
+                  endpoints
+        };
+}
+
+impl<J, Question, Told, A: Access> SecuredRoutes<J, Question, Told, A> for End {
+    type Waiting = ();
+
+    ghost entries = { λ _ _. [] };
+    ghost relies = { λ _ _. ⊤ };
+    ghost waits = { λ _ _ _ _ _ _ _ _. ⊥ };
+
+    fn begin(
+        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, ()>> {
+        None
+    }
+
+    fn resume(&self, journal: &mut J, control: &A, waiting: (), told: Told) -> Step<Question, ()> {
+        unreachable!()
+    }
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {}
+
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>) {}
+}
+
+/// A route of a group, as `rill_web::Secured`, whose handler may ask questions.
+/// @req REQ-WEB-001, REQ-WEB-011
+#[derive_where(Drop)]
+#[keyed_by(Protected)]
+pub struct Secured<J, Question, Told, H: Protected<J, Question, Told>, Next: Drop> {
+    method: Vec<u8>,
+    pattern: Vec<Segment>,
+    handler: H,
+    next: Next,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost captures: { H-Protected.reads ≤ specs.captures_in pattern },
+}
+
+impl<J, Question, Told, H: Protected<J, Question, Told>, Next: Drop> Model for Secured<J, Question, Told, H, Next> {
+    ghost Value = { List ℕ × specs.Pattern × H × Next };
+    ghost Secured = { λ method pattern handler next dialogue. (method, pattern, handler, next) };
+}
+
+impl<J, Question, Told, H: Protected<J, Question, Told>, Next: SecuredRoutes<J, Question, Told, H::Access>>
+    Secured<J, Question, Told, H, Next>
+{
+    /// As `rill_web::Route::new`.
+    /// @req REQ-WEB-001, REQ-WEB-005
+    pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires captures { H-Protected.reads ≤ specs.captures_in pattern }
+        ensures { result ≡ (method, pattern, handler, next) }
+    {
+        Secured { method, pattern, handler, next, dialogue: PhantomData }
+    }
+
+    /// As `rill_web::Route::get`.
+    /// @req REQ-WEB-001
+    pub fn get(path: &[u8], handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 71, 69, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"GET"), pattern(path), handler, next)
+    }
+
+    /// As `rill_web::Route::post`.
+    /// @req REQ-WEB-001
+    pub fn post(path: &[u8], handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 79, 83, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"POST"), pattern(path), handler, next)
+    }
+
+    /// As `rill_web::Route::put`.
+    /// @req REQ-WEB-001
+    pub fn put(path: &[u8], handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 85, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"PUT"), pattern(path), handler, next)
+    }
+
+    /// As `rill_web::Route::patch`.
+    /// @req REQ-WEB-001
+    pub fn patch(path: &[u8], handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 65, 84, 67, 72 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"PATCH"), pattern(path), handler, next)
+    }
+
+    /// As `rill_web::Route::delete`.
+    /// @req REQ-WEB-001
+    pub fn delete(path: &[u8], handler: H, next: Next) -> Secured<J, Question, Told, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 68, 69, 76, 69, 84, 69 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"DELETE"), pattern(path), handler, next)
+    }
+}
+
+impl<J, Question, Told, A: Access, H: Protected<J, Question, Told, Access = A>, Next: SecuredRoutes<J, Question, Told, A>>
+    SecuredRoutes<J, Question, Told, A> for Secured<J, Question, Told, H, Next>
+{
+    type Waiting = Place<H::Waiting, Next::Waiting>;
+
+    ghost entries = {
+        λ route control.
+          record {
+            route = record { method = route.0; pattern = route.1 };
+            reads = H-Protected.reads;
+            operation = H-Protected.operation route.2;
+            handled = H-Protected.moves route.2 control
+          } ∷ Next-SecuredRoutes.entries route.3 control
+    };
+    ghost relies = { λ route control. H-Protected.relies route.2 control × Next-SecuredRoutes.relies route.3 control };
+    ghost waits = {
+        λ route control method path. specs.placed (specs.same route.0 method && specs.matches route.1 path)
+          (specs.guarded_waits H-Protected.reads (take (specs.taken_count H-Protected.reads) (specs.captured route.1 path))
+            (A-Access.authenticated control)
+            (λ who. A-Access.permits control who (H-Protected.operation route.2)
+              (take (specs.taken_count H-Protected.reads) (specs.captured route.1 path)))
+            (λ who. H-Protected.waits route.2 control who (take (specs.taken_count H-Protected.reads) (specs.captured route.1 path))))
+          (Next-SecuredRoutes.waits route.3 control method path)
+    };
+
+    fn begin(
+        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>> {
+        if same(self.method.as_slice(), method) && matches(self.pattern.as_slice(), path) {
+            let mut captures = Vec::new();
+            capture_into(self.pattern.as_slice(), path, &mut captures);
+            let (read, _) = split_captures(captures.as_slice(), H::reads());
+            return Some(here(guarded(&self.handler, journal, control, read, request)));
+        }
+        match self.next.begin(journal, control, method, path, request) {
+            None => None,
+            Some(step) => Some(later(step)),
+        }
+    }
+
+    fn resume(&self, journal: &mut J, control: &A, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting> {
+        match waiting {
+            Place::Here(waiting) => here(self.handler.resume(journal, control, waiting, told)),
+            Place::Later(waiting) => later(self.next.resume(journal, control, waiting, told)),
+        }
+    }
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        if matches(self.pattern.as_slice(), path) {
+            out.push(owned(self.method.as_slice()));
+        }
+        self.next.methods(control, path, out);
+    }
+
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>) {
+        let mut description = Description::new();
+        H::describe(&mut description);
+        let operation = description.into_operation();
+        out.push(Endpoint { method: owned(self.method.as_slice()), pattern: copy_pattern(self.pattern.as_slice()), operation });
+        self.next.describe(control, out);
+    }
+}
+
+/// A group of routes behind one access value, and then the other routes of the table, which are not behind it, as
+/// `rill_web::Behind`. A request that is refused asks nothing.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
+#[derive_where(Drop)]
+#[keyed_by(SecuredRoutes)]
+pub struct Behind<J, Question, Told, A: Access, G: SecuredRoutes<J, Question, Told, A>, Next: Drop> {
+    access: A,
+    group: G,
+    next: Next,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost relied: { G-SecuredRoutes.relies group access },
+}
+
+impl<J, Question, Told, A: Access, G: SecuredRoutes<J, Question, Told, A>, Next: Drop> Model
+    for Behind<J, Question, Told, A, G, Next>
+{
+    ghost Value = { A × G × Next };
+    ghost Behind = { λ access group next dialogue. (access, group, next) };
+}
+
+impl<J, Question, Told, A: Access, G: SecuredRoutes<J, Question, Told, A>, Next: Routes<J, Question, Told>>
+    Behind<J, Question, Told, A, G, Next>
+{
+    /// @req REQ-WEB-011
+    pub fn new(access: A, group: G, next: Next) -> Behind<J, Question, Told, A, G, Next>
+        requires { G-SecuredRoutes.relies group access }
+        ensures { result ≡ (access, group, next) }
+    {
+        Behind { access, group, next, dialogue: PhantomData }
+    }
+}
+
+impl<J, Question, Told, A: Access, G: SecuredRoutes<J, Question, Told, A>, Next: Routes<J, Question, Told>> Routes<J, Question, Told>
+    for Behind<J, Question, Told, A, G, Next>
+{
+    type Waiting = Place<G::Waiting, Next::Waiting>;
+
+    ghost table = {
+        λ it.
+          specs.asking_behind (A-Access.authenticated it.0) (A-Access.permits it.0) (A-Access.challenge it.0) (A-Access.denial it.0)
+            (G-SecuredRoutes.entries it.1 it.0)
+            ++ Next-Routes.table it.2
+    };
+    ghost waits = {
+        λ it method path.
+          specs.placed
+            (not (specs.misses
+              (specs.asking_behind (A-Access.authenticated it.0) (A-Access.permits it.0) (A-Access.challenge it.0)
+                (A-Access.denial it.0) (G-SecuredRoutes.entries it.1 it.0))
+              method path))
+            (G-SecuredRoutes.waits it.1 it.0 method path) (Next-Routes.waits it.2 method path)
+    };
+
+    fn begin(
+        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>> {
+        match self.group.begin(journal, &self.access, method, path, request) {
+            Some(step) => Some(here(step)),
+            None => match self.next.begin(journal, method, path, request) {
+                None => None,
+                Some(step) => Some(later(step)),
+            },
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting> {
+        match waiting {
+            Place::Here(waiting) => here(self.group.resume(journal, &self.access, waiting, told)),
+            Place::Later(waiting) => later(self.next.resume(journal, waiting, told)),
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        self.group.methods(&self.access, path, out);
+        self.next.methods(path, out);
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        self.group.describe(&self.access, out);
+        self.next.describe(out);
+    }
+}
