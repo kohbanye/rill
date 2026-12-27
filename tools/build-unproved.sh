@@ -1,10 +1,15 @@
 #!/bin/bash
 # tools/build-unproved.sh DIRECTORY OUTPUT: builds a program, such as examples/hello, without checking any proof.
+# The program is in this checkout, or in another repository that uses it as its module `rill`.
 # Nothing is guaranteed of the result, not even memory safety, so use it only while developing.
 # @req REQ-DX-005
 set -euo pipefail
 
-root=$(realpath "$(dirname "$0")/..")
+root=$(realpath "$1")
+while [ ! -f "$root/MODULE.bazel" ]; do
+  [ "$root" != / ] || { echo "$1 is in no Bazel module" >&2; exit 1; }
+  root=$(dirname "$root")
+done
 directory=$(realpath --relative-to "$root" "$1")
 parent=$(realpath -e "$(dirname "$2")")
 output=$parent/$(basename "$2")
@@ -20,7 +25,7 @@ standard=(core os access heap global alloc std)
 used="$target" before=
 while [ "$used" != "$before" ]; do
   before=$used
-  used=$(bazel query "filter('^//', set($before) union labels(deps, set($before)))")
+  used=$(bazel query "filter('^(@@rill[+])?//', set($before) union labels(deps, set($before)))")
 done
 libraries=$(bazel query --order_output=deps "deps($target) intersect (set($used) except $target)" | tac)
 direct=$(bazel query "labels(deps, $target)")
@@ -43,7 +48,8 @@ rattle=$base/external/rattle+/build/rattle
 crates=()
 for crate in "${standard[@]}"; do crates+=("$crate=$bin/external/rattle+/library/$crate/$crate.rti"); done
 for label in "${libraries[@]}"; do
-  path=${label#//}
+  path=${label#*//}
+  [ "$path" = "${label#//}" ] || path=external/rill+/$path
   crates+=("${label##*:}=$bin/${path/://}.rti")
 done
 "$rattle" build --unproved --crate-name "$name" --output "$output" "${sizes[@]}" \

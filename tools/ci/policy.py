@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
+MODULE = "rill"
 
 TEXT = r'"[^"\\\n]*"'
 VALUE = r"(?:" + TEXT + r"|\w+)"
@@ -68,8 +69,7 @@ def files_under(directory, accept):
     if not base.is_dir():
         return
     for parent, subdirectories, names in os.walk(base):
-        if Path(parent) == ROOT:
-            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS]
+        subdirectories[:] = [d for d in subdirectories if Path(parent, d).relative_to(ROOT).as_posix() not in NOT_OURS]
         for name in names:
             path = Path(parent) / name
             if accept(path):
@@ -429,7 +429,7 @@ def program_problems(packages=None):
 
 def whole_label(label, build_file):
     """The label with its package and name, as it is meant in this build file."""
-    label = re.sub(r"^@@?(?:rill)?(?=//)", "", label)
+    label = re.sub(r"^@@?(?:{})?(?=//)".format(re.escape(MODULE)), "", label)
     if label.startswith("@"):
         return label
     if not label.startswith("//"):
