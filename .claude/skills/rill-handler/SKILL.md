@@ -17,7 +17,7 @@ Say in one sentence for each endpoint what it answers, with which status, and wh
 |---|---|---|
 | Reads JSON, gives JSON or a refusal | `templates/service`: `Price`, `prices` | `on_reading (ReadsJson default_limits order_of request)` |
 | Reads a part of the path as a number | The same, with `Input = Number` and `Route::get(b"/doubles/{number}", …)` | `on_reading (exactly (number_at (take 1 captures)))` |
-| Reads a part of the path as bytes, which need not be UTF-8 | `examples/users`: `User`, `user_at` | `on_reading (exactly (text_at (take 1 captures)))` |
+| Reads a part of the path as bytes, which need not be UTF-8 | `examples/users`: `User`, `user_at`, with `Input = Text` | `on_reading (exactly (text_at (take 1 captures)))` |
 | Reads a part of the path as text, and refuses what isn't UTF-8 with 400 | The same, with `Input = Path<String>` | `on_reading (exactly (path_argument text_in (take 1 captures)))` |
 | Reads arguments from the query, such as `?page=2` | The reply as above, with `Input = Query<T>` and `T` deriving `FromForm`; `reads_a_typed_query` in `packages/web/src/lib.rt` | `on_reading (exactly (query_argument page_of request.head))`, with no capture |
 | Reads nothing and gives a status | `Health` of `rill_web`; `is_alive` in `examples/notes` | `on_reading (exactly (Ok tt))` |
@@ -29,6 +29,7 @@ For every kind, the specification comes first, then its review and a person's ap
 
 - The table gives only how the request is read. How the output becomes the reply is a separate choice: JSON or a refusal as in `prices`, bytes as in `user_at`, a status as in `is_alive`.
 - From `examples/users`, take the handler only. Its `table`, `app` and proofs have another, longer form: keep those of the template.
+- `User` also takes a label from `main`, as `State`. If yours takes nothing from `main`, leave `State` out of its `Input`, `answer` and `outputs`, and route it in `With` without `Sharing`. If it does, such as a setting, copy `App` with its `Holds` and the `With(Sharing(&app, User))` too, and state in `outputs` what it does with the value. The proof of `main` then also needs the facts of the calls that make the value. If one is `Arc::new`, that is `known.new`, and `Router::new` is `known.new-2`, as in `examples/users/proofs/Lib.antt`.
 - A part of the path is percent-decoded first, and gets 400 if it has an encoded `/`, whatever it is read as.
 - `rill_web` has the types `Path`, `Query`, `Number` and `Text`. In the specification, `exactly`, `capture`, `get`, `number_at`, `text_at`, `path_argument` and `query_argument` come from `Rattle.rill_web.specs`, and `text_in` from `Rattle.rill_codec.specs`.
 
