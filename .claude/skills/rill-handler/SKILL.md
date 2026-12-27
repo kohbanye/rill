@@ -13,18 +13,25 @@ Say in one sentence for each endpoint what it answers, with which status, and wh
 
 ## Find the form
 
-| The handler | Copy from | Its line in the specification |
+| The handler | Copy from | How the specification reads the request |
 |---|---|---|
 | Reads JSON, gives JSON or a refusal | `templates/service`: `Price`, `prices` | `on_reading (ReadsJson default_limits order_of request)` |
 | Reads a part of the path as a number | The same, with `Input = Number` and `Route::get(b"/doubles/{number}", …)` | `on_reading (exactly (number_at (take 1 captures)))` |
 | Reads a part of the path as bytes, which need not be UTF-8 | `examples/users`: `User`, `user_at` | `on_reading (exactly (text_at (take 1 captures)))` |
-| Reads a part of the path as text, and refuses other bytes with 400 | The same, with `Input = Path<String>` | `on_reading (exactly (path_argument text_in (take 1 captures)))` |
+| Reads a part of the path as text, and refuses what isn't UTF-8 with 400 | The same, with `Input = Path<String>` | `on_reading (exactly (path_argument text_in (take 1 captures)))` |
 | Reads nothing and gives a status | `Health` of `rill_web`; `is_alive` in `examples/notes` | `on_reading (exactly (Ok tt))` |
 | Changes state that requests share | `examples/counter`: `Add` in `Tracking` | `answered_keeping`, with the state before and after |
 | Asks the database | `examples/notes`: `List`, `Add` in `Asking` | `asking_moves` in `table`, `asking_waits` in `table_waits` |
 | Lets only some clients in | `examples/notice`: `Editor`, `Change` in `Guard` | `guarded_keeping` |
 
-The steps below are for the first five, which are handlers of the kind `Answer` in `With`. For the last three, follow the example as a whole, since more belongs to them:
+The steps below are for the first five, which are handlers of the kind `Answer` in `With`. For these:
+
+- The table gives only how the request is read. How the output becomes the reply is a separate choice: JSON or a refusal as in `prices`, bytes as in `user_at`, a status as in `is_alive`.
+- From `examples/users`, take the handler only. Its `table`, `app` and proofs have another, longer form: keep those of the template.
+- A part of the path is percent-decoded first, and gets 400 if it has an encoded `/`, whatever it is read as.
+- `rill_web` has the types `Path`, `Number` and `Text`. In the specification, `exactly`, `capture`, `get`, `number_at`, `text_at` and `path_argument` come from `Rattle.rill_web.specs`, and `text_in` from `Rattle.rill_codec.specs`.
+
+For the last three, follow the example as a whole, since more belongs to them:
 
 - Shared state: the handler is a `Track`, and `main` needs more proof than that of the template.
 - The database: the handler is an `Ask`, with `begin` and `resume`, and what it keeps while it waits. Each route needs an entry in both `table` and `table_waits`, also one that asks nothing, which stands in `AtOnce`. The facts of the routes are in the proofs of `serve`.
@@ -32,16 +39,16 @@ The steps below are for the first five, which are handlers of the kind `Answer` 
 
 ## The steps
 
-1. **Specification of the rule**, in `specs/Lib.antt`: a function without HTTP, from the input to the output, or to a `Result` of output and refusal.
+1. **Specification of the rule**, in `specs/Lib.antt`: a function without HTTP, from the input to the output, or to a `Result` of output and refusal. Numbers are compared with `eqb` and `ltb`, texts with `list_eq eqb` from `Rattle.core.specs.Traits.Cmp`, which in the code is `text.as_bytes() == b"…"`.
 2. **Specification of the handler**, there too:
    - the names of the JSON fields in the order of the struct, and the reader or writer of each type;
    - a `Handler` that ties reading, rule and reply together;
    - one entry in `table`, `λ captures. leaving_journal (HANDLER (take N captures))`, where N is the number of captures that it reads. A handler that reads from the path has `take` twice, here and in its own line. `is_alive` of `examples/notes` has `leaving_journal` in it: leave that out in one of the two places.
    - `-- @req` with the requirement that it states, if the application has some.
 3. **`specs/Impls.antt`**: the definitions for each type that derives `FromJson` or `ToJson`. Names are `impl-crate-FromJson-for-TYPE-within` and `-read`, and `impl-crate-ToJson-for-TYPE-written`, `-nesting` and `-exists`.
-4. **Review.** The types that the specification names are those of `src/main.rt`, so write these too, but no function bodies yet. Review the specification with the `spec-review` skill, and show the rule and the table to the person who asked, in words too: a specification needs a person's approval.
+4. **Review.** The types that the specification names are those of `src/main.rt`, so write these too, but no function bodies yet. This is a review by reading: don't count on `dev` before the code is there. Review the specification with the `spec-review` skill, and show the rule and the table to the person who asked, in words too: a specification needs a person's approval.
 5. **Code.** A function for the rule, with `ensures { result ≡ specs.rule … }`. A struct for the handler, whose `answer` calls that function, and whose `outputs` says the same of its result. The proof of `answer` sees only the `ensures` of what it calls.
-6. **Route.** One line in `main`, at the same place as in `table`. Each `Route::…` line takes the routes above it, so the line written last is the first entry of `table`.
+6. **Route.** One line in `main`, at the same place as in `table`. Each `Route::…` line takes the routes above it, so the line written last is the first entry of `table`. If the template's `/prices` goes, `Order`, its lines in `specs/Impls.antt` and the imports that only it needs go too.
 7. **Proof of `main`.** In both proofs, one fact for each route, that of the last line first:
 
    ```antt
