@@ -1,6 +1,29 @@
-use crate::login::Attempt;
+use crate::base64::encoded;
+use crate::hmac::{hmac, more_rounds};
+use crate::login::{self, text_of, Attempt, Login, LoginFailure, Progress, Stage};
 use crate::remaining::Remaining;
-use crate::session::{OpenFailure, Session};
+use crate::replies::{next_reply, Authentication, Reply, Status};
+use crate::requests::startup;
+use crate::scram::{auth_message, challenge, is_password, Rounds};
+use crate::session::{login_most, socket_address, OpenFailure, Server, Session, AF_INET, SOCK_CLOEXEC, SOCK_STREAM};
+use crate::wire::{lost, Lost};
+use crate::words::push_int32;
+use std::io;
+use std::os::linux;
+
+ghost { from Rattle.std.specs.System.Io use Reads, Writes, bytes_read, bytes_written };
+
+const READ_SIZE: usize = 16384;
+const FIONBIO: u32 = 0x5421;
+const GRND_NONBLOCK: u32 = 1;
+const EPIPE: u16 = 32;
+const ECONNRESET: u16 = 104;
+const EINPROGRESS: isize = -115;
+const EINTR: u16 = 4;
+const EIO: u16 = 5;
+const EAGAIN: u16 = 11;
+/// One round less than are computed at most between two steps: the first round of all comes with the challenge.
+const MOST_ROUNDS: u32 = 1023;
 
 /// The rounds of SCRAM-SHA-256 that are left to compute for a challenge of the server, and what the answer needs besides.
 #[derive(Drop)]
@@ -13,6 +36,7 @@ pub(crate) struct Work {
 }
 
 /// A connection on its way to a session: it is being made, or logs in. It has to be closed, and has no `Drop`, as a `Session`.
+/// None of its steps waits. The program watches its socket, and keeps the time limit itself.
 pub struct Opening {
     file: u32,
     /// The longest message of the session, and of the login.
@@ -24,6 +48,7 @@ pub struct Opening {
     unread: Vec<u8>,
     attempt: Attempt,
     work: Option<Work>,
+    ghost rests: { specs.Rests login_most unsent unread attempt work },
 }
 
 pub enum Headway {
@@ -31,4 +56,314 @@ pub enum Headway {
     Open(Session),
     /// The session can only be closed.
     Failed(Session, OpenFailure),
+}
+
+fn is_premature(unsent: &[u8], unread: &[u8]) -> bool
+    ensures { result ≡ specs.is_premature unsent.now unread.now }
+{
+    unsent.len() > 0 && unread.len() > 0 && unread[0] != b'E' && unread[0] != b'N'
+}
+
+/// Begins the work on the answer to a challenge, if the login answers that one.
+fn work_with(login: &Login, message: &[u8]) -> Option<Work>
+    ensures { result ≡ specs.work_with login.now login.now.password message.now }
+{
+    let password = match &login.password {
+        Some(password) => password.as_bytes(),
+        None => return None,
+    };
+    let own = encoded(&login.random);
+    let Some((nonce, salt, rounds)) = challenge(own.as_slice(), message) else {
+        return None;
+    };
+    if text_of(message).is_none() || !is_password(password) || rounds < login.rounds.least || rounds > login.rounds.most {
+        return None;
+    }
+    let auth = auth_message(own.as_slice(), message, nonce.as_slice());
+    let mut salted = salt;
+    push_int32(&mut salted, 1);
+    let last = hmac(password, salted.as_slice());
+    let total = last.clone();
+    Some(Work { auth, nonce, last, total, missing: rounds - 1 })
+}
+
+fn work_for(attempt: &Attempt, reply: &Reply) -> Option<Work>
+    ensures { result ≡ specs.work_for attempt.now.login attempt.now.stage reply.now }
+{
+    match (&attempt.stage, reply) {
+        (Stage::Challenged, Reply::Login(Authentication::SaslContinue(message))) => work_with(&attempt.login, message.as_slice()),
+        _ => None,
+    }
+}
+
+fn fail(file: u32, unread: Vec<u8>, most: usize, reason: OpenFailure) -> Headway
+    ensures { result ≡ types.Failed (record { file = file; unread = unread; most = most; is_over = true; status = types.Idle }) reason }
+{
+    Headway::Failed(Session { file, unread, most, is_over: true, status: Status::Idle }, reason)
+}
+
+/// Takes the messages that have come, as far as they are whole.
+fn look(file: u32, most: usize, login_most: usize, unsent: Vec<u8>, unread: Vec<u8>, attempt: Attempt) -> Headway
+    ensures {
+        (replies : List types.replies-Reply) × specs.Opening_Looks replies (specs.looked_at file most login_most unsent unread attempt) result
+    }
+{
+    let mut unsent = unsent;
+    let mut unread = Remaining::of(unread);
+    let mut attempt = attempt;
+    'looking: loop {
+        if is_premature(unsent.as_slice(), unread.as_slice()) {
+            return fail(file, unread.rest(), most, OpenFailure::NotLoggedIn(LoginFailure::Unexpected));
+        }
+        let (reply, size) = match next_reply(unread.as_slice(), login_most) {
+            Err(_) => return fail(file, unread.rest(), most, OpenFailure::Lost(Lost::Malformed)),
+            Ok(None) => {
+                return Headway::Underway(Opening {
+                    file, most, login_most, unsent: Remaining::of(unsent), is_connected: true, unread: unread.rest(), attempt, work: None,
+                });
+            }
+            Ok(Some(first)) => first,
+        };
+        if let Some(work) = work_for(&attempt, &reply) {
+            return Headway::Underway(Opening {
+                file, most, login_most, unsent: Remaining::of(unsent), is_connected: true, unread: unread.rest(), attempt, work: Some(work),
+            });
+        }
+        unread.skip(size);
+        match login::next(attempt, reply, &mut unsent) {
+            Err(failure) => return fail(file, unread.rest(), most, OpenFailure::NotLoggedIn(failure)),
+            Ok(Progress::LoggedIn) => {
+                return Headway::Open(Session { file, unread: unread.rest(), most, is_over: false, status: Status::Idle });
+            }
+            Ok(Progress::Going(later)) => attempt = later,
+        }
+    }
+}
+
+fn shows_connection(reason: Lost) -> bool
+    ensures { result ≡ specs.shows_connection reason }
+{
+    match reason {
+        Lost::Closed => true,
+        Lost::Failed(error) => error == EPIPE || error == ECONNRESET,
+        _ => false,
+    }
+}
+
+impl Opening {
+    /// The number of its socket, for a program that watches it.
+    /// @req REQ-DB-001
+    pub fn file(&self) -> u32
+        ensures { result ≡ self.now.file }
+    {
+        self.file
+    }
+
+    /// Whether there is something to send, as while the connection is being made. The program then waits for room to write as well as for
+    /// bytes to read.
+    /// @req REQ-DB-001
+    pub fn is_speaking(&self) -> bool
+        ensures { result ≡ specs.is_speaking self.now }
+    {
+        self.unsent.len() > 0
+    }
+
+    /// Whether `work` is to be called next, and not `listen` or `send`.
+    /// @req REQ-DB-001
+    pub fn is_working(&self) -> bool
+        ensures { result ≡ specs.is_working self.now }
+    {
+        self.work.is_some()
+    }
+
+    /// Reads once what has come. Also returns whether bytes came.
+    /// @req REQ-DB-001
+    #[partial]
+    #[never_panics]
+    pub fn listen(self) -> (Headway, bool)
+        requires { specs.is_working self ≡ false }
+        always io { specs.Own (Reads self.file 16384 io.old) io.log }
+        ensures io {
+            (listens : specs.Opening_Listens self io.old io.new result.0) × (result.1 ≡ not (specs.is_empty (bytes_read listens.0.call)))
+        }
+    {
+        let mut chunk = [0; READ_SIZE];
+        match io::read(self.file, &mut chunk) {
+            Ok(0) => return (self.cut_short(Lost::Closed), false),
+            Ok(count) => {
+                let Opening { file, most, login_most, unsent, is_connected: _, unread, attempt, work: _ } = self;
+                let mut unread = unread;
+                unread.extend_from_slice(chunk.split_at(count).0);
+                return (look(file, most, login_most, unsent.rest(), unread, attempt), true);
+            }
+            Err(error) => {
+                if error.0 == EINTR || error.0 == EAGAIN {
+                    return (Headway::Underway(self), false);
+                }
+                return (self.cut_short(lost(error)), false);
+            }
+        }
+    }
+
+    /// Writes once what there is to send. While the connection is being made that does nothing, and it fails if there will be none. Also
+    /// returns whether bytes went out.
+    /// @req REQ-DB-001
+    #[partial]
+    #[never_panics]
+    pub fn send(self) -> (Headway, bool)
+        requires { specs.is_speaking self ≡ true }
+        always io { specs.Own (Writes self.file self.unsent io.old) io.log }
+        ensures io {
+            (sends : specs.Opening_Sends self io.old io.new result.0) × (result.1 ≡ not (specs.is_empty (bytes_written sends.0.call)))
+        }
+    {
+        match io::write(self.file, self.unsent.as_slice()) {
+            Ok(0) => return (self.cut_short(Lost::Failed(EIO)), false),
+            Ok(count) => {
+                let Opening { file, most, login_most, unsent, is_connected: _, unread, attempt, work } = self;
+                let mut unsent = unsent;
+                unsent.skip(count);
+                return (Headway::Underway(Opening { file, most, login_most, unsent, is_connected: true, unread, attempt, work }), true);
+            }
+            Err(error) => {
+                if error.0 == EINTR || error.0 == EAGAIN {
+                    return (Headway::Underway(self), false);
+                }
+                return (self.cut_short(lost(error)), false);
+            }
+        }
+    }
+
+    /// Computes some of the rounds that the answer to the server's challenge takes. The last ones give the answer.
+    /// @req REQ-DB-001, REQ-HTTP-025
+    pub fn work(self) -> Headway
+        requires { specs.is_working self ≡ true }
+        ensures { specs.Opening_Works self result }
+    {
+        let Opening { file, most, login_most, unsent, is_connected, unread, attempt, work } = self;
+        let Some(Work { auth, nonce, last, total, missing }) = work else {
+            return fail(file, unread, most, OpenFailure::Unreachable);
+        };
+        let mut last = last;
+        let mut total = total;
+        let password = match &attempt.login.password {
+            Some(password) => password.as_bytes(),
+            None => &[],
+        };
+        let count = if missing <= MOST_ROUNDS { missing } else { MOST_ROUNDS };
+        more_rounds(password, &mut last, &mut total, count);
+        if missing > MOST_ROUNDS {
+            let work = Some(Work { auth, nonce, last, total, missing: missing - MOST_ROUNDS });
+            return Headway::Underway(Opening { file, most, login_most, unsent, is_connected, unread, attempt, work });
+        }
+        let mut unread = Remaining::of(unread);
+        let (message, size) = match next_reply(unread.as_slice(), login_most) {
+            Ok(Some((Reply::Login(Authentication::SaslContinue(message)), size))) => (message, size),
+            _ => return fail(file, unread.rest(), most, OpenFailure::Unreachable),
+        };
+        unread.skip(size);
+        let mut unsent = unsent.rest();
+        match login::answer(attempt, message.as_slice(), total.as_slice(), auth.as_slice(), nonce.as_slice(), &mut unsent) {
+            Err(failure) => return fail(file, unread.rest(), most, OpenFailure::NotLoggedIn(failure)),
+            Ok(Progress::LoggedIn) => return fail(file, unread.rest(), most, OpenFailure::Unreachable),
+            Ok(Progress::Going(later)) => return look(file, most, login_most, unsent, unread.rest(), later),
+        }
+    }
+
+    /// Gives it up, for this reason. If nothing could be sent, there may be no connection, and the failure is `Unreachable`.
+    /// @req REQ-DB-001
+    pub fn cut_short(self, reason: Lost) -> Headway
+        ensures { result ≡ specs.cut_short self reason }
+    {
+        let failure = if self.is_connected || shows_connection(reason) { OpenFailure::Lost(reason) } else { OpenFailure::Unreachable };
+        Headway::Failed(self.abandon(), failure)
+    }
+
+    /// The connection, which can only be closed.
+    /// @req REQ-DB-001
+    pub fn abandon(self) -> Session
+        ensures { result ≡ specs.given_over self }
+    {
+        let Opening { file, most, login_most: _, unsent: _, is_connected: _, unread, attempt: _, work: _ } = self;
+        Session { file, unread, most, is_over: true, status: Status::Idle }
+    }
+}
+
+#[partial]
+#[never_panics]
+fn draw() -> Option<[u8; 18]>
+    always io { specs.Own (specs.Appends specs.drawing_at_once io.old) io.log }
+    ensures io {
+        elim result [
+            Some random ↦ specs.Draws_at_once random io.old io.new
+          | None ↦ (it : specs.Appends specs.drawing_at_once io.old io.new) × (it.call.result ≢ pos 18)
+        ]
+    }
+{
+    let mut random = [0; 18];
+    if linux::getrandom(&mut random, GRND_NONBLOCK) != 18 {
+        return None;
+    }
+    Some(random)
+}
+
+/// Has the socket not wait, and begins to connect it. Returns whether the connection is there at once, or `None` if there will be none.
+#[partial]
+#[never_panics]
+fn set_out(server: &Server, file: u32) -> Option<bool>
+    requires { file ≤ 2147483647 }
+    always io { specs.Own (specs.Is_setting_out server.now file io.old) io.log }
+    ensures io { specs.Sets_out server.now file io.old io.new result }
+{
+    if linux::ioctl_fionbio(file, FIONBIO, Some(&[1, 0, 0, 0])) != 0 {
+        return None;
+    }
+    let connected = linux::connect(file, Some(&socket_address(server)), 16);
+    if connected == 0 {
+        return Some(true);
+    }
+    if connected == EINPROGRESS { Some(false) } else { None }
+}
+
+/// Begins to connect to the server, for a login. It doesn't wait for the server, nor for random bytes if the kernel has none yet.
+/// @req REQ-DB-001
+#[partial]
+#[never_panics]
+pub fn begin(
+    server: &Server, user: &[u8], database: &[u8], password: Option<String>, rounds: Rounds,
+) -> Result<Opening, OpenFailure>
+    always io { specs.Own (specs.Is_beginning server.now user.now database.now password rounds io.old) io.log }
+    ensures io { specs.Begins_with server.now user.now database.now password rounds io.old io.new result }
+{
+    let mut hello = Vec::new();
+    match startup(&mut hello, user, database) {
+        Ok(_) => {}
+        Err(_) => return Err(OpenFailure::BadName),
+    }
+    let random = match draw() {
+        Some(random) => random,
+        None => return Err(OpenFailure::NoRandomBytes),
+    };
+    let opened = linux::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if opened < 0 || opened > 0x7fff_ffff {
+        return Err(OpenFailure::Unreachable);
+    }
+    let file = opened as u32;
+    let is_connected = match set_out(server, file) {
+        Some(is_connected) => is_connected,
+        None => {
+            unsafe { linux::close(file) };
+            return Err(OpenFailure::Unreachable);
+        }
+    };
+    Ok(Opening {
+        file,
+        most: server.most,
+        login_most: login_most(server),
+        unsent: Remaining::of(hello),
+        is_connected,
+        unread: Vec::new(),
+        attempt: login::begin(Login { password, rounds, random }),
+        work: None,
+    })
 }

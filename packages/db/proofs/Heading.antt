@@ -1,0 +1,417 @@
+-- A connection that is opened a step at a time goes from one place to the next.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, false, inl, inr, leb, length, not, refl, take, true, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.rill_db.specs.Base64 use encoded
+from Rattle.rill_db.specs.Hmac use iterated, stretched
+from Rattle.rill_db.specs.Login use Outcome, answering, next, onwards, with_password
+from Rattle.rill_db.specs.Opening use
+  Has_worked, Headway, Opening, Opening_Looks, Opening_Works, Rests, after_reply, first_work, looked_at, most_rounds, refused_with, work_for, work_with, is_premature
+from Rattle.rill_db.crate.proofs.Arriving use read-kind
+from Rattle.rill_db.specs.Replies use next_reply, over, read_reply, read_report
+from Rattle.rill_db.specs.Scram use Challenge, auth_message, challenge, is_password, proofs_of
+from Rattle.rill_db.types use
+  Challenged, Continue, Failed, Finished, Going, Idle, LoggedIn, Login as LoginReply, NotLoggedIn, Open, SaslContinue, Underway, login-Attempt as Attempt, login-Login as Login,
+  login-LoginFailure as LoginFailure, login-Progress as Progress, login-Stage as Stage, opening-Work as Work, replies-Reply as Reply
+from Prim.Native.String use String
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb
+from Rattle.rill_db.crate.proofs.Talking use as_error
+from Rattle.rill_db.specs.Inquiry use is_empty, not_waiting, would_wait
+from Rattle.rill_db.specs.Opening use
+  Draws_at_once, comes_unasked, Opening_Follows, Opening_Listens, Opening_Sends, Sets_out, connecting, cut_short, drawing_at_once, is_working, is_connecting, is_made, is_transferred
+from Rattle.rill_db.specs.Requests use fits
+from Rattle.rill_db.specs.Session use Gives, socket_address
+from Rattle.rill_db.specs.Wire use goes_on, read_fails, write_fails
+from Rattle.rill_db.specs.Words use message
+from Rattle.rill_db.types use
+  Answered, ArgumentTypes, Begun, Bound, Closed, Columns, Completed, CopyData, CopyDone, CopyIn, CopyOut, Done, EmptyQuery, Entered, Error, Key, Md5, NoRows, Notice, Notification,
+  Parsed, Password, Proved, Ready, Row, Sasl, SaslFinal, Setting, Suspended, Unexpected, Unsupported, replies-Detail as Detail, scram-Answer as Answer, scram-Failure as Failure, session-Server as Server, wire-Lost as Reason
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, bytes_written, decode
+from Rattle.std.specs.System.Linux use Appends, Gave, request
+from Rattle.std.types use io-Errno
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub not-yet : (login : Login) (password : Bytes) (work : Work) → login.password ≡ Some password → Has_worked login 0 work work
+not-yet login password work has =
+  ( password, has, refl, refl, omega,
+    λ more. ap (λ count. iterated count password work.last work.total) (let same : more + (work.missing - work.missing) ≡ more = omega in same) )
+
+pub worked-on : (login : Login) (password last total : Bytes) (count : ℕ) (work : Work) → login.password ≡ Some password → count ≤ work.missing
+  → ((more : ℕ) → iterated (more + count) password work.last work.total ≡ iterated more password last total)
+  → Has_worked login count work (record { auth = work.auth; nonce = work.nonce; last = last; total = total; missing = work.missing - count })
+worked-on login password last total count work has fits rounds =
+  ( password, has, refl, refl, refl,
+    λ more. ap (λ count. iterated count password work.last work.total)
+      (let same : more + (work.missing - (work.missing - count)) ≡ more + count = omega in same) ∙ rounds more )
+
+same-password : (login : Login) (one other : Bytes) → login.password ≡ Some one → login.password ≡ Some other → one ≡ other
+same-password login one other is also = cc
+
+pub worked-both : (login : Login) (some more : ℕ) (first work later : Work) → Has_worked login some first work → Has_worked login more work later
+  → Has_worked login (some + more) first later
+worked-both login some more first work later (password, has, auth, nonce, left, rounds) (other, also, auth-on, nonce-on, left-on, rounds-on) =
+  ( password, has, auth-on ∙ auth, nonce-on ∙ nonce, omega,
+    λ rest. ap (λ count. iterated count password first.last first.total)
+        (let same : rest + (first.missing - later.missing) ≡ (rest + (work.missing - later.missing)) + (first.missing - work.missing) = omega in same)
+      ∙ rounds (rest + (work.missing - later.missing))
+      ∙ subst (λ password. iterated (rest + (work.missing - later.missing)) password work.last work.total ≡ iterated rest password later.last later.total)
+          (same-password login other password also has) (rounds-on rest) )
+
+mod _ (login : Login) (password message : Bytes) (first : Work) where
+  accepts : Challenge → Bool
+  accepts (_, _, rounds) = is_utf8 message && is_password password && leb login.rounds.least rounds && leb rounds login.rounds.most
+
+  -- The key that all rounds give makes the answer.
+  pub answerable : (total : Bytes) → login.password ≡ Some password → work_with login login.password message ≡ Some first
+    → iterated first.missing password first.last first.total ≡ total
+    → with_password login login.password message ≡ answering (Ok (proofs_of total first.auth first.nonce))
+  answerable total has works gives =
+    ap (λ it. with_password login it message) has
+      ∙ go (challenge (encoded login.random) message) refl (ap (λ it. work_with login it message) (sym has) ∙ works)
+    where
+      go : (found : Option Challenge) → challenge (encoded login.random) message ≡ found → work_with login (Some password) message ≡ Some first
+        → with_password login (Some password) message ≡ answering (Ok (proofs_of total first.auth first.nonce))
+      go None is some = absurd (let none : None ≡ Some first = rw is at some in cc)
+      go (Some (nonce, salt, rounds)) is some = grind (is, some, gives)
+
+pub refused-after : (opening : Opening) (left : Bytes) (result : Outcome) (failure : LoginFailure) (onward : Opening → Type 0)
+  → Err failure ≡ onwards opening.attempt.login result
+  → after_reply opening left result onward (refused_with (record opening { unread = left }) (NotLoggedIn failure))
+refused-after opening left (Err found, _) failure _ is =
+  ap (λ failure. refused_with (record opening { unread = left }) (NotLoggedIn failure)) (let same : failure ≡ found = cc in same)
+refused-after opening left (Ok Finished, _) _ _ is = absurd cc
+refused-after opening left (Ok (Continue _), _) _ _ is = absurd cc
+
+mod _ (opening : Opening) (reply : Reply) (size : ℕ) (patient : is_premature opening.unsent opening.unread ≡ false)
+    (whole : next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size))) where
+  pub begins-work : (work : Work) → work_for opening.attempt.login opening.attempt.stage reply ≡ Some work
+    → Opening_Looks [] opening (Underway (record opening { work = Some work }))
+  begins-work work begins = rw (patient, whole) (work, begins, refl)
+
+  mod _ (idle : work_for opening.attempt.login opening.attempt.stage reply ≡ None) where
+    abbrev pub outcome : Outcome
+    outcome = next opening.attempt.login opening.attempt.stage reply
+
+    pub ends-refused : (failure : LoginFailure) → Err failure ≡ onwards opening.attempt.login outcome
+      → Opening_Looks [ reply ] opening (refused_with (record opening { unread = drop size opening.unread }) (NotLoggedIn failure))
+    ends-refused failure is = (patient, size, whole, idle, refused-after opening (drop size opening.unread) outcome failure _ is)
+
+    finishes : (result : Outcome) (onward : Opening → Type 0) → Ok LoggedIn ≡ onwards opening.attempt.login result
+      → after_reply opening (drop size opening.unread) result onward
+          (Open (record { file = opening.file; unread = drop size opening.unread; most = opening.most; is_over = false; status = Idle }))
+    finishes (Err _, _) _ is = absurd cc
+    finishes (Ok Finished, _) _ _ = refl
+    finishes (Ok (Continue _), _) _ is = absurd cc
+
+    pub ends-open : Ok LoggedIn ≡ onwards opening.attempt.login outcome
+      → Opening_Looks [ reply ] opening
+          (Open (record { file = opening.file; unread = drop size opening.unread; most = opening.most; is_over = false; status = Idle }))
+    ends-open is = (patient, size, whole, idle, finishes outcome _ is)
+
+pub goes-after : (opening : Opening) (left : Bytes) (result : Outcome) (later : Attempt) (onward : Opening → Type 0) (headway : Headway)
+  → Ok (Going later) ≡ onwards opening.attempt.login result → onward (record opening { attempt = later; unsent = opening.unsent ++ result.1; unread = left })
+  → after_reply opening left result onward headway
+goes-after opening left (Err _, _) later _ _ is _ = absurd cc
+goes-after opening left (Ok Finished, _) later _ _ is _ = absurd cc
+goes-after opening left (Ok (Continue stage), says) later onward _ is on =
+  subst (λ later. onward (record opening { attempt = later; unsent = opening.unsent ++ says; unread = left }))
+    (let same : later ≡ record { login = opening.attempt.login; stage = stage } = cc in same) on
+
+never : (login : Login) (outcome : Result Answer Failure) → Ok LoggedIn ≡ onwards login (answering outcome) → ⊥
+never login (Err _) is = absurd cc
+never login (Ok answer) is = go (fits answer.message) is
+  where
+    go : (test : Bool) → Ok LoggedIn ≡ onwards login (cond test (Ok (Continue (Answered answer)), message 112 answer.message) (Err Unexpected, [])) → ⊥
+    go true same = absurd cc
+    go false same = absurd cc
+
+pub never-in : (login : Login) (outcome : Outcome) (total auth nonce : Bytes) → Ok LoggedIn ≡ onwards login outcome
+  → outcome ≡ answering (Ok (proofs_of total auth nonce)) → ⊥
+never-in login result total auth nonce is answers = never login (Ok (proofs_of total auth nonce)) (is ∙ ap (onwards login) answers)
+
+pub working : (most : ℕ) (unsent unread : Bytes) (attempt : Attempt) (held : Option Work) (work : Work) → held ≡ Some work
+  → Rests most unsent unread attempt held → Rests most unsent unread attempt (Some work)
+working most unsent unread attempt held work is = subst (Rests most unsent unread attempt) is
+
+pub has-password : (found : Option Bytes) (password other : Bytes) → found ≡ Some password → found ≡ Some other → other ≡ password
+has-password _ password other is also = cc
+
+-- All rounds are computed.
+pub computed : (login : Login) (count : ℕ) (first work : Work) (password last total : Bytes) → login.password ≡ Some password
+  → Has_worked login count first work → ((more : ℕ) → iterated (more + work.missing) password work.last work.total ≡ iterated more password last total)
+  → iterated first.missing password first.last first.total ≡ total
+computed login count first work password last total is (other, also, _, _, left, rounds) more =
+  let same : other ≡ password = has-password login.password password other is also in
+  ap (λ count. iterated count password first.last first.total) (let sum : first.missing ≡ work.missing + (first.missing - work.missing) = omega in sum)
+    ∙ subst (λ password. iterated (work.missing + (first.missing - work.missing)) password first.last first.total ≡ iterated work.missing password work.last work.total)
+        same (rounds work.missing)
+    ∙ (let none : 0 + work.missing ≡ work.missing = omega in sym (ap (λ count. iterated count password work.last work.total) none)) ∙ more 0
+
+pub drop-taken : (count : ℕ) (bytes : Bytes) → drop (length (take count bytes)) bytes ≡ drop count bytes
+drop-taken zero _ = refl
+drop-taken (suc _) [] = refl
+drop-taken (suc count) (_ ∷ rest) = drop-taken count rest
+
+-- ---- What a call does
+
+mod _ (opening : Opening) (call : Exchange) (fails : ℤ → Reason → Bool) (moved : Type 0) (headway : Headway) where
+  pub it-moves : goes_on call.result || would_wait call.result ≡ true → is_transferred call.result ≡ true → moved
+    → Opening_Follows opening call fails moved headway
+  it-moves goes transfers does = rw (goes, transfers) does
+
+  pub it-waits : goes_on call.result || would_wait call.result ≡ true → is_transferred call.result ≡ false → headway ≡ Underway opening
+    → Opening_Follows opening call fails moved headway
+  it-waits goes nothing is = rw (goes, nothing) is
+
+  pub it-fails : (reason : Reason) → goes_on call.result || would_wait call.result ≡ false → fails call.result reason ≡ true
+    → headway ≡ cut_short opening reason → Opening_Follows opening call fails moved headway
+  it-fails reason stops failed is = rw stops (reason, failed, is)
+
+pub did-transfer : (answer : ℤ) (result : Result ℕ io-Errno) (count : ℕ) → result ≡ decode Ok as_error answer → result ≡ Ok count → is_transferred answer ≡ true
+did-transfer (pos _) _ _ _ _ = refl
+did-transfer (negsuc _) _ _ decoded worked = absurd cc
+
+pub no-transfer : (answer : ℤ) (result : Result ℕ io-Errno) (error : io-Errno) → result ≡ decode Ok as_error answer → result ≡ Err error
+  → is_transferred answer ≡ false
+no-transfer (pos _) _ _ decoded failed = absurd cc
+no-transfer (negsuc _) _ _ _ _ = refl
+
+pub did-listen : (opening : Opening) (before after : List Exchange) (headway : Headway) (size : ℕ) (moved : Bool) → size ≡ 16384
+  → (it : Reads opening.file size before after)
+  → Opening_Follows opening it.call read_fails
+      ((replies : List Reply) × Opening_Looks replies (record opening { is_connected = true; unread = opening.unread ++ bytes_read it.call }) headway) headway
+  → moved ≡ not (is_empty (bytes_read it.call))
+  → (listens : Opening_Listens opening before after headway) × (moved ≡ not (is_empty (bytes_read listens.0.call)))
+did-listen opening before after headway size moved same =
+  subst (λ size. (it : Reads opening.file size before after)
+    → Opening_Follows opening it.call read_fails
+        ((replies : List Reply) × Opening_Looks replies (record opening { is_connected = true; unread = opening.unread ++ bytes_read it.call }) headway) headway
+    → moved ≡ not (is_empty (bytes_read it.call))
+    → (listens : Opening_Listens opening before after headway) × (moved ≡ not (is_empty (bytes_read listens.0.call))))
+    (sym same) (λ it follows is. ((it, follows), is))
+
+pub did-send : (opening : Opening) (before after : List Exchange) (headway : Headway) (bytes : Bytes) (moved : Bool) → bytes ≡ opening.unsent
+  → (it : Writes opening.file bytes before after)
+  → Opening_Follows opening it.call write_fails
+      (headway ≡ Underway (record opening { is_connected = true; unsent = drop (length (bytes_written it.call)) opening.unsent })) headway
+  → moved ≡ not (is_empty (bytes_written it.call))
+  → (sends : Opening_Sends opening before after headway) × (moved ≡ not (is_empty (bytes_written sends.0.call)))
+did-send opening before after headway bytes moved same =
+  subst (λ bytes. (it : Writes opening.file bytes before after)
+    → Opening_Follows opening it.call write_fails
+        (headway ≡ Underway (record opening { is_connected = true; unsent = drop (length (bytes_written it.call)) opening.unsent })) headway
+    → moved ≡ not (is_empty (bytes_written it.call))
+    → (sends : Opening_Sends opening before after headway) × (moved ≡ not (is_empty (bytes_written sends.0.call))))
+    (sym same) (λ it follows is. ((it, follows), is))
+
+pub speaking-some : (unsent : Bytes) → not (is_empty unsent) ≡ true → is_empty unsent ≡ false
+speaking-some [] is = absurd cc
+speaking-some (_ ∷ _) _ = refl
+
+-- ---- Setting out
+
+pub at-address : (server : Server) (file : ℕ) (before after : List Exchange) (address : Bytes) (result : ℤ) → address ≡ socket_address server
+  → (it : Appends (request "connect" [ file, 1, 16 ] [ address ]) before after) → Gave it.call [] result
+  → (it : Appends (connecting server file) before after) × (it.call.result ≡ result)
+at-address server file before after address result is it (told, _) =
+  subst (λ address. (it : Appends (request "connect" [ file, 1, 16 ] [ address ]) before after) × (it.call.result ≡ result)) is (it, sym told)
+
+pub set-out : (server : Server) (file : ℕ) (before told after : List Exchange) (is_connected : Bool) (result : ℤ)
+  → Gives (not_waiting file) (pos 0) before told → (it : Appends (connecting server file) told after) × (it.call.result ≡ result)
+  → is_connecting result ≡ true → is_connected ≡ is_made result → Sets_out server file before after (Some is_connected)
+set-out server file before told after is_connected result gives (it, is) connects made =
+  (told, gives, it, ap is_connecting is ∙ connects, made ∙ sym (ap is_made is))
+
+pub set-none : (server : Server) (file : ℕ) (before told after : List Exchange) (result : ℤ)
+  → Gives (not_waiting file) (pos 0) before told → (it : Appends (connecting server file) told after) × (it.call.result ≡ result)
+  → is_connecting result ≡ false → Sets_out server file before after None
+set-none server file before told after result gives (it, is) fails = inr (told, gives, it, ap is_connecting is ∙ fails)
+
+pub no-connection : (result : ℤ) → result ≢ pos 0 → result ≢ negsuc 114 → is_connecting result ≡ false
+no-connection (pos zero) some _ = absurd (some refl)
+no-connection (pos (suc before)) _ _ = grind
+no-connection (negsuc before) _ other = go (eqb before 114) refl
+  where
+    go : (test : Bool) → eqb before 114 ≡ test → eqb before 114 ≡ false
+    go true is = absurd (other (ap negsuc (let same : before ≡ 114 = grind (is) in same)))
+    go false is = is
+
+abbrev Asks_work : Login → Stage → Reply → Work → Type 0
+Asks_work login stage reply work =
+  (message : Bytes) × (stage ≡ Challenged) × (reply ≡ LoginReply (SaslContinue message)) × (work_with login login.password message ≡ Some work)
+
+asks-work : (login : Login) (stage : Stage) (reply : Reply) (work : Work) → work_for login stage reply ≡ Some work → Asks_work login stage reply work
+asks-work login Challenged (LoginReply (SaslContinue message)) work is = (message, refl, refl, is)
+asks-work login Challenged (LoginReply Done) work is = absurd cc
+asks-work login Challenged (LoginReply Password) work is = absurd cc
+asks-work login Challenged (LoginReply (Md5 _)) work is = absurd cc
+asks-work login Challenged (LoginReply (Sasl _)) work is = absurd cc
+asks-work login Challenged (LoginReply (SaslFinal _)) work is = absurd cc
+asks-work login Challenged (LoginReply Unsupported) work is = absurd cc
+asks-work login Challenged (Key _ _) work is = absurd cc
+asks-work login Challenged (Setting _ _) work is = absurd cc
+asks-work login Challenged (Ready _) work is = absurd cc
+asks-work login Challenged Parsed work is = absurd cc
+asks-work login Challenged Bound work is = absurd cc
+asks-work login Challenged Closed work is = absurd cc
+asks-work login Challenged NoRows work is = absurd cc
+asks-work login Challenged (Columns _) work is = absurd cc
+asks-work login Challenged (ArgumentTypes _) work is = absurd cc
+asks-work login Challenged (Row _) work is = absurd cc
+asks-work login Challenged (Completed _) work is = absurd cc
+asks-work login Challenged EmptyQuery work is = absurd cc
+asks-work login Challenged Suspended work is = absurd cc
+asks-work login Challenged (Error _) work is = absurd cc
+asks-work login Challenged (Notice _) work is = absurd cc
+asks-work login Challenged (Notification _ _ _) work is = absurd cc
+asks-work login Challenged (CopyIn _ _) work is = absurd cc
+asks-work login Challenged (CopyOut _ _) work is = absurd cc
+asks-work login Challenged (CopyData _) work is = absurd cc
+asks-work login Challenged CopyDone work is = absurd cc
+asks-work login Begun reply work is = absurd cc
+asks-work login (Answered _) reply work is = absurd cc
+asks-work login Proved reply work is = absurd cc
+asks-work login Entered reply work is = absurd cc
+
+unasked-kind : (kind : ℕ) (body : Bytes) (reply : Reply) → eqb kind 69 || eqb kind 78 ≡ true → read_reply kind body ≡ Some reply → comes_unasked reply ≡ true
+unasked-kind kind body reply which is = go (eqb kind 69) refl
+  where
+    reported : (found : Option (List Detail)) → over Error found ≡ Some reply → comes_unasked reply ≡ true
+    reported None never = absurd cc
+    reported (Some details) made = subst (λ reply. comes_unasked reply ≡ true) (some-injective made) refl
+      where
+        some-injective : Some (Error details) ≡ Some reply → Error details ≡ reply
+        some-injective same = cc
+    noticed : (found : Option (List Detail)) → elim found [ None ↦ None | Some [] ↦ None | Some (first ∷ more) ↦ Some (Notice (first ∷ more)) ] ≡ Some reply
+      → comes_unasked reply ≡ true
+    noticed None never = absurd cc
+    noticed (Some []) never = absurd cc
+    noticed (Some (first ∷ more)) made = subst (λ reply. comes_unasked reply ≡ true) (some-injective made) refl
+      where
+        some-injective : Some (Notice (first ∷ more)) ≡ Some reply → Notice (first ∷ more) ≡ reply
+        some-injective same = cc
+    go : (test : Bool) → eqb kind 69 ≡ test → comes_unasked reply ≡ true
+    go true same =
+      let kind-is : kind ≡ 69 = grind (same) in
+      reported (read_report body) (subst (λ kind. read_reply kind body ≡ Some reply) kind-is is)
+    go false other =
+      let kind-is : kind ≡ 78 = grind (other, which) in
+      noticed (read_report body) (subst (λ kind. read_reply kind body ≡ Some reply) kind-is is)
+
+no-work-unasked : (message : Bytes) (reply : Reply) → reply ≡ LoginReply (SaslContinue message) → comes_unasked reply ≡ true → ⊥
+no-work-unasked message reply is unasked = let never : false ≡ true = sym (ap comes_unasked is) ∙ unasked in cc
+
+nothing-unsent : (most : ℕ) (unsent unread : Bytes) (login : Login) (stage : Stage) (reply : Reply) (size : ℕ) (work : Work) → is_premature unsent unread ≡ false
+  → next_reply most unread ≡ Ok (Some (reply, size)) → work_for login stage reply ≡ Some work → unsent ≡ []
+nothing-unsent most [] unread login stage reply size work patient whole begins = refl
+nothing-unsent most (_ ∷ _) [] login stage reply size work patient whole begins = absurd cc
+nothing-unsent most (_ ∷ _) (kind ∷ input) login stage reply size work patient whole begins =
+  let (body, read) = read-kind most kind input reply size whole in
+  let (message, _, is, _) = asks-work login stage reply work begins in
+  absurd (no-work-unasked message reply is (unasked-kind kind body reply (not-false (eqb kind 69 || eqb kind 78) patient) read))
+  where
+    not-false : (test : Bool) → not test ≡ false → test ≡ true
+    not-false true _ = refl
+    not-false false never = absurd cc
+
+first-worked : (login : Login) (stage : Stage) (reply : Reply) (work : Work) → work_for login stage reply ≡ Some work → Has_worked login 0 work work
+first-worked login stage reply work begins = let (message, _, _, is) = asks-work login stage reply work begins in go message login.password refl is
+  where
+    go : (message : Bytes) (password : Option Bytes) → login.password ≡ password → work_with login password message ≡ Some work → Has_worked login 0 work work
+    go message None _ none = absurd cc
+    go message (Some password) has _ = not-yet login password work has
+
+pub begun : (most : ℕ) (unsent unread : Bytes) (attempt : Attempt) (reply : Reply) (size : ℕ) (work : Work) → is_premature unsent unread ≡ false
+  → next_reply most unread ≡ Ok (Some (reply, size)) → work_for attempt.login attempt.stage reply ≡ Some work → Rests most unsent unread attempt (Some work)
+begun most unsent unread attempt reply size work patient whole begins =
+  (reply, size, work, 0, nothing-unsent most unsent unread attempt.login attempt.stage reply size work patient whole begins, whole, begins, first-worked attempt.login attempt.stage reply work begins)
+
+pub resting : (opening : Opening) → is_working opening ≡ false → opening.work ≡ None
+resting opening = go opening.work
+  where
+    go : (work : Option Work) → elim work [ None ↦ false | Some _ ↦ true ] ≡ false → work ≡ None
+    go None _ = refl
+    go (Some _) is = absurd cc
+
+pub goes-if-moved : (answer : ℤ) → goes_on answer ≡ true → goes_on answer || would_wait answer ≡ true
+goes-if-moved answer is = rw is refl
+
+pub drew-at-once : (before after : List Exchange) (result : Option Bytes) (random : Bytes) → result ≡ Some random
+  → elim result [ Some random ↦ Draws_at_once random before after | None ↦ (it : Appends drawing_at_once before after) × (it.call.result ≢ pos 18) ]
+  → Draws_at_once random before after
+drew-at-once before after result random is found =
+  subst (λ result. elim result [ Some random ↦ Draws_at_once random before after | None ↦ (it : Appends drawing_at_once before after) × (it.call.result ≢ pos 18) ])
+    is found
+
+-- What some rounds of the work on an answer give.
+mod _ (opening : Opening) (work : Work) (is-work : opening.work ≡ Some work)
+    (rests : Rests opening.login_most opening.unsent opening.unread opening.attempt opening.work) (given last total : Bytes) (count : ℕ)
+    (is-given : (password : Bytes) → opening.attempt.login.password ≡ Some password → given ≡ password)
+    (rounds : (more : ℕ) → iterated (more + count) given work.last work.total ≡ iterated more given last total) where
+  abbrev later : Work
+  later = record { auth = work.auth; nonce = work.nonce; last = last; total = total; missing = work.missing - count }
+
+  held : Rests opening.login_most opening.unsent opening.unread opening.attempt (Some work)
+  held = working opening.login_most opening.unsent opening.unread opening.attempt opening.work work is-work rests
+
+  rounds-with : (password : Bytes) → opening.attempt.login.password ≡ Some password
+    → (more : ℕ) → iterated (more + count) password work.last work.total ≡ iterated more password last total
+  rounds-with password has = subst (λ password. (more : ℕ) → iterated (more + count) password work.last work.total ≡ iterated more password last total) (is-given password has) rounds
+
+  pub is-later : count ≤ work.missing → Has_worked opening.attempt.login count work (record { auth = work.auth; nonce = work.nonce; last = last; total = total; missing = work.missing - count })
+  is-later fits =
+    let (_, _, _, _, _, _, _, (password, has, _, _, _, _)) = held in
+    worked-on opening.attempt.login password last total count work has fits (rounds-with password has)
+
+  pub still-rests : count ≤ work.missing → Rests opening.login_most opening.unsent opening.unread opening.attempt
+    (Some (record { auth = work.auth; nonce = work.nonce; last = last; total = total; missing = work.missing - count }))
+  still-rests fits =
+    let (reply, size, first, some, none, whole, begins, has) = held in
+    (reply, size, first, some + count, none, whole, begins, worked-both opening.attempt.login some count first work later has (is-later fits))
+
+  pub is-answer : (message : Bytes) (size : ℕ) → next_reply opening.login_most opening.unread ≡ Ok (Some (LoginReply (SaslContinue message), size)) → count ≡ work.missing
+    → (opening.attempt.stage ≡ Challenged)
+      × (with_password opening.attempt.login opening.attempt.login.password message ≡ answering (Ok (proofs_of total work.auth work.nonce)))
+  is-answer message size found all =
+    let (reply, _, first, some, none, whole, begins, (password, has, auth, nonce, left, on)) = held in
+    let (asked, at, is, works) = asks-work opening.attempt.login opening.attempt.stage reply first begins in
+    let same-reply : LoginReply (SaslContinue asked) ≡ LoginReply (SaslContinue message) = sym is ∙ taken-once whole found in
+    let same : asked ≡ message = cc in
+    ( at,
+      answerable opening.attempt.login password message first total has (subst (λ asked. work_with opening.attempt.login opening.attempt.login.password asked ≡ Some first) same works)
+          (computed opening.attempt.login some first work password last total has (password, has, auth, nonce, left, on)
+            (subst (λ count. (more : ℕ) → iterated (more + count) password work.last work.total ≡ iterated more password last total) all (rounds-with password has)))
+        ∙ rw (auth, nonce) refl )
+    where
+      taken-once : {found : Result (Option (Reply × ℕ)) ⊤} {one other : Reply} {size more : ℕ} → found ≡ Ok (Some (one, size)) → found ≡ Ok (Some (other, more)) → one ≡ other
+      taken-once is also = cc
+
+  -- There is a challenge.
+  pub is-asked : (message : Bytes) × (size : ℕ) × (next_reply opening.login_most opening.unread ≡ Ok (Some (LoginReply (SaslContinue message), size)))
+  is-asked =
+    let (reply, size, first, some, none, whole, begins, has) = held in
+    let (asked, at, is, works) = asks-work opening.attempt.login opening.attempt.stage reply first begins in
+    (asked, size, subst (λ reply. next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size))) is whole)
+
+pub challenged-next : (login : Login) (stage : Stage) (message : Bytes) → stage ≡ Challenged
+  → next login stage (LoginReply (SaslContinue message)) ≡ with_password login login.password message
+challenged-next login stage message is = ap (λ stage. next login stage (LoginReply (SaslContinue message))) is
+
+pub works-on : (opening : Opening) (work later : Work) → opening.work ≡ Some work → 1023 < work.missing → Has_worked opening.attempt.login 1023 work later
+  → Opening_Works opening (Underway (record opening { work = Some later }))
+works-on opening work later is many has = (work, is, (let more : leb work.missing 1023 ≡ false = grind in rw more (later, has, refl)))
+
+pub works-out : (opening : Opening) (work : Work) (message : Bytes) (size : ℕ) (more : List Reply) (headway : Headway) → opening.work ≡ Some work → work.missing ≤ 1023
+  → opening.attempt.stage ≡ Challenged → next_reply opening.login_most opening.unread ≡ Ok (Some (LoginReply (SaslContinue message), size))
+  → after_reply (record opening { is_connected = true; work = None }) (drop size opening.unread)
+      (with_password opening.attempt.login opening.attempt.login.password message) (λ later. Opening_Looks more later headway) headway
+  → Opening_Works opening headway
+works-out opening work message size more headway is few at whole after =
+  ( work, is,
+    let enough : leb work.missing 1023 ≡ true = grind in
+    rw enough (LoginReply (SaslContinue message), size, more, whole,
+      subst (λ outcome. after_reply (record opening { is_connected = true; work = None }) (drop size opening.unread) outcome (λ later. Opening_Looks more later headway) headway)
+        (sym (challenged-next opening.attempt.login opening.attempt.stage message at)) after) )
