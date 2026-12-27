@@ -132,7 +132,7 @@ def find_citations(report):
 def wrong_version_problems(stated, tried, excepted):
     """What keeps each v1 proof requirement that is stated from having either a wrong version or a reason to have none."""
     for requirement_id in stated:
-        if requirement_id not in tried and requirement_id not in excepted:
+        if requirement_id not in tried and not (excepted.get(requirement_id) or "").strip():
             yield "{}: {} has no wrong version, and `without_wrong_version` in {} gives no reason (REQ-VER-009)".format(
                 WRONG_VERSIONS.relative_to(ROOT), requirement_id, POLICY.relative_to(ROOT))
     for requirement_id in excepted:

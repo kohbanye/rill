@@ -108,13 +108,15 @@ class ReadRequirements(unittest.TestCase):
 
 
 class WrongVersions(unittest.TestCase):
-    def count(self, stated=("REQ-DB-001",), tried=(), excepted=()):
-        return len(list(trace.wrong_version_problems(list(stated), set(tried), dict.fromkeys(excepted, "a reason"))))
+    def count(self, stated=("REQ-DB-001",), tried=(), excepted=(), reason="a reason"):
+        return len(list(trace.wrong_version_problems(list(stated), set(tried), dict.fromkeys(excepted, reason))))
 
     def test_wants_one_or_a_reason(self):
         self.assertEqual(self.count(tried=["REQ-DB-001"]), 0)
         self.assertEqual(self.count(excepted=["REQ-DB-001"]), 0)
         self.assertEqual(self.count(tried=["REQ-DB-002"]), 1)
+        for reason in (None, "", " "):
+            self.assertEqual(self.count(excepted=["REQ-DB-001"], reason=reason), 1)
 
     def test_refuses_a_reason_that_is_not_needed(self):
         self.assertEqual(self.count(tried=["REQ-DB-001"], excepted=["REQ-DB-001"]), 1)
