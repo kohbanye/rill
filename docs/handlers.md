@@ -179,6 +179,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | State that requests share | `examples/counter` |
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
+| A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
 
