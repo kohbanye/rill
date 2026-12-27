@@ -189,11 +189,12 @@ class BehindNginx(CleansUp):
 
 
 def sudo(*command, **options):
-    """In a session of its own, so that Ctrl-C reaches only the test, which then cleans up."""
-    return subprocess.run(
-        ["sudo", "-n", *map(str, command)],
-        check=True, capture_output=True, encoding="utf-8", timeout=PATIENCE, start_new_session=True, **options,
-    ).stdout
+    """In a session of its own, so that Ctrl-C reaches only the test, which waits for the command and then cleans up."""
+    with uninterrupted():
+        return subprocess.run(
+            ["sudo", "-n", *map(str, command)],
+            check=True, capture_output=True, encoding="utf-8", timeout=PATIENCE, start_new_session=True, **options,
+        ).stdout
 
 
 @unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
@@ -211,6 +212,7 @@ class UnderSystemd(CleansUp):
             ("RILL_PORT=8080", "RILL_PORT={}".format(port)),
         )
         file = SYSTEM / (self.name + ".service")
+        self.addCleanup(lambda: self.assertEqual([self.state("LoadState"), self.state("ActiveState")], ["not-found", "inactive"]))
         self.addCleanup(sudo, "systemctl", "daemon-reload")
         self.addCleanup(sudo, "rm", "-f", file)
         sudo("tee", file, input=unit)
@@ -218,6 +220,7 @@ class UnderSystemd(CleansUp):
         checked = subprocess.run(verify, capture_output=True, encoding="utf-8", timeout=PATIENCE)
         self.assertEqual((checked.returncode, self.name in checked.stderr), (0, False), checked.stderr)
         sudo("systemctl", "daemon-reload")
+        self.addCleanup(sudo, "systemctl", "reset-failed", self.name)
         self.addCleanup(sudo, "systemctl", "stop", self.name)
         sudo("systemctl", "start", self.name)
 
@@ -256,5 +259,7 @@ class UnderSystemd(CleansUp):
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(number) != signal.SIG_IGN:
+            signal.signal(number, signal.default_int_handler)
     unittest.main(argv=[argument for argument in sys.argv if argument != AS_ROOT])
