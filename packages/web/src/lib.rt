@@ -20,6 +20,7 @@ mod probes;
 mod reply;
 mod router;
 mod running;
+mod sharing;
 mod sides;
 mod state;
 mod talk;
@@ -41,11 +42,14 @@ pub use probes::{probes, Check, Health, Ready};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{pattern, End, Handle, Route, Router, Routes, Segment};
 pub use rill_spec::{Mark, Record};
+pub use sharing::{Holds, Sharing, State, Supplied};
 pub use state::{Client, History, Machine, Shared};
 pub use versioned::{Revalidated, RevalidatedWaiting, Storage, Versioned};
 
 #[cfg(test)]
 use core::marker::Model;
+#[cfg(test)]
+use std::sync::Arc;
 #[cfg(test)]
 use rill_http::{consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, Source};
 
@@ -1711,8 +1715,14 @@ fn answered(is_stored: bool, asked: &Request) -> Reply
     panics_only_if { ⊤ }
 {
     let pages = Route::get(b"/page", With(Page { is_stored }), Route::post(b"/page", With(Page { is_stored }), End));
-    let service = Revalidated(Router::new(Route::get(b"/health", With(Health), pages)));
-    service.respond(&mut (), asked)
+    Revalidated(Router::new(pages)).respond(&mut (), asked)
+}
+
+#[cfg(test)]
+fn health_answered(asked: &Request) -> Reply
+    panics_only_if { ⊤ }
+{
+    Revalidated(Router::new(Route::get(b"/health", With(Health), End))).respond(&mut (), asked)
 }
 
 /// @req REQ-WEB-026
@@ -1741,7 +1751,7 @@ fn any_other_reply_stays_as_it_is()
     assert!(answered(true, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v2\""))).head.status == 200);
     assert!(answered(true, &asking_with(b"GET", b"/page", one(b"If-None-Match", b"v1"))).head.status == 200);
     assert!(answered(true, &asking_with(b"POST", b"/page", one(b"If-None-Match", b"\"v1\""))).head.status == 200);
-    assert!(answered(true, &asking_with(b"GET", b"/health", one(b"If-None-Match", b"*"))).head.status == 200);
+    assert!(health_answered(&asking_with(b"GET", b"/health", one(b"If-None-Match", b"*"))).head.status == 200);
     assert!(answered(true, &asking_with(b"GET", b"/none", one(b"If-None-Match", b"*"))).head.status == 404);
 }
 
@@ -2000,4 +2010,222 @@ fn metrics_count_what_a_client_gets_after_a_question()
     let reply = consult(&service, &mut metrics, &asked, &mut Doubling(0), 1);
     assert!(matches!(reply, Some(reply) if reply.head.status == 304));
     assert!(metrics.tally.redirections == 1 && metrics.tally.successes == 0);
+}
+
+/// What an application set up: a text that is shared, and a number that is copied.
+#[cfg(test)]
+#[derive(Drop)]
+struct Settings {
+    name: Arc<Vec<u8>>,
+    most: u64,
+}
+
+#[cfg(test)]
+impl Holds<Arc<Vec<u8>>> for Settings {
+    ghost held = { λ settings. settings.name };
+
+    fn held(&self) -> Arc<Vec<u8>> {
+        self.name.clone()
+    }
+}
+
+#[cfg(test)]
+impl Holds<u64> for Settings {
+    ghost held = { λ settings. settings.most };
+
+    fn held(&self) -> u64 {
+        self.most
+    }
+}
+
+#[cfg(test)]
+fn settings(name: &[u8], most: u64) -> Settings
+    ensures { result ≡ record { name = name.now; most = most } }
+{
+    Settings { name: Arc::new(router::owned(name)), most }
+}
+
+/// Gives the name that it was set up with.
+#[cfg(test)]
+#[derive(Drop)]
+struct Name;
+
+#[cfg(test)]
+impl Answer for Name {
+    type Input = State<Arc<Vec<u8>>>;
+    type Output = Vec<u8>;
+
+    ghost outputs = { λ _ name _ output. output ≡ name };
+
+    fn answer(&self, input: State<Arc<Vec<u8>>>, request: &Request) -> Vec<u8> {
+        let State(name) = input;
+        router::owned(name.as_slice())
+    }
+}
+
+/// Puts a number in the journal if it isn't more than the most, and gives the name.
+#[cfg(test)]
+#[derive(Drop)]
+struct Put;
+
+#[cfg(test)]
+impl Track<u64> for Put {
+    type Input = (State<Arc<Vec<u8>>>, (State<u64>, Path<u64>));
+    type Output = Vec<u8>;
+
+    ghost outputs = {
+        λ _ input _ before output after.
+          let (name, (most, n)) = input in (output ≡ name) × (after ≡ cond (leb n most) n before)
+    };
+
+    fn answer(&self, last: &mut u64, input: (State<Arc<Vec<u8>>>, (State<u64>, Path<u64>)), request: &Request) -> Vec<u8> {
+        let (State(name), (State(most), Path(n))) = input;
+        if n <= most {
+            *last = n;
+        }
+        router::owned(name.as_slice())
+    }
+}
+
+/// Asks about the number that it was set up with.
+#[cfg(test)]
+#[derive(Drop)]
+struct AskMost;
+
+#[cfg(test)]
+impl<J> asking::Ask<J, u64, u64> for AskMost {
+    type Input = State<u64>;
+    type Output = Vec<u8>;
+    type Waiting = ();
+
+    ghost poses = { λ _ most _ turns before question after. (turns ≡ []) × (question ≡ most) × (after ≡ before) };
+    ghost outputs = {
+        λ _ _ _ turns before body after. elim turns [ [] ↦ ⊥ | turn ∷ _ ↦ (body ≡ [ turn.1 % 256 ]) × (after ≡ before) ]
+    };
+    ghost waits = { λ _ _ _ _ before _. before ≡ [] };
+
+    fn begin(&self, journal: &mut J, input: State<u64>, request: &Request) -> asking::Turn<u64, (), Vec<u8>> {
+        let State(most) = input;
+        asking::Turn::Poses(most, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> asking::Turn<u64, (), Vec<u8>> {
+        let mut body = Vec::new();
+        body.push((told % 256) as u8);
+        asking::Turn::Gives(body)
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-008
+#[test]
+fn hands_a_handler_what_the_application_set_up()
+    panics_only_if { ⊤ }
+{
+    let one = settings(b"one", 5);
+    let two = settings(b"two", 9);
+    let named_two = Route::get(b"/two", With(Sharing(&two, Name)), End);
+    let named_one = Route::get(b"/one", With(Sharing(&one, Name)), named_two);
+    let router = Router::new(Route::put(b"/last/{n}", Tracking(Sharing(&one, Put)), named_one));
+    let mut last = 0;
+    assert!(router.respond(&mut last, &request(b"GET", b"/one")).body.as_slice() == b"one");
+    assert!(router.respond(&mut last, &request(b"GET", b"/two")).body.as_slice() == b"two");
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/5")).body.as_slice() == b"one" && last == 5);
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/6")).body.as_slice() == b"one" && last == 5);
+    assert!(router.respond(&mut last, &request(b"PUT", b"/last/x")).head.status == 400 && last == 5);
+}
+
+/// @req REQ-WEB-003, REQ-WEB-004
+#[test]
+fn hands_a_handler_that_asks_what_the_application_set_up()
+    panics_only_if { ⊤ }
+{
+    let routes = asking::Route::get(b"/most", asking::Asking(Sharing(settings(b"", 21), AskMost)), End);
+    let mut source = Doubling(0);
+    let reply = consult(&asking::Router::new(routes), &mut (), &request(b"GET", b"/most"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200 && reply.body.as_slice() == &[42]));
+}
+
+/// An access that also holds what the application set up for the handlers behind it.
+#[cfg(test)]
+#[derive(Drop)]
+struct Office<A> {
+    access: A,
+    settings: Settings,
+}
+
+#[cfg(test)]
+impl<A: Access> Access for Office<A> {
+    type Principal = A::Principal;
+    type Operation = A::Operation;
+
+    ghost authenticated = { λ office. A-Access.authenticated office.access };
+    ghost permits = { λ office. A-Access.permits office.access };
+    ghost denial = { λ office. A-Access.denial office.access };
+    ghost challenge = { λ office. A-Access.challenge office.access };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<A::Principal> {
+        self.access.authenticate(head)
+    }
+
+    fn permits(&self, who: &A::Principal, operation: &A::Operation, captures: &[Vec<u8>], request: &Request) -> bool {
+        self.access.permits(who, operation, captures, request)
+    }
+
+    fn denial(&self, who: &A::Principal, request: &Request) -> Option<Vec<u8>> {
+        self.access.denial(who, request)
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        self.access.challenge(head)
+    }
+}
+
+#[cfg(test)]
+impl<A: Access> Holds<u64> for Office<A> {
+    ghost held = { λ office. office.settings.most };
+
+    fn held(&self) -> u64 {
+        self.settings.held()
+    }
+}
+
+/// Puts the number of its access value in the journal.
+#[cfg(test)]
+#[derive(Drop)]
+struct Reset;
+
+#[cfg(test)]
+impl Protected<u64> for Reset {
+    type Access = Office<Keys>;
+
+    ghost operation = { λ _. 0 };
+    ghost reads = { 0 };
+    ghost acts = { λ _ office _ _ _ _ reply after. (reply ≡ specs.status_reply 204) × (after ≡ office.settings.most) };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn operation(&self) -> u8 {
+        0
+    }
+
+    fn handle(&self, last: &mut u64, control: &Office<Keys>, who: &u8, captures: &[Vec<u8>], request: &Request) -> Reply {
+        *last = control.held();
+        Status::no_content().into_reply()
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-011
+#[test]
+fn a_protected_handler_takes_what_its_access_value_holds()
+    panics_only_if { ⊤ }
+{
+    let office = Office { access: Keys, settings: settings(b"", 7) };
+    let router = Router::new(Behind::new(office, Secured::get(b"/reset", Reset, End), End));
+    let mut last = 0;
+    assert!(router.respond(&mut last, &request(b"GET", b"/reset")).head.status == 401 && last == 0);
+    let mut allowed = request(b"GET", b"/reset");
+    allowed.head.fields.push(named(b"Authorization", b"Bearer s3cret"));
+    assert!(router.respond(&mut last, &allowed).head.status == 204 && last == 7);
 }
