@@ -1,6 +1,6 @@
 -- How what the server's program keeps stands for the state of `Loop`.
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleGenerated.Prelude use None, Option, Some, cond, ⊤
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some, cond, ⊤
 from Rattle.rill_http.specs.Awaiting use awaits, is_unfinished
 from Rattle.rill_http.specs.Connection use Answered, CaughtUp, Converses, Progresses, Resumes, continues_first, stays_open
 from Rattle.rill_http.specs.Hearing use Accepts
@@ -9,16 +9,19 @@ from Rattle.rill_http.specs.Connection use BodyLimits, Request, body_read, inter
 from Rattle.rill_http.specs.Parsing use Limits
 from Rattle.rill_http.specs.Dechunking use fresh as fresh_decoder
 from Rattle.rill_server.specs.Accounts use
-  Accounted, Dealings, Finished_ones, Runs, Served, ServedBelow, Waiting_ones, from_served, poller_of, served_of, waiting_at, Views, entered, for_entrance, for_question, has_waited_since, tended
+  Accounted, Dealings, Errand, Finished_ones, Served, ServedBelow, Waiting_ones, entered, file_of_question, for_entrance, for_question,
+  from_served, has_waited_since, poller_of, rules_of, served_of, tended, waiting_at
 from Rattle.rill_server.specs.Answering use Kept, NeverWaits, Rooted, consulting
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves
 from Rattle.rill_server.specs.Link use Told
 from Rattle.rill_server.types use link-Question as Question
 from Rattle.rill_spec.specs.Descriptors use GivesNew
-from Rattle.rill_server.specs.Consulting use Caller, NoneTold, asks_on, opens_on
-from Rattle.rill_server.specs.Conversations use Config, Service, first_reading, is_empty, no_tasks, reads_clock
+from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneTold, Spare, Trials, asks_on, no_trials, opens, rests, spares_of
+from Rattle.rill_db.specs.Opening use is_working
+from Rattle.rill_server.specs.Tending use Tended
+from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first_reading, is_empty, no_tasks, reads_clock
 from Rattle.rill_server.specs.Loop use
-  MayClose, MayWrite, Peer, Permits, Server, Stage, all_read_time, all_woken, in_farewell, is_ready, next, number_from, pausing, peer_at, resuming, serving, turning_away, waits, waking
+  MayClose, MayWrite, Peer, Permits, Server, Stage, all_read_time, all_woken, bound, created, in_farewell, is_ready, listening, next, number_from, opening, pausing, peer_at, polling, resuming, reusing, serving, turning_away, waits, waking
 from Rattle.rill_server.types use Connection as ConnectionWith
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
@@ -215,9 +218,21 @@ server_in (pausing server) = Some server
 server_in (turning_away server _) = Some server
 server_in _ = None
 
--- The call neither reads the clock nor waits. No request waits before the server serves, nor once it stops.
-abbrev pub IsAmongClients : Waiting_ones → Stage → Exchange → Type 0
-IsAmongClients callers stage call = (reads_clock call || waits (poller_of stage) call ≡ false) × (server_in stage ≡ None → callers ≡ [])
+-- The server has yet to have epoll watch its listener.
+abbrev pub is_starting : Stage → Bool
+is_starting (opening _) = true
+is_starting (created _ _) = true
+is_starting (reusing _ _) = true
+is_starting (bound _) = true
+is_starting (listening _) = true
+is_starting (polling _ _) = true
+is_starting _ = false
+
+-- The call neither reads the clock nor waits. No request waits before the server serves, nor once it stops, and
+-- a run of calls that began while it served ends when it stops.
+abbrev pub IsAmongClients : Waiting_ones → (start stage : Stage) → Exchange → Type 0
+IsAmongClients callers start stage call =
+  (reads_clock call || waits (poller_of stage) call ≡ false) × (server_in stage ≡ None → (callers ≡ []) × (server_in start ≡ None))
 
 -- Calls of the server on its own sockets, during which no request goes on.
 pub data Proceeds (config : Config) (callers : Waiting_ones) (served : List Served) (start : Stage) (before : List Exchange)
@@ -225,25 +240,85 @@ pub data Proceeds (config : Config) (callers : Waiting_ones) (served : List Serv
   stays_there : Proceeds config callers served start before before start
   proceeds : (calls : List Exchange) (stage later : Stage) (call : Exchange) → Proceeds config callers served start before calls stage
     → next config (length calls) stage call ≡ Some later → Permits (own_service config callers served) stage call
-    → IsAmongClients callers stage call → Proceeds config callers served start before (calls ++ [ call ]) later
+    → IsAmongClients callers start stage call → Proceeds config callers served start before (calls ++ [ call ]) later
 
--- What the program knows of its errands: how each stands with epoll and the clock, and, by the call after which a step of its work was done,
--- whether the server is yet to wait since.
+-- The socket of an errand, how many seconds it may take, and whether bytes that move start them again.
+abbrev pub spot_of : Errand → ℕ
+spot_of (for_question _ open_one) = file_of_question open_one
+spot_of (for_entrance entrance) = entrance.opening.file
+
+abbrev pub limit_of : Errand → ℕ
+limit_of (for_question _ open_one) = open_one.link.server.wait
+limit_of (for_entrance entrance) = entrance.link.server.wait
+
+abbrev pub asked_by : Errand → Option ℕ
+asked_by (for_question accepted_at _) = Some accepted_at
+asked_by (for_entrance _) = None
+
+abbrev pub renews_if : (asked_by : Option ℕ) → Bool
+renews_if None = false
+renews_if (Some _) = true
+
+abbrev pub renews_for : Errand → Bool
+renews_for errand = renews_if (asked_by errand)
+
+-- What the clock said since an attempt to open a connection failed: the first reading, and the last one that was the first after a wait.
+pub record Pause : Type 0 where
+  pub first : Option ℕ
+  pub is_waking : Bool
+  pub awake : Option ℕ
+
+abbrev pub just_failed : Pause
+just_failed = record { first = None; is_waking = false; awake = None }
+
+abbrev pub pause_read : (now : ℕ) → Pause → Pause
+pause_read now it =
+  record { first = Some (first_reading it.first now); is_waking = false; awake = cond it.is_waking (Some now) it.awake }
+
+abbrev pub paused_by : (poller : ℕ) → Exchange → Pause → Pause
+paused_by poller call it =
+  cond (waits poller call) (record it { is_waking = true })
+    (cond (reads_clock call) (elim (clock_answer call) [ Ok now ↦ pause_read now it | Err _ ↦ it ]) it)
+
+abbrev pub paused_since : (poller : ℕ) → Pause → List Exchange → Pause
+paused_since _ it [] = it
+paused_since poller it (call ∷ rest) = paused_since poller (paused_by poller call it) rest
+
+-- What the program knows: how each errand stands with epoll and the clock, whether it has waited since so many calls had been made, and how
+-- the pause stands after an attempt that failed then.
 pub record Sight : Type 0 where
-  pub views : Views
-  pub has_stepped : (worked_at : ℕ) → Bool
+  pub views : (begun_at : ℕ) → (asked_by : Option ℕ) → (limit file : ℕ) → Tended
+  pub is_fresh : (since : ℕ) → Bool
+  pub pauses : (failed_at : ℕ) → Pause
 
--- What the program knows of the errands is what the calls say.
+abbrev pub view_of : Sight → (begun_at : ℕ) → Errand → Tended
+view_of seen begun_at errand = seen.views begun_at (asked_by errand) (limit_of errand) (spot_of errand)
+
+-- What the program knows is what the calls say.
 abbrev pub AreSeen : (poller : ℕ) → (calls : List Exchange) → Sight → Waiting_ones → Type 0
 AreSeen _ _ _ [] = ⊤
 AreSeen poller calls seen (caller ∷ rest) =
   elim caller.turned [
-    asks_on asked_at open_one ↦ (asked_at ≤ length calls) × (GivesNew calls → tended poller calls asked_at open_one ≡ seen.views asked_at (for_question open_one))
-  | opens_on opened_at worked_at entrance ↦
-      (opened_at ≤ length calls) × (worked_at ≤ length calls) × (GivesNew calls → entered poller calls opened_at entrance ≡ seen.views opened_at (for_entrance entrance))
-        × (seen.has_stepped worked_at ≡ not (has_waited_since poller worked_at calls))
+    asks_on asked_at open_one ↦ (asked_at ≤ length calls) × (GivesNew calls → tended poller calls asked_at open_one ≡ view_of seen asked_at (for_question caller.talk.place.accepted_at open_one))
   | _ ↦ ⊤
   ] × AreSeen poller calls seen rest
+
+-- A connection that is watched, or for which the server works, was begun before the last call.
+abbrev pub AreSparesSeen : (poller : ℕ) → (calls : List Exchange) → Sight → List Spare → Type 0
+AreSparesSeen _ _ _ [] = ⊤
+AreSparesSeen poller calls seen (rests since _ _ ∷ rest) =
+  ((since ≤ length calls) × (seen.is_fresh since ≡ not (has_waited_since poller since calls))) × AreSparesSeen poller calls seen rest
+AreSparesSeen poller calls seen (opens opened_at entrance ∷ rest) =
+  ((opened_at ≤ length calls) × (GivesNew calls → entered poller calls opened_at entrance ≡ view_of seen opened_at (for_entrance entrance))
+    × ((view_of seen opened_at (for_entrance entrance)).is_armed || is_working entrance.opening ≡ true → opened_at < length calls))
+    × AreSparesSeen poller calls seen rest
+
+abbrev pub IsPauseSeen : (poller : ℕ) → (calls : List Exchange) → Sight → Trials → Type 0
+IsPauseSeen poller calls seen trials =
+  elim trials.failed_at [
+    None ↦ ⊤
+  | Some made ↦ (made ≤ length calls) × (seen.pauses made ≡ paused_since poller just_failed (drop made calls))
+  ]
 
 abbrev pub AreNumbered : (made : ℕ) → Waiting_ones → Type 0
 AreNumbered _ [] = ⊤
@@ -255,19 +330,29 @@ pub record Origin (Kept : Type 0) : Type 0 where
   pub before : List Exchange
   pub first : Kept
 
+-- The connections that no request has, and what came of the attempts to open them.
+abbrev pub Idle : Type 0
+Idle = List Spare × Trials
+
 -- The account, as the program goes by it between two steps: no handler has an answer that it has not gone on with.
 pub record Stands {Journal Waiting : Type 0} (config : Config) (moves : Moves Journal Question Told) (waits : Awaits Question Told Waiting)
-    (origin : Origin (Kept Journal)) (seen : Sight) (callers : Waiting_ones) (served : List Served) (last : Kept Journal) (calls : List Exchange)
+    (origin : Origin (Kept Journal)) (seen : Sight) (callers : Waiting_ones) (served : List Served) (last : Journal × Idle) (calls : List Exchange)
     (stage : Stage) : Type 0 where
   pub finished : Finished_ones
   pub same_served : served_of finished ≡ served
   pub rooted : Rooted config origin.start origin.first
-  pub runs : Runs config (consulting moves waits) origin.start origin.before origin.first callers finished last calls stage
+  pub runs : Consults moves waits origin.first.1 (rules_of config origin.first.1) origin.first.0 origin.before origin.start callers finished last.0
+    last.1.0 last.1.1 calls stage
   pub none_told : NoneTold callers
-  pub alone : origin.first.1 ≡ None → callers ≡ []
-  pub quiet : origin.first.1 ≡ None → NeverWaits waits
+  pub alone : origin.first.1 ≡ [] → callers ≡ []
+  pub quiet : origin.first.1 ≡ [] → NeverWaits waits
   pub numbered : AreNumbered (length calls) callers
-  pub are_seen : (server : Server) → server_in stage ≡ Some server → AreSeen server.poller calls seen callers
+  -- Until the server serves, nothing has happened to its links.
+  pub starting : is_starting stage ≡ true
+    → (last.1 ≡ (spares_of (length origin.before) origin.first.1, no_trials)) × (length origin.before ≤ length calls)
+      × (seen.is_fresh (length origin.before) ≡ true) × ((poller : ℕ) → has_waited_since poller (length origin.before) calls ≡ false)
+  pub are_seen : (server : Server) → server_in stage ≡ Some server
+    → AreSeen server.poller calls seen callers × AreSparesSeen server.poller calls seen last.1.0 × IsPauseSeen server.poller calls seen last.1.1
 
 abbrev pub Goes : Config → Waiting_ones → List Served → Server → (before calls : List Exchange) → Type 0
 Goes config callers served server before calls = (stage : Stage) × Proceeds config callers served (serving server) before calls stage
