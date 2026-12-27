@@ -261,11 +261,11 @@ class ChecksTest(WorkflowTest):
                     self.assertNotEqual(self.problems_after(step, new), [], new)
 
     def test_misses_the_job_that_collects_the_results(self):
-        [needs] = re.findall(r"    needs: \[.*\]\n", self.text)
-        others = re.findall(r"[\w-]+", needs)[1:]
+        verify, needs = re.search(r"^(  verify:\n(?:    .*\n)*?    needs: )\[(.*)\]\n", self.text, re.M).groups()
+        others = needs.split(", ")
         for left_out in others:
-            fewer = "    needs: [{}]\n".format(", ".join(job for job in others if job != left_out))
-            self.assertNotEqual(self.problems_after(needs, fewer), [], left_out)
+            fewer = ", ".join(job for job in others if job != left_out)
+            self.assertNotEqual(self.problems_after("{}[{}]\n".format(verify, needs), "{}[{}]\n".format(verify, fewer)), [], left_out)
         for old, new in (
             ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), ("|| exit 1", "|| true"),
             ("name: Verify (bazel build and test)", "name: Verify"), ("  verify:\n", "  other:\n    runs-on: ubuntu-26.04\n  verify:\n"),
