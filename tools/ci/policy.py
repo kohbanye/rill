@@ -31,6 +31,9 @@ PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
 OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
+GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
+OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
+OWN_QUERY = re.compile(r"\btrait\s+(?:r#)?Query\b")
 BRACKETS = {"{": "}", "[": "]"}
 COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -176,6 +179,45 @@ def source_problems(packages=None):
             for found in pattern.finditer(code):
                 if pattern is FOREIGN_CODE or is_library:
                     yield "{}:{}: {}".format(source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1, problem)
+
+
+def parameters_at(code, start):
+    """The parameters between the angle brackets that open here, and where the code goes on. An arrow closes none, nor does an operator
+    in other brackets."""
+    opened, begin, parameters = [], start + 1, []
+    for mark in re.compile(r"[-=]>|[<>(){}\[\],]").finditer(code, start):
+        if mark[0] in ("<", "(", "{", "["):
+            opened.append(mark[0])
+        elif mark[0] == ">" and opened[-1] == "<":
+            opened.pop()
+        elif mark[0] in (")", "}", "]"):
+            while opened and opened.pop() != {")": "(", "}": "{", "]": "["}[mark[0]]:
+                pass
+        if not opened or opened == ["<"] and mark[0] == ",":
+            parameters.append(code[begin : mark.start()].strip())
+            begin = mark.end()
+        if not opened:
+            return parameters, mark.end()
+    return parameters, len(code)
+
+
+def is_of_database(path, code):
+    """Whether a `Query` that is named with this path before it is that of rill-db, as far as the file tells."""
+    names = re.findall(r"\w+", path)
+    return names[-1] == "rill_db" if names else "rill_db" in code and not OWN_QUERY.search(code)
+
+
+def query_problems(packages=None):
+    """A query with parameters has a text for each instance. This finds it where it is written out, not what a macro, a renamed import or
+    a re-export hides."""
+    for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
+        code = code_of(source)
+        for found in GENERIC_IMPL.finditer(code):
+            parameters, end = parameters_at(code, found.end())
+            query = OF_QUERY.match(code, end)
+            if query and is_of_database(query[1], code) and any(parameter and not parameter.startswith("'") for parameter in parameters):
+                yield "{}:{}: a `Query` with type or const parameters has more than one text (REQ-DB-002)".format(
+                    source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1)
 
 
 def packages_in(value):
@@ -512,7 +554,7 @@ def test_problems(packages=None):
 def main():
     problems = [
         problem
-        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, contract_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

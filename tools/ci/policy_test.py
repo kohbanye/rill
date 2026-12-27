@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
 import json
 import os
 import re
@@ -121,6 +121,25 @@ class PolicyTest(unittest.TestCase):
                 passing=['extern "Rattle" fn a() {}', 'extern\n"Rattle" fn a() {}', "// extern", "external();", "r#extern: bool,"],
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
+
+    def test_finds_queries_with_more_than_one_text(self):
+        named = "use rill_db::Query;\n"
+        self.check(
+            policy.query_problems, "apps/a/src/main.rt",
+            passing=[
+                "impl rill_db::Query for A {", named + "impl<'a> Query for A<'a> {", named + "impl<'a, 'b: 'a,> Query for A<'a, 'b> {", named + "impl<> Query for A {",
+                named + "impl<T> Extract for web::Query<T> {", named + "impl<T> Queryable for A<T> {", "// impl<T> rill_db::Query for A<T> {",
+                'f("impl<T> rill_db::Query for A<T> {")', "impl<T> search::Query for A<T> {", "impl<T> Query for A<T> {",
+                "use rill_db::insert;\ntrait Query {}\nimpl<T> Query for A<T> {", "impl<T> Query<T> {",
+            ],
+            failing=[
+                named + "impl<T> Query for A<T> {", "impl<T: Drop> rill_db::Query for A<T> {", "impl <const N: usize> ::rill_db::Query\nfor A<N> {",
+                named + "impl<'a, T> Query for A<'a, T> {", named + "unsafe impl<T: B<C<u8>, D>> r#Query for A<T> {",
+                named + "impl<F: Fn(u8) -> u8> Query for A<F> {", named + "impl<const N: usize = { 1 }> Query for A<N> {",
+                "impl</* a */ T> rill_db :: Query for A<T> {", "impl<T> rill_db::Query<> for A<T> {", "impl<T> rill_db::Query::<> for A<T> {",
+                "impl<T: B<[u8; 1 << 10]>> rill_db::Query for A<T> {", "impl<T: B<[u8; 9 >> 1]>, U> rill_db::Query for A<T> {",
+            ],
+        )
 
     def test_finds_programs_that_promise_nothing(self):
         kept = "#[never_panics]\nfn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
