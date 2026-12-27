@@ -276,6 +276,10 @@ class ChecksTest(WorkflowTest):
             ran = subprocess.run(["bash", "--norc", "-e", "-c", script], env={"RESULTS": results}, stdin=subprocess.DEVNULL, capture_output=True)
             self.assertEqual(ran.returncode == 0, passes, results)
 
+    def test_tries_each_part_of_the_wrong_versions(self):
+        [*parts] = re.findall(r"wrong_versions\.py --part (\d+)/(\d+)", json.dumps(self.must_run))
+        self.assertEqual(parts, [(str(number), str(len(parts))) for number in range(1, len(parts) + 1)])
+
     def test_misses_the_workflow_itself(self):
         self.assertEqual(len(list(policy.job_problems())), 1)
 
