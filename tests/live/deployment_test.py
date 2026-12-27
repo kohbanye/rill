@@ -13,6 +13,7 @@ import http.client
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -83,12 +84,23 @@ def answers_hello(port):
     return (status, body) == (200, HELLO)
 
 
+class CleansUp(unittest.TestCase):
+    """Cleans up after an interrupted test too, which unittest itself doesn't."""
+
+    def run(self, result=None):
+        try:
+            return super().run(result)
+        finally:
+            self.doCleanups()
+
+
 @unittest.skipUnless(shutil.which("nginx") or AS_ROOT in sys.argv, "there is no nginx")
-class BehindNginx(unittest.TestCase):
+class BehindNginx(CleansUp):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = Path(folder.name)
+        self.folder.chmod(0o711)
         self.certificate = self.folder / "certificate.pem"
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1", "-subj", "/CN=" + NAME,
@@ -96,9 +108,15 @@ class BehindNginx(unittest.TestCase):
             check=True, capture_output=True, timeout=PATIENCE,
         )
         self.server = Server(CONFIGURED)
-        self.addCleanup(self.server.stop)
+        self.is_up = True
+        self.addCleanup(self.stop_server)
         self.port = free_port()
         self.start_nginx()
+
+    def stop_server(self):
+        if self.is_up:
+            self.is_up = False
+            self.assertTrue(self.server.stop(), "the server ended by itself")
 
     def start_nginx(self):
         site = replaced(
@@ -159,7 +177,7 @@ class BehindNginx(unittest.TestCase):
         self.assertStatuses("400 400")
 
     def test_says_that_the_server_is_gone(self):
-        self.server.stop()
+        self.stop_server()
         self.assertEqual(self.ask()[0], 502)
 
 
@@ -168,7 +186,7 @@ def sudo(*command, **options):
 
 
 @unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
-class UnderSystemd(unittest.TestCase):
+class UnderSystemd(CleansUp):
     def setUp(self):
         self.name = "rill-test-" + secrets.token_hex(4)
         self.port = free_port()
@@ -226,4 +244,5 @@ class UnderSystemd(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     unittest.main(argv=[argument for argument in sys.argv if argument != AS_ROOT])
