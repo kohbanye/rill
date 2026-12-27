@@ -54,11 +54,9 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
-CONDITION = r"[^()\]]"
-for _ in range(5):
-    CONDITION = r"(?:[^()\]]|\(" + CONDITION + r"*\))"
-TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\(" + CONDITION + r"*,\s*test\s*[,)][^\]]*)\s*\]")
-IGNORED = re.compile(r"#\s*\[\s*ignore\b")
+ATTRIBUTE = re.compile(r"\s*#\s*!?\s*\[")
+ATTRIBUTE_NAME = re.compile(r"\s*(?:r#)?(\w*)\s*")
+FUNCTION = re.compile(r"\s*(?:(?:pub(?:\([^)]*\))?|async|unsafe)\s+)*fn\s+(?:r#)?(\w+)")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
 MAIN = re.compile(r"\bfn\s+main\b")
@@ -445,6 +443,48 @@ def crates_of(build_file, tested):
     return {whole_label(name, build_file) for name in names if isinstance(name, str)}
 
 
+def parts_of(code, start):
+    """What is between the commas in the brackets that open here, and where the code goes on."""
+    depth, begin, parts = 0, start + 1, []
+    for index in range(start, len(code)):
+        depth += (code[index] in "([{") - (code[index] in ")]}")
+        if depth == 0 or depth == 1 and code[index] == ",":
+            parts.append(code[begin:index])
+            begin = index + 1
+        if depth == 0:
+            return parts, index + 1
+    return parts, len(code)
+
+
+def names_of(attribute):
+    """The name of an attribute, or for a `cfg_attr` those of the attributes that it may give."""
+    name = ATTRIBUTE_NAME.match(attribute)
+    if name[1] != "cfg_attr":
+        return {name[1]}
+    return set().union(*map(names_of, parts_of(attribute, name.end())[0][1:]))
+
+
+def marked(code):
+    """The names of the attributes that stand before one item, and where that starts."""
+    end = 0
+    while True:
+        first = attribute = ATTRIBUTE.search(code, end)
+        if not first:
+            return
+        names = set()
+        while attribute:
+            _, end = parts_of(code, attribute.end() - 1)
+            names |= names_of(code[attribute.end():end - 1])
+            attribute = ATTRIBUTE.match(code, end)
+        yield names, end
+
+
+def tests_of(code):
+    """The name of each test, or None for one whose name isn't written out."""
+    functions = [FUNCTION.match(code, start) for names, start in marked(code) if "test" in names]
+    return [function and function[1] for function in functions]
+
+
 def test_problems(packages=None):
     """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
     tested = set().union(*(crates_of(file, True) for file in chosen(lambda p: p.name in BUILD_FILES and not is_ignored(p))))
@@ -452,9 +492,9 @@ def test_problems(packages=None):
         is_tested = tested & crates_of(build_file, False)
         for source in sorted(files_of(build_file.parent.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
             code, path = code_of(source), source.relative_to(ROOT)
-            if TEST.search(code) and not is_tested:
+            if tests_of(code) and not is_tested:
                 yield "{}: has a test, but there is no rattle_test of a crate in {}".format(path, build_file.relative_to(ROOT))
-            if IGNORED.search(code):
+            if any("ignore" in names for names, _ in marked(code)):
                 yield "{}: `#[ignore]` leaves out a test".format(path)
 
 

@@ -56,7 +56,13 @@ class PolicyTest(unittest.TestCase):
         build_file.parent.mkdir(parents=True)
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
-        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}", "#[cfg_attr(all(test, not(any(a, b))), test)] fn a() {}"])
+        self.check(policy.test_problems, source, passing=[
+            "fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}"
+        ], failing=[
+            "#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}",
+            "#[cfg_attr({}test{}, inline, test)] fn a() {{}}".format("all(" * 9, ")" * 9), "#[cfg_attr(test, cfg_attr(unix, test))] fn a() {}",
+            "#[doc(a[b])] #[inline] #[test] fn a() {}", "$(#[$a:meta])* #[test] fn a() {}"
+        ])
         for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
@@ -72,7 +78,8 @@ class PolicyTest(unittest.TestCase):
         below.with_name("BUILD.bazel").write_text("")
         self.check(lambda: policy.test_problems(["apps/a"]), source, failing=texts)
         build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = ":a")')
-        self.check(policy.test_problems, source, passing=["// #[ignore]"], failing=["#[test]\n#[ignore]\nfn a() {}", '#[ignore = "slow"] fn a() {}'])
+        self.check(policy.test_problems, source, passing=["// #[ignore]", "#[cfg_attr(ignore, test)] fn a() {}"],
+                   failing=["#[test]\n#[ignore]\nfn a() {}", "#[cfg_attr(test, test, ignore)] fn a() {}", '#[test] #[cfg_attr(unix, ignore = "slow")] fn a() {}', '#[ignore = "slow"] fn a() {}'])
 
     def test_refuses_a_build_file_that_it_can_not_read(self):
         self.check(policy.rule_problems, "apps/a/BUILD", failing=["rattle_binary(", "rattle_library(name = 'a', deps = {[]: []})", "load('@rattle//bazel:rules.bzl', ['rattle_test'])"])
