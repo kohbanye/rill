@@ -766,7 +766,7 @@ class RepositoryTest(ToolTest):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"
         compiler.parent.mkdir(parents=True)
         compiler.touch()
-        for number, settings in enumerate(("build --jobs=4", "build --jobs=4\n# common --override_module=rattle=/old\ncommon:old --override_module=rattle=/old\n")):
+        for number, settings in enumerate(("build --jobs=4", "build --jobs=4\n# common --override_module=rattle=/old\ncommon:old --override_module=rattle=/old\ncommon --color=yes # --override_module=rattle=/old\n")):
             (self.of_rill / "user.bazelrc").write_text(settings)
             folder = self.root.parent / str(number)
             self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
@@ -774,11 +774,15 @@ class RepositoryTest(ToolTest):
 
     def test_makes_a_repository_from_another_with_its_settings(self):
         self.make()
-        settings = "build --jobs=2\ncommon --override_module=rattle=/rattle\n"
-        (self.root / "user.bazelrc").write_text(settings)
-        other = self.root.parent / "other"
-        self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
-        self.assertEqual((other / "user.bazelrc").read_text(), settings)
+        (self.root / "rill/third_party/rattle/rattle/build").mkdir(parents=True)
+        (self.root / "rill/third_party/rattle/rattle/build/rattle").touch()
+        for name in ("common --override_module=rattle=/rattle", 'common "--override_module=rattle=/rattle"', "common --jobs=2 \\\n --override_module=rattle=/rattle"):
+            settings = "build --jobs=2\n" + name
+            (self.root / "user.bazelrc").write_text(settings)
+            other = self.root.parent / "other"
+            self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
+            self.assertEqual((other / "user.bazelrc").read_text(), settings)
+            shutil.rmtree(other)
 
     def test_takes_a_test_only_for_the_repository_that_it_is_in(self):
         application = self.make()
@@ -792,6 +796,10 @@ class RepositoryTest(ToolTest):
             done = self.rill("verify", "shop")
             self.assertEqual(done.returncode, 0 if is_own else 1, done.stderr)
         self.assertIn("has a test, but there is no rattle_test", done.stderr)
+        self.change(self.root / "MODULE.bazel", 'module(name = "application")', "module(name = 'application', repo_name = 'my.own')")
+        for crate, status in (("@my.own//apps/shop:shop", 0), ("@my_own//apps/shop:shop", 1)):
+            (application / "BUILD.bazel").write_text(rules + 'rattle_test(name = "shop_test", crate = "{}")\n'.format(crate))
+            self.assertEqual(self.rill("verify", "shop").returncode, status)
 
     def test_makes_no_repository_where_something_is(self):
         self.assertRefused(self.rill("new", "Shop", "--repository", self.root), "is no name")

@@ -428,7 +428,7 @@ def program_problems(packages=None):
 
 def whole_label(label, build_file):
     """The label with its package and name, as it is meant in this build file."""
-    label = re.sub(r"^@@?(?:{})?(?=//)".format(MODULE), "", label)
+    label = re.sub(r"^@@?(?:{})?(?=//)".format(re.escape(MODULE)), "", label)
     if label.startswith("@"):
         return label
     if not label.startswith("//"):
