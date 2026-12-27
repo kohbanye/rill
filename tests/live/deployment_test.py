@@ -23,7 +23,7 @@ import time
 import unittest
 from pathlib import Path
 
-from client import PATIENCE, ROOT, Server, is_date
+from client import PATIENCE, ROOT, Server, is_date, uninterrupted
 
 CONFIGURED = ROOT / "bazel-bin/examples/configured/configured"
 GUIDE = ROOT / "docs/deployment.md"
@@ -93,6 +93,10 @@ class CleansUp(unittest.TestCase):
         finally:
             self.doCleanups()
 
+    def doCleanups(self):
+        with uninterrupted():
+            return super().doCleanups()
+
 
 @unittest.skipUnless(shutil.which("nginx") or AS_ROOT in sys.argv, "there is no nginx")
 class BehindNginx(CleansUp):
@@ -107,9 +111,10 @@ class BehindNginx(CleansUp):
              "-addext", "subjectAltName=DNS:" + NAME, "-keyout", self.folder / "key.pem", "-out", self.certificate],
             check=True, capture_output=True, timeout=PATIENCE,
         )
-        self.server = Server(CONFIGURED)
-        self.is_up = True
-        self.addCleanup(self.stop_server)
+        with uninterrupted():
+            self.server = Server(CONFIGURED)
+            self.is_up = True
+            self.addCleanup(self.stop_server)
         self.port = free_port()
         self.start_nginx()
 
@@ -137,9 +142,12 @@ class BehindNginx(CleansUp):
         )
         log = open(self.folder / "log", "wb")
         self.addCleanup(log.close)
-        nginx = subprocess.Popen([shutil.which("nginx"), "-e", "stderr", "-p", self.folder, "-c", settings], stdin=subprocess.DEVNULL, stderr=log)
-        self.addCleanup(nginx.wait, PATIENCE)
-        self.addCleanup(nginx.terminate)
+        with uninterrupted():
+            nginx = subprocess.Popen(
+                [shutil.which("nginx"), "-e", "stderr", "-p", self.folder, "-c", settings], stdin=subprocess.DEVNULL, stderr=log
+            )
+            self.addCleanup(nginx.wait, PATIENCE)
+            self.addCleanup(nginx.terminate)
         wait_until(lambda: nginx.poll() is not None or self.accepts(), "nginx listens")
         self.assertIsNone(nginx.poll(), (self.folder / "log").read_text())
 
@@ -203,8 +211,9 @@ class UnderSystemd(CleansUp):
         self.addCleanup(sudo, "systemctl", "daemon-reload")
         self.addCleanup(sudo, "rm", "-f", file)
         sudo("tee", file, input=unit)
-        checked = subprocess.run(["systemd-analyze", "verify", file], capture_output=True, encoding="utf-8", timeout=PATIENCE)
-        self.assertNotIn(self.name, checked.stderr)
+        verify = ["systemd-analyze", "verify", "--recursive-errors=no", file]
+        checked = subprocess.run(verify, capture_output=True, encoding="utf-8", timeout=PATIENCE)
+        self.assertEqual((checked.returncode, self.name in checked.stderr), (0, False), checked.stderr)
         sudo("systemctl", "daemon-reload")
         self.addCleanup(sudo, "systemctl", "stop", self.name)
         sudo("systemctl", "start", self.name)
