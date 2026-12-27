@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Runs `examples/configured` behind nginx and under systemd, with the settings that docs/deployment.md shows. Only ports, the paths
-of the certificate and the name of the program differ. Build //examples/configured first.
+"""Runs `examples/configured` behind nginx and under systemd, with the settings that docs/deployment.md shows. Only the addresses
+to listen on, the paths of the certificate and the name of the program differ. Build //examples/configured first.
 
 With `--as-root`, it also puts a program into /usr/local/bin and starts it as a service, with `sudo`. Use that only on a machine that is
 thrown away, as in CI. Without it, the tests of systemd are left out, and those of nginx too if there is none.
@@ -119,25 +119,24 @@ class BehindNginx(CleansUp):
         self.start_nginx()
 
     def stop_server(self):
-        if self.is_up:
-            self.is_up = False
-            self.assertTrue(self.server.stop(), "the server ended by itself")
+        with uninterrupted():
+            if self.is_up:
+                self.is_up = False
+                self.assertTrue(self.server.stop(), "the server ended by itself")
 
     def start_nginx(self):
         site = replaced(
             shown("nginx"),
             ("server 127.0.0.1:8080 ", "server 127.0.0.1:{} ".format(self.server.port)),
             ("listen 443 ssl;", "listen 127.0.0.1:{} ssl;".format(self.port)),
-            ("/etc/ssl/example.com.pem", str(self.certificate)),
-            ("/etc/ssl/private/example.com.key", str(self.folder / "key.pem")),
+            ("/etc/ssl/example.com.pem", self.certificate.name),
+            ("/etc/ssl/private/example.com.key", "key.pem"),
         )
-        folders = "".join("{}_temp_path {}/{};\n".format(kind, self.folder, kind) for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+        folders = "".join("{0}_temp_path {0};\n".format(kind) for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
         settings = self.folder / "nginx.conf"
         settings.write_text(
-            "daemon off;\nworker_processes 2;\nerror_log stderr;\npid {0}/pid;\nevents {{}}\nhttp {{\n"
-            "log_format statuses '$status $upstream_status';\naccess_log {0}/statuses statuses;\n{1}{2}}}\n".format(
-                self.folder, folders, site
-            ),
+            "daemon off;\nworker_processes 2;\nerror_log stderr;\npid pid;\nevents {}\nhttp {\n"
+            "log_format statuses '$status $upstream_status';\naccess_log statuses statuses;\n" + folders + site + "}\n",
             encoding="utf-8",
         )
         log = open(self.folder / "log", "wb")
@@ -190,7 +189,11 @@ class BehindNginx(CleansUp):
 
 
 def sudo(*command, **options):
-    return subprocess.run(["sudo", "-n", *map(str, command)], check=True, capture_output=True, encoding="utf-8", timeout=PATIENCE, **options).stdout
+    """In a session of its own, so that Ctrl-C reaches only the test, which then cleans up."""
+    return subprocess.run(
+        ["sudo", "-n", *map(str, command)],
+        check=True, capture_output=True, encoding="utf-8", timeout=PATIENCE, start_new_session=True, **options,
+    ).stdout
 
 
 @unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
