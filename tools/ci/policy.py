@@ -54,7 +54,7 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
-TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\([^\]]*,\s*test\s*\))\s*\]")
+TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\([^\]]*,\s*test\s*[,)][^\]]*)\s*\]")
 IGNORED = re.compile(r"#\s*\[\s*ignore\b")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
@@ -120,8 +120,8 @@ def rules_of(build_file):
     Starlark's calls and literals are also Python's."""
     try:
         statements = ast.parse(build_file.read_text(encoding="utf-8")).body
-    except SyntaxError as error:
-        yield error.lineno, None
+    except (OSError, SyntaxError, ValueError) as error:
+        yield getattr(error, "lineno", None) or 1, None
         return
     for statement in statements:
         call = statement.value if isinstance(statement, ast.Expr) else None
@@ -141,6 +141,8 @@ def rules_of(build_file):
 def rule_problems(packages=None):
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         package = str(build_file.parent.relative_to(ROOT))
+        if all((build_file.parent / name).is_file() for name in BUILD_FILES) and build_file.name == "BUILD":
+            yield "{}: Bazel ignores it, since there is a BUILD.bazel beside it".format(build_file.relative_to(ROOT))
         for line_number, arguments in rules_of(build_file):
             location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
             if arguments is None:

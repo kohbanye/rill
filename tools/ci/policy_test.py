@@ -56,7 +56,7 @@ class PolicyTest(unittest.TestCase):
         build_file.parent.mkdir(parents=True)
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
-        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}"])
+        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}"])
         for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
@@ -73,6 +73,12 @@ class PolicyTest(unittest.TestCase):
 
     def test_refuses_a_build_file_that_it_can_not_read(self):
         self.check(policy.rule_problems, "apps/a/BUILD", failing=["rattle_binary("])
+        ignored = self.root / "apps/a/BUILD"
+        ignored.write_bytes(b"\xff")
+        self.assertEqual(len(list(policy.rule_problems())), 1)
+        ignored.write_text("")
+        ignored.with_name("BUILD.bazel").write_text("")
+        self.assertEqual(len(list(policy.rule_problems())), 1)
         unfinished = self.root / "tests/a/BUILD"
         unfinished.parent.mkdir(parents=True)
         unfinished.write_text("rattle_test(")

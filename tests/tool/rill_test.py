@@ -70,7 +70,7 @@ class ToolTest(unittest.TestCase):
 
     def results(self, *lines, package="//apps/shop"):
         """The events of a test whose log has these lines."""
-        log = self.programs / "test.log"
+        log = self.programs / "{}.log".format(len(list(self.programs.iterdir())))
         log.write_text("\n".join(lines))
         files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
         return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"testActionOutput": files}})
@@ -193,6 +193,12 @@ class VerifyTest(ToolTest):
         passed = ["writtenok      shop::more::a", "ok      shop::b", "2 passed, 0 failed"]
         self.fail("test", self.results(*passed), 0)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
+        rules = application / "BUILD.bazel"
+        text = rules.read_text()
+        rules.write_text(text + 'rattle_test(name = "codec_test", crate = "//packages/codec:rill_codec")\n')
+        self.fail("test", self.results(*passed[:1]) + "\n" + self.results("ok      rill_codec::b").replace("shop_test", "codec_test"), 0)
+        self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
+        rules.write_text(text)
         for lines in (passed[:1], ["ignored shop::b", *passed[:1]], []):
             self.fail("test", self.results(*lines), 0)
             self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
