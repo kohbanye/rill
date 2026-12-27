@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Tests of the load generator, and a short run of measure.py. Build //tests/live/echo_server first.
+
+They fail if a reply is wrong or missing, or if the generator hides that a server stood still. What they print of the speed of
+the server decides nothing, since it depends on the machine.
+
+@req REQ-NFR-001
+"""
+
+import atexit
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from collections import namedtuple
+from pathlib import Path
+
+import measure
+from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
+
+from client import Server
+
+EVERYWHERE = "0-4095"
+PERIOD = 0.5
+STOPPED = 0.1
+PATIENCE = 60
+
+Served = namedtuple("Served", "port process")
+
+
+def in_session(session):
+    """The processes of a session."""
+    found = []
+    for folder in Path("/proc").glob("[0-9]*"):
+        try:
+            if (folder / "stat").read_text().rsplit(")", 1)[1].split()[3] == str(session):
+                found.append(int(folder.name))
+        except OSError:
+            continue
+    return found
+
+
+class LoadTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.generator = Generator()
+        cls.generator.__enter__()
+        cls.addClassCleanup(cls.generator.__exit__)
+
+    def setUp(self):
+        self.serve(Server(self.generator.reference))
+
+    def serve(self, server):
+        self.server = server
+        self.addCleanup(server.stop)
+        atexit.register(server.stop)
+
+    def load(self, exchange, connections=1, rate=1000, seconds=0.5):
+        return self.generator.run(self.server, exchange, connections, rate, seconds, 0)
+
+    def assert_refuses(self, exchange, reason):
+        with self.assertRaisesRegex(LoadFailure, reason):
+            self.load(exchange)
+
+    def stop_now_and_then(self, is_over, stops):
+        while not is_over.wait(PERIOD - STOPPED):
+            self.server.process.send_signal(signal.SIGSTOP)
+            since = time.monotonic()
+            time.sleep(STOPPED)
+            stops.append(time.monotonic() - since)
+            self.server.process.send_signal(signal.SIGCONT)
+
+    def test_latencies_count_the_requests_that_a_stopped_server_kept_waiting(self):
+        """With one connection, only one request of each stop was sent already. That is too few for the 99th percentile."""
+        most = self.load(echo(0), rate=0)["per_second"]
+        if most < 10000:
+            self.skipTest("this machine is too slow for enough requests")
+        rate, seconds, stops, is_over = int(most / 10), 4, [], threading.Event()
+        stopping = threading.Thread(target=self.stop_now_and_then, args=(is_over, stops))
+        stopping.start()
+        try:
+            result = self.load(echo(0), rate=rate, seconds=seconds)
+        finally:
+            is_over.set()
+            stopping.join()
+        waits = [stop - request / rate for stop in stops[: int(seconds / PERIOD) - 1] for request in range(int(stop * rate))]
+        expected = sorted(waits)[-rate * seconds // 100] * 1e6
+        self.assertGreater(result["p99"], expected * 0.9)
+        self.assertLess(result["p50"], expected / 2)
+
+    def test_each_request_that_is_due_is_answered_or_counted_as_unsent(self):
+        result = self.load(echo(100), connections=8, rate=2000, seconds=1)
+        self.assertEqual((result["replies"], result["unsent"]), (2000, 0))
+        result = self.load(echo(1000000), rate=100000, seconds=1)
+        self.assertGreater(result["unsent"], 0)
+        self.assertEqual(result["replies"] + result["unsent"], 100000)
+
+    def test_a_wrong_reply_fails(self):
+        request, body = echo(100)
+        self.assert_refuses(Exchange(request, body[:-1] + b"y"), "a wrong reply")
+        self.assert_refuses(Exchange(request, body[:-1]), "a wrong reply")
+        self.assert_refuses(Exchange(request, body + b"x"), "a wrong reply")
+
+    def reply_with(self, reply):
+        """A server that gives each connection this reply once."""
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def answer():
+            client = listener.accept()[0]
+            self.addCleanup(client.close)
+            client.recv(65536)
+            client.sendall(reply)
+
+        threading.Thread(target=answer, daemon=True).start()
+        self.server = Served(listener.getsockname()[1], self.server.process)
+
+    def test_replies_without_one_plain_length_fail(self):
+        for fields in (
+            b"", b"Content-Length: 6\r\nContent-Length: 7\r\n", b"Content-Length: 6junk\r\n", b"Content-Length: \r\n", b"Content-Length: 1234567890123\r\n",
+            b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", b"Content-Length: 6\r\n 7\r\n",
+            b"Content-Length: 6\r\nContent-Length : 9\r\n", b"Content-Length: 6\r\nTransfer-Encoding : chunked\r\n",
+            b"Content-Length: 6\r\nServer: a\nTransfer-Encoding: chunked\r\n",
+        ):
+            with self.subTest(fields=fields):
+                self.reply_with(b"HTTP/1.1 200 OK\r\n" + fields + b"\r\nGET /\n")
+                self.assert_refuses(echo(0, b"GET"), "a wrong reply")
+        self.reply_with(b"HTTP/1.1 200 OK\r\n\r\n")
+        self.assert_refuses(Exchange(echo(0, b"GET").request, b""), "a wrong reply")
+
+    def test_the_busy_share_leaves_out_what_comes_after_the_run(self):
+        result = self.load(echo(1000000), rate=100000, seconds=0.5)
+        self.assertGreater(result["busy"], 0)
+        self.assertLess(result["busy"], 1.05)
+
+    def test_ending_the_script_ends_its_servers(self):
+        """It needs no other servers in the session, which the script gets for itself."""
+        script = subprocess.Popen(
+            [sys.executable, Path(measure.__file__), "--only=echo", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE], stdout=subprocess.PIPE,
+            encoding="utf-8", start_new_session=True,
+        )
+        with script:
+            try:
+                while not script.stdout.readline().startswith("reference"):
+                    self.assertIsNone(script.poll())
+                self.assertGreater(len(in_session(script.pid)), 1)
+                script.terminate()
+                script.wait(PATIENCE)
+                self.assertEqual(in_session(script.pid), [])
+            finally:
+                for process in in_session(script.pid):
+                    os.kill(process, signal.SIGKILL)
+
+    def test_a_server_that_ended_by_itself_fails(self):
+        bench = measure.Bench(None, self.generator, measure.Cores(None, None, None))
+        with self.assertRaisesRegex(LoadFailure, "ended by itself"):
+            with bench.serving(self.generator.reference) as server:
+                server.process.kill()
+                server.process.wait()
+
+    def test_only_what_is_due_within_the_run_is_asked(self):
+        self.assertEqual(self.load(echo(0), rate=100, seconds=1.01)["replies"], 101)
+
+    def test_another_status_fails(self):
+        self.serve(Server())
+        self.assert_refuses(Exchange(b"GET / HTTP/1.1\r\n\r\n", b""), "a wrong reply")
+
+    def test_a_connection_that_the_server_closes_fails(self):
+        self.serve(Server())
+        self.assert_refuses(Exchange(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", b"GET /\n"), "closed a connection|a connection failed")
+
+    def test_missing_replies_fail(self):
+        self.server.process.send_signal(signal.SIGSTOP)
+        self.assert_refuses(echo(0), "replies are missing")
+
+    def test_the_echo_server_answers_every_request(self):
+        measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])
+
+
+if __name__ == "__main__":
+    end_on_signals()
+    unittest.main()

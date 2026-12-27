@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Keeps a server busy for minutes or hours, and fails if a reply is wrong or late, or if descriptors or memory grow.
+Build //tests/live/echo_server first, or //examples/notes for `--notes`, which needs PostgreSQL.
+
+The load comes in rounds. After each one all clients leave, and the server is compared with itself: what it holds then does
+not depend on the machine. It is one client process beside the server, so this says nothing of thousands of clients or of a
+network.
+
+@req REQ-REL-003
+"""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import random
+import secrets
+import select
+import signal
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+from client import PATIENCE, ROOT, BadResponse, Response, Server
+from postgres import Postgres
+
+ROUND_SECONDS = 10
+WARM_UP = 2
+LEAST_ROUNDS = WARM_UP + 8
+CLIENTS = 16
+SECONDS_BETWEEN_VISITS = 0.01
+STALL_SECONDS = 8
+SECONDS_TO_REFUSE = 10
+SECONDS_TO_FILL = 30
+SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT_SECONDS=60)
+SECONDS_TO_LEAVE = 10
+LATE = 1
+MOST_LATE_ROUNDS = 3
+LARGEST_BODY = 1 << 21
+MOST_GROWTH = 2 * LARGEST_BODY // 1024
+FAR_TOO_MUCH = 65536
+BUCKETS = 40
+
+
+class Failure(Exception):
+    pass
+
+
+def get(target):
+    return b"GET %s HTTP/1.1\r\nHost: a\r\n\r\n" % target
+
+
+def post(target, body):
+    return b"POST %s HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % (target, len(body)) + body
+
+
+def chunked(target, chunks):
+    body = b"".join(b"%x\r\n%s\r\n" % (len(chunk), chunk) for chunk in chunks if chunk)
+    return b"POST %s HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" % target + body + b"0\r\n\r\n"
+
+
+def refused(status):
+    return Response(status, True, b"")
+
+
+class Echo:
+    """Each request has a target of its own, and the reply repeats it."""
+
+    large = post(b"/large", bytes(LARGEST_BODY)), Response(200, False, b"POST /large\n" + bytes(LARGEST_BODY))
+    unread = large[0]
+    health = Response(200, False, b"GET /health\n")
+    first = Response(200, False, b"GET /notes\n")
+
+    def __init__(self, source):
+        self.source = source
+        self.asked = 0
+
+    @contextlib.contextmanager
+    def serving(self):
+        server = Server(**SETTINGS)
+        try:
+            yield server
+        finally:
+            server.stop()
+
+    def one(self):
+        self.asked += 1
+        target, kind = b"/%d" % self.asked, self.source.randrange(10)
+        if kind < 7:
+            return get(target), Response(200, False, b"GET %s\n" % target)
+        body = self.source.randbytes(self.source.randrange(5000))
+        cut = self.source.randrange(len(body) + 1)
+        request = post(target, body) if kind % 2 else chunked(target, [body[:cut], body[cut:]])
+        return request, Response(200, False, b"POST %s\n" % target + body)
+
+    def requests(self):
+        """What a client sends at once, and the replies in their order."""
+        return [self.one() for _ in range(self.source.choice([1, 1, 1, 4]))]
+
+    def is_right(self, response, wanted):
+        return response == wanted
+
+    def end_turn(self):
+        pass
+
+    def end(self):
+        pass
+
+
+class Notes:
+    """Lists have all notes of earlier turns, and no others than those and the ones of this turn. Of two lists of a turn, one was
+    made first, so the other has all that is in it."""
+
+    large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
+    unread = get(b"/health") * 2000
+    health = Response(200, False, b"")
+    first = Response(200, False, b"[]")
+
+    def __init__(self, source):
+        self.source = source
+        self.asked = 0
+        self.kept, self.sent, self.lists = set(), set(), []
+
+    @contextlib.contextmanager
+    def serving(self):
+        self.database = Postgres()
+        try:
+            password = secrets.token_hex(16)
+            self.database.ask(
+                "CREATE ROLE notes LOGIN PASSWORD '{}'".format(password), "CREATE TABLE note (text text NOT NULL)",
+                "GRANT SELECT, INSERT ON note TO notes",
+            )
+            server = Server(
+                ROOT / "bazel-bin/examples/notes/notes", DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres",
+                DB_PASSWORD=password, **SETTINGS,
+            )
+            try:
+                yield server
+            finally:
+                server.stop()
+        finally:
+            self.database.remove()
+
+    def requests(self):
+        self.asked += 1
+        if self.source.randrange(4):
+            return [(get(b"/notes"), None)]
+        text = "{} {}".format(self.asked, "x" * self.source.randrange(900))
+        self.sent.add(text)
+        return [(post(b"/notes", json.dumps({"text": text}).encode()), Response(204, False, b""))]
+
+    def is_right(self, response, wanted):
+        if wanted:
+            return response == wanted
+        if (response.status, response.closes) != (200, False):
+            return False
+        try:
+            notes = json.loads(response.body.decode(), object_pairs_hook=tuple)
+        except ValueError:
+            return False
+        if not isinstance(notes, list) or any(not isinstance(note, tuple) or [name for name, _ in note] != ["text"] for note in notes):
+            return False
+        listed = {text for ((_, text),) in notes}
+        self.lists.append(listed)
+        return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent
+
+    def end_turn(self):
+        lists = sorted(self.lists, key=len)
+        if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
+            raise Failure("two lists of a turn each have a note that the other doesn't")
+        self.kept |= self.sent
+        self.sent, self.lists = set(), []
+        if len(self.kept) > 100 - 2 * CLIENTS:
+            self.end()
+
+    def end(self):
+        """Nothing that was answered with 204 may be missing in the table, which is empty afterwards."""
+        gone = self.database.ask("WITH gone AS (DELETE FROM note RETURNING text) SELECT coalesce(json_agg(text), '[]') FROM gone")
+        if sorted(json.loads(gone)) != sorted(self.kept):
+            raise Failure("{} notes in the table, and {} were added".format(len(json.loads(gone)), len(self.kept)))
+        self.kept = set()
+
+
+def descriptors(server):
+    return len(os.listdir("/proc/{}/fd".format(server.process.pid)))
+
+
+def resident(server):
+    """KiB of memory."""
+    for line in Path("/proc/{}/status".format(server.process.pid)).read_text().splitlines():
+        if line.startswith("VmRSS:"):
+            return int(line.split()[1])
+    raise Failure("the server ended")
+
+
+class Times:
+    """How many replies took how long, to 6 % or so, in as little memory after hours as after minutes."""
+
+    def __init__(self):
+        self.counts = Counter()
+        self.longest = 0
+
+    def add(self, seconds):
+        self.counts[math.floor(BUCKETS * math.log10(max(seconds, 1e-6)))] += 1
+        self.longest = max(self.longest, seconds)
+
+    def within(self, share):
+        """The time in which this share of the replies came."""
+        left = share * sum(self.counts.values())
+        for bucket, count in sorted(self.counts.items()):
+            left -= count
+            if left <= 0:
+                return min(self.longest, 10 ** ((bucket + 1) / BUCKETS))
+        return self.longest
+
+    def __str__(self):
+        parts = [("p50", self.within(0.5)), ("p99", self.within(0.99)), ("p99.9", self.within(0.999)), ("longest", self.longest)]
+        return ", ".join("{} {:.2f} ms".format(name, 1000 * seconds) for name, seconds in parts)
+
+
+def check(found, wanted):
+    if found != wanted:
+        raise Failure("{} instead of {}".format(str(found)[:300], str(wanted)[:300]))
+
+
+def check_ended(connection):
+    check(connection.rest(most=1, ends_after=0), [])
+
+
+def visit(server, load, source):
+    """A client that comes for a moment. Some are wrong, and some leave in the middle. Only one of them sends a large body at a
+    time, so that the most that the server needs at once is about the same in every round. Returns whether it got a reply."""
+    kind = source.randrange(6)
+    if kind == 0:
+        with server.connect() as connection:
+            check(connection.ask(get(b"/health")), load.health)
+            check_ended(connection)
+    elif kind == 1:
+        check(server.exchange(b"GET /\r\n\r\n", most=1, ends_after=None), [refused(400)])
+    elif kind == 2:
+        check(server.exchange(post(b"/", bytes(LARGEST_BODY + 1))[: -LARGEST_BODY - 1], most=1, ends_after=None), [refused(413)])
+    elif kind == 3:
+        whole = post(b"/notes", b"12345")
+        check(server.exchange(whole[: source.randrange(1, len(whole))], most=1), [])
+    elif kind == 4:
+        request, wanted = load.large
+        check(server.exchange(request, most=1, ends_after=1), [wanted])
+    else:
+        with server.connect() as connection:
+            connection.send(get(b"/notes") * source.randrange(1, 50))
+    return kind not in (3, 5)
+
+
+def turn(connections, load, times):
+    """Every client asks before the first one reads. Returns how long the slowest reply took."""
+    asked, longest, ready = {}, 0, select.poll()
+    for connection in connections:
+        requests = load.requests()
+        connection.refuse_early_answers()
+        started = time.monotonic()
+        connection.send(b"".join(request for request, _ in requests))
+        asked[connection.socket.fileno()] = connection, started, [wanted for _, wanted in requests]
+        ready.register(connection.socket, select.POLLIN)
+    while asked:
+        came = ready.poll(1000 * PATIENCE)
+        if not came:
+            raise Failure("{} clients got no reply in {} s".format(len(asked), PATIENCE))
+        for number, _ in came:
+            connection, started, answers = asked[number]
+            while answers:
+                wanted, response = answers.pop(0), connection.response()
+                passed = time.monotonic() - started
+                if response is None or not load.is_right(response, wanted):
+                    raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
+                times.add(passed)
+                longest = max(longest, passed)
+                if not connection.received:
+                    break
+            if not answers:
+                ready.unregister(number)
+                del asked[number]
+    load.end_turn()
+    return longest
+
+
+def waits_to_write(server):
+    for file in Path("/proc/{}/fdinfo".format(server.process.pid)).iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            for fields in map(str.split, file.read_text().splitlines()):
+                if fields[0] == "tfd:" and int(fields[fields.index("events:") + 1], 16) & select.EPOLLOUT:
+                    return True
+    return False
+
+
+class Unread:
+    """A client that asks again and again and reads nothing, so that the server can't write the rest of a reply."""
+
+    def __init__(self, server, request):
+        self.server = server
+        self.connection = server.connect()
+        self.connection.socket.setblocking(False)
+        self.fill(memoryview(request))
+
+    def fill(self, request):
+        """No other client is there yet, so if the server waits for room to write, it is for this one."""
+        deadline, sent = time.monotonic() + SECONDS_TO_FILL, 0
+        while not self.is_stalled():
+            if time.monotonic() > deadline:
+                raise Failure("the client that reads nothing did not hold up a reply")
+            with contextlib.suppress(BlockingIOError):
+                sent += self.connection.socket.send(request[sent % len(request) :])
+            time.sleep(0.001)
+
+    def is_stalled(self):
+        return self.server.unsent_to(self.connection) > 0 and waits_to_write(self.server)
+
+
+def round_of(server, load, source, times):
+    """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
+    unread = Unread(server, load.unread)
+    began = time.monotonic()
+    refused_by = began + STALL_SECONDS + SECONDS_TO_REFUSE
+    next_visit = longest = 0
+    stalled = [server.connect() for _ in range(2)]
+    connections = [server.connect() for _ in range(CLIENTS)]
+    try:
+        for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1])):
+            connection.send(start)
+        while time.monotonic() < began + ROUND_SECONDS:
+            longest = max(longest, turn(connections, load, times))
+            answered = select.select([connection.socket for connection in stalled], [], [], 0)[0]
+            if answered and time.monotonic() < began + STALL_SECONDS:
+                raise Failure("a stalled request was refused early")
+            if time.monotonic() >= next_visit:
+                started = time.monotonic()
+                got_reply = visit(server, load, source)
+                passed = time.monotonic() - started
+                if got_reply:
+                    times.add(passed)
+                longest = max(longest, passed)
+                next_visit = time.monotonic() + SECONDS_BETWEEN_VISITS
+        for connection in connections:
+            check_ended(connection)
+        if not unread.is_stalled():
+            raise Failure("the client that reads nothing no longer holds up a reply")
+        for connection in stalled:
+            connection.socket.settimeout(max(0.1, refused_by - time.monotonic()))
+            check(connection.rest(most=1), [refused(408)])
+        if time.monotonic() > refused_by:
+            raise Failure("a stalled request was refused more than {} s late".format(SECONDS_TO_REFUSE))
+    finally:
+        for connection in [unread.connection, *stalled, *connections]:
+            connection.socket.close()
+    return longest
+
+
+def wait_for_descriptors(server, before):
+    deadline = time.monotonic() + SECONDS_TO_LEAVE
+    while descriptors(server) > before:
+        if time.monotonic() > deadline:
+            raise Failure("{} descriptors are open without clients, and {} at the start".format(descriptors(server), before))
+        time.sleep(0.05)
+
+
+def check_growth(memory):
+    """The most that it held in the last quarter of the rounds, against the first quarter after the warm-up. A server keeps the memory
+    that it needed at once, and that grows by a largest body in the round, early or late, in which two of them first meet."""
+    steady = memory[WARM_UP:]
+    quarter = len(steady) // 4
+    before, after = max(steady[:quarter]), max(steady[-quarter:])
+    if after - before > MOST_GROWTH:
+        raise Failure("memory grew from {} to {} KiB".format(before, after))
+
+
+def soak(server, load, source, rounds, times):
+    with server.connect() as connection:
+        check(connection.ask(get(b"/notes")), load.first)
+        check_ended(connection)
+    before, memory, late = descriptors(server), [], 0
+    for number in range(1, rounds + 1):
+        longest = round_of(server, load, source, times)
+        wait_for_descriptors(server, before)
+        memory.append(resident(server))
+        if memory[-1] - memory[0] > FAR_TOO_MUCH:
+            raise Failure("memory grew from {} to {} KiB".format(memory[0], memory[-1]))
+        late = late + 1 if longest > LATE else 0
+        if late == MOST_LATE_ROUNDS:
+            raise Failure("a client waited longer than {} s in each of the last {} rounds".format(LATE, late))
+        if number % 6 == 0 or number == rounds:
+            print("round {} of {}: {} KiB, {} descriptors, {}".format(number, rounds, memory[-1], before, times), flush=True)
+    load.end()
+    check_growth(memory)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--minutes", type=float, default=3)
+    parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--notes", action="store_true", help="examples/notes with PostgreSQL instead of the echo server")
+    arguments = parser.parse_args()
+    rounds = round(arguments.minutes * 60 / ROUND_SECONDS)
+    if rounds < LEAST_ROUNDS:
+        parser.error("at least {:.1f} minutes".format(LEAST_ROUNDS * ROUND_SECONDS / 60))
+    source = random.Random(arguments.seed)
+    load, times = (Notes if arguments.notes else Echo)(source), Times()
+    with load.serving() as server:
+        try:
+            soak(server, load, source, rounds, times)
+            if not server.is_running():
+                raise Failure("the server ended")
+        except (Failure, OSError, BadResponse) as error:
+            state = "" if server.is_running() else ", and the server has ended"
+            print("seed {}, after {} requests: {!r}{}".format(arguments.seed, load.asked, error, state))
+            return 1
+    print("seed {}: {} requests answered, {}".format(arguments.seed, load.asked, times))
+    return 0
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:
+        signal.signal(signal.SIGHUP, signal.default_int_handler)
+    sys.exit(main())

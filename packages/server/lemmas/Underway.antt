@@ -1,0 +1,168 @@
+-- @req REQ-APP-002, REQ-WEB-008
+-- A question that is asked a step at a time makes only calls that the application may make, on its own socket.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use ◌||◌, Bool, Err, None, Ok, Option, Result, Some, cond, false, true, ⊤
+from Rattle.rill_db.specs.Inquiry use Inquiry, Inquiry_Follows, Leads, Listens, Posed, Progress, Sends, StopsWaiting, Stands, not_waiting, would_wait
+from Rattle.rill_db.specs.Lemmas.Apart use listens_apart, sends_apart, stops_waiting_apart
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Transaction use fits_in, settled, shut
+from Rattle.rill_db.specs.Wire use goes_on, read_fails, write_fails
+from Rattle.rill_db.types use
+  Back, Broken, Closed, Failed, Lost, Malformed, NotSent, Over, TimedOut, Underway, query-Answer as Answer, query-Question as Asked,
+  replies-Status as Status, session-OpenFailure as OpenFailure, session-Session as Session, table-Statement as Statement, wire-Lost as Reason, wire-QueryFailure as QueryFailure
+from Rattle.rill_server.specs.Asides use HasOutside, OnlyAsides, no_call
+from Rattle.rill_server.specs.Lemmas.Asking use asides-then, keeps-asides
+from Rattle.rill_server.specs.Lemmas.Linking use reached-asides, settled-file
+from Rattle.rill_server.specs.Link use HasLink, Reaches, address_of
+from Rattle.rill_server.specs.Underway use HasOpen, HasStanding, ListensOnce, Poses, Readies, SendsOnce, WasPosed, answered_on, cut_off, link_of, stands_at
+from Rattle.rill_server.types use
+  Answered, GivenUp, NotOpened, OutOfPlace, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion, underway-Standing as Standing
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange, bytes_read, bytes_written
+from RattleIntegers.Integer use ℤ
+from std.List use [], List, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (link : Link) (statement : Statement) (before : Status) (calls : List Exchange) where
+  answered-has : (file : ℕ) (heard : Session) (result : Result (Answer × Status) QueryFailure) → heard.file ≡ file
+      → HasOutside (address_of link) file calls → HasStanding (answered_on link statement before heard result) calls
+  answered-has file heard result is =
+      subst (λ file. HasOutside (address_of link) file calls) (sym (settled-file statement before heard result ∙ is))
+
+  -- Wherever a question leads, its session is the one on which it was posed.
+  pub led-has : (posed_on : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) (progress : Progress)
+      → Leads posed_on question limit input output progress → HasOutside (address_of link) posed_on.file calls
+      → HasStanding (stands_at link statement before progress) calls
+  led-has posed_on question limit input output (Underway inquiry) stands has =
+      ( subst (λ file. HasOutside (address_of link) file calls) (sym (ap (λ (it : Session). it.file) stands.0)) has,
+        (posed_on, question, limit, input, output, stands) )
+  led-has posed_on _ _ _ _ (Back heard (Ok (answer, status))) over has = answered-has posed_on.file heard (Ok (answer, status)) (ap (λ (it : Session). it.file) over.0) has
+  led-has posed_on _ _ _ _ (Back heard (Err (Broken reason))) over has = answered-has posed_on.file heard (Err (Broken reason)) (ap (λ (it : Session). it.file) over.0) has
+  led-has posed_on _ _ _ _ (Back heard (Err (Lost Malformed))) over has =
+      answered-has posed_on.file heard (Err (Lost Malformed)) (ap (λ (it : Session). it.file) over.0) has
+  led-has _ _ _ _ _ (Back _ (Err (Lost Closed))) over _ = absurd over
+  led-has _ _ _ _ _ (Back _ (Err (Lost TimedOut))) over _ = absurd over
+  led-has _ _ _ _ _ (Back _ (Err (Lost (Failed _)))) over _ = absurd over
+  led-has _ _ _ _ _ (Back _ (Err NotSent)) over _ = absurd over
+  led-has _ _ _ _ _ (Back _ (Err Over)) over _ = absurd over
+
+  follows-has : (inquiry : Inquiry) (call : Exchange) (fails : ℤ → Reason → Bool) (came went : Bytes) (progress : Progress) (goes : Bool)
+      → cond goes
+          ((old : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) → Stands old question limit inquiry input output
+            → Leads old question limit (input ++ came) (output ++ went) progress)
+          ((reason : Reason) × (fails call.result reason ≡ true) × (progress ≡ Back (shut inquiry.session) (Err (Lost reason))))
+      → HasOutside (address_of link) inquiry.session.file calls → WasPosed inquiry → HasStanding (stands_at link statement before progress) calls
+  follows-has inquiry _ _ came went progress true leads has (posed_on, question, limit, input, output, stands) =
+      led-has posed_on question limit (input ++ came) (output ++ went) progress (leads posed_on question limit input output stands)
+        (subst (λ file. HasOutside (address_of link) file calls) (ap (λ (it : Session). it.file) stands.0) has)
+  follows-has inquiry _ _ _ _ _ false (reason, _, is) has _ =
+      subst (λ progress. HasStanding (stands_at link statement before progress) calls) (sym is)
+        (answered-has inquiry.session.file (shut inquiry.session) (Err (Lost reason)) refl has)
+
+  posed-has : (session : Session) (asked : Result (Bytes × Asked) ⊤) (progress : Progress) → Posed session asked progress
+      → HasOutside (address_of link) session.file calls → HasStanding (stands_at link statement before progress) calls
+  posed-has session asked progress = by_state session.is_over asked
+    where
+      back : (failure : QueryFailure) → progress ≡ Back session (Err failure) → HasOutside (address_of link) session.file calls
+          → HasStanding (stands_at link statement before progress) calls
+      back failure is has =
+          subst (λ progress. HasStanding (stands_at link statement before progress) calls) (sym is) (answered-has session.file session (Err failure) refl has)
+
+      by_state : (over : Bool) (asked : Result (Bytes × Asked) ⊤)
+          → cond over (progress ≡ Back session (Err Over))
+              (elim asked [ Err _ ↦ progress ≡ Back session (Err NotSent) | Ok (question, first) ↦ Leads session question first.limit [] [] progress ])
+          → HasOutside (address_of link) session.file calls → HasStanding (stands_at link statement before progress) calls
+      by_state true _ = back Over
+      by_state false (Err _) = back NotSent
+      by_state false (Ok (question, first)) = led-has session question first.limit [] [] progress
+
+pub same_link : (link : Link) (statement : Statement) (before : Status) (progress : Progress)
+    → address_of (link_of (stands_at link statement before progress)) ≡ address_of link
+same_link _ _ _ (Underway _) = refl
+same_link _ _ _ (Back _ _) = refl
+
+pub listens-asides : (one : OpenQuestion) (before after : List Exchange) (standing : Standing) → ListensOnce one before after standing
+    → HasOpen one before → OnlyAsides (address_of one.link) before after × HasStanding standing after
+listens-asides one before after _ (progress, listens, is) (has, posed) =
+    let (asides, still) = keeps-asides (address_of one.link) one.inquiry.session.file (listens_apart one.inquiry before after progress listens) has in
+    (asides, subst (λ standing. HasStanding standing after) (sym is)
+      (follows-has one.link one.statement one.before after one.inquiry listens.0.call read_fails (bytes_read listens.0.call) [] progress
+        (goes_on listens.0.call.result || would_wait listens.0.call.result) listens.1 still posed))
+
+pub sends-asides : (one : OpenQuestion) (before after : List Exchange) (standing : Standing) → SendsOnce one before after standing
+    → HasOpen one before → OnlyAsides (address_of one.link) before after × HasStanding standing after
+sends-asides one before after _ (_, progress, sends, is) (has, posed) =
+    let (asides, still) = keeps-asides (address_of one.link) one.inquiry.session.file (sends_apart one.inquiry before after progress sends) has in
+    (asides, subst (λ standing. HasStanding standing after) (sym is)
+      (follows-has one.link one.statement one.before after one.inquiry sends.0.call write_fails [] (bytes_written sends.0.call) progress
+        (goes_on sends.0.call.result || would_wait sends.0.call.result) sends.1 still posed))
+
+pub readied : (link : Link) (made session : Session) (before after : List Exchange) (is_new : Bool)
+    → is_new ≡ elim link.session [ Some _ ↦ false | None ↦ true ]
+    → (is_new ≡ true → (is_done : Bool) × StopsWaiting made.file before after is_done × (session ≡ cond is_done made (shut made))) → (is_new ≡ false → (session ≡ made) × (before ≡ after))
+    → Readies link made session before after
+readied link made session before after is_new is stops same = by_session link.session is
+  where
+    by_session : (there : Option Session) → is_new ≡ elim there [ Some _ ↦ false | None ↦ true ]
+        → elim there [ Some _ ↦ (session ≡ made) × (before ≡ after) | None ↦ (is_done : Bool) × StopsWaiting made.file before after is_done × (session ≡ cond is_done made (shut made)) ]
+    by_session (Some _) = same
+    by_session None = stops
+
+pub shut-file : (made session : Session) (is_done : Bool) → session ≡ cond is_done made (shut made) → made.file ≡ session.file
+shut-file _ _ true is = ap (λ (it : Session). it.file) (sym is)
+shut-file _ _ false is = ap (λ (it : Session). it.file) (sym is)
+
+readies-asides : (link : Link) (made session : Session) (before after : List Exchange) → Readies link made session before after
+    → HasOutside (address_of link) made.file before → OnlyAsides (address_of link) before after × HasOutside (address_of link) session.file after
+readies-asides link made session before after = by_session link.session
+  where
+    by_session : (there : Option Session)
+        → elim there [ Some _ ↦ (session ≡ made) × (before ≡ after) | None ↦ (is_done : Bool) × StopsWaiting made.file before after is_done × (session ≡ cond is_done made (shut made)) ]
+        → HasOutside (address_of link) made.file before → OnlyAsides (address_of link) before after × HasOutside (address_of link) session.file after
+    by_session (Some _) (is, same) has =
+        ( subst (OnlyAsides (address_of link) before) same no_call,
+          subst (λ file. HasOutside (address_of link) file after) (ap (λ (it : Session). it.file) (sym is)) (subst (HasOutside (address_of link) made.file) same has) )
+    by_session None (is_done, stops, is) has =
+        let (asides, still) = keeps-asides (address_of link) made.file (stops_waiting_apart made.file before after is_done stops) has in
+        (asides, subst (λ file. HasOutside (address_of link) file after) (shut-file made session is_done is) still)
+
+pub poses-asides : (link : Link) (before after : List Exchange) (question : Question) (standing : Standing) → Poses link before after question standing
+    → HasLink link before → OnlyAsides (address_of link) before after × HasStanding standing after
+poses-asides link before after question standing = by_state link.has_given_up
+  where
+    posed : (session : Session) (opened : List Exchange) (fits : Bool)
+        → cond fits
+            ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+              × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+            (standing ≡ Answered (record link { session = Some session }) (Err OutOfPlace))
+        → HasOutside (address_of link) session.file after → HasStanding standing after
+    posed session _ true (progress, poses, is) has =
+        subst (λ standing. HasStanding standing after) (sym is)
+          (posed-has (record link { session = None }) question.statement session.status after session
+            (ask question.statement.text question.statement.arguments question.limit) progress poses has)
+    posed _ _ false is has = subst (λ standing. HasStanding standing after) (sym is) has
+
+    by_state : (given_up : Bool)
+        → cond given_up ((standing ≡ Answered link (Err GivenUp)) × (before ≡ after))
+            (((reason : OpenFailure) × Reaches link before after (Err reason)
+                × (standing ≡ Answered (record link { session = None; has_given_up = true }) (Err (NotOpened reason))))
+              ⊎ ((made session : Session) × (opened : List Exchange) × Reaches link before opened (Ok made) × Readies link made session opened after
+                × cond (fits_in question.statement session.status)
+                    ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+                      × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+                    (standing ≡ Answered (record link { session = Some session }) (Err OutOfPlace))))
+        → HasLink link before → OnlyAsides (address_of link) before after × HasStanding standing after
+    by_state true (is, same) has =
+        ( subst (OnlyAsides (address_of link) before) same no_call,
+          subst (λ standing. HasStanding standing after) (sym is) (subst (HasLink link) same has) )
+    by_state false (inl (reason, reaches, is)) has =
+        ((reached-asides link before after (Err reason) reaches has).0, subst (λ standing. HasStanding standing after) (sym is) tt)
+    by_state false (inr (made, session, opened, reaches, readies, poses)) has =
+        let (first, there) = reached-asides link before opened (Ok made) reaches has in
+        let (last, still) = readies-asides link made session opened after readies there in
+        (asides-then first last, posed session opened (fits_in question.statement session.status) poses still)
+
+pub cut_off-has : (one : OpenQuestion) (reason : Reason) (calls : List Exchange) → HasOpen one calls → HasStanding (cut_off one reason) calls
+cut_off-has one reason calls (has, _) =
+    answered-has one.link one.statement one.before calls one.inquiry.session.file (shut one.inquiry.session) (Err (Lost reason)) refl has
