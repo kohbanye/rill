@@ -1,0 +1,221 @@
+-- @req REQ-CODEC-014
+-- An Item of Structured Fields (RFC 9651 §3.3), read as §4.2 and §4.2.3 say: a bare item and its parameters.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  [], Bool, cond, drop, eqb, false, leb, length, List, None, not, Option, Some, take, true, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+from Rattle.core.specs.Text.Str use is_utf8
+pub from Rattle.rill_codec.specs.Structs use same_bytes
+pub from Rattle.rill_spec.specs.Bytes use all, between, Bytes, decimal, is_alpha, is_digit, is_tchar
+from Rattle.rill_structured.types use
+  Base64, Boolean, Date, Decimal, Digits, DisplayText, Integer, KeyBytes, Octets, Padding, Unescaped, AfterPercent, AfterDigit, Shown, Spaces, Text, Token, TokenBytes,
+  BareItem, Class, Item, Parameter, Reading, Signed
+
+abbrev pub belongs : Class → ℕ → Bool
+belongs Spaces byte = eqb byte 32
+belongs Digits byte = is_digit byte
+belongs KeyBytes byte = between 97 122 byte || is_digit byte || eqb byte 95 || eqb byte 45 || eqb byte 46 || eqb byte 42
+belongs TokenBytes byte = is_tchar byte || eqb byte 58 || eqb byte 47
+belongs Base64 byte = is_alpha byte || is_digit byte || eqb byte 43 || eqb byte 47
+belongs Padding byte = eqb byte 61
+belongs Shown byte = between 32 126 byte && not (eqb byte 34)
+
+-- How many bytes at the front are of the class.
+abbrev pub run : Class → Bytes → ℕ
+run _ [] = 0
+run class (byte ∷ rest) = cond (belongs class byte) (suc (run class rest)) 0
+
+abbrev pub front : Class → Bytes → Bytes
+front class text = take (run class text) text
+
+abbrev pub behind : Class → Bytes → Bytes
+behind class text = drop (run class text) text
+
+abbrev pub put : ℕ → Option (Bytes × Bytes) → Option (Bytes × Bytes)
+put _ None = None
+put byte (Some (kept, rest)) = Some (byte ∷ kept, rest)
+
+-- §4.2.5, after the opening quotation mark: the characters, and what stands behind the closing one.
+abbrev pub string_from : Bytes → Option (Bytes × Bytes)
+string_from [] = None
+string_from (byte ∷ []) = cond (eqb byte 34) (Some ([], [])) None
+string_from (byte ∷ next ∷ rest) =
+  cond (eqb byte 34) (Some ([], next ∷ rest))
+    (cond (eqb byte 92) (cond (eqb next 34 || eqb next 92) (put next (string_from rest)) None)
+      (cond (between 32 126 byte) (put byte (string_from (next ∷ rest))) None))
+
+-- "-0" is zero, which has no sign.
+abbrev pub signed : Bool → Bytes → Signed
+signed is_negative digits = record { is_negative = is_negative && not (eqb (decimal digits) 0); size = decimal digits }
+
+-- A number of thousandths: "4.5" is 4500 of them.
+abbrev pub thousandths : (whole part : Bytes) → Bytes
+thousandths whole part = whole ++ (part ++ cond (eqb (length part) 1) [ 48, 48 ] (cond (eqb (length part) 2) [ 48 ] []))
+
+-- At most 15 digits (§3.3.1).
+abbrev pub integer_of : Bool → (whole left : Bytes) → Option (BareItem × Bytes)
+integer_of is_negative whole left = cond (leb (length whole) 15) (Some (Integer (signed is_negative whole), left)) None
+
+-- At most 12 digits before the point and 1 to 3 behind it (§3.3.2).
+abbrev pub decimal_of : Bool → (whole part left : Bytes) → Option (BareItem × Bytes)
+decimal_of is_negative whole part left =
+  cond (leb (length whole) 12 && between 1 3 (length part)) (Some (Decimal (signed is_negative (thousandths whole part)), left)) None
+
+abbrev pub number_with : Bool → (whole left : Bytes) → Option (BareItem × Bytes)
+number_with is_negative whole [] = integer_of is_negative whole []
+number_with is_negative whole (byte ∷ rest) =
+  cond (eqb byte 46) (decimal_of is_negative whole (front Digits rest) (behind Digits rest)) (integer_of is_negative whole (byte ∷ rest))
+
+-- §4.2.4, after the sign.
+abbrev pub number_from : Bool → Bytes → Option (BareItem × Bytes)
+number_from is_negative text = cond (eqb (length (front Digits text)) 0) None (number_with is_negative (front Digits text) (behind Digits text))
+
+abbrev pub number_in : Bytes → Option (BareItem × Bytes)
+number_in [] = None
+number_in (byte ∷ rest) = cond (eqb byte 45) (number_from true rest) (number_from false (byte ∷ rest))
+
+-- §4.2.9: a Date is an Integer behind an "@".
+abbrev pub as_date : Option (BareItem × Bytes) → Option (BareItem × Bytes)
+as_date (Some (Integer seconds, rest)) = Some (Date seconds, rest)
+as_date _ = None
+
+abbrev pub value : (byte : ℕ) → ℕ
+value byte =
+  cond (between 65 90 byte) (byte - 65)
+    (cond (between 97 122 byte) (byte - 71)
+      (cond (between 48 57 byte) (byte + 4) (cond (eqb byte 43) 62 (cond (eqb byte 47) 63 64))))
+
+abbrev pub is_value : ℕ → Bool
+is_value value = leb value 63
+
+abbrev pub before : Bytes → Option Bytes → Option Bytes
+before _ None = None
+before first (Some more) = Some (first ++ more)
+
+-- Base 64 without its padding (RFC 4648 §4). Bits that are left over are not looked at, as §4.2.7 asks.
+abbrev pub octets_of : Bytes → Option Bytes
+octets_of [] = Some []
+octets_of (_ ∷ []) = None
+octets_of (a ∷ b ∷ []) = cond (is_value (value a) && is_value (value b)) (Some [ value a * 4 + value b / 16 ]) None
+octets_of (a ∷ b ∷ c ∷ []) =
+  cond (is_value (value a) && is_value (value b) && is_value (value c))
+    (Some [ value a * 4 + value b / 16, value b % 16 * 16 + value c / 4 ]) None
+octets_of (a ∷ b ∷ c ∷ d ∷ rest) =
+  cond (is_value (value a) && is_value (value b) && is_value (value c) && is_value (value d))
+    (before [ value a * 4 + value b / 16, value b % 16 * 16 + value c / 4, value c % 4 * 64 + value d ] (octets_of rest)) None
+
+abbrev pub closed_octets : Option Bytes → (left : Bytes) → Option (BareItem × Bytes)
+closed_octets (Some octets) (byte ∷ rest) = cond (eqb byte 58) (Some (Octets octets, rest)) None
+closed_octets _ _ = None
+
+-- How many "=" a full padding has behind so many digits.
+abbrev pub padding : (digits : ℕ) → ℕ
+padding digits = (4 - digits % 4) % 4
+
+-- §4.2.7, after the first colon. The padding is there in full or not at all.
+abbrev pub octets_from : Bytes → Option (BareItem × Bytes)
+octets_from text =
+  let left = behind Base64 text in
+  closed_octets (octets_of (front Base64 text)) (cond (eqb (run Padding left) (padding (run Base64 text))) (behind Padding left) left)
+
+abbrev pub low_hex : ℕ → Option ℕ
+low_hex byte = cond (is_digit byte) (Some (byte - 48)) (cond (between 97 102 byte) (Some (byte - 87)) None)
+
+-- §4.2.10: "%" and two digits in lower case stand for one byte.
+abbrev pub shown_from : Reading → Bytes → Option Bytes
+shown_from Unescaped [] = Some []
+shown_from AfterPercent [] = None
+shown_from (AfterDigit _) [] = None
+shown_from Unescaped (byte ∷ rest) = cond (eqb byte 37) (shown_from AfterPercent rest) (before [ byte ] (shown_from Unescaped rest))
+shown_from AfterPercent (byte ∷ rest) = elim (low_hex byte) [ None ↦ None | Some high ↦ shown_from (AfterDigit high) rest ]
+shown_from (AfterDigit high) (byte ∷ rest) =
+  elim (low_hex byte) [ None ↦ None | Some low ↦ before [ high * 16 + low ] (shown_from Unescaped rest) ]
+
+abbrev pub display_text : Option Bytes → (rest : Bytes) → Option (BareItem × Bytes)
+display_text None _ = None
+display_text (Some text) rest = cond (is_utf8 text) (Some (DisplayText text, rest)) None
+
+abbrev pub display_from : Bytes → Option (BareItem × Bytes)
+display_from text =
+  elim (behind Shown text) [ [] ↦ None | byte ∷ rest ↦ cond (eqb byte 34) (display_text (shown_from Unescaped (front Shown text)) rest) None ]
+
+abbrev pub as_text : Option (Bytes × Bytes) → Option (BareItem × Bytes)
+as_text None = None
+as_text (Some (text, rest)) = Some (Text text, rest)
+
+abbrev pub boolean_from : Bytes → Option (BareItem × Bytes)
+boolean_from [] = None
+boolean_from (byte ∷ rest) = cond (eqb byte 49) (Some (Boolean true, rest)) (cond (eqb byte 48) (Some (Boolean false, rest)) None)
+
+abbrev pub percent_from : Bytes → Option (BareItem × Bytes)
+percent_from [] = None
+percent_from (byte ∷ rest) = cond (eqb byte 34) (display_from rest) None
+
+-- §4.2.3.1.
+abbrev pub bare_item : Bytes → Option (BareItem × Bytes)
+bare_item [] = None
+bare_item (byte ∷ rest) =
+  cond (eqb byte 45 || is_digit byte) (number_in (byte ∷ rest))
+    (cond (eqb byte 34) (as_text (string_from rest))
+      (cond (is_alpha byte || eqb byte 42) (Some (Token (front TokenBytes (byte ∷ rest)), behind TokenBytes (byte ∷ rest)))
+        (cond (eqb byte 58) (octets_from rest)
+          (cond (eqb byte 63) (boolean_from rest)
+            (cond (eqb byte 64) (as_date (number_in rest))
+              (cond (eqb byte 37) (percent_from rest) None))))))
+
+abbrev pub parameter_named : (name : Bytes) → Option (BareItem × Bytes) → Option (Parameter × Bytes)
+parameter_named _ None = None
+parameter_named name (Some (value, rest)) = Some (record { name = name; value = value }, rest)
+
+abbrev pub parameter_value : (left : Bytes) → Option (BareItem × Bytes)
+parameter_value [] = Some (Boolean true, [])
+parameter_value (byte ∷ rest) = cond (eqb byte 61) (bare_item rest) (Some (Boolean true, byte ∷ rest))
+
+-- §4.2.3.2 and §4.2.3.3, after the semicolon and its spaces. A parameter without a value is true.
+abbrev pub parameter_in : Bytes → Option (Parameter × Bytes)
+parameter_in [] = None
+parameter_in (byte ∷ rest) =
+  cond (between 97 122 byte || eqb byte 42)
+    (parameter_named (front KeyBytes (byte ∷ rest)) (parameter_value (behind KeyBytes (byte ∷ rest)))) None
+
+abbrev pub Listed : Type 0
+Listed = Option (List Parameter × Bytes)
+
+abbrev pub listed : List Parameter → Listed → Listed
+listed _ None = None
+listed first (Some (more, rest)) = Some (first ++ more, rest)
+
+-- At most so many parameters are read, and what follows them is left.
+abbrev pub parameters_in : (most : ℕ) → Bytes → Listed
+parameters_in zero text = Some ([], text)
+parameters_in (suc _) [] = Some ([], [])
+parameters_in (suc most) (byte ∷ rest) =
+  cond (eqb byte 59)
+    (elim (parameter_in (behind Spaces rest)) [ None ↦ None | Some (parameter, left) ↦ listed [ parameter ] (parameters_in most left) ])
+    (Some ([], byte ∷ rest))
+
+-- The last value of two with one name counts, in the place of the first.
+abbrev pub settled_with : List Parameter → Parameter → List Parameter
+settled_with [] parameter = [ parameter ]
+settled_with (first ∷ more) parameter = cond (same_bytes first.name parameter.name) (parameter ∷ more) (first ∷ settled_with more parameter)
+
+abbrev pub settled : (done left : List Parameter) → List Parameter
+settled done [] = done
+settled done (parameter ∷ left) = settled (settled_with done parameter) left
+
+-- RFC 9651 §3.1.2 asks for at least so many. More could cost much time, since each is compared with those before it, so another one is
+-- something that stands behind the item.
+abbrev pub most_parameters : ℕ
+most_parameters = 256
+
+abbrev pub finished : BareItem → Listed → Option Item
+finished _ None = None
+finished value (Some (parameters, left)) =
+  cond (eqb (length (behind Spaces left)) 0) (Some (record { value = value; parameters = settled [] parameters })) None
+
+abbrev pub item_with : Option (BareItem × Bytes) → Option Item
+item_with None = None
+item_with (Some (value, rest)) = finished value (parameters_in most_parameters rest)
+
+-- §4.2, for a field whose type is an Item.
+abbrev pub item : Bytes → Option Item
+item text = item_with (bare_item (behind Spaces text))
