@@ -3,7 +3,8 @@
 //! 1000 bytes at most, and then answers 204, as a note has no address of its own. If there are 100 already, it adds none and
 //! answers 409. That holds if the role of `RILL_DB_USER` sees all rows, which a row security policy can hide, and if no
 //! trigger or rule of the table adds notes of its own. The notes that others put into the table may be longer, and more. Both answer `503 Service Unavailable` if the database doesn't do its
-//! part, and then a note may have been added even so. `GET /health` asks no database. The table is made by `CREATE TABLE
+//! part, and then a note may have been added even so. The specification also allows `500 Internal Server Error`, for
+//! an `async fn` that waits for something else than an answer, or ends without a reply of its own: these do neither. `GET /health` asks no database. The table is made by `CREATE TABLE
 //! note (text text NOT NULL)`. The port, which is 8080 by default, the limits and the database come from the environment, as
 //! `rill_server::Settings` and `rill_db::settings::Settings` say. If a setting is wrong, it says so on standard error and
 //! ends with status 2.
@@ -14,10 +15,10 @@
 use rill_db::{insert, mark, marks_in, select, typed, QueryFailure, Statement, Table};
 use rill_db::query::Answer;
 use rill_db::transaction::{begin, commit, ending, has_begun, rollback, Ending, Isolation};
-use rill_http::Request;
 use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
 use rill_web::{End, Failure, Health, Json, Status, With};
-use rill_web::asking::{Ask, Asking, AtOnce, Route, Router, Turn};
+use rill_web::asking::{Asking, AtOnce, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
 use std::io;
 
 ghost { from Rattle.rill_server.specs use Own, all_calls, settings_in };
@@ -68,28 +69,28 @@ impl Failure for Refused {
     }
 }
 
+/// @req REQ-WEB-004, REQ-WEB-008
 #[derive(Drop)]
 struct List;
 
-/// @req REQ-WEB-004, REQ-WEB-008
-impl<J> Ask<J, Question, Told> for List {
+impl Policy for List {
     type Input = ();
+    type Question = Question;
+    type Told = Told;
     type Output = Result<Json<Vec<Note>>, Refused>;
-    type Waiting = ();
 
-    ghost poses = { λ _ _ _. specs.lists };
-    ghost outputs = { λ _ _ _. specs.has_listed };
-    ghost waits = { λ _ _. specs.waits };
-
-    fn begin(&self, journal: &mut J, input: (), request: &Request) -> Turn<Question, (), Result<Json<Vec<Note>>, Refused>> {
-        Turn::Poses(Question { statement: select::<Note>(), limit: MOST_NOTES }, ())
-    }
-
-    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Turn<Question, (), Result<Json<Vec<Note>>, Refused>> {
-        Turn::Gives(notes_in(told))
-    }
+    ghost asks = { specs.lists };
+    ghost gives = { specs.has_listed };
 }
 
+#[never_panics]
+async fn list(start: Start<List>) -> Replied<List> {
+    let ((), mut talk) = start.begin();
+    let told = talk.ask(Question { statement: select::<Note>(), limit: MOST_NOTES }).await;
+    talk.reply(notes_in(told))
+}
+
+#[never_panics]
 fn notes_in(told: Told) -> Result<Json<Vec<Note>>, Refused>
     ensures { result ≡ specs.notes_in told }
 {
@@ -101,69 +102,55 @@ fn notes_in(told: Told) -> Result<Json<Vec<Note>>, Refused>
     Err(Refused::Unavailable)
 }
 
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-DB-005
 #[derive(Drop)]
 struct Add;
 
-/// The question of the transaction that is open, with what is needed after its answer.
-#[derive(Drop)]
-enum Adding {
-    Begins(Note),
-    Counts(Note),
-    Inserts,
-    RollsBack(Refused),
-    Commits,
+impl Policy for Add {
+    type Input = Json<Note>;
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Status, Refused>;
+
+    ghost asks = { specs.adds };
+    ghost gives = { specs.has_added };
 }
 
 /// Counts the notes and adds one in a transaction, so that there are never more than `MOST_NOTES` by its doing, among those that its role
 /// may see.
-/// @req REQ-WEB-004, REQ-WEB-008, REQ-DB-005
-impl<J> Ask<J, Question, Told> for Add {
-    type Input = Json<Note>;
-    type Output = Result<Status, Refused>;
-    type Waiting = Adding;
-
-    ghost poses = { λ _ note _. specs.adds note };
-    ghost outputs = { λ _ note _. specs.has_added note };
-    ghost waits = { λ _ note. specs.adding_waits note };
-
-    fn begin(&self, journal: &mut J, input: Json<Note>, request: &Request) -> Turn<Question, Adding, Result<Status, Refused>> {
-        let Json(note) = input;
-        let is_long = MOST_TEXT < note.text.len();
-        if is_long {
-            return Turn::Gives(Err(Refused::TooLong));
-        }
-        Turn::Poses(asked(begin(Isolation::Serializable)), Adding::Begins(note))
+#[never_panics]
+async fn add(start: Start<Add>) -> Replied<Add> {
+    let (Json(note), mut talk) = start.begin();
+    let is_long = MOST_TEXT < note.text.len();
+    if is_long {
+        return talk.reply(Err(Refused::TooLong));
     }
-
-    fn resume(&self, journal: &mut J, waiting: Adding, told: Told) -> Turn<Question, Adding, Result<Status, Refused>> {
-        match waiting {
-            Adding::Begins(note) => {
-                if is_begun(&told) {
-                    Turn::Poses(Question { statement: mark::<Note>(), limit: MOST_NOTES }, Adding::Counts(note))
-                } else {
-                    Turn::Gives(Err(Refused::Unavailable))
-                }
-            }
-            Adding::Counts(note) => match full(told) {
-                None => Turn::Poses(asked(insert(note)), Adding::Inserts),
-                Some(reason) => Turn::Poses(asked(rollback()), Adding::RollsBack(reason)),
-            },
-            Adding::Inserts => match not_added(told) {
-                None => Turn::Poses(asked(commit()), Adding::Commits),
-                Some(reason) => Turn::Poses(asked(rollback()), Adding::RollsBack(reason)),
-            },
-            Adding::RollsBack(reason) => Turn::Gives(Err(reason)),
-            Adding::Commits => Turn::Gives(kept(told)),
-        }
+    let told = talk.ask(asked(begin(Isolation::Serializable))).await;
+    if !is_begun(&told) {
+        return talk.reply(Err(Refused::Unavailable));
     }
+    let told = talk.ask(Question { statement: mark::<Note>(), limit: MOST_NOTES }).await;
+    if let Some(reason) = full(told) {
+        let _ = talk.ask(asked(rollback())).await;
+        return talk.reply(Err(reason));
+    }
+    let told = talk.ask(asked(insert(note))).await;
+    if let Some(reason) = not_added(told) {
+        let _ = talk.ask(asked(rollback())).await;
+        return talk.reply(Err(reason));
+    }
+    let told = talk.ask(asked(commit())).await;
+    talk.reply(kept(told))
 }
 
+#[never_panics]
 fn asked(statement: Statement) -> Question
     ensures { result ≡ specs.asked statement }
 {
     Question { statement, limit: 0 }
 }
 
+#[never_panics]
 fn is_begun(told: &Told) -> bool
     ensures { result ≡ specs.is_begun told.now }
 {
@@ -173,6 +160,7 @@ fn is_begun(told: &Told) -> bool
     }
 }
 
+#[never_panics]
 fn full(told: Told) -> Option<Refused>
     ensures { result ≡ specs.full told }
 {
@@ -185,6 +173,7 @@ fn full(told: Told) -> Option<Refused>
     }
 }
 
+#[never_panics]
 fn not_added(told: Told) -> Option<Refused>
     ensures { result ≡ specs.not_added told }
 {
@@ -198,6 +187,7 @@ fn not_added(told: Told) -> Option<Refused>
     }
 }
 
+#[never_panics]
 fn kept(told: Told) -> Result<Status, Refused>
     ensures { result ≡ specs.kept told }
 {
@@ -231,7 +221,8 @@ fn serve(mut config: Config, port: u16, link: Link) -> u8
     config.database = Some(link.address());
     let mut link = Some(link);
     let routes = Route::get(b"/health", AtOnce(With(Health)), End);
-    let routes = Route::get(b"/notes", Asking(List), Route::post(b"/notes", Asking(Add), routes));
+    let routes = Route::post(b"/notes", Asking(Async::new(|start| add(start))), routes);
+    let routes = Route::get(b"/notes", Asking(Async::new(|start| list(start))), routes);
     let code = run_asking(&config, &Router::new(routes), &mut (), &mut link, port);
     if let Some(link) = link {
         link.close();
