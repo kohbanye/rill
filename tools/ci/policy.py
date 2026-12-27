@@ -474,12 +474,16 @@ def names_of(attribute):
 
 
 def marked(code):
-    """The names of the attributes that stand before one item, and where that starts. Behind an attribute that doesn't close
-    it goes on, since the compiler may never see this file."""
+    """The names of the attributes that stand before one item, and where that starts. An attribute that doesn't close
+    counts as that of a test, since it may have been meant so, and the compiler may never see this file."""
     end = 0
     while first := ATTRIBUTE.search(code, end):
         names, attribute, end = set(), first, first.end()
-        while attribute and (closed := parts_of(code, attribute.end() - 1)):
+        while attribute:
+            closed = parts_of(code, attribute.end() - 1)
+            if not closed:
+                names, end = names | {"test"}, attribute.end()
+                break
             end = closed[1]
             names |= names_of(code[attribute.end():end - 1])
             attribute = ATTRIBUTE.match(code, end)

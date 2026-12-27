@@ -207,7 +207,7 @@ class VerifyTest(ToolTest):
         self.fail("test", self.results(*passed, *passed), 0)
         self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: a")
         for text, name in (("#[test]\npub(crate) fn d() {}\n", "d"), ("#[cfg_attr(test, cfg_attr(unix, test))]\nfn e() {}\n", "e"),
-                           ("macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }\n", "one whose name")):
+                           ("macro_rules! m { ($n:ident) => { #[test] fn $n() {} } }\n", "one whose name"), ("#[test\nfn f() {}\n", "one whose name")):
             (application / "src/other.rt").write_text(text)
             self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: " + name)
 

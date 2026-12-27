@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 NAME = "trial" + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
 APPLICATION = ROOT / "apps" / NAME
 # With these a plain `bazel build` succeeds and leaves what an earlier one has built.
-FORGOTTEN = "build --build_tests_only --nobuild --norun_validations --output_groups=code\n"
+FORGOTTEN = "build --build_tests_only --build_tag_filters=none --nobuild --norun_validations --output_groups=code\n"
 
 
 def rill(*arguments, path=os.environ["PATH"]):
