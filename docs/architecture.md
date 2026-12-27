@@ -163,7 +163,7 @@ A handler of `rill-server` does the same with `repeat::claim`, whose steps are q
 | lost the connection at its `COMMIT` | ends with `StillRuns` until the server is done with the first one. Then it is told the answer if it was committed, and else acts |
 | asked for something else | ends with `Differs`, for a 422 |
 
-A handler leaves the end of the transaction to `finish` and `abandon`, and asks nothing else on the connection while it finishes. If it commits by a question of its own before that, the key stays without an answer, and later requests with it are refused. An answer is never stored by another transaction than the one that took the key. All connections that serve these keys need the same limit on the length of a message, since the server tells the request and the answer again in one.
+A handler leaves the end of the transaction to `finish` and `abandon`, and asks nothing else on the connection while it claims the key or finishes. If it commits by a question of its own before that, the key stays without an answer, and later requests with it are refused. An answer is never stored by another transaction than the one that took the key. All connections that serve these keys need the same limit on the length of a message, since the server tells the request and the answer again in one.
 
 Nothing deletes old keys. A key that is deleted can be used anew, and then its request acts again.
 
