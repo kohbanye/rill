@@ -162,7 +162,7 @@ A client may send many requests at once and read none of the answers. The server
 
 ### rill-spec, and the planned rill-verify and rill-cli
 
-`rill-spec` holds the shared vocabulary: bytes, comma-separated lists, and which descriptors the system calls left open. `rill-verify` and `rill-cli` are to be tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
+`rill-spec` holds the shared vocabulary: bytes, texts in ASCII as bytes, comma-separated lists, and which descriptors the system calls left open. `rill-verify` and `rill-cli` are to be tools outside the trusted base: release gates, evidence, scaffolding, code generation and OpenAPI output.
 
 ## Repository layout
 
