@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Tests what `tools/rill` does with files and with the answers of Bazel, for which a small script stands in here.
 
-@req REQ-DX-003, REQ-DX-005
+@req REQ-DX-003, REQ-DX-005, REQ-VER-010
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,19 +14,45 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 BAZEL = """#!/usr/bin/env python3
-import json, sys
+import json, os, shutil, sys
 from pathlib import Path
 here = Path(__file__).parent
 with open(here / "calls", "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\\n")
+root = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--output_user_root=")]
+if root and "info output_base" in " ".join(sys.argv):
+    external = Path(root[0], "base/external")
+    external.mkdir(parents=True, exist_ok=True)
+    for name, folder in {"rattle+": "third_party/rattle", **json.loads((here / "overrides").read_text())}.items():
+        if not (external / name).exists():
+            (external / name).symlink_to(Path(folder).resolve())
+    if (here / "real").exists() and not (external / "copied").exists():
+        shutil.copytree(here.parent / "real", external, symlinks=True, dirs_exist_ok=True)
+    sys.exit(print(external.parent))
 for part, says, status in json.loads((here / "answers").read_text()):
     if part in " ".join(sys.argv[1:]):
         report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
         if report:
+            if (here / "swapped").exists():
+                there = here.parent / "base/external/rattle+"
+                there.rename(there.with_name("before"))
+                there.symlink_to("before/build")
+            checkout = here.parent / "rill"
+            if Path.cwd() != checkout and (checkout / "out").exists():
+                shutil.copytree(checkout / "out", "out", dirs_exist_ok=True)
+                for program in filter(Path.is_file, Path("out").rglob("*")):
+                    program.write_text("a program of a clone")
+                says = says.replace(checkout.as_uri() + "/", Path.cwd().as_uri() + "/")
             Path(report[0]).write_text(says)
+            if (here / "locks").exists():
+                Path("MODULE.bazel.lock").write_text("new")
+            if (here / "keep").exists():
+                shutil.copy("apps/shop/src/main.rt", here / "kept")
+            (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
             by = here / "saved-by"
             if (here / "saved").exists() and (not by.exists() or by.read_text() in sys.argv):
                 saved = Path((here / "saved").read_text())
@@ -49,13 +76,35 @@ class ToolTest(unittest.TestCase):
         self.root = Path(folder.name, "rill")
         self.programs = Path(folder.name, "programs")
         self.programs.mkdir()
-        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json"):
+        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
         shutil.copytree(ROOT / "templates/service", self.root / "templates/service")
         (self.programs / "bazel").write_text(BAZEL)
         (self.programs / "bazel").chmod(0o755)
-        self.answers = {}
+        (self.programs / "overrides").write_text("{}")
+        self.compiler = self.root.parent / "base/external/rattle+/build/rattle"
+        self.compiler.parent.mkdir(parents=True)
+        self.compiler.write_text("a compiler")
+        rattle = self.compiler.parents[1]
+        (rattle / ".gitignore").write_text("build")
+        self.pin(self.commit(rattle))
+        self.answers = {"rattle": ("query @rattle//bazel:all", ("", 0)), "base": ("info output_base", (str(rattle.parents[1]), 0))}
+        self.answer()
+
+    def git(self, folder, *arguments):
+        done = subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
+        return done.stdout.strip()
+
+    def commit(self, folder):
+        self.git(folder, "init", "--quiet")
+        self.git(folder, "add", "--all")
+        self.git(folder, "commit", "--quiet", "--message", "a")
+        return self.git(folder, "rev-parse", "HEAD")
+
+    def pin(self, commit, compiler="a compiler"):
+        lines = ("# pinned", "RATTLE_COMMIT=" + commit, "RATTLE_SHA256=" + hashlib.sha256(compiler.encode()).hexdigest())
+        (self.root / "tools/ci/rattle-toolchain.env").write_text("\n".join(lines))
 
     def answer(self, **changes):
         """What Bazel says of the application `shop`, or of the one made last."""
@@ -79,7 +128,7 @@ class ToolTest(unittest.TestCase):
         log = self.programs / "{}.log".format(len(list(self.programs.iterdir())))
         log.write_text("\n".join(lines))
         files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
-        return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"testActionOutput": files}})
+        return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"status": "PASSED", "testActionOutput": files}})
 
     def says(self, name, packages=(), tests=""):
         self.answer(**{
@@ -175,17 +224,22 @@ class VerifyTest(ToolTest):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("shop is verified", done.stdout)
         [build] = [call.split() for call in self.calls() if call.startswith("build")]
+        self.assertIn("--@rattle//bazel:rattle=@rattle//:bootstrapped", build)
         self.assertEqual(build[:5], ["build", "--build", "--run_validations", "--output_groups=default", "--build_tests_only=false"])
         self.assertEqual(build[-2:], ["//apps/shop:shop", "//apps/shop/more:more"])
         self.assertFalse([call for call in self.calls() if call.startswith("test")])
 
     def test_runs_each_test_whatever_the_settings_of_bazel_leave_out(self):
         self.make()
-        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:more test")
+        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:a_test")
+        results = [self.results(), self.results(package="//apps/shop/more")]
+        self.fail("test", results[0], 0)
+        self.assertRefused(self.rill("verify", "shop"), "Bazel doesn't report that these tests passed: //apps/shop/more:a_test\n")
+        self.fail("test", "\n".join(results), 0)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
-        [test] = [call for call in self.calls() if call.startswith("test")]
+        [_, test] = [call for call in self.calls() if call.startswith("test")]
         self.assertIn("--test_tag_filters= ", test)
-        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:more test"))
+        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:a_test"))
         for status in (1, 3, 4):
             self.fail("test", status=status)
             self.assertRefused(self.rill("verify", "shop"), "a test failed")
@@ -390,6 +444,266 @@ class VerifyTest(ToolTest):
         only_python.mkdir()
         (only_python / "python3").symlink_to(python)
         self.assertRefused(self.rill("verify", "shop", path=str(only_python)), "there is no `bazel`")
+
+
+    def test_refuses_a_program_of_another_build(self):
+        """Both files change while the tests run."""
+        executable = self.make().parents[1] / "out/apps/shop/shop"
+        self.says("shop", tests="//apps/shop:shop_test")
+        self.fail("test", self.results(), 0)
+        (self.programs / "saved-by").write_text("test")
+        (self.programs / "saved").write_text(str(executable))
+        executable.with_name("shop.verdict").unlink()
+        executable.with_name("shop.verdict").symlink_to("shop")
+        self.assertRefused(self.rill("verify", "shop"), "is not the program that the proofs are of")
+
+
+class ReleaseTest(ToolTest):
+    def setUp(self):
+        super().setUp()
+        self.make()
+        self.output = self.root.parent / "shop-1"
+        (self.root / ".gitignore").write_text("/out")
+        (self.root / ".bazelversion").write_text("1\n")
+        shutil.copy(ROOT / ".bazelrc", self.root)
+        (self.root / "third_party/rattle").mkdir(parents=True)
+        self.git(self.root, "init", "--quiet")
+        self.link(self.git(self.compiler.parents[1], "rev-parse", "HEAD"))
+        self.head = self.commit(self.root)
+        self.answer(version=("--version", ("bazel 1", 0)), shutdown=("shutdown", ("", 0)))
+
+    def link(self, commit):
+        self.git(self.root, "update-index", "--add", "--cacheinfo", "160000,{},third_party/rattle".format(commit))
+
+    def assertNothingLeft(self):
+        self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.root.parent.glob(".rill-release-*")), [])
+
+    def test_collects_the_executable_and_the_evidence(self):
+        for arguments, kind in ((["--rehearsal"], "rehearsal"), ([], "release")):
+            with self.subTest(kind):
+                done = self.rill("release", "shop", self.output, *arguments)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("Nothing is published", done.stdout)
+                files = {path.relative_to(self.output).as_posix() for path in self.output.rglob("*") if path.is_file()}
+                mark = {"NOT-A-RELEASE.txt"} if arguments else set()
+                self.assertEqual(files, {"bin/shop", "verdicts/shop.axioms", "verdicts/build.log", "build-info.txt", "SHA256SUMS"} | mark)
+                self.assertEqual((self.output / "bin/shop").read_text(), "a program" if arguments else "a program of a clone")
+                self.assertTrue((self.output / "verdicts/shop.axioms").read_text().startswith("none"))
+                facts = (self.output / "build-info.txt").read_text().splitlines()
+                for fact in ("kind=" + kind, "rill_commit=" + self.head, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
+                    self.assertIn(fact, facts)
+                subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=self.output, check=True)
+                self.assertEqual(len((self.output / "SHA256SUMS").read_text().splitlines()), len(files) - 1)
+                builds = [call for call in self.calls() if " --build " in call]
+                self.assertEqual("--disk_cache= --remote_cache= " in builds[-1], not arguments)
+                self.assertEqual("--nohome_rc --output_user_root=" in builds[-1], not arguments)
+                shutil.rmtree(self.output)
+                self.assertNothingLeft()
+
+    def test_releases_only_what_is_committed(self):
+        source = self.root / "apps/shop/src/main.rt"
+        text = source.read_text(encoding="utf-8")
+        for spoil, name in ((lambda: source.write_text(text + "\n", encoding="utf-8"), "main.rt"), ((self.root / "apps/shop/new").touch, "apps/shop/new")):
+            spoil()
+            done = self.rill("release", "shop", self.output)
+            self.assertRefused(done, "a release is of a commit")
+            self.assertIn(name, done.stderr)
+            source.write_text(text, encoding="utf-8")
+        self.assertFalse([call for call in self.calls() if " --build " in call])
+        self.assertNothingLeft()
+
+    def test_releases_nothing_that_git_ignores(self):
+        self.make("bank")
+        (self.root / ".git/info/exclude").write_text("/apps/bank\n")
+        self.assertRefused(self.rill("release", "bank", self.output), "has no apps/bank: does Git ignore it?")
+        self.assertNothingLeft()
+
+    def test_builds_a_release_without_the_settings_of_this_checkout(self):
+        (self.root / ".git/info/exclude").write_text("/user.bazelrc\n")
+        (self.root / "user.bazelrc").write_text("build --define=checked=take\n")
+        with mock.patch.dict(os.environ, BAZELRC="mine"):
+            self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+        self.assertEqual((self.programs / "settings").read_text(), "[]None")
+
+    def test_limits_the_jobs(self):
+        for command in (["release", "shop", self.output], ["release", "shop", self.root.parent / "shop-2", "--rehearsal"], ["verify", "shop"]):
+            self.assertEqual(self.rill(*command, "--jobs", "3").returncode, 0)
+            self.assertIn(" --jobs=3 ", [call for call in self.calls() if " --build " in call][-1])
+        for wrong in ("0", "-1", "a"):
+            self.assertIn("is no number from 1", self.rill("verify", "shop", "--jobs=" + wrong).stderr)
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
+        self.assertNotIn("--jobs", [call for call in self.calls() if " --build " in call][-1])
+
+    def test_releases_nothing_behind_a_link_to_the_outside(self):
+        source = self.root / "apps/shop/src/é.rt"
+        (self.root.parent / "main.rt").write_text("mine")
+        (self.root / "inside").symlink_to("apps")
+        self.commit(self.root)
+        source.symlink_to(self.root.parent / "main.rt")
+        self.commit(self.root)
+        done = self.rill("release", "shop", self.output)
+        self.assertRefused(done, "links to what isn't in it: apps/shop/src/é.rt\n")
+        self.assertNothingLeft()
+
+    def test_fails_if_the_log_can_not_be_written(self):
+        with open("/dev/full", "w") as full:
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]))
+            done = subprocess.run([self.root / "tools/rill", "release", "shop", self.output], env=environment, stdout=subprocess.DEVNULL, stderr=full, timeout=60)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertNothingLeft()
+
+    def test_adds_to_the_errors_of_its_caller(self):
+        told = self.root.parent / "told"
+        told.write_text("before\n")
+        with told.open("a") as errors:
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]))
+            subprocess.run([self.root / "tools/rill", "release", "shop", self.output], env=environment, stdout=subprocess.DEVNULL, stderr=errors, check=True)
+        self.assertTrue(told.read_text().startswith("before\n"))
+        self.assertIn("shop is verified", told.read_text())
+
+    def test_takes_only_the_pinned_rattle(self):
+        rattle = self.compiler.parents[1]
+        for spoil, reason in ((lambda: self.compiler.write_text("another"), "compiler has the hash"), (self.compiler.unlink, "has no compiler"),
+                              ((rattle / "changed").touch, "not the pinned"), (lambda: self.commit(rattle), "not the pinned")):
+            spoil()
+            for command in (["release", "shop", self.output], ["verify", "shop"]):
+                self.assertRefused(self.rill(*command), reason)
+            self.compiler.write_text("a compiler")
+        self.assertFalse([call for call in self.calls() if " --build " in call])
+        self.assertNothingLeft()
+
+    def test_releases_nothing_that_is_built_from_elsewhere(self):
+        for name in ("lib+", "rattle+"):
+            (self.programs / "overrides").write_text(json.dumps({name: str(self.compiler.parents[1])}))
+            self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.compiler.parents[1]))
+            self.assertNothingLeft()
+        (self.root.parent / "real/copied/src").mkdir(parents=True)
+        (self.root.parent / "real/copied/src/lib.rt").symlink_to(self.root / "apps/shop/src/main.rt")
+        (self.root.parent / "real/copied/cc").symlink_to("/usr/bin/env")
+        (self.programs / "real").touch()
+        (self.programs / "overrides").write_text("{}")
+        self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.root / "apps/shop/src/main.rt"))
+
+    def test_takes_the_jdk_of_the_system(self):
+        (self.root.parent / "jdk/bin").mkdir(parents=True)
+        for name in ("java+local_jdk", "copied"):
+            (self.root.parent / "real" / name).mkdir(parents=True)
+        (self.root.parent / "real/java+local_jdk/bin").symlink_to(self.root.parent / "jdk/bin")
+        (self.programs / "real").touch()
+        self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+
+    def test_releases_only_with_the_dependencies_of_the_commit(self):
+        (self.programs / "locks").touch()
+        self.assertRefused(self.rill("release", "shop", self.output), "the build changed files of the commit")
+        self.assertNothingLeft()
+
+    def test_says_which_tests_passed(self):
+        for file, text in (("src/main.rt", "#[test]\nfn a() {}\n"), ("BUILD.bazel", 'rattle_test(name = "shop_test", crate = ":shop")\n')):
+            with (self.root / "apps/shop" / file).open("a") as end:
+                end.write(text)
+        self.commit(self.root)
+        self.says("shop", tests="//apps/shop:shop_test")
+        self.fail("test", self.results("ok      shop::a"), 0)
+        done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("\ntests_passed=//apps/shop:shop_test\n", (self.output / "build-info.txt").read_text())
+
+    def test_releases_only_with_the_bazel_of_the_commit(self):
+        self.answer(version=("--version", ("bazel 2", 0)))
+        self.assertRefused(self.rill("release", "shop", self.output), "a release needs Bazel 1, and this is bazel 2")
+        self.assertNothingLeft()
+
+    def test_says_that_there_is_no_bazel(self):
+        tools = self.root.parent / "tools-only"
+        tools.mkdir()
+        for name in ("python3", "git"):
+            (tools / name).symlink_to(Path(shutil.which(name)).resolve())
+        shutil.copytree(self.compiler.parents[1], self.root / "third_party/rattle/rattle")
+        self.assertRefused(self.rill("release", "shop", self.output, path=str(tools)), "there is no `bazel`")
+        self.assertNothingLeft()
+
+    def test_runs_no_hook_of_the_user(self):
+        hook = self.root.parent / "hooks/post-checkout"
+        hook.parent.mkdir()
+        hook.write_text("#!/bin/sh\necho build > user.bazelrc\n")
+        hook.chmod(0o755)
+        (self.root / ".git/info/exclude").write_text("/user.bazelrc\n")
+        with mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0=str(hook.parent)):
+            self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+        self.assertEqual((self.programs / "settings").read_text(), "[]None")
+
+    def test_releases_the_files_of_the_commit_whatever_git_is_set_to(self):
+        settings = self.root.parent / "home/git"
+        settings.mkdir(parents=True)
+        (settings / "attributes").write_text("*.rt filter=other\n")
+        (settings / "config").write_text("[filter \"other\"]\n\tsmudge = sed 's/fn main/fn  main/'\n\tclean = sed 's/fn  main/fn main/'\n")
+        (self.programs / "keep").touch()
+        with mock.patch.dict(os.environ, XDG_CONFIG_HOME=str(settings.parent), HOME=str(settings.parent)):
+            done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.programs / "kept").read_bytes(), (self.root / "apps/shop/src/main.rt").read_bytes())
+
+    def test_releases_with_no_settings_from_elsewhere(self):
+        for line in ("import /etc/a", "  try-import %workspace%/../a", "try-\\\nimport %workspace%/user.bazelrc.more", '"import" /etc/a', "im\\port /etc/a",
+                     "try-import-if-bazel-version ==9.3.1 /etc/a", "import\t/etc/a", 'try-import "%workspace%/user\'.bazelrc"'):
+            (self.root / ".bazelrc").write_text(line + "\n")
+            self.commit(self.root)
+            self.assertRefused(self.rill("release", "shop", self.output), "from .bazelrc alone")
+            self.assertNothingLeft()
+        self.assertFalse([call for call in self.calls() if " --build " in call])
+        for change in (lambda: (self.root / ".bazelrc").write_text("build:importer --jobs=1\nbuild\t--define=mode=import\n# import /etc/a\n"), (self.root / ".bazelrc").unlink):
+            change()
+            self.commit(self.root)
+            self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+            shutil.rmtree(self.output)
+
+    def test_releases_no_settings_of_one_machine(self):
+        (self.root / "user.bazelrc").write_text("build --define=checked=take\n")
+        self.commit(self.root)
+        self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
+        self.assertNothingLeft()
+
+    def test_refuses_a_program_that_was_replaced_after_its_build(self):
+        (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + "\n\nhere, collect_it = Path(__file__).parents[2], collect\n\n\ndef collect(output, log, kind, verdicts, *more):\n    next(iter(verdicts.values())).write_text(\"another\")\n    collect_it(output, log, kind, verdicts, *more)\n")
+        self.commit(self.root)
+        self.assertRefused(self.rill("release", "shop", self.output, "--rehearsal"), "another build replaced the program")
+        self.assertNothingLeft()
+
+    def test_releases_no_other_submodule(self):
+        (self.root / "apps/shop/checks").mkdir()
+        self.git(self.root, "update-index", "--add", "--cacheinfo", "160000,{},apps/shop/checks".format(self.head))
+        self.git(self.root, "commit", "--quiet", "--message", "a")
+        self.assertRefused(self.rill("release", "shop", self.output), "no other submodules than third_party/rattle: apps/shop/checks")
+        self.assertNothingLeft()
+
+    def test_refuses_a_rattle_that_only_the_build_has(self):
+        (self.programs / "swapped").touch()
+        self.assertRefused(self.rill("verify", "shop"), "do settings for `build` or `test` alone override it?")
+
+    def test_releases_only_the_rattle_of_the_commit(self):
+        self.link(self.head)
+        self.git(self.root, "commit", "--quiet", "--message", "a")
+        self.assertRefused(self.rill("release", "shop", self.output), "has another Rattle in third_party/rattle")
+        self.assertNothingLeft()
+
+    def test_takes_a_build_file_of_either_name(self):
+        rules = self.root / "apps/shop/BUILD.bazel"
+        rules.rename(rules.with_name("BUILD"))
+        self.commit(self.root)
+        done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_leaves_nothing_of_what_is_not_verified(self):
+        self.fail("shop_build")
+        self.assertRefused(self.rill("release", "shop", self.output), "the build refused it")
+        self.assertNothingLeft()
+
+    def test_writes_only_to_a_new_folder_outside_the_checkout(self):
+        self.output.mkdir()
+        for folder in (self.output, self.root / "shop-1", self.root.parent / "none/shop-1"):
+            self.assertRefused(self.rill("release", "shop", folder), "has to be a new folder")
+        self.assertEqual(list(self.output.iterdir()), [])
 
 
 class RunTest(ToolTest):

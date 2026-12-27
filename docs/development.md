@@ -42,7 +42,9 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 
 `verify` names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want.
 
-While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays. What the tool doesn't do yet is to release an application, or make one in a repository of its own.
+While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays. What the tool doesn't do yet is to make an application in a repository of its own.
+
+`tools/rill release NAME FOLDER` verifies an application for others to use, and leaves its executable in a new folder, with the evidence that `release.yml` collects for our examples (REQ-VER-010): the hashes, the log of the build, the axioms, and the commits of this checkout and of Rattle. It publishes nothing. It builds a fresh clone of the commit that is checked out, with the pinned Rattle and without your settings or anything built before, so it downloads the toolchain again and takes some minutes. `--jobs` limits how much runs at once. It refuses a checkout with changes that aren't committed. The log names folders of your machine: read it before you publish it. To try all this, use `--rehearsal`, which builds in this checkout, with your settings and what is built already, and marks the result as no release.
 
 ## Building without proofs
 
@@ -66,7 +68,7 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
-| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.sh`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
+| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.py`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 Only a run on `main` writes the Bazel cache. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes a Rill application in apps/, runs it while you write it, and verifies it.
+"""Makes a Rill application in apps/, runs it while you write it, verifies it, and builds a release of it.
 
 An application is a folder of your own files. Git shows it like any other new folder, and nothing here ignores or commits it.
 
@@ -7,7 +7,6 @@ An application is a folder of your own files. Git shows it like any other new fo
 """
 
 import argparse
-import filecmp
 import hashlib
 import json
 import os
@@ -17,6 +16,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import Counter
 from pathlib import Path
@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools/ci"))
 sys.dont_write_bytecode = True
 
+import evidence  # noqa: E402
 import policy  # noqa: E402
 
 APPS = ROOT / "apps"
@@ -33,6 +34,7 @@ TEMPLATE = ROOT / "templates/service"
 # A test that writes to its output may leave its last line open.
 PASSED = re.compile(r"ok {6}(\S+)$", re.M)
 NAME = re.compile(r"[a-z]{2,40}")
+IMPORT = re.compile(r"\s*(?:try-)?import(?:-\S*)?(?!\S)")
 TAKEN = set(
     # Rust and Rattle
     "abstract alloc always as async await become box break canceled const continue core crate do dyn else ensures enum extern false final fn for"
@@ -43,22 +45,32 @@ TAKEN = set(
     " record refl renaming rewrite rw sym then types variable with".split()
 )
 GRACE = 5
+SYSTEM = {Path("/usr"), Path("/etc")}
+JDK_OF_THE_SYSTEM = "local_jdk"
+RATTLE = "third_party/rattle"
 PAUSE = 0.05
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
 WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default", "--build_tests_only=false", "--remote_download_outputs=all",
-               "--analyze", "--build_tag_filters=")
+               "--analyze", "--build_tag_filters=", "--@rattle//bazel:rattle=@rattle//:bootstrapped")
+# With these a build takes nothing from earlier ones, of Bazel or of Rattle.
+NOTHING_BEFORE = ("--disk_cache=", "--remote_cache=", "--remote_executor=", "--define=checked=off")
 ALL_TESTS = ("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=", "--test_lang_filters=", "--test_filter=", "--flaky_test_attempts=1",
              "--runs_per_test=1")
+
+
+# What comes before the command in each call of Bazel, and what more its builds and tests get.
+STARTUP = []
+LIMITS = []
 
 
 class Refused(Exception):
     pass
 
 
-def bazel(*arguments, **options):
+def bazel(*arguments, at=ROOT, **options):
     try:
-        return subprocess.run(["bazel", *arguments], cwd=ROOT, encoding="utf-8", **options)
+        return subprocess.run(["bazel", *STARTUP, *arguments], cwd=at, encoding="utf-8", **options)
     except FileNotFoundError:
         raise Refused("there is no `bazel` on the PATH: see Setup in docs/development.md") from None
 
@@ -139,7 +151,7 @@ def events_of(command, *arguments):
     files of an earlier build."""
     with tempfile.TemporaryDirectory() as folder:
         report = Path(folder, "events")
-        if bazel(command, *WHOLE_BUILD, "--build_event_json_file={}".format(report), "--build_event_json_file_path_conversion", *arguments).returncode:
+        if bazel(command, *WHOLE_BUILD, *LIMITS, "--build_event_json_file={}".format(report), "--build_event_json_file_path_conversion", *arguments).returncode:
             return None
         return [json.loads(line) for line in report.read_text(encoding="utf-8").splitlines()] if report.is_file() else []
 
@@ -240,10 +252,24 @@ def tell(session, number):
     return told
 
 
-def finished(command, stopped):
+def copied(source, whole, *targets):
+    """Copies all that comes, and closes the source also if that fails, so that nothing waits for a reader."""
+    with source:
+        for piece in iter(lambda: source.read1(1 << 16), b""):
+            for target in targets:
+                target.write(piece)
+                target.flush()
+        whole.append(True)
+
+
+def finished(command, stopped, log=None):
     """The status of a command, once it has ended or a signal has come to stop it. Then nothing that it has started goes on,
-    but for what has made a session of its own, as the server of Bazel does."""
-    process = subprocess.Popen(command, start_new_session=True)
+    but for what has made a session of its own, as the server of Bazel does. What it says also goes to the log, if there is one."""
+    piped, whole = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if log else {}, []
+    process = subprocess.Popen(command, start_new_session=True, **piped)
+    if log:
+        copier = threading.Thread(target=copied, args=(process.stdout, whole, sys.stderr.buffer, log), daemon=True)
+        copier.start()
     # Nothing waits for the process before the end, so no other session can get its number.
     while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) and not stopped:
         time.sleep(PAUSE)
@@ -252,15 +278,25 @@ def finished(command, stopped):
     # Twice, since one that ends during the first look may have started another that this look misses.
     while any(tell(process.pid, signal.SIGKILL if time.monotonic() > until else 0) for _ in range(2)):
         time.sleep(PAUSE)
+    if log:
+        copier.join(GRACE)
+        if not whole and not stopped:
+            raise Refused("the log of the build is not whole")
     return process.wait()
 
 
-def run(name, arguments):
-    folder, stopped = application(name), []
+def watched():
+    """A list that gets each signal that comes to stop this."""
     check_signals()
+    stopped = []
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     for number in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda number, _: stopped.append(number))
+    return stopped
+
+
+def run(name, arguments):
+    folder, stopped = application(name), watched()
     with tempfile.TemporaryDirectory(prefix="rill-") as place:
         program = Path(place, name)
         status = finished([ROOT / "tools/build-unproved.sh", folder, program], stopped)
@@ -278,8 +314,8 @@ def run(name, arguments):
     return status if status >= 0 else 128 - status
 
 
-def verify_one(name):
-    """The executable that a build of an application gave, and the state of the files that it is built from."""
+def verify_one(name, rattle):
+    """The executable that a build of an application gave, its hash, the state of the files that it is built from, and its tests, which passed."""
     application(name)
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
     if program not in asked('kind("^_binary rule$", {})'.format(everything)):
@@ -295,45 +331,220 @@ def verify_one(name):
     events = events_of("build", program, *(rule for rule in asked('{0} except attr(tags, "manual", {0})'.format(rules)) if rule != program))
     if events is None:
         raise Refused("the build refused it, with the reason above")
+    check_rattle(rattle)
     outputs = outputs_of(program, events)
+    made = hash_of(outputs[0]) if outputs else None
     tests = asked("tests({})".format(everything))
     results = events_of("test", *ALL_TESTS, *tests) if tests else []
     if results is None:
         raise Refused("a test failed")
+    check_rattle(rattle)
+    passed = {event["id"]["testResult"]["label"] for event in results if event.get("testResult", {}).get("status") == "PASSED"}
+    if not passed >= set(tests):
+        raise Refused("Bazel doesn't report that these tests passed: {}".format(", ".join(sorted(set(tests) - passed))))
     left_out = tests_that_did_not_run(name, results)
     if left_out:
         raise Refused("these tests didn't run. Does a `mod` name their file, is their rattle_test in apps/{}, and does no attribute leave them out?\n".format(name) + "\n".join("  " + test for test in left_out))
 
     if [output.name for output in outputs] != [name]:
         raise Refused("the build gave {} and not the executable {} alone".format(", ".join(map(str, outputs)) or "nothing", name))
-    return outputs[0], state
+    return outputs[0], made, state, tests
 
 
-def problem_at_the_end(name, executable, state):
+def hash_of(file):
+    return evidence.sha256(file) if file.is_file() else None
+
+
+def problem_at_the_end(name, executable, made, state):
     """What has changed since the build, or is not as it should be of itself."""
     verdict = executable.with_name(name + ".verdict")
-    if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
+    if not made or [hash_of(executable), hash_of(verdict)] != [made, made]:
         return "{} is not the program that the proofs are of".format(executable)
     return "" if state_of(name, packages_of(name)) == state else "its files changed meanwhile"
 
 
-def verify(name):
+def committed():
+    """The commit that the files of this checkout are those of."""
+    changes = evidence.said("git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").splitlines()
+    if changes:
+        raise Refused("a release is of a commit, and these files are not as in the last one:\n" + "\n".join("  " + change for change in changes))
+    return evidence.said("git", "rev-parse", "HEAD")
+
+
+def cloned(repository, commit, target):
+    evidence.said("git", "clone", "--quiet", "--shared", "--no-checkout", repository, target)
+    evidence.said("git", "-C", target, "checkout", "--quiet", "--detach", commit)
+
+
+def plain_git():
+    """Has Git, here and in all that this starts, do without the settings of the user and the machine: hooks, filters or attributes
+    of theirs could give other files than those of the commit, with no change that Git shows."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
+    os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="2",
+                      GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="/dev/null", GIT_CONFIG_KEY_1="core.attributesFile", GIT_CONFIG_VALUE_1="/dev/null")
+
+
+def check_settings(source):
+    """Refuses settings of Bazel from other files than .bazelrc of the commit, as they could be outside it."""
+    settings, of_user = source / ".bazelrc", source / "user.bazelrc"
+    if of_user.exists():
+        raise Refused("the commit has user.bazelrc, which is for the settings of one machine")
+    text = settings.read_text(encoding="utf-8").replace("\\\n", "") if settings.is_file() else ""
+    # Bazel has several words for it, and takes them with quotes or backslashes in them.
+    imports = [line.strip() for line in text.splitlines() if IMPORT.match(re.sub(r"[\"'\\]", "", line))]
+    others = [line for line in imports if line != "try-import %workspace%/user.bazelrc"]
+    if others:
+        raise Refused("a release takes the settings of Bazel from .bazelrc alone, and that imports others: {}".format(", ".join(others)))
+
+
+def clone(name, commit, rattle, target):
+    """Clones this checkout and its Rattle, with nothing that Git doesn't know but the compiler, and returns what evidence says of that Rattle."""
+    cloned(ROOT, commit, target)
+    if not policy.is_package(target / "apps" / name):
+        raise Refused("the commit {} has no apps/{}: does Git ignore it?".format(commit, name))
+    files = [line.split("\t", 1) for line in evidence.said("git", "-C", target, "ls-files", "--stage", "-z").split("\0") if line]
+    submodules = [path for about, path in files if about.startswith("160000") and path != RATTLE]
+    if submodules:
+        raise Refused("a release holds no other submodules than {}: {}".format(RATTLE, ", ".join(submodules)))
+    links = [path for about, path in files if about.startswith("120000")]
+    outside = [link for link in links if target.resolve() not in (target / link).resolve().parents]
+    if outside:
+        raise Refused("the commit {} has links to what isn't in it: {}".format(commit, ", ".join(outside)))
+    repository, submodule = evidence.said("git", "-C", rattle, "rev-parse", "--show-toplevel"), target / RATTLE
+    pin, linked = evidence.said("git", "-C", rattle, "rev-parse", "HEAD"), evidence.said("git", "-C", target, "ls-tree", "HEAD", RATTLE).split()
+    if linked[1:3] != ["commit", pin]:
+        raise Refused("the commit {} has another Rattle in {} than the pinned {}".format(commit, RATTLE, pin))
+    cloned(repository, pin, submodule)
+    build = submodule / rattle.relative_to(repository) / "build"
+    build.mkdir(exist_ok=True)
+    shutil.copy(rattle / "build/rattle", build)
+    return pinned(build.parent, target)
+
+
+def others():
+    """Where Bazel has the modules and repositories that this checkout uses."""
+    return Path(bazel("info", "output_base", stdout=subprocess.PIPE).stdout.strip(), "external")
+
+
+def rattle_in_use():
+    """The folder of the Rattle that Bazel uses here."""
+    asked("@rattle//bazel:all")
+    return (others() / "rattle+").resolve()
+
+
+def check_rattle(expected):
+    """To be called right after a build, before a query puts another Rattle there."""
+    used = (others() / "rattle+").resolve()
+    if used != expected:
+        raise Refused("Bazel used the Rattle in {} and not that in {}: do settings for `build` or `test` alone override it?".format(used, expected))
+
+
+def borrowed(place):
+    """What Bazel uses from outside this folder and is not of the system, such as the files of a local_path_override."""
+    inside, found = Path(place).resolve(), set()
+    for repository in others().iterdir():
+        if inside not in repository.resolve().parents:
+            found.add(str(repository.resolve()))
+        elif not repository.name.endswith(JDK_OF_THE_SYSTEM):
+            links = filter(Path.is_symlink, (Path(parent, name) for parent, folders, files in os.walk(repository) for name in folders + files))
+            found.update(str(link.resolve()) for link in links if not {inside, *SYSTEM} & {link.resolve(), *link.resolve().parents})
+    return sorted(found)
+
+
+def pinned(rattle, root=ROOT):
+    try:
+        return evidence.rattle(rattle, root)
+    except ValueError as reason:
+        raise Refused(str(reason)) from None
+
+
+def alone(place):
+    """Has Bazel leave out the settings of this machine, and keep all that it makes in this folder."""
+    os.environ.pop("BAZELRC", None)
+    STARTUP[:] = ["--nosystem_rc", "--nohome_rc", "--output_user_root={}/bazel".format(place)]
+    LIMITS.extend(NOTHING_BEFORE)
+
+
+def release(name, folder, rehearsal, jobs):
+    application(name)
+    output, commit = Path(folder).resolve(), committed()
+    if output.exists() or not output.parent.is_dir() or ROOT in output.parents:
+        raise Refused("{} has to be a new folder, outside this checkout, in one that exists".format(output))
+    submodule = ROOT / RATTLE / "rattle"
+    rattle = submodule if not rehearsal and (submodule / "build/rattle").is_file() else rattle_in_use()
+    compiler = pinned(rattle)
+    stopped = watched()
+    with tempfile.TemporaryDirectory(prefix=".rill-release-", dir=output.parent) as place:
+        source, log, told_by_verify, options = ROOT, Path(place, "build.log"), Path(place, "told"), ["--jobs={}".format(jobs)] if jobs else []
+        if not rehearsal:
+            source, options = Path(place, "source"), ["--alone", place, *options]
+            plain_git()
+            compiler = clone(name, commit, rattle, source)
+            check_settings(source)
+            os.environ.pop("USE_BAZEL_VERSION", None)
+            wanted, used = (source / ".bazelversion").read_text(encoding="utf-8").strip(), bazel("--version", at=source, stdout=subprocess.PIPE).stdout.strip()
+            if used != "bazel " + wanted:
+                raise Refused("a release needs Bazel {}, and this is {}: Bazelisk takes the right one".format(wanted, used))
+        try:
+            with log.open("wb") as file:
+                status = finished([source / "tools/rill", "verify", name, "--tell", told_by_verify, *options], stopped, file)
+            if stopped:
+                return 128 + stopped[0]
+            if status:
+                raise Refused("{} is not verified, with the reason above".format(name))
+            if rehearsal and (committed(), pinned(rattle_in_use())) != (commit, compiler):
+                raise Refused("this checkout has moved to another commit since the build began")
+            changes = "" if rehearsal else evidence.said("git", "status", "--porcelain", "--untracked-files=all", at=source)
+            if changes:
+                raise Refused("the build changed files of the commit, as Bazel does if MODULE.bazel.lock isn't up to date:\n" + changes)
+            told = json.loads(told_by_verify.read_text(encoding="utf-8"))
+            about = {"built": "//apps/{}/...".format(name), "tests_passed": " ".join(told["tests"]) or "none, since there are none", "executables_here": "//apps/{0}:{0}".format(name), "rill_commit": commit, **compiler}
+            verdict = Path(told["executable"]).with_name(name + ".verdict")
+            collected = Path(place, "evidence")
+            evidence.collect(collected, log, "rehearsal" if rehearsal else "release", {name: verdict}, about, source)
+            if evidence.sha256(collected / "bin" / name) != told["sha256"]:
+                raise Refused("another build replaced the program that was verified")
+            if stopped:
+                return 128 + stopped[0]
+            collected.rename(output)
+        finally:
+            if not rehearsal:
+                alone(place)
+                bazel("shutdown", at=source)
+                for parent, _, _ in os.walk(place):
+                    os.chmod(parent, 0o700)
+    print("{} has bin/{} and what is known about its build. Nothing is published.{}".format(
+        output, name, " It is a rehearsal and no release: it may hold results of earlier builds." if rehearsal else ""))
+
+
+def verify(name, tell=None, place=None):
     names = applications() if name is None else [name]
     if not names:
         raise Refused("there is no application in apps/: `tools/rill new NAME` makes one")
+    if name is not None:
+        application(name)
+    rattle = rattle_in_use()
+    compiler = pinned(rattle)
     built, failed = {}, []
     for each in names:
         try:
-            built[each] = verify_one(each)
+            built[each] = verify_one(each, rattle)
         except Refused as reason:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, reason), file=sys.stderr)
-    for each, (executable, state) in built.items():
-        problem = problem_at_the_end(each, executable, state)
+    if place and borrowed(place):
+        raise Refused("it is built from folders that aren't in the commit: {}".format(", ".join(borrowed(place))))
+    if pinned(rattle_in_use()) != compiler:
+        raise Refused("Rattle changed meanwhile")
+    for each, (executable, made, state, tests) in built.items():
+        problem = problem_at_the_end(each, executable, made, state)
         if problem:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, problem), file=sys.stderr)
             continue
+        if tell:
+            Path(tell).write_text(json.dumps({"executable": str(executable), "sha256": made, "tests": tests}), encoding="utf-8")
         linked = Path("bazel-bin/apps", each, each)
         shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
         print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
@@ -341,6 +552,12 @@ def verify(name):
     if len(names) > 1:
         print("{} of {} applications are verified".format(len(names) - len(failed), len(names)))
     return 1 if failed else 0
+
+
+def positive(text):
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError("{!r} is no number from 1".format(text))
+    return int(text)
 
 
 def main():
@@ -355,13 +572,29 @@ def main():
     of_run = commands.add_parser("run", help="build one application without any proof, in seconds, and run it until Ctrl-C")
     of_run.add_argument("name", metavar="NAME")
     of_run.add_argument("arguments", metavar="ARGUMENT", nargs=argparse.REMAINDER, help="for the program")
+    of_verify.add_argument("--jobs", type=positive, help="how much Bazel may run at once")
+    of_verify.add_argument("--tell", help=argparse.SUPPRESS)
+    of_verify.add_argument("--alone", help=argparse.SUPPRESS)
+    of_release = commands.add_parser("release", help="verify one application from its commit, with nothing built before, and collect the executable and the evidence",
+                                     description="Verifies one application from its commit, with nothing built before, and collects the executable and the evidence. It publishes nothing.")
+    of_release.add_argument("name", metavar="NAME")
+    of_release.add_argument("folder", metavar="FOLDER", help="a new folder for the result, outside this checkout")
+    of_release.add_argument("--jobs", type=positive, help="how much Bazel may run at once")
+    of_release.add_argument("--rehearsal", action="store_true", help="build in this checkout with what is built already, and say in the result that it is no release")
     arguments = parser.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
     try:
         if arguments.command == "run":
             return run(arguments.name, arguments.arguments)
-        return {"new": new, "verify": verify}[arguments.command](arguments.name)
-    except Refused as reason:
+        if arguments.command == "release":
+            return release(arguments.name, arguments.folder, arguments.rehearsal, arguments.jobs)
+        if arguments.command == "verify":
+            LIMITS[:] = ["--jobs={}".format(arguments.jobs)] if arguments.jobs else []
+            if arguments.alone:
+                alone(arguments.alone)
+            return verify(arguments.name, arguments.tell, arguments.alone)
+        return new(arguments.name)
+    except (Refused, subprocess.CalledProcessError) as reason:
         print("rill: {}".format(reason), file=sys.stderr)
         return 1
 
