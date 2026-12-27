@@ -24,4 +24,5 @@ These are missing: an async runtime with more than one core, streamed bodies, TL
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
 | [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
+| [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
 | [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |
