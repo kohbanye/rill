@@ -129,6 +129,11 @@ class Refusal(unittest.TestCase):
         in_a_macro = SOURCE + "\nmacro_rules! Row {\n    impl Row for $name {\n        const LEFT: u8 = 0;\n"
         self.assertIn("src/pool.rt, impl Row for $name + 1, column 12", refusal(found(moved(13)), source=in_a_macro))
 
+    def test_places_an_async_function_by_itself(self):
+        source = SOURCE + "\npub async fn ask() {\n    wait()\n}\n"
+        line = source.splitlines().index("pub async fn ask() {") + 2
+        self.assertIn("src/pool.rt, ask + 1, column 12", refusal(found(moved(line)), source=source))
+
     def test_takes_no_proof_for_an_impl(self):
         proof = PROOF.replace("lend-returns", "impl-Pool-lend-returns")
         equation = mismatch("listener").replace(":3:7", ":4:7").replace("\n3 |", "\n4 |")

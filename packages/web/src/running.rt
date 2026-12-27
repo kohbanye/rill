@@ -1,0 +1,104 @@
+use crate::talk::{Policy, Replied, Start};
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::PinBox;
+use std::task::{Context, Poll, Waker};
+
+ghost { from RattleDescriptions.Calls use ThisCall, panic };
+
+/// A handler that waits, whatever its future's type is. The impls never panic.
+pub trait Resumable: Drop {
+    /// Goes on until the handler waits again. `None` if it is over.
+    fn go_on(self) -> Option<Self>;
+}
+
+/// A handler that can be called for each request. The impls never panic.
+pub trait Startable<P: Policy>: Drop {
+    type Running: Resumable;
+
+    fn start(&self, start: Start<P>) -> Self::Running;
+}
+
+/// Names a handler's future, so that a type's invariant can speak of its drop.
+pub trait Runs<P> {
+    type Future: Future<Output = Replied<P>> + Drop;
+}
+
+pub struct Of<F>(PhantomData<F>);
+
+impl<P, F: Future<Output = Replied<P>> + Drop> Runs<P> for Of<F> {
+    type Future = F;
+}
+
+/// The future of a handler. It is taken out while it runs, and gone once it is over.
+#[keyed_by(Runs)]
+pub struct Running<P, R: Runs<P>> {
+    of: PhantomData<P>,
+    future: Option<PinBox<R::Future>>,
+    ghost steady: { (it : R-Future) → future ≡ Some it → specs.Waits_calmly R-Future-Future R-Future-Drop it },
+}
+
+impl<P, R: Runs<P>> Drop for Running<P, R> {
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        if let Some(future) = self.future.take() {
+            drop(future);
+        }
+    }
+}
+
+impl<P, R: Runs<P>> Resumable for Running<P, R> {
+    fn go_on(self) -> Option<Running<P, R>>
+        panics_only_if { ⊥ }
+    {
+        let mut running = self;
+        let mut future = running.future.take()?;
+        match R::Future::poll(future.as_mut(), &mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(_) => None,
+            Poll::Pending => {
+                running.future = Some(future);
+                Some(running)
+            }
+        }
+    }
+}
+
+/// The handler itself, whose futures all wait calmly.
+#[keyed_by(Policy, Runs, Fn)]
+pub struct Calling<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> {
+    handler: H,
+    of: PhantomData<(P, R)>,
+    ghost callable: { (input : P-Input) → H-Fn.pre handler input },
+    ghost calm: { (this : ThisCall) (input : P-Input) → H-Fn.call-allows this (record { now = handler }) input panic → ⊥ },
+    ghost steady: { (input : P-Input) (it : R-Future) → H-Fn.post handler input it → specs.Waits_calmly R-Future-Future R-Future-Drop it },
+}
+
+impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Drop for Calling<P, R, H> {
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+    }
+}
+
+impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Calling<P, R, H> {
+    pub(crate) fn new(handler: H) -> Calling<P, R, H>
+        requires callable { (input : P-Input) → H-Fn.pre handler input }
+        requires calm { (this : ThisCall) (input : P-Input) → H-Fn.call-allows this (record { now = handler }) input panic → ⊥ }
+        requires steady { (input : P-Input) (it : R-Future) → H-Fn.post handler input it → specs.Waits_calmly R-Future-Future R-Future-Drop it }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Calling { handler, of: PhantomData }
+    }
+}
+
+impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Startable<P> for Calling<P, R, H> {
+    type Running = Running<P, R>;
+
+    fn start(&self, start: Start<P>) -> Running<P, R>
+        panics_only_if { ⊥ }
+    {
+        Running { of: PhantomData, future: Some(Box::pin((self.handler)(start))) }
+    }
+}

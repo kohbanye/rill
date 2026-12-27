@@ -9,10 +9,8 @@ A verified build proves that the program does what its specification says. So th
 From the root of a checkout of Rill, choose a name of lower-case letters, here `shop`:
 
 ```sh
-mkdir -p apps && cp -r templates/service apps/shop
-sed -i 's/Rattle\.service\./Rattle.shop./' apps/shop/specs/*.antt apps/shop/proofs/*.antt
-sed -i 's/"service"/"shop"/' apps/shop/BUILD.bazel
-bazel build //apps/shop && bazel-bin/apps/shop/shop
+tools/rill new shop
+tools/rill run shop
 ```
 
 Then, from another terminal:
@@ -21,7 +19,19 @@ Then, from another terminal:
 curl -i -H 'Content-Type: application/json' -d '{"price": 3, "quantity": 4}' http://127.0.0.1:8080/prices
 ```
 
-It answers `{"total":12}`. An application in a repository of its own, outside a checkout of Rill, is untried.
+It answers `{"total":12}`. Ctrl-C ends the server.
+
+`run` builds in seconds and proves nothing. This one builds with the proofs, which takes longer:
+
+```sh
+tools/rill verify shop
+```
+
+It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
+
+To have the application in a repository of its own instead, use `tools/rill new shop --repository ../shop`. Then work in that folder, where the tool is `rill/tools/rill`. [development.md](development.md) says more.
+
+`tools/rill new` copies the template to `apps/shop` under the new name. The files are yours: Git shows them as new, and nothing ignores or commits them.
 
 | File | Holds |
 |---|---|
@@ -167,7 +177,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 |---|---|
 | Parts of the path as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
-| A database, and texts in JSON | `examples/notes` |
+| A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
