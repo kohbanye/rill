@@ -63,7 +63,7 @@ To change the rule, change it in both files. If they disagree, the build fails.
 
 ## 3. JSON
 
-The code of the conversions is derived, and the specification says which JSON they stand for. It lists the names of the fields in the order of the struct, each as the codes of its letters. `python3 -c 'print(list(b"price"))'` prints them.
+The code of the conversions is derived, and the specification says which JSON they stand for. It lists the names of the fields in the order of the struct, each letter by letter, such as `[ b'p', b'r', b'i', b'c', b'e' ]`.
 
 ```antt
 order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦ None | Some fields ↦ order_from fields ]
@@ -152,4 +152,4 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | Settings from the environment | `examples/configured` |
 | Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
 
-Two things are still harder than they should be, so REQ-DX-002 is met only in part: names are lists of codes, and the shape of JSON is written by hand though its code is derived.
+Two things are still harder than they should be, so REQ-DX-002 is met only in part: names are spelled letter by letter, and the shape of JSON is written by hand though its code is derived.
