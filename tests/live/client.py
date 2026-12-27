@@ -238,9 +238,14 @@ class Server:
     def waiting_sockets(self):
         """The descriptors of the server's sockets whose calls wait."""
         process = Path("/proc", str(self.process.pid))
-        sockets = [file.name for file in (process / "fd").iterdir() if os.readlink(file).startswith("socket:")]
-        flags = {name: dict(re.findall(r"^(\w+):\s*(\w+)", (process / "fdinfo" / name).read_text(), re.M))["flags"] for name in sockets}
-        return [name for name in sockets if not int(flags[name], 8) & os.O_NONBLOCK]
+        waiting = []
+        for file in (process / "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                if os.readlink(file).startswith("socket:"):
+                    flags = re.search(r"^flags:\s*(\d+)$", (process / "fdinfo" / file.name).read_text(), re.M)
+                    if not int(flags[1], 8) & os.O_NONBLOCK:
+                        waiting.append(file.name)
+        return waiting
 
     def connect(self):
         return Connection(self.port)
