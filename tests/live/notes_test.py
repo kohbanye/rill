@@ -34,6 +34,7 @@ DELAY = 2.5
 PROMPT = 1
 PATIENCE = 60
 MOST_ROUNDS = 1000000
+FIRST_WITH_ROUNDS = 160000
 NOTICE = b"SNOTICE\0C00000\0Mstill starting\0\0"
 TOO_MANY = b"SFATAL\0C53300\0Mtoo many clients\0\0"
 
@@ -414,6 +415,8 @@ class NotesTest(unittest.TestCase):
             self.assert_lists(connection, [])
 
     def test_answers_others_while_it_computes_the_key_of_a_password(self):
+        if int(self.database.ask("SHOW server_version_num")) < FIRST_WITH_ROUNDS:
+            self.skipTest("this PostgreSQL can't be told how many rounds a password takes")
         self.addCleanup(self.database.ask, "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         self.database.ask("SET scram_iterations = {}".format(MOST_ROUNDS), "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         with self.serving(PATIENCE) as server, server.connect() as asking, server.connect() as other:
