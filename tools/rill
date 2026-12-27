@@ -69,8 +69,12 @@ RATTLE = "third_party/rattle"
 RILL = "rill"
 SOURCE = "https://github.com/kohbanye/rill.git"
 OVERRIDE = "--override_module=rattle="
+OVERRIDES = re.compile(r"^\s*common\s(?:.*\s)?" + OVERRIDE, re.M)
+MODULE = re.compile(r"^module\([^)]*\bname\s*=\s*\"([\w.-]+)\"", re.M)
+TOOL = os.path.relpath(ROOT / "tools/rill", HOME)
+DOCS = os.path.relpath(ROOT / "docs", HOME)
 # As a query names it, and in its canonical form.
-OF_RILL = re.compile(r"@rill//|@@rill\+//")
+IN_RILL = re.compile(r"@rill//|@@rill\+//")
 PAUSE = 0.05
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
@@ -91,27 +95,34 @@ class Refused(Exception):
     pass
 
 
-# The exceptions in policy.json are for files of Rill.
-IN_HOME = (HOME, dict(policy.POLICY, unproved_allowed={}, left_out_allowed={}, without_contract={}) if IS_APART else policy.POLICY)
-OF_ROOT = (policy.ROOT, policy.POLICY)
-policy.ROOT, policy.POLICY = IN_HOME
+def use(settings):
+    policy.ROOT, policy.POLICY, policy.MODULE, policy.NOT_OURS = settings
+
+
+OF_RILL = IN_HOME = (policy.ROOT, policy.POLICY, policy.MODULE, policy.NOT_OURS)
+if IS_APART:
+    # The exceptions in policy.json are for files of Rill.
+    without_exceptions = dict(policy.POLICY, unproved_allowed={}, left_out_allowed={}, without_contract={})
+    named = MODULE.search((HOME / "MODULE.bazel").read_text(encoding="utf-8"))
+    IN_HOME = (HOME, without_exceptions, named[1] if named else "", policy.NOT_OURS | {HERE})
+use(IN_HOME)
 
 
 @contextlib.contextmanager
 def rules_of_rill():
     """Has policy.py look at this checkout, and not at the repository of the applications."""
-    policy.ROOT, policy.POLICY = OF_ROOT
+    use(OF_RILL)
     try:
         yield
     finally:
-        policy.ROOT, policy.POLICY = IN_HOME
+        use(IN_HOME)
 
 
 def bazel(*arguments, at=HOME, **options):
     try:
         return subprocess.run(["bazel", *STARTUP, *arguments], cwd=at, encoding="utf-8", **options)
     except FileNotFoundError:
-        raise Refused("there is no `bazel` on the PATH: see Setup in docs/development.md") from None
+        raise Refused("there is no `bazel` on the PATH: see Setup in {}/development.md".format(DOCS)) from None
 
 
 def asked(*arguments):
@@ -160,8 +171,8 @@ def make(name, apps, is_apart):
 
 def new(name):
     make(name, APPS, IS_APART)
-    print("apps/{0} is a server that answers POST /prices, to change into yours. docs/handlers.md explains its files.".format(name))
-    print("Next: tools/rill verify {}".format(name))
+    print("apps/{0} is a server that answers POST /prices, to change into yours. {1}/handlers.md explains its files.".format(name, DOCS))
+    print("Next: {} verify {}".format(TOOL, name))
 
 
 def replaced(text, *changes):
@@ -173,10 +184,10 @@ def replaced(text, *changes):
 
 
 def settings():
-    """The user.bazelrc of this checkout, which also names its Rattle if the compiler is built there, since that takes hours."""
-    file, rattle = ROOT / "user.bazelrc", ROOT / RATTLE / "rattle"
+    """The user.bazelrc in use, which also names the Rattle of this checkout if the compiler is built there, since that takes hours."""
+    file, rattle = HOME / "user.bazelrc", ROOT / RATTLE / "rattle"
     text = file.read_text(encoding="utf-8") if file.is_file() else ""
-    if OVERRIDE not in text and (rattle / "build/rattle").is_file():
+    if not OVERRIDES.search(text) and (rattle / "build/rattle").is_file():
         text += "{}common {}{}\n".format("\n" if text and not text.endswith("\n") else "", OVERRIDE, rattle)
     return text
 
@@ -216,7 +227,7 @@ def new_repository(name, folder):
         shutil.rmtree(target)
         raise
     print("{0} is a Git repository with apps/{1}, a server that answers POST /prices, to change into yours, and with Rill at {2} as its submodule {3}.".format(target, name, commit[:12], RILL))
-    if OVERRIDE not in mine:
+    if not OVERRIDES.search(mine):
         print("It has no compiler yet: see Setup in {}/docs/development.md".format(RILL))
     print("Next, from there: {}/tools/rill verify {}".format(RILL, name))
     print("Then commit all files, with the MODULE.bazel.lock that Bazel makes.")
@@ -243,15 +254,18 @@ def problems_of(name, packages):
 def split(packages):
     """Those of the repository of the applications, and those of this checkout if it is another."""
     own, others = [package for package in packages if not package.startswith("@")], [package for package in packages if package.startswith("@")]
-    unknown = [package for package in others if not (IS_APART and OF_RILL.match(package))]
+    unknown = [package for package in others if not (IS_APART and IN_RILL.match(package))]
     if unknown:
         raise Refused("it can't tell where these packages are: {}".format(", ".join(unknown)))
-    return own, [OF_RILL.sub("", package, count=1) for package in others]
+    return own, [IN_RILL.sub("", package, count=1) for package in others]
 
 
 def packages_of(name):
     """The packages of an application, and those of its repository and of this checkout that it is built from."""
-    return asked('filter("^(@@rill[+])?//", deps(//apps/{}/...:*))'.format(name), "--output=package")
+    packages = asked('filter("^(@@rill[+])?//", deps(//apps/{}/...:*))'.format(name), "--output=package")
+    if IS_APART:
+        check_used({"rill": ROOT}, "query")
+    return packages
 
 
 def state_of(name, packages):
@@ -330,7 +344,7 @@ def tests_that_did_not_run(name, events):
 def application(name):
     folder = APPS / checked_name(name)
     if APPS.is_symlink() or folder.is_symlink() or not policy.is_package(folder):
-        raise Refused("there is no BUILD.bazel in apps/{0}, or it is behind a link: `tools/rill new {0}` makes one".format(name))
+        raise Refused("there is no BUILD.bazel in apps/{0}, or it is behind a link: `{1} new {0}` makes one".format(name, TOOL))
     return folder
 
 
@@ -426,7 +440,7 @@ def run(name, arguments):
             raise Refused("the build failed, with the reason above")
         if not stopped:
             print("NOTHING IS PROVED about this program, not even that it is safe with memory, so don't deploy it."
-                  " `tools/rill verify {}` builds another one, with proofs, and says where it is.".format(name), file=sys.stderr)
+                  " `{} verify {}` builds another one, with proofs, and says where it is.".format(TOOL, name), file=sys.stderr)
             try:
                 status = finished([program, *arguments], stopped)
             except PermissionError:
@@ -439,6 +453,7 @@ def run(name, arguments):
 def verify_one(name, rattle):
     """The executable that a build of an application gave, its hash, the state of the files that it is built from, and its tests, which passed."""
     application(name)
+    modules = {"rattle": rattle, **({"rill": ROOT} if IS_APART else {})}
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
     if program not in asked('kind("^_binary rule$", {})'.format(everything)):
         raise Refused("apps/{0} has no rattle_binary with the name {0}".format(name))
@@ -453,14 +468,14 @@ def verify_one(name, rattle):
     events = events_of("build", program, *(rule for rule in asked('{0} except attr(tags, "manual", {0})'.format(rules)) if rule != program))
     if events is None:
         raise Refused("the build refused it, with the reason above")
-    check_used(rattle)
+    check_used(modules)
     outputs = outputs_of(program, events)
     made = hash_of(outputs[0]) if outputs else None
     tests = asked("tests({})".format(everything))
     results = events_of("test", *ALL_TESTS, *tests) if tests else []
     if results is None:
         raise Refused("a test failed")
-    check_used(rattle)
+    check_used(modules)
     passed = {event["id"]["testResult"]["label"] for event in results if event.get("testResult", {}).get("status") == "PASSED"}
     if not passed >= set(tests):
         raise Refused("Bazel doesn't report that these tests passed: {}".format(", ".join(sorted(set(tests) - passed))))
@@ -565,12 +580,12 @@ def rattle_in_use():
     return (others() / "rattle+").resolve()
 
 
-def check_used(rattle):
-    """Whether Bazel used this Rattle and this checkout. To be called right after a build, before a query puts others there."""
-    for name, expected in {"rattle+": rattle, **({"rill+": ROOT} if IS_APART else {})}.items():
-        used = (others() / name).resolve()
+def check_used(modules, commands="build` or `test"):
+    """Whether Bazel used the modules in these folders. To be called right after such a command, before another puts others there."""
+    for name, expected in modules.items():
+        used = (others() / (name + "+")).resolve()
         if used != expected:
-            raise Refused("Bazel used the {} in {} and not that in {}: do settings for `build` or `test` alone override it?".format(name.rstrip("+").capitalize(), used, expected))
+            raise Refused("Bazel used the {} in {} and not that in {}: do settings for `{}` alone override it?".format(name.capitalize(), used, expected, commands))
 
 
 def borrowed(place):
@@ -655,7 +670,7 @@ def release(name, folder, rehearsal, jobs):
 def verify(name, tell=None, place=None):
     names = applications() if name is None else [name]
     if not names:
-        raise Refused("there is no application in apps/: `tools/rill new NAME` makes one")
+        raise Refused("there is no application in apps/: `{} new NAME` makes one".format(TOOL))
     if name is not None:
         application(name)
     rattle = rattle_in_use()
@@ -682,7 +697,7 @@ def verify(name, tell=None, place=None):
         linked = Path("bazel-bin/apps", each, each)
         shown = linked if (HOME / linked).resolve() == executable.resolve() else executable
         print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
-        print("Whether that is what you want is yours to read. docs/trust-model.md says what a proof rests on.")
+        print("Whether that is what you want is yours to read. {}/trust-model.md says what a proof rests on.".format(DOCS))
     if len(names) > 1:
         print("{} of {} applications are verified".format(len(names) - len(failed), len(names)))
     return 1 if failed else 0

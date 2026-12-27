@@ -766,8 +766,32 @@ class RepositoryTest(ToolTest):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"
         compiler.parent.mkdir(parents=True)
         compiler.touch()
+        for number, settings in enumerate(("build --jobs=4", "build --jobs=4\n# common --override_module=rattle=/old\ncommon:old --override_module=rattle=/old\n")):
+            (self.of_rill / "user.bazelrc").write_text(settings)
+            folder = self.root.parent / str(number)
+            self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
+            self.assertEqual((folder / "user.bazelrc").read_text(), "{}\ncommon --override_module=rattle={}\n".format(settings.rstrip("\n"), compiler.parents[1]))
+
+    def test_makes_a_repository_from_another_with_its_settings(self):
         self.make()
-        self.assertEqual((self.root / "user.bazelrc").read_text(), "build --jobs=4\ncommon --override_module=rattle={}\n".format(compiler.parents[1]))
+        settings = "build --jobs=2\ncommon --override_module=rattle=/rattle\n"
+        (self.root / "user.bazelrc").write_text(settings)
+        other = self.root.parent / "other"
+        self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
+        self.assertEqual((other / "user.bazelrc").read_text(), settings)
+
+    def test_takes_a_test_only_for_the_repository_that_it_is_in(self):
+        application = self.make()
+        self.says("shop", packages=["@rill//packages/web"], tests="//apps/shop:shop_test")
+        self.fail("test", self.results("ok      shop::a"), 0)
+        with (application / "src/main.rt").open("a") as source:
+            source.write("#[test]\nfn a() {}\n")
+        rules = (application / "BUILD.bazel").read_text()
+        for crate, is_own in (("@application//apps/shop:shop", True), (":shop", True), ("@rill//apps/shop:shop", False)):
+            (application / "BUILD.bazel").write_text(rules + 'rattle_test(name = "shop_test", crate = "{}")\n'.format(crate))
+            done = self.rill("verify", "shop")
+            self.assertEqual(done.returncode, 0 if is_own else 1, done.stderr)
+        self.assertIn("has a test, but there is no rattle_test", done.stderr)
 
     def test_makes_no_repository_where_something_is(self):
         self.assertRefused(self.rill("new", "Shop", "--repository", self.root), "is no name")
@@ -781,6 +805,7 @@ class RepositoryTest(ToolTest):
         self.make()
         self.assertEqual(self.rill("new", "bank").returncode, 0)
         self.assertIn('"@rill//packages/web:rill_web"', (self.root / "apps/bank/BUILD.bazel").read_text())
+        self.assertIn("rill/tools/rill new cafe", self.rill("verify", "cafe").stderr)
         self.assertFalse((self.root / "rill/apps").exists())
 
     def test_verifies_with_the_rules_of_rill(self):
