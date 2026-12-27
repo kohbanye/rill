@@ -1,0 +1,247 @@
+use core::marker::{Model, PhantomData};
+use rill_http::{Reply, Request};
+
+use crate::access::{guarded, Access, Protected};
+use crate::describe::Description;
+use crate::openapi::Endpoint;
+use crate::router::{capture_into, copy_pattern, matches, owned, pattern, same, split_captures, with_bytes, End, Routes, Segment};
+
+ghost { from Rattle.rill_http.specs use Acts };
+
+/// The routes of a group whose handlers are all `Protected`, for one kind of access value. They aren't `Routes`, so a router
+/// takes them only `Behind` such a value. An implementation says in `entries` what each route does for a principal, and has
+/// no place to say what one does without: `call` has to answer as if each handler were in a `Guard` with `control`.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+pub trait SecuredRoutes<J, A: Access>: Drop {
+    ghost entries: { Self → A → List (specs.SecuredEntry A-Principal A-Operation (Acts J)) };
+    ghost relies: { Self → A → Type 0 };
+
+    fn call(&self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply>
+        requires relied { Self-SecuredRoutes.relies self.now control.now }
+        requires accepted {
+            specs.accepted
+              (specs.routes_of
+                (specs.behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                    (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)))
+              ≡ true
+        }
+        requires path { specs.path_of request.now.head.target ≡ Some path.now }
+        requires method {
+            (method.now ≡ request.now.head.method) ⊎ ((request.now.head.method ≡ specs.head) × (method.now ≡ specs.get))
+        }
+        ensures {
+            specs.Found
+              (specs.between_journals
+                (specs.behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                  (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now))
+                journal.old journal.new)
+              method.now path.now request.now result
+        }
+        ensures missed { result ≡ None → journal.new ≡ journal.old };
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
+        ensures {
+            out.new ≡ out.old ++ specs.methods_for
+              (specs.behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)) path.now
+        };
+
+    /// @req REQ-WEB-015
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>)
+        ensures {
+            (endpoints : List specs.Endpoint) × (out.new ≡ out.old ++ endpoints)
+              × specs.Describes
+                  (specs.routes_of
+                    (specs.behind (A-Access.authenticated control.now) (A-Access.permits control.now) (A-Access.challenge control.now)
+                (A-Access.denial control.now) (Self-SecuredRoutes.entries self.now control.now)))
+                  endpoints
+        };
+}
+
+impl<J, A: Access> SecuredRoutes<J, A> for End {
+    ghost entries = { λ _ _. [] };
+    ghost relies = { λ _ _. ⊤ };
+
+    fn call(&self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+        None
+    }
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {}
+
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>) {}
+}
+
+/// A route of a group, as `Route` is one of a router. Its handler is a `Protected` without a `Guard`: the access value is that of
+/// the group. What the handler may rely on of that value, `Behind::new` asks for.
+/// @req REQ-WEB-001, REQ-WEB-011
+#[derive_where(Drop)]
+#[keyed_by(Protected)]
+pub struct Secured<J, H: Protected<J>, Next: Drop> {
+    method: Vec<u8>,
+    pattern: Vec<Segment>,
+    handler: H,
+    next: Next,
+    journal: PhantomData<J>,
+    ghost captures: { H-Protected.reads ≤ specs.captures_in pattern },
+}
+
+impl<J, H: Protected<J>, Next: Drop> Model for Secured<J, H, Next> {
+    ghost Value = { List ℕ × specs.Pattern × H × Next };
+    ghost Secured = { λ method pattern handler next journal. (method, pattern, handler, next) };
+}
+
+impl<J, H: Protected<J>, Next: SecuredRoutes<J, H::Access>> Secured<J, H, Next> {
+    /// As `Route::new`.
+    /// @req REQ-WEB-001, REQ-WEB-005
+    pub fn new(method: Vec<u8>, pattern: Vec<Segment>, handler: H, next: Next) -> Secured<J, H, Next>
+        requires captures { H-Protected.reads ≤ specs.captures_in pattern }
+        ensures { result ≡ (method, pattern, handler, next) }
+    {
+        Secured { method, pattern, handler, next, journal: PhantomData }
+    }
+
+    /// As `Route::get`.
+    /// @req REQ-WEB-001
+    pub fn get(path: &[u8], handler: H, next: Next) -> Secured<J, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 71, 69, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"GET"), pattern(path), handler, next)
+    }
+
+    /// As `Route::post`.
+    /// @req REQ-WEB-001
+    pub fn post(path: &[u8], handler: H, next: Next) -> Secured<J, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 79, 83, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"POST"), pattern(path), handler, next)
+    }
+
+    /// As `Route::put`.
+    /// @req REQ-WEB-001
+    pub fn put(path: &[u8], handler: H, next: Next) -> Secured<J, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 85, 84 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"PUT"), pattern(path), handler, next)
+    }
+
+    /// As `Route::patch`.
+    /// @req REQ-WEB-001
+    pub fn patch(path: &[u8], handler: H, next: Next) -> Secured<J, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 80, 65, 84, 67, 72 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"PATCH"), pattern(path), handler, next)
+    }
+
+    /// As `Route::delete`.
+    /// @req REQ-WEB-001
+    pub fn delete(path: &[u8], handler: H, next: Next) -> Secured<J, H, Next>
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires captures { H-Protected.reads ≡ specs.captures_in (specs.pattern_in path.now) }
+        ensures { result ≡ ([ 68, 69, 76, 69, 84, 69 ], specs.pattern_in path.now, handler, next) }
+    {
+        Secured::new(owned(b"DELETE"), pattern(path), handler, next)
+    }
+}
+
+impl<J, A: Access, H: Protected<J, Access = A>, Next: SecuredRoutes<J, A>> SecuredRoutes<J, A> for Secured<J, H, Next> {
+    ghost entries = {
+        λ route control.
+          record {
+            route = record { method = route.0; pattern = route.1 };
+            reads = H-Protected.reads;
+            operation = H-Protected.operation route.2;
+            handled = H-Protected.acts route.2 control
+          } ∷ Next-SecuredRoutes.entries route.3 control
+    };
+    ghost relies = { λ route control. H-Protected.relies route.2 control × Next-SecuredRoutes.relies route.3 control };
+
+    fn call(&self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+        if same(self.method.as_slice(), method) && matches(self.pattern.as_slice(), path) {
+            let mut captures = Vec::new();
+            capture_into(self.pattern.as_slice(), path, &mut captures);
+            let (read, _) = split_captures(captures.as_slice(), H::reads());
+            return Some(with_bytes(guarded(&self.handler, journal, control, read, request)));
+        }
+        self.next.call(journal, control, method, path, request)
+    }
+
+    fn methods(&self, control: &A, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        if matches(self.pattern.as_slice(), path) {
+            out.push(owned(self.method.as_slice()));
+        }
+        self.next.methods(control, path, out);
+    }
+
+    fn describe(&self, control: &A, out: &mut Vec<Endpoint>) {
+        let mut description = Description::new();
+        H::describe(&mut description);
+        let operation = description.into_operation();
+        out.push(Endpoint { method: owned(self.method.as_slice()), pattern: copy_pattern(self.pattern.as_slice()), operation });
+        self.next.describe(control, out);
+    }
+}
+
+/// A group of routes behind one access value, and then the other routes of the table, which are not behind it. Each route of
+/// the group answers as if its handler were in a `Guard` with that value: 401, 403, or what the handler does. A request that a route of
+/// the group matches doesn't go on to the others when it is refused. HEAD goes to a GET route of the group, with the same check,
+/// if no route of the whole table is for HEAD. As for any route, anyone can learn from a 405 which methods a path of
+/// the group has, and from OPTIONS if no route of the table is for that.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
+#[derive_where(Drop)]
+#[keyed_by(SecuredRoutes)]
+pub struct Behind<J, A: Access, G: SecuredRoutes<J, A>, Next: Drop> {
+    access: A,
+    group: G,
+    next: Next,
+    journal: PhantomData<J>,
+    ghost relied: { G-SecuredRoutes.relies group access },
+}
+
+impl<J, A: Access, G: SecuredRoutes<J, A>, Next: Drop> Model for Behind<J, A, G, Next> {
+    ghost Value = { A × G × Next };
+    ghost Behind = { λ access group next journal. (access, group, next) };
+}
+
+impl<J, A: Access, G: SecuredRoutes<J, A>, Next: Routes<J>> Behind<J, A, G, Next> {
+    /// @req REQ-WEB-011
+    pub fn new(access: A, group: G, next: Next) -> Behind<J, A, G, Next>
+        requires { G-SecuredRoutes.relies group access }
+        ensures { result ≡ (access, group, next) }
+    {
+        Behind { access, group, next, journal: PhantomData }
+    }
+}
+
+impl<J, A: Access, G: SecuredRoutes<J, A>, Next: Routes<J>> Routes<J> for Behind<J, A, G, Next> {
+    ghost table = {
+        λ it.
+          specs.behind (A-Access.authenticated it.0) (A-Access.permits it.0) (A-Access.challenge it.0) (A-Access.denial it.0)
+            (G-SecuredRoutes.entries it.1 it.0)
+            ++ Next-Routes.table it.2
+    };
+
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+        match self.group.call(journal, &self.access, method, path, request) {
+            Some(reply) => Some(reply),
+            None => self.next.call(journal, method, path, request),
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        self.group.methods(&self.access, path, out);
+        self.next.methods(path, out);
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        self.group.describe(&self.access, out);
+        self.next.describe(out);
+    }
+}
