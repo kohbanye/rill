@@ -36,8 +36,8 @@ For the last three, take the contracts, the code and the proofs from the example
 
 - Shared state: the handler is a `Track`, and `main` needs more proof than that of the template.
 - The database: the handler is an `Ask`, with `begin` and `resume`, and what it keeps while it waits. Each route needs an entry in both `table` and `table_waits`, also one that asks nothing, which stands in `AtOnce`. The facts of the routes are in the proofs of `serve`.
-- Access: the handler is a `Protected`, and its `Access` has a contract of its own.
-- Access and the database together: `rill_web::asking` has its own `Protected` and `Guard`, with `guarded_moves` and `guarded_waits` in the specification. No example shows them. `Known` in `packages/web/src/lib.rt` is a small one from the tests.
+- Access: the handler is a `Protected`, and its `Access` has a contract of its own. `permits` gets the captures still percent-encoded, and `/%61` and `/a` name the same resource. A policy that compares one has to read it as the handler does, such as by `Text::from_head`. Try both spellings with `curl`.
+- Access and the database together: `rill_web::asking` has its own `Protected` and `Guard`, with `guarded_moves` and `guarded_waits` in the specification. No example shows them. `Known` in `packages/web/src/lib.rt` is a small one from the tests, whose `waits` fixes only the principal, since its reply is always the same. If the reply depends on more, `Waiting` has to keep the principal, the captures and what the access reads of the request, `waits` has to say that they are those of the request, and nothing else may be able to make a `Waiting`. Otherwise code that calls `resume` by itself could name another request than the admitted one. See the comment on `Protected` in `packages/web/src/asking.rt`.
 
 ## The steps
 
