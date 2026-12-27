@@ -455,6 +455,12 @@ class RunTest(ToolTest):
         self.assertGone(number)
         self.assertEqual(process.stdout.read(), "")
 
+    def test_ends_what_has_a_group_of_its_own(self):
+        self.program('#!/bin/sh\ntimeout 100 sh -c \'echo $$ "$0"; sleep 100; :\' "$0" &\nsleep 0.5\n')
+        process, number, folder = self.start()
+        self.assertEqual(process.wait(timeout=30), 0)
+        self.assertGone(number, folder)
+
     def test_says_that_a_folder_may_not_run_programs(self):
         self.make()
         self.program("")

@@ -36,7 +36,7 @@ read -r -d "" -a libraries <<< "$libraries" || true
 read -r -d "" -a direct <<< "$direct" || true
 
 # Settings of the user must not leave out this build, or it would link what an earlier one has made.
-bazel build --build --build_tests_only=false --remote_download_outputs=all --output_groups=code "${standard[@]/#/@rattle//library/}" "${libraries[@]}"
+bazel build --build --analyze --build_tag_filters= --build_tests_only=false --remote_download_outputs=all --output_groups=code,-default "${standard[@]/#/@rattle//library/}" "${libraries[@]}"
 bin=$(bazel info bazel-bin)
 rattle=$base/external/rattle+/build/rattle
 

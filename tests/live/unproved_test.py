@@ -19,7 +19,7 @@ from client import ROOT, Server
 
 ANSWER = 42
 # With these a plain `bazel build` succeeds and leaves what an earlier one has built.
-FORGOTTEN = "build --build_tests_only --nobuild\n"
+FORGOTTEN = "build --build_tests_only --build_tag_filters=none --nobuild --output_groups=default\n"
 # The tables of a program take more than this, unless its rule says otherwise.
 LITTLE_MEMORY = 128 << 20
 
