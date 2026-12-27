@@ -46,11 +46,15 @@ LENGTHS = [b"0", b"5", b"05", b"+5", b"-1", b"5, 5", b"5,5", b"0x5", b"", b"5 5"
 CODINGS = [
     b"chunked", b"Chunked", b"chunked, chunked", b"gzip, chunked", b"chunked, gzip", b"identity", b"", b", chunked ,",
     b"chunked;a=b", b"xchunked", b"\tchunked\t", b"chunked\x0b", b"\"chunked\"",
+    b"gzip;a=\"b, chunked\"", b"gzip;a=\"b, chunked", b"gzip;a=\"b, chunked, c\", chunked", b"gzip;a=\"\\\", chunked", b"c\", chunked",
 ]
 NAMES = {
     b"Host": HOSTS, b"Content-Length": LENGTHS, b"Transfer-Encoding": CODINGS,
-    b"Connection": [b"close", b"keep-alive", b"a, Close", b"closed", b"close;a"],
-    b"Expect": [b"100-continue", b"100-Continue, a", b"200"],
+    b"Connection": [b"close", b"keep-alive", b"a, Close", b"closed", b"close;a", b"a=\"b, close, c\""],
+    b"Expect": [
+        b"100-continue", b"100-Continue, a", b"200", b"a=\"b, 100-continue, c\"", b"a=\"b,c\", 100-continue", b"a=\"b",
+        b"a=\"\\\", 100-continue, \"", b"c\", 100-continue",
+    ],
     b"X": [b"", b"a", b"a: b", b"\xff", b"a\x00", b"a\x7f", b"a\rb", b"a\nb", b"a\r\n b"],
 }
 EXTENSIONS = [b""] * 8 + [b";a", b" ; a = b", b";a=\"b\\\"\r\"", b";a=\"\\\"c\"", b";", b" ", b";a=", b";a b", b";a=b;c"]
