@@ -42,6 +42,8 @@ for part, says, status in json.loads((here / "answers").read_text()):
                 there.rename(there.with_name("before"))
                 there.symlink_to("before/build")
             Path(report[0]).write_text(says)
+            if (here / "locks").exists():
+                Path("MODULE.bazel.lock").write_text("new")
             (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
             by = here / "saved-by"
             if (here / "saved").exists() and (not by.exists() or by.read_text() in sys.argv):
@@ -463,7 +465,7 @@ class ReleaseTest(ToolTest):
                 self.assertEqual((self.output / "bin/shop").read_text(), "a program")
                 self.assertTrue((self.output / "verdicts/shop.axioms").read_text().startswith("none"))
                 facts = (self.output / "build-info.txt").read_text().splitlines()
-                for fact in ("kind=" + kind, "rill_commit=" + self.head, "executables_here=//apps/shop:shop", "bazel_version=bazel 1"):
+                for fact in ("kind=" + kind, "rill_commit=" + self.head, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
                     self.assertIn(fact, facts)
                 subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=self.output, check=True)
                 self.assertEqual(len((self.output / "SHA256SUMS").read_text().splitlines()), len(files) - 1)
@@ -502,6 +504,8 @@ class ReleaseTest(ToolTest):
         for command in (["release", "shop", self.output], ["release", "shop", self.root.parent / "shop-2", "--rehearsal"], ["verify", "shop"]):
             self.assertEqual(self.rill(*command, "--jobs", "3").returncode, 0)
             self.assertIn(" --jobs=3 ", [call for call in self.calls() if " --build " in call][-1])
+        for wrong in ("0", "-1", "a"):
+            self.assertIn("is no number from 1", self.rill("verify", "shop", "--jobs=" + wrong).stderr)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
         self.assertNotIn("--jobs", [call for call in self.calls() if " --build " in call][-1])
 
@@ -562,6 +566,22 @@ class ReleaseTest(ToolTest):
         (self.root.parent / "real/java+local_jdk/bin").symlink_to(self.root.parent / "jdk/bin")
         (self.programs / "real").touch()
         self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+
+    def test_releases_only_with_the_dependencies_of_the_commit(self):
+        (self.programs / "locks").touch()
+        self.assertRefused(self.rill("release", "shop", self.output), "the build changed files of the commit")
+        self.assertNothingLeft()
+
+    def test_says_which_tests_passed(self):
+        for file, text in (("src/main.rt", "#[test]\nfn a() {}\n"), ("BUILD.bazel", 'rattle_test(name = "shop_test", crate = ":shop")\n')):
+            with (self.root / "apps/shop" / file).open("a") as end:
+                end.write(text)
+        self.commit(self.root)
+        self.says("shop", tests="//apps/shop:shop_test")
+        self.fail("test", self.results("ok      shop::a"), 0)
+        done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("\ntests_passed=//apps/shop:shop_test\n", (self.output / "build-info.txt").read_text())
 
     def test_releases_no_other_submodule(self):
         (self.root / "apps/shop/checks").mkdir()

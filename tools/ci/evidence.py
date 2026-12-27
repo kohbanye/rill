@@ -55,7 +55,7 @@ def rattle(home, root=ROOT):
     if not (home / "build/rattle").is_file():
         raise ValueError("Rattle has no compiler in {}: see Setup in docs/development.md".format(home / "build"))
     commit, compiler = said("git", "-C", home, "rev-parse", "HEAD"), sha256(home / "build/rattle")
-    if commit != pinned["RATTLE_COMMIT"] or said("git", "-C", home, "status", "--porcelain"):
+    if commit != pinned["RATTLE_COMMIT"] or said("git", "-C", home, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Rattle is at {}, or changed, and not the pinned {}".format(commit, pinned["RATTLE_COMMIT"]))
     if compiler != pinned["RATTLE_SHA256"]:
         raise ValueError("Rattle's compiler has the hash {} and not the pinned {}".format(compiler, pinned["RATTLE_SHA256"]))
