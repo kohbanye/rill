@@ -35,7 +35,7 @@ POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
-DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(impl\b.*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
+DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|\s*(impl(?=[\s<]|$).*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
 PASSES = "passes its trial"
 REFUSED = 1
 
