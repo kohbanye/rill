@@ -446,6 +446,18 @@ class VerifyTest(ToolTest):
         self.assertRefused(self.rill("verify", "shop", path=str(only_python)), "there is no `bazel`")
 
 
+    def test_refuses_a_program_of_another_build(self):
+        """Both files change while the tests run."""
+        executable = self.make().parents[1] / "out/apps/shop/shop"
+        self.says("shop", tests="//apps/shop:shop_test")
+        self.fail("test", self.results(), 0)
+        (self.programs / "saved-by").write_text("test")
+        (self.programs / "saved").write_text(str(executable))
+        executable.with_name("shop.verdict").unlink()
+        executable.with_name("shop.verdict").symlink_to("shop")
+        self.assertRefused(self.rill("verify", "shop"), "is not the program that the proofs are of")
+
+
 class ReleaseTest(ToolTest):
     def setUp(self):
         super().setUp()
@@ -633,12 +645,21 @@ class ReleaseTest(ToolTest):
         self.assertEqual((self.programs / "kept").read_bytes(), (self.root / "apps/shop/src/main.rt").read_bytes())
 
     def test_releases_with_no_settings_from_elsewhere(self):
-        for line in ("import /etc/a", "  try-import %workspace%/../a", "try-\\\nimport %workspace%/user.bazelrc.more"):
+        for line in ("import /etc/a", "  try-import %workspace%/../a", "try-\\\nimport %workspace%/user.bazelrc.more", '"import" /etc/a', "im\\port /etc/a"):
             (self.root / ".bazelrc").write_text(line + "\n")
             self.commit(self.root)
             self.assertRefused(self.rill("release", "shop", self.output), "from .bazelrc alone")
             self.assertNothingLeft()
         self.assertFalse([call for call in self.calls() if " --build " in call])
+        (self.root / ".bazelrc").unlink()
+        self.commit(self.root)
+        self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+
+    def test_releases_no_settings_of_one_machine(self):
+        (self.root / "user.bazelrc").write_text("build --define=checked=take\n")
+        self.commit(self.root)
+        self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
+        self.assertNothingLeft()
 
     def test_refuses_a_program_that_was_replaced_after_its_build(self):
         (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + "\n\nhere, collect_it = Path(__file__).parents[2], collect\n\n\ndef collect(output, log, kind, verdicts, *more):\n    next(iter(verdicts.values())).write_text(\"another\")\n    collect_it(output, log, kind, verdicts, *more)\n")

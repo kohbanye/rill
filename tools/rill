@@ -7,7 +7,6 @@ An application is a folder of your own files. Git shows it like any other new fo
 """
 
 import argparse
-import filecmp
 import hashlib
 import json
 import os
@@ -35,7 +34,6 @@ TEMPLATE = ROOT / "templates/service"
 # A test that writes to its output may leave its last line open.
 PASSED = re.compile(r"ok {6}(\S+)$", re.M)
 NAME = re.compile(r"[a-z]{2,40}")
-IMPORT = re.compile(r"\s*(?:try-)?import\b")
 TAKEN = set(
     # Rust and Rattle
     "abstract alloc always as async await become box break canceled const continue core crate do dyn else ensures enum extern false final fn for"
@@ -316,7 +314,7 @@ def run(name, arguments):
 
 
 def verify_one(name, rattle):
-    """The executable that a build of an application gave, the state of the files that it is built from, and its tests, which passed."""
+    """The executable that a build of an application gave, its hash, the state of the files that it is built from, and its tests, which passed."""
     application(name)
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
     if program not in asked('kind("^_binary rule$", {})'.format(everything)):
@@ -334,6 +332,7 @@ def verify_one(name, rattle):
         raise Refused("the build refused it, with the reason above")
     check_rattle(rattle)
     outputs = outputs_of(program, events)
+    made = hash_of(outputs[0]) if outputs else None
     tests = asked("tests({})".format(everything))
     results = events_of("test", *ALL_TESTS, *tests) if tests else []
     if results is None:
@@ -348,13 +347,17 @@ def verify_one(name, rattle):
 
     if [output.name for output in outputs] != [name]:
         raise Refused("the build gave {} and not the executable {} alone".format(", ".join(map(str, outputs)) or "nothing", name))
-    return outputs[0], state, tests
+    return outputs[0], made, state, tests
 
 
-def problem_at_the_end(name, executable, state):
+def hash_of(file):
+    return evidence.sha256(file) if file.is_file() else None
+
+
+def problem_at_the_end(name, executable, made, state):
     """What has changed since the build, or is not as it should be of itself."""
     verdict = executable.with_name(name + ".verdict")
-    if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
+    if not made or [hash_of(executable), hash_of(verdict)] != [made, made]:
         return "{} is not the program that the proofs are of".format(executable)
     return "" if state_of(name, packages_of(name)) == state else "its files changed meanwhile"
 
@@ -383,8 +386,13 @@ def plain_git():
 
 def check_settings(source):
     """Refuses settings of Bazel from other files than .bazelrc of the commit, as they could be outside it."""
-    text = (source / ".bazelrc").read_text(encoding="utf-8").replace("\\\n", "")
-    others = [line.strip() for line in text.splitlines() if IMPORT.match(line) and line.split() != ["try-import", "%workspace%/user.bazelrc"]]
+    settings, of_user = source / ".bazelrc", source / "user.bazelrc"
+    if of_user.exists():
+        raise Refused("the commit has user.bazelrc, which is for the settings of one machine")
+    text = settings.read_text(encoding="utf-8").replace("\\\n", "") if settings.is_file() else ""
+    # Bazel also takes a word with quotes or backslashes in it.
+    words = [re.sub(r"[\"'\\]", "", line).split() for line in text.splitlines()]
+    others = [" ".join(line) for line in words if line[:1] in (["import"], ["try-import"]) and line != ["try-import", "%workspace%/user.bazelrc"]]
     if others:
         raise Refused("a release takes the settings of Bazel from .bazelrc alone, and that imports others: {}".format(", ".join(others)))
 
@@ -528,14 +536,14 @@ def verify(name, tell=None, place=None):
         raise Refused("it is built from folders that aren't in the commit: {}".format(", ".join(borrowed(place))))
     if pinned(rattle_in_use()) != compiler:
         raise Refused("Rattle changed meanwhile")
-    for each, (executable, state, tests) in built.items():
-        problem = problem_at_the_end(each, executable, state)
+    for each, (executable, made, state, tests) in built.items():
+        problem = problem_at_the_end(each, executable, made, state)
         if problem:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, problem), file=sys.stderr)
             continue
         if tell:
-            Path(tell).write_text(json.dumps({"executable": str(executable), "sha256": evidence.sha256(executable), "tests": tests}), encoding="utf-8")
+            Path(tell).write_text(json.dumps({"executable": str(executable), "sha256": made, "tests": tests}), encoding="utf-8")
         linked = Path("bazel-bin/apps", each, each)
         shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
         print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
