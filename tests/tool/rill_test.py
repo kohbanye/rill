@@ -405,7 +405,7 @@ class RunTest(ToolTest):
         self.addCleanup(process.stdout.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
-        number, place = process.stdout.readline().split()
+        number, place = process.stdout.readline().rstrip("\n").split(" ", 1)
         self.assertTrue(Path(place).is_file() or not there)
         return process, int(number), Path(place).parent
 
@@ -416,11 +416,11 @@ class RunTest(ToolTest):
 
     def test_runs_the_program_and_leaves_nothing(self):
         self.make()
-        self.program('#!/bin/sh\necho "$0" "$@"\nexit 7\n')
+        self.program('#!/bin/sh\necho "$0"\necho "$@"\nexit 7\n')
         for _ in range(2):
             done = self.rill("run", "shop", "--port", "80 80")
             self.assertEqual(done.returncode, 7)
-            place, arguments = done.stdout.split(" ", 1)
+            place, arguments = done.stdout.split("\n", 1)
             self.assertEqual(arguments, "--port 80 80\n")
             self.assertFalse(Path(place).parent.exists())
             self.assertIn("NOTHING IS PROVED", done.stderr)
