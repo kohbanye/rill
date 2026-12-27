@@ -360,6 +360,7 @@ def has_contract(code, place, wanted=("ensures", "always", "spec")):
 
 
 def type_named_in(header):
+    header = header.replace("->", "")
     while re.search(r"<[^<>]*>", header):
         header = re.sub(r"<[^<>]*>", "", header)
     return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
