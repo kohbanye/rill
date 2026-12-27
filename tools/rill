@@ -35,6 +35,7 @@ TEMPLATE = ROOT / "templates/service"
 # A test that writes to its output may leave its last line open.
 PASSED = re.compile(r"ok {6}(\S+)$", re.M)
 NAME = re.compile(r"[a-z]{2,40}")
+IMPORT = re.compile(r"\s*(?:try-)?import\b")
 TAKEN = set(
     # Rust and Rattle
     "abstract alloc always as async await become box break canceled const continue core crate do dyn else ensures enum extern false final fn for"
@@ -367,9 +368,25 @@ def committed():
 
 
 def cloned(repository, commit, target):
-    git = ("git", "-c", "core.hooksPath=/dev/null")
-    evidence.said(*git, "clone", "--quiet", "--shared", "--no-checkout", repository, target)
-    evidence.said(*git, "-C", target, "checkout", "--quiet", "--detach", commit)
+    evidence.said("git", "clone", "--quiet", "--shared", "--no-checkout", repository, target)
+    evidence.said("git", "-C", target, "checkout", "--quiet", "--detach", commit)
+
+
+def plain_git():
+    """Has Git, here and in all that this starts, do without the settings of the user and the machine: hooks, filters or attributes
+    of theirs could give other files than those of the commit, with no change that Git shows."""
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
+    os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1", GIT_CONFIG_COUNT="2",
+                      GIT_CONFIG_KEY_0="core.hooksPath", GIT_CONFIG_VALUE_0="/dev/null", GIT_CONFIG_KEY_1="core.attributesFile", GIT_CONFIG_VALUE_1="/dev/null")
+
+
+def check_settings(source):
+    """Refuses settings of Bazel from other files than .bazelrc of the commit, as they could be outside it."""
+    text = (source / ".bazelrc").read_text(encoding="utf-8").replace("\\\n", "")
+    others = [line.strip() for line in text.splitlines() if IMPORT.match(line) and line.split() != ["try-import", "%workspace%/user.bazelrc"]]
+    if others:
+        raise Refused("a release takes the settings of Bazel from .bazelrc alone, and that imports others: {}".format(", ".join(others)))
 
 
 def clone(name, commit, rattle, target):
@@ -453,7 +470,9 @@ def release(name, folder, rehearsal, jobs):
         source, log, told_by_verify, options = ROOT, Path(place, "build.log"), Path(place, "told"), ["--jobs={}".format(jobs)] if jobs else []
         if not rehearsal:
             source, options = Path(place, "source"), ["--alone", place, *options]
+            plain_git()
             compiler = clone(name, commit, rattle, source)
+            check_settings(source)
             os.environ.pop("USE_BAZEL_VERSION", None)
             wanted, used = (source / ".bazelversion").read_text(encoding="utf-8").strip(), bazel("--version", at=source, stdout=subprocess.PIPE).stdout.strip()
             if used != "bazel " + wanted:
@@ -475,6 +494,8 @@ def release(name, folder, rehearsal, jobs):
             verdict = Path(told["executable"]).with_name(name + ".verdict")
             collected = Path(place, "evidence")
             evidence.collect(collected, log, "rehearsal" if rehearsal else "release", {name: verdict}, about, source)
+            if evidence.sha256(collected / "bin" / name) != told["sha256"]:
+                raise Refused("another build replaced the program that was verified")
             if stopped:
                 return 128 + stopped[0]
             collected.rename(output)
@@ -514,7 +535,7 @@ def verify(name, tell=None, place=None):
             print("{} is NOT verified: {}".format(each, problem), file=sys.stderr)
             continue
         if tell:
-            Path(tell).write_text(json.dumps({"executable": str(executable), "tests": tests}), encoding="utf-8")
+            Path(tell).write_text(json.dumps({"executable": str(executable), "sha256": evidence.sha256(executable), "tests": tests}), encoding="utf-8")
         linked = Path("bazel-bin/apps", each, each)
         shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
         print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
