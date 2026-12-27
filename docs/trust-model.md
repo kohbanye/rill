@@ -60,7 +60,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 
 There has been no release yet.
 
-- `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. It keeps the executables, their SHA-256, the build's log, their axioms and the commits that built them as an artifact of its run, and attests how the executables were built.
-- Planned: publishing that evidence with the release, and instructions for checking a deployed executable against it.
+- `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. For a pushed tag it attests how the executables of `examples/` were built, and drafts a release with them, their SHA-256, the build's log, their axioms and the commits that built them. A person publishes the draft. See [releasing.md](releasing.md).
+- [deployment.md](deployment.md) says how to check an executable against that evidence. This can't be tried before the first release.
 - CI's cache is written only by builds on `main`.
 - Rattle is pinned in `third_party/rattle`. Planned: a list of its known issues, with what each means for Rill (REQ-REL-001).

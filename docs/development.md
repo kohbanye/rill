@@ -10,7 +10,7 @@ Rill is built specification first.
 | 2. Specification | A person or AI, approved by a person | `specs/*.antt` and public contracts, citing requirements with `@req REQ-AREA-NNN` | The maintainer's approval, traceability check |
 | 3. Implementation and proof | A person or AI | `src/` bodies and `proofs/` | Local builds may skip proofs |
 | 4. Verification | CI | — | `bazel build //...` checks every proof; `bazel test //...` |
-| 5. Release | A person, then CI | — | `soak.py` for 8 hours by hand, then an uncached rebuild, `trace.py --strict`, evidence and attestation |
+| 5. Release | A person, then CI, then a person | — | The checklist in [releasing.md](releasing.md), then an uncached rebuild, `trace.py --strict`, evidence and attestation |
 
 ```antt
 -- @req REQ-HTTP-004
@@ -51,7 +51,7 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 |---|---|---|
 | `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live`, `tests/load` and `tools/ci/wrong_versions.py` |
-| `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
+| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.sh`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 `tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
 
@@ -85,7 +85,8 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
 | Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
-| A workflow that uses an action by a tag instead of a commit | REQ-NFR-008 |
+| A workflow that uses an action by a tag instead of a commit, or a runner such as `ubuntu-latest` | REQ-NFR-008 |
+| A workflow whose token can do more than read, but for the jobs, permissions and conditions in `may_write` of `tools/ci/policy.json`; or one written in more of YAML than `policy.py` can read | REQ-VER-010 |
 
 `wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 

@@ -23,7 +23,11 @@ WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|-\}|\")).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
 USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[\[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}\]]+)""", re.M)
 WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
-PINNED_ACTION = re.compile(r"[^@\s]+@[0-9a-f]{40}")
+PINNED_ACTION = re.compile(r"[\w./-]+@[0-9a-f]{40}")
+PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
+PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
+PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
+PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
 CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps"}
@@ -142,6 +146,84 @@ def workflow_problems():
                 yield "{}:{}: {} is not pinned to a commit (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number, used[1])
 
 
+class Unreadable(Exception):
+    pass
+
+
+def entries_of(workflow):
+    """The path, in lower case as GitHub reads keys in any, and the value of each key in a workflow, in a small part of YAML where a line means what it shows. Any other line is
+    refused, such as one that goes on with the value before it, a key or an open text in quotes, an anchor or a mapping in braces."""
+    text = workflow.read_text(encoding="utf-8")
+    if not all(" " <= character <= "~" or character == "\n" for character in text):
+        raise Unreadable("a character that is not plain ASCII")
+    entries, above, block, deepest = [], [], None, None
+    for number, line in enumerate(text.split("\n"), 1):
+        indent = len(line) - len(line.lstrip(" "))
+        if not line.strip() or block is not None and indent > block or line.lstrip(" ").startswith("#"):
+            continue
+        block = None
+        key, item = PLAIN_KEY.fullmatch(line), PLAIN_ITEM.fullmatch(line)
+        if not key and not item or deepest is not None and indent > deepest:
+            raise Unreadable("line {}".format(number))
+        if not key:
+            deepest = indent
+            continue
+        column, value = indent + len(key[1] or ""), re.sub(r"(^| +)#.*", "", key[3] or "").strip()
+        while above and above[-1][0] >= column:
+            above.pop()
+        above.append((column, key[2].lower()))
+        entries.append((tuple(name for _, name in above), value))
+        if value in ("|", "|-", ">", ">-"):
+            block = column
+        elif not PLAIN_VALUE.fullmatch(value):
+            raise Unreadable("line {}".format(number))
+        deepest = column if value else None
+    return entries
+
+
+def token_problems(name, entries):
+    permissions = [entry for entry in entries if entry[0][0] == "permissions" or entry[0][:1] + entry[0][2:3] == ("jobs", "permissions")]
+    if [entry for entry in permissions if entry[0][0] != "jobs"] != [(("permissions",), ""), (("permissions", "contents"), "read")]:
+        yield "{}: needs `permissions:` with `contents: read` alone (REQ-VER-010)".format(name)
+    for job in sorted({path[1] for path, _ in permissions if path[0] == "jobs" and len(path) > 1}):
+        granted, of_job = POLICY["may_write"].get("{}:{}".format(name, job)), ("jobs", job)
+        if granted is None:
+            yield "{}: the job {} has permissions that `may_write` in tools/ci/policy.json doesn't give it (REQ-VER-010)".format(name, job)
+            continue
+        wanted = [(of_job + ("permissions",), "")] + [(of_job + ("permissions", scope), "write") for scope in granted["scopes"]]
+        if [entry for entry in permissions if entry[0][:2] == of_job] != wanted:
+            yield "{}: the job {} has other permissions than `may_write` gives it (REQ-VER-010)".format(name, job)
+        if [value for path, value in entries if path[:2] == of_job and len(path) == 3 and path[2] == "if"] != [granted["if"]]:
+            yield "{}: the job {} writes under another condition than `may_write` says (REQ-VER-010)".format(name, job)
+
+
+def action_problems(name, entries):
+    for path, value in entries:
+        if path[-1] == "uses" and not value.startswith("./") and not PINNED_ACTION.fullmatch(value):
+            yield "{}: {} is not pinned to a commit (REQ-NFR-008)".format(name, value)
+
+
+def runner_problems(name, entries):
+    for job in sorted({path[1] for path, _ in entries if path[0] == "jobs" and len(path) > 1}):
+        runners = [value for path, value in entries if path[:2] == ("jobs", job) and path[2:3] == ("runs-on",)]
+        if len(runners) != 1 or not PINNED_RUNNER.fullmatch(runners[0]):
+            yield "{}: the job {} doesn't name one version of its runner, as in ubuntu-26.04 (REQ-NFR-008)".format(name, job)
+
+
+def job_problems():
+    folder = ROOT / ".github" / "workflows"
+    for workflow in sorted(path for path in folder.glob("*") if path.suffix in (".yml", ".yaml")):
+        name = str(workflow.relative_to(ROOT))
+        try:
+            entries = entries_of(workflow)
+        except Unreadable as reason:
+            yield "{}: {} is not in the plain YAML that can be checked (REQ-VER-010)".format(name, reason)
+            continue
+        yield from token_problems(name, entries)
+        yield from runner_problems(name, entries)
+        yield from action_problems(name, entries)
+
+
 def library_problems():
     for folder, subfolders, _ in os.walk(ROOT / "packages"):
         for path in (Path(folder, name) for name in subfolders):
@@ -155,7 +237,7 @@ def library_problems():
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, layer_problems, workflow_problems)
+        for find in (library_problems, rule_problems, source_problems, layer_problems, workflow_problems, job_problems)
         for problem in find()
     ]
 

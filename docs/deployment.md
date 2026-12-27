@@ -12,6 +12,31 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.
 
+## Checking an executable
+
+There has been no release yet. Each one will have the file `evidence.tar.gz`, with the executables of `examples/` in `bin/`, as samples. Before you run one of them, check that `release.yml` built it from that release's tag (REQ-VER-011). As a script, this stops at the first check that fails:
+
+```sh
+set -e
+cd "$(mktemp -d)"
+tag=v1.0.0
+installed=/usr/local/bin/configured
+commit=$(gh api "repos/kohbanye/rill/commits/tags/$tag" --jq .sha)
+status=$(gh api "repos/kohbanye/rill/compare/$commit...main" --jq .status)
+[ "$status" = ahead ] || [ "$status" = identical ]
+gh release download "$tag" --repo kohbanye/rill --pattern evidence.tar.gz
+gh attestation verify evidence.tar.gz --repo kohbanye/rill --deny-self-hosted-runners \
+    --signer-workflow kohbanye/rill/.github/workflows/release.yml --source-ref "refs/tags/$tag" --source-digest "$commit"
+tar -xzf evidence.tar.gz
+(cd evidence && sha256sum --check --strict SHA256SUMS)
+cmp "$installed" evidence/bin/examples_configured_configured
+cat evidence/build-info.txt
+```
+
+A tag can name any commit, also one with another `release.yml`, so the first check is that `main` has the commit. The attestation says which workflow and commit made the archive, which is checked before it is unpacked. The installed file then has to be the same as the one in it. `build-info.txt` says which compiler did, and `verdicts/` has the build's log and the axioms of each executable, of which there should be none.
+
+This is for Rill's own executables. For a program of yours, compare the installed file with the one that your own verified build made.
+
 ## Behind a reverse proxy
 
 Rill has no TLS, so a reverse proxy has to terminate it (REQ-HTTP-015). What the theorems say then holds behind the proxy, and the proxy and its link to Rill are trusted (E5 in [trust-model.md](trust-model.md)). For nginx:

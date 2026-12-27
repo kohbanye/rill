@@ -1,4 +1,5 @@
 name: Release
+run-name: ${{ github.event_name == 'push' && format('Release {0}', github.ref_name) || 'Rehearsal, not a release' }}
 
 on:
   push:
@@ -7,20 +8,32 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  attestations: write
+
+env:
+  KIND: ${{ github.event_name == 'push' && 'release' || 'rehearsal' }}
+  EVIDENCE: ${{ github.event_name == 'push' && 'release-evidence' || 'rehearsal-not-a-release' }}-${{ github.sha }}
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    name: Build and collect evidence
+    runs-on: ubuntu-26.04
     timeout-minutes: 360
+    outputs:
+      sums: ${{ steps.evidence.outputs.sums }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: true
+          fetch-depth: 0
+
+      - name: A release has a plain version and is a commit of main
+        if: env.KIND == 'release'
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
       - name: Every v1 proof requirement has a specification
-        run: python3 -I tools/ci/trace.py --strict
+        run: python3 -I tools/ci/trace.py ${{ env.KIND == 'release' && '--strict' || '' }}
 
       - name: Verification policy
         run: python3 -I tools/ci/policy.py
@@ -46,14 +59,72 @@ jobs:
           tools/ci/bazel-test.sh
 
       - name: Collect evidence
-        run: tools/ci/evidence.sh release-evidence build.log
+        id: evidence
+        run: |
+          tools/ci/evidence.sh "$RUNNER_TEMP/evidence" build.log "$KIND"
+          echo "sums=$(sha256sum "$RUNNER_TEMP/evidence/SHA256SUMS" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-evidence
-          path: release-evidence/
+          name: ${{ env.EVIDENCE }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+          retention-days: ${{ env.KIND == 'release' && 90 || 7 }}
 
-      - name: Attest the executables
+  publish:
+    name: Attest and draft the release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Take the evidence of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ env.EVIDENCE }}
+          path: evidence
+
+      - name: Check it
+        working-directory: evidence
+        env:
+          SUMS: ${{ needs.build.outputs.sums }}
+        run: |
+          echo "$SUMS  SHA256SUMS" | sha256sum --check --strict
+          find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0r sha256sum | cmp - SHA256SUMS
+          grep -qx "kind=release" build-info.txt
+          grep -qx "rill_commit=$GITHUB_SHA" build-info.txt
+
+      - name: The tag is still at the commit that was built
+        run: |
+          tagged() { gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha; }
+          [ "$(tagged)" = "$GITHUB_SHA" ]
+
+      - name: Pack it
+        run: |
+          chmod +x evidence/bin/*
+          tar -czf evidence.tar.gz evidence
+
+      - name: Attest the executables and the evidence
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          subject-path: release-evidence/bin/*
+          subject-path: |
+            evidence/bin/*
+            evidence.tar.gz
+
+      - name: Draft the release
+        run: |
+          tagged() { gh api "repos/$GH_REPO/commits/tags/$TAG" --jq .sha; }
+          [ "$(tagged)" = "$GITHUB_SHA" ]
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG has a release or a draft already; delete a draft that an earlier attempt left, and run this job again"
+            exit 1
+          fi
+          case "$TAG" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          gh release create "$TAG" --prerelease="$prerelease" --draft --verify-tag --title "$TAG" --notes "" evidence.tar.gz
