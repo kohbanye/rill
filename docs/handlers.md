@@ -169,6 +169,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | State that requests share | `examples/counter` |
 | A database, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
+| The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
 
 REQ-DX-002 is met only in part: the shape of JSON is written by hand, though its code is derived.
