@@ -1,0 +1,174 @@
+# Writing a handler and its specification
+
+This page is for someone who writes web handlers in Rust and is new to Rattle and its proof language, AnTT. It goes through [`templates/service`](../templates/service), a small server to copy and change. It takes orders as JSON and gives their total. [development.md](development.md) says how to get the compiler.
+
+A verified build proves that the program does what its specification says. So the specification is what you have to get right, and to read again.
+
+## 1. Copy it and run it
+
+From the root of a checkout of Rill, choose a name of lower-case letters, here `shop`:
+
+```sh
+mkdir -p apps && cp -r templates/service apps/shop
+sed -i 's/Rattle\.service\./Rattle.shop./' apps/shop/specs/*.antt apps/shop/proofs/*.antt
+sed -i 's/"service"/"shop"/' apps/shop/BUILD.bazel
+bazel build //apps/shop && bazel-bin/apps/shop/shop
+```
+
+Then, from another terminal:
+
+```sh
+curl -i -H 'Content-Type: application/json' -d '{"price": 3, "quantity": 4}' http://127.0.0.1:8080/prices
+```
+
+It answers `{"total":12}`. An application in a repository of its own, outside a checkout of Rill, is untried.
+
+| File | Holds |
+|---|---|
+| `src/main.rt` | The program |
+| `specs/Lib.antt` | What it promises |
+| `specs/Impls.antt` | Which definitions of `specs/Lib.antt` describe the JSON types |
+| `proofs/Lib.antt` | The proof that is left to write |
+
+## 2. The rule
+
+Start with what the handler decides, apart from HTTP. In `specs/Lib.antt` that is a function from an order to a quote or a reason to refuse it:
+
+```antt
+abbrev pub quote : Order → Result Quote Refused
+quote order =
+  cond (eqb order.quantity 0) (Err Empty)
+    (cond (ltb most_total (order.price * order.quantity)) (Err TooLarge) (Ok (record { total = order.price * order.quantity })))
+```
+
+`cond a b c` is `if a { b } else { c }`, `eqb` is `==` and `ltb` is `<`. Numbers here have no upper bound, so nothing overflows. The types `Order`, `Quote` and `Refused` are those of `src/main.rt`.
+
+The code says that it follows this rule, in one line after its signature:
+
+```rattle
+fn quote(order: Order) -> Result<Quote, Refused>
+    ensures { result ≡ specs.quote order }
+{
+```
+
+A caller knows of a function only what its `ensures` says, never what its body does. The handler has a contract too, `outputs`, which says that its output is that of the rule:
+
+```rattle
+    ghost outputs = { λ _ order _ output. output ≡ specs.quote order };
+```
+
+Its other two places, `_`, are the handler itself and the request.
+
+To change the rule, change it in both files. If they disagree, the build fails.
+
+## 3. JSON
+
+The code of the conversions is derived, and the specification says which JSON they stand for. It lists the names of the fields in the order of the struct, each letter by letter, such as `[ b'p', b'r', b'i', b'c', b'e' ]`.
+
+```antt
+order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦ None | Some fields ↦ order_from fields ]
+```
+
+`order_from`, above it, reads each field. For a field of another type, use another reader:
+
+| Type | Read by | Written by |
+|---|---|---|
+| `u32` | `short_natural_of` | `natural_written` |
+| `u64` | `natural_of` | `natural_written` |
+| `String` | `text_of` | `Text` |
+| `Option<String>` | `option_of text_of` | `option_written (λ text. Text text)` |
+
+The second argument of `field_of` says what a field that is left out gives. The derived code refuses the order then, which is `None`, except for an `Option`, which it reads as `None`: write `(Some None)` for that. So an `Option<String>` is read by `field_of (option_of text_of) (Some None) note`.
+
+A wider number may also need a change in the rule's code. `quote` multiplies two `u32` as `u64`, which always fits. With a `u64` price the product might not, and the build refuses that. Multiply with `checked_mul` then, and answer `Err(Refused::TooLarge)` if it gives `None`; this needs no proof of yours.
+
+Add the names that you use to the imports at the top of the file: `Text` comes from `Rattle.rill_codec.types`, all the others from `Rattle.rill_codec.specs`. `packages/codec/tests/derived/specs/Lib.antt` has a type with such fields, read and written.
+
+A type that is written and has a `String` says in its `_exists` that this is text: `is_text` of the field, or `Held is_text` of an `Option<String>`. A new type gets its lines in `specs/Impls.antt`, named after the trait and the type.
+
+A request whose body is no order gets an error from `Json`:
+
+| Status | For |
+|---|---|
+| 415 | A `Content-Type` that is missing, given twice or not `application/json`, or any `Content-Encoding` |
+| 400 | A body that is no JSON |
+| 413 | A body past a limit on its size, its depth or its number of values. If it is no JSON either, 400 is possible too, unless it is too long |
+| 422 | JSON that is no order |
+
+The 415 comes before the others. `ReadsJson` in the contract says all this, for REQ-WEB-018 in [requirements.md](requirements.md). It is about the reply: that the handler isn't called then is how the code works, but not proved.
+
+The server has a limit of its own, of 2 MiB where `Json` has 1 MiB. It answers 413 to a body past that, before the router sees the request.
+
+## 4. The routes
+
+The table in the specification has what the routes in `main` say, in the same order:
+
+```rattle
+    let routes = Route::post(b"/prices", With(Price), End);
+```
+
+```antt
+table = [ (record { method = post; pattern = [ literal prices_path ] }, λ captures. leaving_journal (prices (take 0 captures))) ]
+```
+
+`prices` ties the parts together: the request is read by `ReadsJson`, the rule gives the output, and the output becomes the reply. For another handler of this form, copy it and change the names.
+
+`main` promises that the whole program serves this table on 127.0.0.1:8080 and does nothing else, whatever clients send. It does not promise that an answer comes, or how fast, and it takes the compiler and the operating system at their word. [trust-model.md](trust-model.md) has the full list.
+
+## 5. The proof that is left
+
+The build proves the rule, the conversions and the handler by itself. Only `main` has two goals: what it has done when it returns, and what it may have done at any time before. Their proofs name the contract of each step that built the router:
+
+```antt
+main-run-always known = own_steps λ _ held. rw (known.new.ensures.value, known.post-routes.ensures.value) at held
+```
+
+`post-routes` is the call of `Route::post` whose result is `routes`. A further route takes three changes. To answer `POST /quotes` like `/prices`, for example:
+
+- In `main`, add `let routes = Route::post(b"/quotes", With(Price), End);` before the line for `/prices`, and in that line write `routes` for `End`.
+- In `table`, add a second entry after the one for `/prices`, with a path of its own. A route that `main` adds earlier comes later in the table.
+- In both proofs, write `known.post-routes-2.ensures.value, known.post-routes.ensures.value` where there was only the second. The later call has the number, and comes first.
+
+A handler of another form needs a contract of its own beside `prices`. For `GET /health` with the ready `Health` of `rill_web`, that is `is_alive` in `examples/notes/specs/Lib.antt`. The fact for a `Route::get` is `known.get-routes`.
+
+If the names differ, take the proof out for a moment: the error then lists all that is known.
+
+## 6. A wrong version
+
+Refuse an order whose total is just at the limit, which the rule allows:
+
+```diff
+-    if total > MOST_TOTAL {
++    if total >= MOST_TOTAL {
+```
+
+`bazel run //apps/shop:shop.dev` checks only what changed, and shows more than `bazel build`. It refuses this:
+
+```text
+error: `quote` has goals that its tactic doesn't prove
+    goal returns-then-total-ge1000000, line 53 : ⟦result ≡ specs.quote order⟧ where order = args.order, result = result-Result-make-Err Quote-Value Refused-Value Refused-make-TooLarge
+```
+
+The name of the goal is the way through the code: the return after `total` was at least 1000000. There the result is `TooLarge`, and the specification says something else. The lines above the goal, left out here, are what is known at that place.
+
+## 7. An open goal
+
+A goal that stays open means one of three things:
+
+1. **It is false.** Take the facts above it as an example and work out both sides. Then the code is wrong, as in step 6, or the rule is. If the error shows values for which the goal fails, start there.
+2. **A fact is missing.** A function that the code calls doesn't say enough. Without its `ensures`, `quote` could return anything, and the goal of the handler stays open though the code is right. Add the `ensures`. A loop needs an invariant for the same reason.
+3. **It is true, but not found.** Then it needs a proof. The error prints the text to start from. [`.claude/skills/rattle/SKILL.md`](../.claude/skills/rattle/SKILL.md) goes on from here, for people as well as for AI.
+
+Don't weaken the specification to close a goal, unless it was wrong. `dev` gives no verdict: only `bazel build` does.
+
+## 8. Where to go on
+
+| For | See |
+|---|---|
+| Parts of the path as arguments | `examples/users` |
+| State that requests share | `examples/counter` |
+| A database, and texts in JSON | `examples/notes` |
+| Settings from the environment | `examples/configured` |
+| Access control, CORS, limits and metrics | rill-web in [architecture.md](architecture.md#rill-web) |
+
+Two things are still harder than they should be, so REQ-DX-002 is met only in part: names are spelled letter by letter, and the shape of JSON is written by hand though its code is derived.

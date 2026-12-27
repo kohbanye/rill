@@ -15,22 +15,25 @@ concurrency:
 jobs:
   policy:
     name: Requirements and policy
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Requirement traceability
         run: python3 -I tools/ci/trace.py
       - name: Verification policy
         run: python3 -I tools/ci/policy.py
-      - name: Test these checks and the one for wrong versions
-        run: |
-          python3 tools/ci/trace_test.py
-          python3 tools/ci/policy_test.py
-          python3 tools/ci/wrong_versions_test.py
+      - name: Test the check of traceability
+        run: python3 tools/ci/trace_test.py
+      - name: Test the check of the policy
+        run: python3 tools/ci/policy_test.py
+      - name: Test the check of wrong versions
+        run: python3 tools/ci/wrong_versions_test.py
+      - name: Test the guide to handlers
+        run: python3 tools/ci/guide_test.py
 
-  verify:
-    name: Verify (bazel build and test)
-    runs-on: ubuntu-latest
+  build:
+    name: Build and test
+    runs-on: ubuntu-26.04
     needs: policy
     timeout-minutes: 300
     steps:
@@ -39,24 +42,14 @@ jobs:
           submodules: true
 
       - name: Install the pinned Rattle compiler
-        id: rattle
         env:
           GH_TOKEN: ${{ github.token }}
         run: tools/ci/install-rattle.sh
 
       - name: Configure Bazel
-        if: steps.rattle.outputs.available == 'true'
-        run: |
-          sudo mkdir -p /mnt/bazel && sudo chown "$USER" /mnt/bazel
-          cat > user.bazelrc <<'RC'
-          startup --output_user_root=/mnt/bazel/root
-          build --jobs=4
-          build --disk_cache=/mnt/bazel/disk
-          build --repository_cache=/mnt/bazel/repos
-          RC
+        run: tools/ci/configure-bazel.sh
 
-      - name: Restore Bazel cache written by main
-        if: steps.rattle.outputs.available == 'true'
+      - name: Restore the Bazel cache that main wrote
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -65,16 +58,26 @@ jobs:
           key: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-${{ github.sha }}
           restore-keys: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-
 
+      - name: Note which entries of the cache are old
+        run: tools/ci/trim-cache.sh begin
+
       - name: Build and check proofs
-        if: steps.rattle.outputs.available == 'true'
         run: bazel build //...
 
       - name: Test
-        if: steps.rattle.outputs.available == 'true'
         run: tools/ci/bazel-test.sh
 
-      - name: Save Bazel cache from main
-        if: steps.rattle.outputs.available == 'true' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+      - name: Test builds without proofs
+        run: python3 tests/live/unproved_test.py
+
+      - name: Use a library from another module
+        run: tools/ci/outside.sh
+
+      - name: Drop what this run did not use from the cache
+        run: tools/ci/trim-cache.sh end
+
+      - name: Save the Bazel cache from main
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
@@ -82,14 +85,182 @@ jobs:
             /mnt/bazel/repos
           key: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-${{ github.sha }}
 
+      - name: Pack the servers
+        run: tar -czf servers.tar.gz bazel-bin/tests/live/echo_server/echo_server bazel-bin/examples/notes/notes bazel-bin/examples/notice/notice
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: servers
+          path: servers.tar.gz
+          retention-days: 30
+          if-no-files-found: error
+          overwrite: true
+
+  live:
+    name: Test running servers
+    runs-on: ubuntu-26.04
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: servers
+
+      - name: Unpack the servers
+        run: tar -xzf servers.tar.gz
+
       - name: Test a running server
-        if: steps.rattle.outputs.available == 'true'
         run: python3 tests/live/server_test.py
 
+      - name: Test a server with no room for more clients
+        run: python3 tests/live/full_test.py
+
+      - name: Test the notice example
+        run: python3 tests/live/notice_test.py
+
+      - name: Test the notes example with PostgreSQL
+        run: python3 tests/live/notes_test.py
+
       - name: Fuzz a running server
-        if: steps.rattle.outputs.available == 'true'
         run: python3 tests/live/fuzz.py --seed "$GITHUB_RUN_ID" --streams 50000
 
+  soak:
+    name: Keep a server busy
+    runs-on: ubuntu-26.04
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: servers
+
+      - name: Unpack the servers
+        run: tar -xzf servers.tar.gz
+
+      - name: Keep a server busy
+        run: python3 tests/live/soak.py --minutes 3 --seed "$GITHUB_RUN_ID"
+
+  load:
+    name: Test the load generator
+    runs-on: ubuntu-26.04
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: servers
+
+      - name: Unpack the servers
+        run: tar -xzf servers.tar.gz
+
+      - name: Test the load generator
+        run: python3 tests/load/load_test.py
+
+  wrong-1:
+    name: Wrong versions, part 1 of 3
+    runs-on: ubuntu-26.04
+    needs: policy
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rattle compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/install-rattle.sh
+
+      - name: Configure Bazel
+        run: tools/ci/configure-bazel.sh
+
+      - name: Restore the Bazel cache that main wrote
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /mnt/bazel/disk
+            /mnt/bazel/repos
+          key: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-${{ github.sha }}
+          restore-keys: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-
+
       - name: Check that proofs refuse wrong versions
-        if: steps.rattle.outputs.available == 'true'
-        run: python3 -I tools/ci/wrong_versions.py
+        run: python3 -I tools/ci/wrong_versions.py --part 1/3
+
+  wrong-2:
+    name: Wrong versions, part 2 of 3
+    runs-on: ubuntu-26.04
+    needs: policy
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rattle compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/install-rattle.sh
+
+      - name: Configure Bazel
+        run: tools/ci/configure-bazel.sh
+
+      - name: Restore the Bazel cache that main wrote
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /mnt/bazel/disk
+            /mnt/bazel/repos
+          key: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-${{ github.sha }}
+          restore-keys: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-
+
+      - name: Check that proofs refuse wrong versions
+        run: python3 -I tools/ci/wrong_versions.py --part 2/3
+
+  wrong-3:
+    name: Wrong versions, part 3 of 3
+    runs-on: ubuntu-26.04
+    needs: policy
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: Install the pinned Rattle compiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/ci/install-rattle.sh
+
+      - name: Configure Bazel
+        run: tools/ci/configure-bazel.sh
+
+      - name: Restore the Bazel cache that main wrote
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            /mnt/bazel/disk
+            /mnt/bazel/repos
+          key: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-${{ github.sha }}
+          restore-keys: bazel-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'tools/ci/rattle-toolchain.env') }}-
+
+      - name: Check that proofs refuse wrong versions
+        run: python3 -I tools/ci/wrong_versions.py --part 3/3
+
+  verify:
+    name: Verify (bazel build and test)
+    runs-on: ubuntu-26.04
+    needs: [policy, build, live, soak, load, wrong-1, wrong-2, wrong-3]
+    if: always()
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
