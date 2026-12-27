@@ -1,0 +1,172 @@
+-- @req REQ-HTTP-025, REQ-WEB-008
+-- A call on one socket, or of epoll on it, says nothing of an errand on another.
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
+from RattleGuarantees.Calls use is_named
+from RattleReordering.Proofs.Claims use named
+from Rattle.rill_db.specs.Apart use connects, is_named_on, is_on, sends_just, starts_with
+from Rattle.rill_server.specs.Conversations use first, on, reads_clock, same
+from Rattle.rill_server.specs.Lemmas.Separate use name_of
+from Rattle.rill_server.specs.Loop use arms, waits, about
+from Rattle.rill_server.specs.Tending use Tended, tended_by
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop
+from std.List use [], List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+both : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+both true true _ = (refl, refl)
+both true false never = absurd (cc never)
+both false _ never = absurd (cc never)
+
+either : (one two : Bool) → one || two ≡ true → (one ≡ true) ⊎ (two ≡ true)
+either true _ _ = inl refl
+either false _ is = inr is
+
+not_true : (it : Bool) → (it ≡ true → ⊥) → it ≡ false
+not_true false _ = refl
+not_true true never = absurd (never refl)
+
+-- The call neither reads the clock nor waits.
+abbrev pub IsQuiet : (poller : ℕ) → Exchange → Type 0
+IsQuiet poller call = (reads_clock call ≡ false) × (waits poller call ≡ false)
+
+abbrev pub Passes : (poller : ℕ) → Exchange → Option ℕ → Type 0
+Passes _ _ None = ⊤
+Passes poller call (Some file) = (renews : Bool) (wait : ℕ) (it : Tended) → tended_by renews poller wait file call it ≡ it
+
+third_of : (poller operation file : ℕ) (arguments : List ℕ) → same arguments [ poller, operation, file, 1 ] ≡ true → first (drop 2 arguments) ≡ file
+third_of _ _ _ [] never = absurd (cc never)
+third_of _ _ _ (_ ∷ []) never = absurd (grind (never))
+third_of _ _ _ (_ ∷ _ ∷ []) never = absurd (grind (never))
+third_of _ _ file (_ ∷ _ ∷ third ∷ rest) is = (eqb-eq-true_iff third file).0 (grind (is))
+
+pub controls-about : (name : String) (call : Exchange) (poller operation file : ℕ) (rest : Bool)
+    → is_named name call.request.name && same call.request.arguments [ poller, operation, file, 1 ] && rest ≡ true
+    → (is_named "epoll_ctl_add" name || is_named "epoll_ctl_mod" name ≡ true) → about call ≡ file
+controls-about name call poller operation file rest is controls =
+    let (starts, _) = both (is_named name call.request.name && same call.request.arguments [ poller, operation, file, 1 ]) rest is in
+    rw (name_of name call (same call.request.arguments [ poller, operation, file, 1 ]) starts, controls)
+      (third_of poller operation file call.request.arguments (both (is_named name call.request.name) _ starts).1)
+
+pub arms-about : (poller file : ℕ) (adds sends : Bool) (call : Exchange) → arms poller file adds sends call ≡ true → about call ≡ file
+arms-about poller file true sends call is = controls-about "epoll_ctl_add" call poller 1 file _ is refl
+arms-about poller file false sends call is = controls-about "epoll_ctl_mod" call poller 3 file _ is refl
+
+pub arms-named : (poller file : ℕ) (adds sends : Bool) (call : Exchange) (name : String) → call.request.name ≡ name
+    → is_named "epoll_ctl_add" name ≡ false → is_named "epoll_ctl_mod" name ≡ false → arms poller file adds sends call ≡ false
+arms-named _ _ true _ _ _ is adds _ = rw (is, adds) refl
+arms-named _ _ false _ _ _ is _ changes = rw (is, changes) refl
+
+mod _ (poller : ℕ) (call : Exchange) where
+  passes-if : (file : ℕ) → IsQuiet poller call → ((adds sends : Bool) → arms poller file adds sends call ≡ false) → on "read" file call ≡ false → on "write" file call ≡ false
+      → Passes poller call (Some file)
+  passes-if file quiet unarmed unread unwritten renews wait it =
+      rw (quiet.0, quiet.1, unarmed true false, unarmed true true, unarmed false false, unarmed false true, unread, unwritten) refl
+
+  -- A call that is neither of epoll nor of the clock, and is not on `file`.
+  pub passes-named : (name : String) → call.request.name ≡ name → is_named "clock_gettime" name ≡ false → is_named "epoll_wait" name ≡ false → is_named "epoll_ctl_add" name ≡ false
+      → is_named "epoll_ctl_mod" name ≡ false
+      → IsQuiet poller call × ((file : ℕ) → (is_named "read" name || is_named "write" name ≡ true → eqb (first call.request.arguments) file ≡ false) → Passes poller call (Some file))
+  passes-named name is clock wait adds changes =
+      let quiet : IsQuiet poller call = (rw (is, clock) refl, rw (is, wait) refl) in
+      ( quiet,
+        λ file apart.
+          passes-if file quiet (λ adding sends. arms-named poller file adding sends call name is adds changes)
+            (rw is (by (is_named "read" name) _ (λ here. apart (rw here refl))))
+            (rw is (by (is_named "write" name) _ (λ here. apart (rw here (or-true (is_named "read" name)))))) )
+    where
+      by : (here at : Bool) → (here ≡ true → at ≡ false) → here && at ≡ false
+      by true _ apart = apart refl
+      by false _ _ = refl
+
+      or-true : (it : Bool) → it || true ≡ true
+      or-true true = refl
+      or-true false = refl
+
+  abbrev pub Sparing : (file : ℕ) → Type 0
+  Sparing own = IsQuiet poller call × ((file : ℕ) → eqb own file ≡ false → Passes poller call (Some file))
+
+  starts-first : (own : ℕ) (arguments : List ℕ) → starts_with own arguments ≡ true → first arguments ≡ own
+  starts-first _ [] never = absurd (cc never)
+  starts-first own (one ∷ _) is = (eqb-eq-true_iff one own).0 is
+
+  pub named-spares : (own : ℕ) (name : String) → call.request.name ≡ name → is_named "clock_gettime" name ≡ false → is_named "epoll_wait" name ≡ false
+      → is_named "epoll_ctl_add" name ≡ false → is_named "epoll_ctl_mod" name ≡ false → first call.request.arguments ≡ own → Sparing own
+  named-spares own name is clock wait adds changes here =
+      let (quiet, passing) = passes-named name is clock wait adds changes in
+      (quiet, λ file apart. passing file (λ _. ap (λ at. eqb at file) here ∙ apart))
+
+  pub on-spares : (own : ℕ) → is_on own call ≡ true → Sparing own
+  on-spares own on_it =
+      let name = call.request.name in
+      let (named_on, starts) = both (is_named_on name) _ on_it in
+      let here = starts-first own call.request.arguments starts in
+      let reads = is_named "read" name in
+      let writes = is_named "write" name in
+      let receives = is_named "setsockopt_rcvtimeo" name in
+      let sends = is_named "setsockopt_sndtimeo" name in
+      elim (either (reads || writes || receives || sends) (is_named "ioctl_fionbio" name) named_on) [
+      | inr is ↦ named-spares own "ioctl_fionbio" (sym (named "ioctl_fionbio" name is)) refl refl refl refl here
+      | inl more ↦ elim (either (reads || writes || receives) sends more) [
+        | inr is ↦ named-spares own "setsockopt_sndtimeo" (sym (named "setsockopt_sndtimeo" name is)) refl refl refl refl here
+        | inl more ↦ elim (either (reads || writes) receives more) [
+          | inr is ↦ named-spares own "setsockopt_rcvtimeo" (sym (named "setsockopt_rcvtimeo" name is)) refl refl refl refl here
+          | inl more ↦ elim (either reads writes more) [
+            | inr is ↦ named-spares own "write" (sym (named "write" name is)) refl refl refl refl here
+            | inl is ↦ named-spares own "read" (sym (named "read" name is)) refl refl refl refl here
+            ]
+          ]
+        ]
+      ]
+
+  pub reaches-spares : (address : Bytes) (own : ℕ) → is_on own call || connects address own call ≡ true → Sparing own
+  reaches-spares address own is =
+      elim (either (is_on own call) (connects address own call) is) [
+      | inl on_it ↦ on-spares own on_it
+      | inr joins ↦
+          let (used, _) = both (is_named "connect" call.request.name && starts_with own call.request.arguments) (sends_just address call.request.sent) joins in
+          let (is_connect, starts) = both (is_named "connect" call.request.name) _ used in
+          named-spares own "connect" (sym (named "connect" call.request.name is_connect)) refl refl refl refl (starts-first own call.request.arguments starts)
+      ]
+
+  pub arms-spares : (own : ℕ) (adds sends : Bool) → arms poller own adds sends call ≡ true → Sparing own
+  arms-spares own adds sends is =
+      let name = cond adds "epoll_ctl_add" "epoll_ctl_mod" in
+      let by_name : (call.request.name ≡ name) = name_of name call _ (both (is_named name call.request.name && _) _ is).0 in
+      (quiet adds by_name,
+        λ file apart. passes-if file (quiet adds by_name)
+          (λ adding sending. not_true _ (λ also. absurd (cc (sym apart ∙ (eqb-eq-true_iff own file).1 (sym (arms-about poller own adds sends call is) ∙ arms-about poller file adding sending call also)))))
+          (unread adds by_name) (unwritten adds by_name))
+    where
+      quiet : (adds : Bool) → call.request.name ≡ cond adds "epoll_ctl_add" "epoll_ctl_mod" → IsQuiet poller call
+      quiet true is = (rw is refl, rw is refl)
+      quiet false is = (rw is refl, rw is refl)
+
+      unread : (adds : Bool) {file : ℕ} → call.request.name ≡ cond adds "epoll_ctl_add" "epoll_ctl_mod" → on "read" file call ≡ false
+      unread true is = rw is refl
+      unread false is = rw is refl
+
+      unwritten : (adds : Bool) {file : ℕ} → call.request.name ≡ cond adds "epoll_ctl_add" "epoll_ctl_mod" → on "write" file call ≡ false
+      unwritten true is = rw is refl
+      unwritten false is = rw is refl
+
+-- ---- What a call leaves as it is that is made for a session whose socket may be at `own`
+
+abbrev pub IsApart : (own : Option ℕ) → (file : ℕ) → Type 0
+IsApart None _ = ⊤
+IsApart (Some own) file = eqb own file ≡ false
+
+abbrev pub Spares : (own : Option ℕ) → Exchange → Type 0
+Spares own call = (poller : ℕ) → IsQuiet poller call × ((file : ℕ) → IsApart own file → Passes poller call (Some file))
+
+pub all-spared : (own : Option ℕ) (call : Exchange) (name : String) → call.request.name ≡ name → is_named "clock_gettime" name ≡ false → is_named "epoll_wait" name ≡ false
+    → is_named "epoll_ctl_add" name ≡ false → is_named "epoll_ctl_mod" name ≡ false → is_named "read" name || is_named "write" name ≡ false → Spares own call
+all-spared own call name is clock wait adds changes unmoved poller =
+    let (quiet, passing) = passes-named poller call name is clock wait adds changes in
+    (quiet, λ file _. passing file (λ moves. absurd (cc (sym unmoved ∙ moves))))
