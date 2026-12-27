@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -459,6 +460,15 @@ class RunTest(ToolTest):
         self.program('#!/bin/sh\ntimeout 100 sh -c \'echo $$ "$0"; sleep 100; :\' "$0" &\nsleep 0.5\n')
         process, number, folder = self.start()
         self.assertEqual(process.wait(timeout=30), 0)
+        self.assertGone(number, folder)
+
+    def test_ends_a_program_whose_first_thread_has_ended(self):
+        self.program('#!/usr/bin/env python3\nimport ctypes, os, sys, threading, time\nthreading.Thread(target=time.sleep, args=(100,)).start()\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\nctypes.CDLL(None).pthread_exit(None)\n')
+        process, number, folder = self.start()
+        time.sleep(0.5)
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=30), 130)
         self.assertGone(number, folder)
 
     def test_says_that_a_folder_may_not_run_programs(self):

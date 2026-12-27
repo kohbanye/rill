@@ -200,26 +200,33 @@ def application(name):
     return folder
 
 
-def running(session):
-    """The processes of a session that have not ended."""
-    for folder in Path("/proc").glob("[0-9]*"):
-        try:
-            state, _, _, of = (folder / "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()[:4]
-        except OSError:
-            continue
-        if int(of) == session and state not in "ZX":
-            yield int(folder.name)
+def is_running(process, session):
+    """Whether this process is of the session and has not ended. One whose first thread has ended may still have others."""
+    try:
+        fields = Path("/proc", str(process), "stat").read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()
+    except OSError:
+        return False
+    state, of, threads = fields[0], int(fields[3]), int(fields[17])
+    return of == session and (state not in "ZX" or threads > 1)
 
 
 def tell(session, number):
     """Sends a signal to each process of a session, whatever its group. Returns whether there was one that takes it."""
     told = False
-    for process in running(session):
+    for process in [int(folder.name) for folder in Path("/proc").glob("[0-9]*")]:
         try:
-            os.kill(process, number)
-            told = True
-        except (ProcessLookupError, PermissionError):
+            # It stands for this process alone, also after another one has got the number.
+            handle = os.pidfd_open(process)
+        except OSError:
+            continue
+        try:
+            if is_running(process, session):
+                signal.pidfd_send_signal(handle, number)
+                told = True
+        except OSError:
             pass
+        finally:
+            os.close(handle)
     return told
 
 
@@ -232,7 +239,8 @@ def finished(command, stopped):
         time.sleep(PAUSE)
     until = time.monotonic() + GRACE
     tell(process.pid, signal.SIGTERM)
-    while tell(process.pid, signal.SIGKILL if time.monotonic() > until else 0):
+    # Twice, since one that ends during the first look may have started another that this look misses.
+    while any(tell(process.pid, signal.SIGKILL if time.monotonic() > until else 0) for _ in range(2)):
         time.sleep(PAUSE)
     return process.wait()
 
