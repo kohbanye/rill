@@ -120,6 +120,7 @@ class NoticeTest(unittest.TestCase):
                 (b'{"text": 1}', editor, 422),
                 (b"{}", editor, 422),
                 (content("new"), dict(editor, **{"Content-Type": "text/plain"}), 415),
+                (content("new"), dict(editor, **{"Content-Range": "bytes 0-13/14"}), 400),
                 (content("x" * MOST_CONTENT), editor, 413),
             ):
                 with self.subTest(status=status, body=body[:20]):
