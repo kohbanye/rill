@@ -458,7 +458,7 @@ class RunTest(ToolTest):
 
     def test_ends_what_has_a_group_of_its_own(self):
         self.program('#!/bin/sh\ntimeout 100 sh -c \'echo $$ "$0"; sleep 100; :\' "$0" &\nsleep 0.5\n')
-        process, number, folder = self.start()
+        process, number, folder = self.start(there=False)
         self.assertEqual(process.wait(timeout=30), 0)
         self.assertGone(number, folder)
 
@@ -470,6 +470,15 @@ class RunTest(ToolTest):
         process.send_signal(signal.SIGINT)
         self.assertEqual(process.wait(timeout=30), 130)
         self.assertGone(number, folder)
+
+    def test_starts_nothing_that_it_could_not_end(self):
+        self.make()
+        self.program("#!/bin/sh\necho started\n")
+        code = "import os, runpy, sys; del os.pidfd_open; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')"
+        done = subprocess.run(["python3", "-c", code, self.root / "tools/rill", "run", "shop"], capture_output=True, encoding="utf-8")
+        self.assertRefused(done, "has no pidfd")
+        self.assertEqual(done.stdout, "")
+        self.assertFalse((self.root / "tools/asked").exists())
 
     def test_says_that_a_folder_may_not_run_programs(self):
         self.make()

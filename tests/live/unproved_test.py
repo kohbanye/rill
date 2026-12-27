@@ -70,11 +70,14 @@ class UnprovedTest(unittest.TestCase):
     def test_gives_a_program_the_sizes_of_its_rule(self):
         folder = self.copy()
         limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (LITTLE_MEMORY, LITTLE_MEMORY))
-        for size, status in (("", -signal.SIGSEGV), ("    stack_size = 1048576,\n    table_space = 1048576,\n", ANSWER)):
+        programs = set()
+        for size, status in (("", -signal.SIGSEGV), ("    table_space = 1048576,\n", ANSWER), ("    stack_size = 1048576,\n", ANSWER)):
             replace(folder / "program/BUILD.bazel", '    name = "program",\n', '    name = "program",\n' + size)
             built = build(folder / "program", self.output)
             self.assertEqual(built.returncode, 0, built.stderr)
             self.assertEqual(subprocess.run([self.output], preexec_fn=limit).returncode, status)
+            programs.add(self.output.read_bytes())
+        self.assertEqual(len(programs), 3)
 
     def test_builds_a_server_that_answers(self):
         built = build("tests/live/echo_server", self.output)
