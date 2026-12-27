@@ -33,7 +33,6 @@ OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
 GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
 OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
-OWN_QUERY = re.compile(r"\btrait\s+(?:r#)?Query\b")
 BRACKETS = {"{": "}", "[": "]"}
 COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -201,10 +200,11 @@ def parameters_at(code, start):
     return parameters, len(code)
 
 
-def is_of_database(path, code):
-    """Whether a `Query` that is named with this path before it is that of rill-db, as far as the file tells."""
+def may_be_of_database(path, code):
+    """Whether a `Query` that is named with this path before it can be that of rill-db. Without a path it can in each file that names
+    rill-db, since nothing here follows imports."""
     names = re.findall(r"\w+", path)
-    return names[-1] == "rill_db" if names else "rill_db" in code and not OWN_QUERY.search(code)
+    return names[-1] == "rill_db" if names and names[-1] not in ("self", "super", "crate") else "rill_db" in code
 
 
 def query_problems(packages=None):
@@ -215,8 +215,8 @@ def query_problems(packages=None):
         for found in GENERIC_IMPL.finditer(code):
             parameters, end = parameters_at(code, found.end())
             query = OF_QUERY.match(code, end)
-            if query and is_of_database(query[1], code) and any(parameter and not parameter.startswith("'") for parameter in parameters):
-                yield "{}:{}: a `Query` with type or const parameters has more than one text (REQ-DB-002)".format(
+            if query and may_be_of_database(query[1], code) and any(parameter and not parameter.startswith("'") for parameter in parameters):
+                yield "{}:{}: a `Query` with type or const parameters has more than one text; if it is another trait, name it with its module (REQ-DB-002)".format(
                     source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1)
 
 
