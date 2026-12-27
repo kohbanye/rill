@@ -86,7 +86,7 @@ Add the names that you use to the imports at the top of the file: `Text` comes f
 
 A type that is written and has a `String` says in its `_exists` that this is text: `is_text` of the field, or `Held is_text` of an `Option<String>`. A new type gets its lines in `specs/Impls.antt`, named after the trait and the type.
 
-A client that sends no order gets an error from `Json`:
+A request whose body is no order gets an error from `Json`:
 
 | Status | For |
 |---|---|
@@ -95,7 +95,9 @@ A client that sends no order gets an error from `Json`:
 | 413 | A body past a limit on its size, its depth or its number of values. If it is no JSON either, 400 is possible too, unless it is too long |
 | 422 | JSON that is no order |
 
-`ReadsJson` in the contract says so, for REQ-WEB-018 in [requirements.md](requirements.md). It is about the reply: that the handler isn't called then is how the code works, but not proved.
+The 415 comes before the others. `ReadsJson` in the contract says all this, for REQ-WEB-018 in [requirements.md](requirements.md). It is about the reply: that the handler isn't called then is how the code works, but not proved.
+
+The server has a limit of its own, of 2 MiB where `Json` has 1 MiB. It answers 413 to a body past that, before the router sees the request.
 
 ## 4. The routes
 
@@ -115,7 +117,7 @@ table = [ (record { method = post; pattern = [ literal prices_path ] }, λ captu
 
 ## 5. The proof that is left
 
-The build proves the rule, the conversions and the handler by itself. Only `main` has two goals: what it has done when it ends, and what it may have done at any time before. Their proofs name the contract of each step that built the router:
+The build proves the rule, the conversions and the handler by itself. Only `main` has two goals: what it has done when it returns, and what it may have done at any time before. Their proofs name the contract of each step that built the router:
 
 ```antt
 main-run-always known = own_steps λ _ held. rw (known.new.ensures.value, known.post-routes.ensures.value) at held
