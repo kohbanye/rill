@@ -37,7 +37,7 @@ class LettersTest(unittest.TestCase):
         cls.database.ask(
             "CREATE ROLE letters LOGIN PASSWORD '{}'".format(password),
             "CREATE TABLE letter (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL,"
-            " CHECK (length(code || reader || text) <= 10000))",
+            " CHECK (length(code || reader || text) <= 10000), CHECK (getdatabaseencoding() = 'UTF8'))",
             "GRANT SELECT ON letter TO letters",
             "INSERT INTO letter VALUES ('x1', 'Aiko', 'Hello'), ('x2', 'Ben', 'Hi')",
         )
