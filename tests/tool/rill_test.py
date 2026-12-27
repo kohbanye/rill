@@ -652,9 +652,11 @@ class ReleaseTest(ToolTest):
             self.assertRefused(self.rill("release", "shop", self.output), "from .bazelrc alone")
             self.assertNothingLeft()
         self.assertFalse([call for call in self.calls() if " --build " in call])
-        (self.root / ".bazelrc").unlink()
-        self.commit(self.root)
-        self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+        for change in (lambda: (self.root / ".bazelrc").write_text("build:importer --jobs=1\nbuild\t--define=mode=import\n# import /etc/a\n"), (self.root / ".bazelrc").unlink):
+            change()
+            self.commit(self.root)
+            self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+            shutil.rmtree(self.output)
 
     def test_releases_no_settings_of_one_machine(self):
         (self.root / "user.bazelrc").write_text("build --define=checked=take\n")
