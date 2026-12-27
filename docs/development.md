@@ -50,7 +50,7 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
-| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live` and `tools/ci/wrong_versions.py` |
+| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live`, `tests/load` and `tools/ci/wrong_versions.py` |
 | `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
 
 `tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
@@ -106,3 +106,32 @@ Rattle's threat model forbids sharing AnTT or Bazel caches with untrusted jobs. 
 ### Repository settings
 
 `main` takes only squash merges of pull requests that are up to date and pass `Requirements and policy`, `Verify (bazel build and test)` and CodeQL. The maintainer approves changes to requirements and specifications before they are merged; the settings don't require that approval. `.github/CODEOWNERS` covers requirements, `specs/` and `lemmas/`, but not the public contracts in `src/`, so a pull request has to say if it changes one.
+
+## Throughput and latency
+
+`tests/load/measure.py` measures `tests/live/echo_server` and `examples/notes`, the latter with the PostgreSQL server of `tests/live/postgres.py`. It needs a C compiler. To measure this checkout, or to compare a change with the commit that it starts from:
+
+```sh
+bazel build //tests/live/echo_server //examples/notes
+python3 tests/load/measure.py --output after.json
+
+git worktree add ../rill-before origin/main
+git -C ../rill-before submodule update --init
+(cd ../rill-before && bazel build //tests/live/echo_server //examples/notes)
+python3 tests/load/measure.py ../rill-before . --output both.json
+```
+
+The second checkout also needs the compiler, `third_party/rattle/rattle/build/rattle`. `--only "100 rows"` picks cases by their names, and `--cores 2 4 8-11` the processors of the server, of the generator and of the database. The script pins only what it starts itself. It records the commits, the hashes of the programs, the machine, the settings and every run. The commit is that of the checkout, so build the programs right before.
+
+Each case first has every connection ask again as soon as it has its reply, which shows the most that the server does. Then requests come at half and at four fifths of that rate, whatever the server does. With two checkouts, both get the same rates, which are those shares of what the slower one does. Only these runs have latencies, which count from when a request was due: if the server stands still, the requests that it holds up count too. If some requests could not be sent even 5 s after the end, the script says that the server does not keep up, and gives no latencies. If all were answered, but fewer than 98% before the end, it says how many: the server was too slow, or stood still near the end, or its latency is long beside the run. A wrong or missing reply ends the script with an error.
+
+To read the results:
+
+- Figures hold only for the machine and the conditions that are printed with them. Server and client are on one machine, so they say nothing of a network.
+- The first figure is the median of the runs, and those in brackets are the lowest and the highest.
+- `reference.c` answers as the echo server does, but trusts its client and proves nothing. What it does is about the most that the generator can measure. A server that comes close to it may be faster than the figure.
+- `busy` is the share of the time that the server's thread was on a processor. Well below 100% at the most, the server waited for something else, such as the generator or the database.
+- The script measures the reference before and after. If that changed by more than 5%, it fails: the machine was not steady, so measure again.
+- With two checkouts, their runs take turns. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
+
+There are no targets yet, so REQ-NFR-001 is open. CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
