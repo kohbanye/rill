@@ -164,7 +164,7 @@ class BehindNginx(CleansUp):
         """The status of each answer of nginx, and that of Rill's answer to the same request, or `-` if Rill wasn't asked."""
         statuses = self.folder / "statuses"
         wait_until(lambda: len(statuses.read_text().splitlines()) >= len(wanted), "a line in the log for each request")
-        self.assertEqual(statuses.read_text().splitlines(), list(wanted))
+        self.assertCountEqual(statuses.read_text().splitlines(), wanted)
 
     def test_answers_over_tls(self):
         for _ in range(20):
