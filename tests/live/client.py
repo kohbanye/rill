@@ -235,6 +235,18 @@ class Server:
         except (FileNotFoundError, PermissionError):
             return False
 
+    def waiting_sockets(self):
+        """The descriptors of the server's sockets whose calls wait."""
+        process = Path("/proc", str(self.process.pid))
+        waiting = []
+        for file in (process / "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                if os.readlink(file).startswith("socket:"):
+                    flags = re.search(r"^flags:\s*(\d+)$", (process / "fdinfo" / file.name).read_text(), re.M)
+                    if not int(flags[1], 8) & os.O_NONBLOCK:
+                        waiting.append(file.name)
+        return waiting
+
     def connect(self):
         return Connection(self.port)
 
