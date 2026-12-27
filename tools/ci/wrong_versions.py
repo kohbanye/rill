@@ -31,7 +31,8 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
-MENTIONED = re.compile(r"(?<= at )(\d+):(\d+)\b(?:–(\d+):(\d+)\b)?")
+POSITION = re.compile(r"(\d+):(\d+)")
+MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
 DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
@@ -84,9 +85,9 @@ def place_of(path, line_number):
 
 
 def mention_of(path, mention):
-    line, column, last_line, last_column = mention.groups()
-    start = "{}, column {}".format(place_of(path, int(line)), column)
-    return start if last_line is None else "{} to {}, column {}".format(start, place_of(path, int(last_line)), last_column)
+    return POSITION.sub(
+        lambda m: "{}, column {}".format(place_of(path, int(m.group(1))), m.group(2)), mention.group().replace("–", " to ")
+    )
 
 
 def reason_in(error, folder):

@@ -116,6 +116,10 @@ class Refusal(unittest.TestCase):
         moved_range = ranged.replace("3:7–4:2", "4:7–5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
         self.assertIn("at lend-returns + 2, column 7 to lend-returns + 3, column 2", refusal(found(ranged)))
         self.assertEqual(refusal(found(ranged)), refusal(found(moved_range), proof="\n" + PROOF))
+        several = mismatch("the names at 3:7 and 4:2")
+        moved_several = several.replace("4:2", "5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("at lend-returns + 2, column 7 and lend-returns + 3, column 2", refusal(found(several)))
+        self.assertEqual(refusal(found(several)), refusal(found(moved_several), proof="\n" + PROOF))
 
     def test_holds_both_sides_of_a_mismatch(self):
         self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
