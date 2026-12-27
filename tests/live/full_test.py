@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Tests of a server that has no room for another client. Build //tests/live/echo_server first.
+
+@req REQ-REL-003
+"""
+
+import os
+import resource
+import select
+import signal
+import time
+import unittest
+
+from client import GONE, PATIENCE, Reset, Response, Server
+
+GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+GREETING = Response(200, False, b"GET /\n")
+PLACES = 1000
+FEW_DESCRIPTORS = 64
+NEWCOMERS = 10
+
+
+def is_served(connection):
+    try:
+        answer = connection.ask(GET)
+    except Reset:
+        return False
+    except OSError as error:
+        if error.errno not in GONE:
+            raise
+        return False
+    if answer not in (GREETING, None):
+        raise AssertionError(answer)
+    return answer is not None
+
+
+class FullTest(unittest.TestCase):
+    def setUp(self):
+        _, most = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
+        self.server = Server()
+        self.addCleanup(self.server.stop)
+        self.own = self.descriptors()
+
+    def descriptors(self):
+        return len(os.listdir("/proc/{}/fd".format(self.server.process.pid)))
+
+    def connect(self):
+        connection = self.server.connect()
+        self.addCleanup(connection.socket.close)
+        return connection
+
+    def fill(self, room):
+        clients = [self.connect() for _ in range(room - self.own)]
+        for client in clients:
+            self.assertTrue(is_served(client))
+        self.assertEqual(self.descriptors(), room)
+        return clients
+
+    def leave(self, clients):
+        before = self.descriptors()
+        for client in clients:
+            client.socket.close()
+        deadline = time.monotonic() + PATIENCE
+        while self.descriptors() > before - len(clients):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+    def test_closes_newcomers_while_all_places_are_taken(self):
+        clients = self.fill(PLACES)
+        for _ in range(NEWCOMERS):
+            self.assertFalse(is_served(self.connect()))
+        for client in clients:
+            self.assertTrue(is_served(client))
+        self.leave(clients[:NEWCOMERS])
+        for _ in range(NEWCOMERS):
+            self.assertTrue(is_served(self.connect()))
+        self.assertFalse(is_served(self.connect()))
+        self.leave(clients[NEWCOMERS:])
+        self.assertTrue(self.server.ends_well())
+
+    def test_lets_newcomers_wait_while_descriptors_run_out(self):
+        resource.prlimit(self.server.process.pid, resource.RLIMIT_NOFILE, (FEW_DESCRIPTORS, FEW_DESCRIPTORS))
+        clients = self.fill(FEW_DESCRIPTORS)
+        newcomers = [self.connect() for _ in range(NEWCOMERS)]
+        for newcomer in newcomers:
+            newcomer.send(GET)
+        for client in clients:
+            self.assertTrue(is_served(client))
+        self.assertEqual(select.select([newcomer.socket for newcomer in newcomers], [], [], 1)[0], [])
+        for client in clients[:NEWCOMERS]:
+            client.socket.close()
+        for newcomer in newcomers:
+            self.assertEqual(newcomer.response(), GREETING)
+        self.leave(clients[NEWCOMERS:])
+        self.assertTrue(self.server.ends_well())
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    unittest.main()
