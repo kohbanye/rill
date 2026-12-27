@@ -26,8 +26,8 @@ PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
-NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--\s[^\n]*|/\*(?:/\*.*?\*/|.)*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
-PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|async|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
+NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-\s.*?-\}|/\*(?:/\*.*?\*/|.)*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
+PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
 OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
@@ -295,7 +295,7 @@ def has_contract(code, place):
 def type_named_in(header):
     while re.search(r"<[^<>]*>", header):
         header = re.sub(r"<[^<>]*>", "", header)
-    return re.search(r"\w+", header.split(" for ")[-1])[0]
+    return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
 
 
 def public_functions(code):
@@ -318,10 +318,12 @@ def contract_problems():
     excepted = set(POLICY["without_contract"])
     for source in sorted(files_under("packages", lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",))):
         code = NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+        path = source.relative_to(ROOT)
+        if code.count("{") != code.count("}"):
+            yield "{}: its braces can't be told apart from those in comments and texts (REQ-VER-001)".format(path)
         for name, place in public_functions(code):
             if has_contract(code, place):
                 continue
-            path = source.relative_to(ROOT)
             entry = "{}, {}".format(path, name)
             if entry in excepted:
                 excepted.discard(entry)
