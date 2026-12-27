@@ -175,4 +175,14 @@ To read the results:
 - The script measures the reference before and after. If that changed by more than 5%, it fails: the machine was not steady, so measure again.
 - With two checkouts, their runs take turns. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
 
-There are no targets yet, so REQ-NFR-001 is open. CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
+These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the server and another one of it for the generator:
+
+| Case | Requests in a second, at least | 99th percentile at four fifths of the most, at most |
+|---|---|---|
+| Echo server, short reply, 128 connections | 100,000 | 0.1 ms |
+| Echo server, 64 KiB there and back, 16 connections | 15,000 | |
+| `examples/notes`, 10 rows of the database, 16 connections | 18,000 | 0.1 ms |
+
+`python3 tests/load/measure.py --targets` measures these cases alone, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing.
+
+CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.

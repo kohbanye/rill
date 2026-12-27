@@ -177,6 +177,16 @@ class LoadTest(unittest.TestCase):
         self.server.process.send_signal(signal.SIGSTOP)
         self.assert_refuses(echo(0), "replies are missing")
 
+    def test_a_missed_target_is_told(self):
+        def runs(most, waits):
+            return [dict(case="notes, 10 rows", connections=16, server="a", per_second=most, rate=rate, p99=wait)
+                    for rate, wait in [(0, None), (9000, 500), *((14400, wait) for wait in waits)]]
+
+        for most, waits, is_met in ((18000, (90, 100, 900), True), (17999, (90, 90, 90), False), (20000, (90, 101, 101), False), (20000, (90, 90, None), False)):
+            self.assertEqual(measure.compare_with_targets(runs(most, waits)), is_met)
+        cases = {(case.name, case.connections) for case in measure.ECHOES + measure.NOTE_CASES}
+        self.assertLessEqual(set(measure.TARGETS), cases)
+
     def test_the_echo_server_answers_every_request(self):
         measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])
 
