@@ -58,20 +58,21 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 
 Only a run on `main` writes the Bazel cache. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
 
-`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `full_test.py` takes all places of a server, and then all its descriptors, and tests what becomes of further clients. `unproved_test.py` tests `tools/build-unproved.sh`, also with `tests/unfinished`, whose proof fails on purpose and which `bazel build //...` therefore leaves out. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notice_test.py` tests `examples/notice`, and compares its whole OpenAPI document with one that was checked against the schema of OpenAPI 3.2. If that document changes, check the new one too. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
+`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `full_test.py` takes all places of a server, and then all its descriptors, and tests what becomes of further clients. `unproved_test.py` tests `tools/build-unproved.sh`, also with `tests/unfinished`, whose proof fails on purpose and which `bazel build //...` therefore leaves out. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notice_test.py` tests `examples/notice`, and compares its whole OpenAPI document with one that was checked against the schema of OpenAPI 3.2. If that document changes, check the new one too. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. `deployment_test.py` runs `examples/configured` behind nginx and under systemd, with the settings that [deployment.md](deployment.md) shows. It leaves nginx out if there is none. The part for systemd installs a program and starts it as a service, so it runs only with `--as-root`, which is for a machine that is thrown away, as in CI. To run them:
 
 ```sh
-bazel build //tests/live/echo_server //examples/notes //examples/notice
+bazel build //tests/live/echo_server //examples/notes //examples/notice //examples/configured
 python3 tests/live/server_test.py
 python3 tests/live/full_test.py
 python3 tests/live/unproved_test.py
 python3 tests/live/notice_test.py
 python3 tests/live/notes_test.py
+python3 tests/live/deployment_test.py
 python3 tests/live/fuzz.py --seed 1 --streams 5000
 python3 tests/live/soak.py --minutes 3
 ```
 
-`tests/outside` is a Bazel module of its own that uses `rill_codec` and no other library but those below it (REQ-NFR-010). `bazel run //:outside` in that folder builds and checks its program. `bazel build //...` in the root folder leaves it out.
+`tests/outside` is a Bazel module of its own, with a program for each library of `packages/` that names no other one, so that Bazel brings only those below it (REQ-NFR-010). `tools/ci/outside.py` builds, checks and runs them, and fails unless each library has exactly one. `bazel build //...` in the root folder leaves it out.
 
 `soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. CI runs it for 3 minutes. Before a release, run it for 8 hours, once for each server:
 
@@ -82,12 +83,13 @@ python3 tests/live/soak.py --minutes 480 --notes
 
 It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both. It also fails if a v1 proof requirement that a `.rt` or `.antt` file cites has no wrong version in `tools/ci/wrong_versions.json`, unless `without_wrong_version` in `tools/ci/policy.json` gives a reason, and on a reason that isn't needed (REQ-VER-009).
 
 `policy.py` fails on:
 
 | Finding | Requirement |
 |---|---|
+| A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |

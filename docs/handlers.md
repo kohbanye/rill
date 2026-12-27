@@ -63,7 +63,7 @@ To change the rule, change it in both files. If they disagree, the build fails.
 
 ## 3. JSON
 
-The code of the conversions is derived, and the specification says which JSON they stand for. It lists the names of the fields in the order of the struct, each letter by letter, such as `[ b'p', b'r', b'i', b'c', b'e' ]`.
+The code of the conversions is derived, and the specification says which JSON they stand for. It lists the names of the fields in the order of the struct, each written as `ascii "price"`. That is a list of bytes, and a text with a character outside ASCII is refused there.
 
 ```antt
 order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦ None | Some fields ↦ order_from fields ]
@@ -169,8 +169,9 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | State that requests share | `examples/counter` |
 | A database, and texts in JSON | `examples/notes` |
 | Settings from the environment | `examples/configured` |
+| The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
 
 Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
 
-Two things are still harder than they should be, so REQ-DX-002 is met only in part: names are spelled letter by letter, and the shape of JSON is written by hand though its code is derived.
+REQ-DX-002 is met only in part: the shape of JSON is written by hand, though its code is derived.

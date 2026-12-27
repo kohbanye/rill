@@ -1,16 +1,18 @@
 from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌
 from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
 from Rattle.rill_db.specs.Inquiry use is_sending
+from Rattle.rill_db.specs.Opening use is_speaking, is_working
 from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Request, continue_response
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
 from Rattle.rill_http.specs.Interleaving use Finished
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
 from Rattle.rill_server.specs.Asides use AsidesOf
-from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on, in_line
+from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on, in_line, opens_on
 from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, longest_wait, reads_clock
 from Rattle.rill_server.specs.Link use Told
 from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, closing, is_late, next, peer_at, serving, waits
-from Rattle.rill_server.specs.Tending use Tended, IsGivenUp, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
+from Rattle.rill_server.specs.Tending use Tended, IsCutShort, IsGivenUp, is_entrance_tended, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
+from Rattle.rill_server.specs.Underway use Entrance
 from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_spec.specs.Descriptors use GivesNew
@@ -108,16 +110,39 @@ file_of_question open_one = open_one.inquiry.session.file
 -- The question's time limit is that of the link's calls.
 abbrev pub tended : (poller : ℕ) → (calls : List Exchange) → (asked_at : ℕ) → OpenQuestion → Tended
 tended poller calls asked_at open_one =
-  tended_since poller open_one.link.server.wait (file_of_question open_one) just_posed (drop asked_at calls)
+  tended_since true poller open_one.link.server.wait (file_of_question open_one) just_posed (drop asked_at calls)
 
--- What the server knows of each question that is open, by the call at which it was posed.
+-- What the server turns to the database for: a question that is open, or a connection that is being opened.
+pub data Errand : Type 0 where
+  for_question : OpenQuestion → Errand
+  for_entrance : Entrance → Errand
+
+-- @req REQ-HTTP-025
+-- The time for a connection that is being opened is counted once, for making it and the whole login.
+abbrev pub entered : (poller : ℕ) → (calls : List Exchange) → (opened_at : ℕ) → Entrance → Tended
+entered poller calls opened_at entrance =
+  tended_since false poller entrance.link.server.wait entrance.opening.file just_posed (drop opened_at calls)
+
+abbrev pub tended_for : (poller : ℕ) → (calls : List Exchange) → (begun_at : ℕ) → Errand → Tended
+tended_for poller calls begun_at (for_question open_one) = tended poller calls begun_at open_one
+tended_for poller calls begun_at (for_entrance entrance) = entered poller calls begun_at entrance
+
+-- What the server knows of each errand, by the call at which it was begun.
 abbrev pub Views : Type 0
-Views = (asked_at : ℕ) → OpenQuestion → Tended
+Views = (begun_at : ℕ) → Errand → Tended
+
+abbrev pub is_wait_among : (poller : ℕ) → List Exchange → Bool
+is_wait_among _ [] = false
+is_wait_among poller (call ∷ rest) = waits poller call || is_wait_among poller rest
+
+-- The server has waited since there were `made` calls.
+abbrev pub has_waited_since : (poller made : ℕ) → List Exchange → Bool
+has_waited_since poller made calls = is_wait_among poller (drop made calls)
 
 -- What the server knows is what the calls say, as long as the kernel gives no number that is still open. If it did, the calls on a
 -- client's socket could not be told from those on one to the database.
 abbrev pub AreTrue : (poller : ℕ) → (calls : List Exchange) → Views → Type 0
-AreTrue poller calls seen = GivesNew calls → (asked_at : ℕ) (open_one : OpenQuestion) → seen asked_at open_one ≡ tended poller calls asked_at open_one
+AreTrue poller calls seen = GivesNew calls → (begun_at : ℕ) (errand : Errand) → seen begun_at errand ≡ tended_for poller calls begun_at errand
 
 -- epoll is told of a question only once between two calls on its socket, or twice if the first call that tells it is the wrong one.
 abbrev pub may_arm_for : Views → Waiting_ones → (file : ℕ) → (adds sends : Bool) → Bool
@@ -126,7 +151,10 @@ may_arm_for seen (caller ∷ rest) file adds sends =
   elim caller.turned [
     asks_on asked_at open_one ↦
       eqb (file_of_question open_one) file && cond sends (is_sending open_one.inquiry) (not (is_sending open_one.inquiry))
-        && may_arm adds (seen asked_at open_one)
+        && may_arm adds (seen asked_at (for_question open_one))
+  | opens_on opened_at _ entrance ↦
+      eqb entrance.opening.file file && not (is_working entrance.opening) && cond sends (is_speaking entrance.opening) (not (is_speaking entrance.opening))
+        && may_arm adds (seen opened_at (for_entrance entrance))
   | _ ↦ false
   ] || may_arm_for seen rest file adds sends
 
@@ -134,17 +162,22 @@ abbrev pub first_left : Views → Waiting_ones → (now : ℕ) → ℕ
 first_left _ [] _ = longest_wait
 first_left seen (caller ∷ rest) now =
   elim caller.turned [
-    asks_on asked_at open_one ↦ min (silence_left open_one.link.server.wait now (seen asked_at open_one)) (first_left seen rest now)
+    asks_on asked_at open_one ↦ min (silence_left open_one.link.server.wait now (seen asked_at (for_question open_one))) (first_left seen rest now)
+  | opens_on opened_at _ entrance ↦
+      cond (is_working entrance.opening) 0 (min (silence_left entrance.link.server.wait now (seen opened_at (for_entrance entrance))) (first_left seen rest now))
   | _ ↦ first_left seen rest now
   ]
 
-abbrev pub AllTended : Views → Waiting_ones → Type 0
-AllTended _ [] = ⊤
-AllTended seen (caller ∷ rest) =
+abbrev pub AllTended : (poller : ℕ) → (calls : List Exchange) → Views → Waiting_ones → Type 0
+AllTended _ _ _ [] = ⊤
+AllTended poller calls seen (caller ∷ rest) =
   elim caller.turned [
-    asks_on asked_at open_one ↦ is_tended (is_sending open_one.inquiry) (seen asked_at open_one) ≡ true
+    asks_on asked_at open_one ↦ is_tended (is_sending open_one.inquiry) (seen asked_at (for_question open_one)) ≡ true
+  | opens_on opened_at worked_at entrance ↦
+      is_entrance_tended (is_working entrance.opening) (not (has_waited_since poller worked_at calls)) (is_speaking entrance.opening)
+        (seen opened_at (for_entrance entrance)) ≡ true
   | _ ↦ ⊤
-  ] × AllTended seen rest
+  ] × AllTended poller calls seen rest
 
 -- @req REQ-HTTP-025
 -- Requests are in line only while others have all the connections.
@@ -159,7 +192,7 @@ abbrev pub HasConnection : Stage → Place → Type 0
 HasConnection (serving server) place = (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
 HasConnection _ _ = ⊥
 
--- The database is asked for a request only while its client is there, as far as the server knows.
+-- A connection is opened, and the database is asked, for a request only while its client is there, as far as the server knows.
 abbrev pub MayPose : Stage → Place → Type 0
 MayPose (serving server) place =
   (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at) × (peer.is_spent ≡ false)
@@ -179,9 +212,9 @@ IsLinePresent stage (caller ∷ rest) =
 -- @req REQ-HTTP-025
 -- All is done for the requests that wait that has to be done before the server waits. It is done before the server reads the clock for
 -- that, since the application does nothing between that reading and the wait.
-abbrev pub HasTended : (links : List Link) → Views → Stage → Waiting_ones → (free : List Link) → Type 0
-HasTended links seen stage callers free =
-  IsLineHeld links free callers × IsLinePresent stage callers × AllTended seen callers
+abbrev pub HasTended : (links : List Link) → (calls : List Exchange) → Views → Stage → Waiting_ones → (free : List Link) → Type 0
+HasTended links calls seen stage callers free =
+  IsLineHeld links free callers × IsLinePresent stage callers × AllTended (poller_of stage) calls seen callers
 
 abbrev pub tasks_of : Views → Waiting_ones → Tasks
 tasks_of seen callers =
@@ -222,13 +255,21 @@ rules_of config links = record {
   Calls = λ callers finished free calls stage call later.
     (next config (length calls) stage call ≡ Some later)
       × ((seen : Views) × AreTrue (poller_of stage) calls seen × Permits (service_from config (tasks_of seen callers) finished) stage call
-        × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended links seen stage callers free))
+        × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended links calls seen stage callers free))
       × (links ≡ [] → callers ≡ []) × (IsStopping stage → callers ≡ []);
   MayBegin = λ callers finished stage place request. IsNextOn config callers finished stage place request × (links ≡ [] → callers ≡ []);
   MayAct = IsAwake;
   MayListen = λ calls stage asked_at open_one. GivesNew calls → may_listen (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MaySend = λ calls stage asked_at open_one. GivesNew calls → may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MayGiveUp = λ calls stage asked_at open_one reason. GivesNew calls → IsGivenUp (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) reason;
+  MayHearEntrance = λ calls stage opened_at entrance.
+    (is_working entrance.opening ≡ false) × (GivesNew calls → may_listen (is_speaking entrance.opening) (entered (poller_of stage) calls opened_at entrance) ≡ true);
+  MayTellEntrance = λ calls stage opened_at entrance. GivesNew calls → may_send (entered (poller_of stage) calls opened_at entrance) ≡ true;
+  MayCutEntrance = λ calls stage opened_at entrance reason.
+    GivesNew calls → IsCutShort (is_working entrance.opening) (is_speaking entrance.opening) (entered (poller_of stage) calls opened_at entrance) reason;
+  MayWork = λ calls stage opened_at worked_at entrance.
+    (has_waited_since (poller_of stage) worked_at calls ≡ true) × (GivesNew calls → (entered (poller_of stage) calls opened_at entrance).is_due ≡ false);
+  has_waited = λ stage call. waits (poller_of stage) call;
   MayPose = MayPose;
   HasLeft = HasLeft;
   IsStopping = IsStopping;

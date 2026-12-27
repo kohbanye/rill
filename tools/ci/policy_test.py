@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
+"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
 import json
 import os
 import re
@@ -11,7 +11,7 @@ from unittest import mock
 
 import policy
 
-POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "must_run": {}, "layers": [["low"], ["middle", "other"], ["high"]]}
+POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "without_contract": {}, "must_run": {}, "layers": [["low"], ["middle", "other"], ["high"]]}
 
 
 class PolicyTest(unittest.TestCase):
@@ -68,6 +68,49 @@ class PolicyTest(unittest.TestCase):
                 passing=['extern "Rattle" fn a() {}', 'extern\n"Rattle" fn a() {}', "// extern", "external();", "r#extern: bool,"],
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
+
+    def test_finds_public_functions_without_a_contract(self):
+        self.check(
+            policy.contract_problems, "packages/low/src/a.rt",
+            passing=[
+                "pub fn a() ensures { x } {}", "pub fn a()\n    ensures named { x }\n{\n}", "pub fn a() -> [[u8; 2]; 3] ensures { x } {}",
+                "pub fn a(b: [u8; 2])\n    requires { { x } }\n    ensures { y }\n{\n}", "pub fn a() ghost b: { x } always c { y } {}",
+                "fn a() {}", "pub(crate) fn a() {}", "// pub fn a() {}", "trait A {\n    fn a();\n}", "impl A for B {\n    fn a() {}\n}",
+                "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
+                "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
+                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
+            ],
+            failing=[
+                "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
+                "pub fn a() panics_only_if { x } {}", "pub fn a() {}\npub fn b() ensures { x } {}", "pub const unsafe fn a() {}", 'pub extern "Rattle" fn a() {}',
+                "#[inline] pub fn r#a() {}", "pub fn a(spec: &[u8]) -> usize {}", "pub fn a(r#always: u8) {}", "pub fn $name() {}", "pub async fn a() canceled { x } {}", "pub fn a() spec defaults { x } {}",
+                "pub trait A {\n    fn a()\n        ensures {\n            x -- }\n        };\n    fn b();\n}",
+                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
+                'const A: &[u8] = br#"{"b\\"}"#;\npub fn a() {}\nconst B: &str = "";', "#[c] pub trait A {\n    fn a();\n}", "pub trait A {} pub trait B { fn a(); }", '#[doc = "https://a"] pub fn a() {}',
+                "impl A for B {} // c\npub trait A {\n    fn a();\n}", "impl A for B { const C: char = '}'; }\npub trait A {\n    fn a();\n}", "impl A { pub fn a() {} }", "pub trait A {\n    fn a();\n    fn b() ensures { x };\n}",
+                "pub trait A: B {\n    ghost b: { x };\n    fn a() {\n    }\n}", "macro_rules! A {\n    () => {\n        pub fn a() {}\n    };\n}",
+            ],
+        )
+
+    def test_looks_at_all_sources_of_a_library(self):
+        self.check(policy.contract_problems, "packages/low/src/a.rs", passing=["fn a() {}"], failing=["pub fn a() {}"])
+        for path in ("packages/low/tests/a/src/lib.rt", "packages/a.rs"):
+            self.check(policy.contract_problems, path, passing=["pub fn a() {}"])
+
+    def test_allows_only_the_exceptions_that_it_lists(self):
+        listed = {"packages/low/src/a.rt, A::a": "a reason"}
+        with mock.patch.dict(POLICY, without_contract=listed):
+            self.check(
+                policy.contract_problems, "packages/low/src/a.rt",
+                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
+                failing=["", "impl A {\n    pub fn a() ensures { x } {}\n}", "impl A {\n    pub fn a() {}\n    pub fn b() {}\n}",
+                         "impl A {\n    pub fn a() {}\n}\nmod b {\n    impl A {\n        pub fn a() {}\n    }\n}"],
+            )
+
+    def test_wants_a_reason_for_an_exception(self):
+        for reason in (None, "", " "):
+            with mock.patch.dict(POLICY, without_contract={"packages/low/src/a.rt, a": reason}):
+                self.check(policy.contract_problems, "packages/low/src/a.rt", failing=["pub fn a() {}"])
 
     def test_checks_the_arguments_of_rules(self):
         self.check(
@@ -249,19 +292,25 @@ class ChecksTest(WorkflowTest):
         for commands in self.must_run[self.name].values():
             for command in commands:
                 step = "        run: {}\n".format(command)
-                self.assertEqual(self.problems_after(step, step), [])
+                for same in (step, step + "  # a\n", step + "\n# a\n        # b\n"):
+                    self.assertEqual(self.problems_after(step, same), [], same)
                 named = re.search(r"      - (name: .*\n){}".format(re.escape(step)), self.text)
                 for first in ("if: false", "continue-on-error: true"):
                     self.assertNotEqual(self.problems_after(named[0], "      - {}\n        {}{}".format(first, named[1], step)), [], first)
                 for new in (
                     step + "\n        if: false\n", "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
-                    step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
+                    step + "  # a\n        if: false\n", step + "# a\n\n      # b\n        if: false\n", step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
                 ):
                     self.assertNotEqual(self.problems_after(step, new), [], new)
 
     def test_misses_the_job_that_collects_the_results(self):
+        verify, needs = re.search(r"^(  verify:\n(?:    .*\n)*?    needs: )\[(.*)\]\n", self.text, re.M).groups()
+        others = needs.split(", ")
+        for left_out in others:
+            fewer = ", ".join(job for job in others if job != left_out)
+            self.assertNotEqual(self.problems_after("{}[{}]\n".format(verify, needs), "{}[{}]\n".format(verify, fewer)), [], left_out)
         for old, new in (
-            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), (", wrong-3]", "]"), ("[policy, build,", "[build,"), ("|| exit 1", "|| true"),
+            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), ("|| exit 1", "|| true"),
             ("name: Verify (bazel build and test)", "name: Verify"), ("  verify:\n", "  other:\n    runs-on: ubuntu-26.04\n  verify:\n"),
             ('for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n', 'for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n    continue-on-error: true\n'),
         ):
