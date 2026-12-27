@@ -178,6 +178,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | Parts of the path as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
 | A database, and texts in JSON | `examples/notes` |
+| Rows of a database that only one principal may see | `tests/letters` |
 | Settings from the environment | `examples/configured` |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |

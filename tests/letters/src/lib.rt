@@ -1,0 +1,230 @@
+//! Letters in the table `letter` of a PostgreSQL database, for whoever is signed in. `GET /letters/{code}` gives a letter as JSON to its
+//! reader, and to nobody else: another gets the same 404 as for a letter that isn't there. The table is made by `CREATE TABLE letter
+//! (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL, CHECK (octet_length(code) + octet_length(reader) +
+//! octet_length(text) < 100000))`. A letter that is longer than the `most` of the database's `Server`, by default 16 MiB, gives a 503 also
+//! to somebody else, who can tell from it that there is one. So `most` has to have room for the longest row. How clients sign in is for the
+//! program to say, as the `Access` of the group. `examples/notice` has one, and `examples/notes` a `main` for routes that ask a database.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::{select_by, typed, QueryFailure, Table};
+#[cfg(test)]
+use rill_db::{query::Rows, Column};
+use rill_db::query::Answer;
+use rill_http::{Request, Step};
+#[cfg(test)]
+use rill_http::{consult, Field, Reply, RequestHead, Source};
+use rill_server::{AskFailure, Question, Told};
+use rill_web::{Access, Extract, Failure, IntoReply, Json, Path, Status};
+use rill_web::asking::Protected;
+#[cfg(test)]
+use rill_web::{asking::{Behind, Router, Secured}, End};
+use std::marker::PhantomData;
+
+/// @req REQ-DB-003, REQ-CODEC-006
+#[derive(Drop, rill_db::Row, rill_codec::ToJson)]
+pub struct Letter {
+    pub code: String,
+    pub reader: String,
+    pub text: String,
+}
+
+impl Table for Letter {
+    ghost name = { specs.letter_table };
+    ghost sound = { refl };
+
+    fn name() -> &'static str {
+        "letter"
+    }
+}
+
+/// Why a client doesn't get a letter.
+#[derive(Drop)]
+pub enum Refused {
+    /// There is none, or it is for somebody else.
+    Missing,
+    Unavailable,
+}
+
+impl Failure for Refused {
+    ghost status_of = { specs.status_of };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            Refused::Missing => Status::not_found(),
+            Refused::Unavailable => Status::service_unavailable(),
+        }
+    }
+}
+
+/// What the reply needs once the database has answered. Its field is private, so only `begin` makes one.
+#[derive(Drop)]
+pub struct Reading {
+    code: String,
+    reader: String,
+}
+
+/// Gives a letter to its reader. Whose it is stands in the database, so the policy can't tell before the question.
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[derive_where(Drop)]
+pub struct Read<A> {
+    pub access: PhantomData<A>,
+}
+
+impl<J, A: Access<Principal = String, Operation = ()>> Protected<J, Question, Told> for Read<A> {
+    type Access = A;
+    type Waiting = Reading;
+
+    ghost operation = { λ _. tt };
+    ghost reads = { 1 };
+    ghost moves = { λ _ _. specs.reads_letter };
+    ghost waits = { λ _ _ who captures. specs.reading_waits who captures };
+
+    fn reads() -> usize {
+        1
+    }
+
+    fn operation(&self) {}
+
+    fn begin(&self, journal: &mut J, control: &A, who: &String, captures: &[Vec<u8>], request: &Request) -> Step<Question, Reading> {
+        match Path::<String>::extract(captures, request) {
+            Err(_) => Step::Replies(Status::bad_request().into_reply()),
+            Ok(Path(code)) => {
+                let question = Question { statement: select_by::<Letter, String>("code", code.clone()), limit: 1 };
+                Step::Asks(question, Reading { code, reader: who.clone() })
+            }
+        }
+    }
+
+    fn resume(&self, journal: &mut J, control: &A, waiting: Reading, told: Told) -> Step<Question, Reading> {
+        Step::Replies(letter_for(waiting.code.as_bytes(), waiting.reader.as_bytes(), told).into_reply())
+    }
+}
+
+fn letter_for(code: &[u8], reader: &[u8], told: Told) -> Result<Json<Letter>, Refused>
+    ensures { result ≡ specs.letter_for code.now reader.now told }
+{
+    match told {
+        Ok((Answer::Table(rows), _)) => match typed::<Letter>(rows.columns.as_slice(), rows.rows) {
+            Err(_) => Err(Refused::Unavailable),
+            Ok(letters) => match letters.into_iter().next() {
+                None => Err(Refused::Missing),
+                Some(letter) => {
+                    let is_theirs = letter.code.as_bytes() == code && letter.reader.as_bytes() == reader;
+                    if is_theirs { Ok(Json(letter)) } else { Err(Refused::Missing) }
+                }
+            },
+        },
+        Err(AskFailure::Failed(QueryFailure::NotSent)) => Err(Refused::Missing),
+        _ => Err(Refused::Unavailable),
+    }
+}
+
+#[cfg(test)]
+fn owned(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(text);
+    bytes
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Keys;
+
+#[cfg(test)]
+impl Access for Keys {
+    type Principal = String;
+    type Operation = ();
+
+    ghost authenticated = { λ _ head. specs.signed_in head };
+    ghost permits = { λ _ _ _ _ _. true };
+    ghost challenge = { λ _ _. specs.key_wanted };
+    ghost denial = { λ _ _ _. None };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<String> {
+        let (field, _) = head.fields.split_first()?;
+        let is_first = field.value.as_slice() == b"Bearer a";
+        if is_first {
+            return Some(String::from("Aiko"));
+        }
+        let is_second = field.value.as_slice() == b"Bearer b";
+        if is_second { Some(String::from("Ben")) } else { None }
+    }
+
+    fn permits(&self, who: &String, operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
+        true
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        owned(b"Bearer realm=\"letters\"")
+    }
+
+    fn denial(&self, who: &String, request: &Request) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// A database with one letter, to Aiko, that counts what it is asked.
+#[cfg(test)]
+#[derive(Drop)]
+struct Shelf {
+    asked: u64,
+    is_there: bool,
+}
+
+#[cfg(test)]
+impl Source<Question, Told> for Shelf {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: Question) -> Told {
+        self.asked = self.asked.wrapping_add(1);
+        let mut columns = Vec::new();
+        for name in ["code", "reader", "text"] {
+            columns.push(Column { name: String::from(name).into_bytes(), type_id: 25 });
+        }
+        let mut rows = Vec::new();
+        if self.is_there {
+            let mut row = Vec::new();
+            for value in ["x1", "Aiko", "Hello"] {
+                row.push(Some(String::from(value).into_bytes()));
+            }
+            rows.push(row);
+        }
+        Ok((Answer::Table(Rows { columns, rows, tag: Vec::new(), is_cut: false }), rill_db::Status::Idle))
+    }
+}
+
+#[cfg(test)]
+fn reply_to(key: &[u8], target: &[u8], shelf: &mut Shelf) -> Option<Reply>
+    requires { specs.is_field (specs.signing_in key.now) ≡ true }
+    requires target { specs.is_target target.now ≡ true }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(b"Authorization"), value: owned(key) });
+    let head = RequestHead { method: owned(b"GET"), target: owned(target), major: 1, minor: 1, fields };
+    let group = Secured::get(b"/letters/{code}", Read { access: PhantomData }, End);
+    consult(&Router::new(Behind::new(Keys, group, End)), &mut (), &Request { head, body: Vec::new() }, shelf, 1)
+}
+
+/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[test]
+fn gives_a_letter_to_its_reader_only()
+    panics_only_if { ⊤ }
+{
+    let mut shelf = Shelf { asked: 0, is_there: true };
+    assert!(matches!(reply_to(b"Bearer c", b"/letters/x1", &mut shelf), Some(reply) if reply.head.status == 401));
+    assert!(shelf.asked == 0);
+    assert!(matches!(reply_to(b"Bearer a", b"/letters/x1", &mut shelf), Some(reply) if reply.head.status == 200
+        && reply.body.as_slice() == b"{\"code\":\"x1\",\"reader\":\"Aiko\",\"text\":\"Hello\"}"));
+    let refused = reply_to(b"Bearer b", b"/letters/x1", &mut shelf);
+    let missing = reply_to(b"Bearer b", b"/letters/x1", &mut Shelf { asked: 0, is_there: false });
+    assert!(matches!((refused, missing), (Some(refused), Some(missing)) if refused.head.status == 404
+        && missing.head.status == 404 && refused.body.is_empty() && missing.body.is_empty()));
+    assert!(matches!(reply_to(b"Bearer a", b"/letters/x2", &mut shelf), Some(reply) if reply.head.status == 404));
+    assert!(shelf.asked == 3);
+}
