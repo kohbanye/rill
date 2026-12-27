@@ -12,6 +12,7 @@ mod logging;
 mod metrics;
 mod middleware;
 mod openapi;
+mod precondition;
 mod probes;
 mod record;
 mod reply;
@@ -28,6 +29,7 @@ pub use extract::{Answer, Body, Extract, FromHead, Number, Path, Query, Text, Tr
 pub use form::Form;
 pub use header::{single, FromHeader, Header};
 pub use json::Json;
+pub use precondition::{Current, EntityTag, Precondition, Unmet};
 pub use probes::{probes, Check, Health, Ready};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{pattern, End, Handle, Route, Router, Routes, Segment};
@@ -193,24 +195,20 @@ impl<J> Respond<J> for Plain {
 }
 
 #[cfg(test)]
-fn named(name: &[u8], value: &[u8]) -> Field {
-    let mut owned_name = Vec::new();
-    owned_name.extend_from_slice(name);
-    let mut owned_value = Vec::new();
-    owned_value.extend_from_slice(value);
-    Field { name: owned_name, value: owned_value }
+fn named(name: &[u8], value: &[u8]) -> Field
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    ensures { result ≡ specs.field name.now value.now }
+{
+    Field { name: router::owned(name), value: router::owned(value) }
 }
 
 #[cfg(test)]
-fn request(method: &[u8], target: &[u8]) -> Request {
-    let mut owned_method = Vec::new();
-    owned_method.extend_from_slice(method);
-    let mut owned_target = Vec::new();
-    owned_target.extend_from_slice(target);
-    Request {
-        head: RequestHead { method: owned_method, target: owned_target, major: 1, minor: 1, fields: Vec::new() },
-        body: Vec::new(),
-    }
+fn request(method: &[u8], target: &[u8]) -> Request
+    requires { specs.is_request_head (specs.request_head method.now target.now 1 1 []) ≡ true }
+    ensures { result ≡ record { head = specs.request_head method.now target.now 1 1 []; body = [] } }
+{
+    let head = RequestHead { method: router::owned(method), target: router::owned(target), major: 1, minor: 1, fields: Vec::new() };
+    Request { head, body: Vec::new() }
 }
 
 /// @req REQ-WEB-001, REQ-WEB-003, REQ-WEB-017
@@ -440,21 +438,13 @@ fn guards_answer_401_403_or_the_handler()
     assert!(anonymous.head.status == 401 && anonymous.head.fields.len() == 2);
     assert!(anonymous.head.fields[0].value.as_slice() == b"Bearer realm=\"rill\"");
     let mut asked = request(b"GET", b"/me");
-    let mut name = Vec::new();
-    name.extend_from_slice(b"Authorization");
-    let mut key = Vec::new();
-    key.extend_from_slice(b"Bearer s3cret");
-    asked.head.fields.push(Field { name, value: key });
+    asked.head.fields.push(named(b"Authorization", b"Bearer s3cret"));
     assert!(last == 99);
     assert!(guard.handle(&mut last, &[], &asked).head.status == 204);
     assert!(last != 99);
     last = 99;
     let mut elsewhere = request(b"GET", b"/me");
-    let mut other = Vec::new();
-    other.extend_from_slice(b"X-Test");
-    let mut copied = Vec::new();
-    copied.extend_from_slice(b"Bearer s3cret");
-    elsewhere.head.fields.push(Field { name: other, value: copied });
+    elsewhere.head.fields.push(named(b"X-Test", b"Bearer s3cret"));
     assert!(guard.handle(&mut last, &[], &elsewhere).head.status == 401);
     asked.head.method = Vec::new();
     asked.head.method.extend_from_slice(b"POST");
@@ -516,7 +506,7 @@ fn logs_a_line_for_each_reply()
     let _ = service.respond(&mut logs, &request(b"GET", b"/a%20b"));
     let _ = service.respond(&mut logs, &request(b"OPTIONS", b"http://rill.test"));
     let _ = service.respond(&mut logs, &request(b"OPTIONS", b"http://rill.test/"));
-    let _ = service.respond(&mut logs, &request(b"G\"\n", b"/\\"));
+    let _ = service.respond(&mut logs, &request(b"G%'", b"/\\\""));
     let lines = logs.log.take();
     assert!(
         lines.as_slice()
@@ -524,7 +514,7 @@ fn logs_a_line_for_each_reply()
 {\"method\":\"GET\",\"path\":\"/a%20b\",\"status\":204,\"content_length\":0}\n\
 {\"method\":\"OPTIONS\",\"path\":\"*\",\"status\":204,\"content_length\":0}\n\
 {\"method\":\"OPTIONS\",\"path\":\"/\",\"status\":204,\"content_length\":0}\n\
-{\"method\":\"G%22%0A\",\"path\":\"/%5C\",\"status\":204,\"content_length\":0}\n"
+{\"method\":\"G%'\",\"path\":\"/%5C%22\",\"status\":204,\"content_length\":0}\n"
     );
     assert!(logs.log.take().len() == 0);
 }
@@ -917,7 +907,9 @@ impl rill_codec::FromJson for Age {
 }
 
 #[cfg(test)]
-fn status_of_json(media_type: &[u8], body: &[u8]) -> u16 {
+fn status_of_json(media_type: &[u8], body: &[u8]) -> u16
+    requires { specs.is_field_value media_type.now ≡ true }
+{
     let mut asked = request(b"POST", b"/ages");
     asked.head.fields.push(named(b"Content-Type", media_type));
     asked.body.extend_from_slice(body);
@@ -953,6 +945,61 @@ fn reads_a_json_argument()
     assert!(rejection.head.status == 415 && rejection.head.fields[0].name.as_slice() == b"Accept-Encoding");
 }
 
+#[cfg(test)]
+fn statuses_with_range(method: &[u8], media_type: &[u8], name: &[u8], range: &[u8]) -> (u16, u16, u16)
+    requires { specs.is_token method.now ≡ true }
+    requires { specs.is_field_value media_type.now ≡ true }
+    requires { specs.is_field (specs.field name.now range.now) ≡ true }
+{
+    let mut asked = request(method, b"/ages");
+    asked.head.fields.push(named(b"Content-Type", media_type));
+    asked.head.fields.push(named(name, range));
+    asked.body.extend_from_slice(b"42");
+    let json = match <Json<Age>>::extract(&[], &asked) {
+        Err(rejection) => rejection.head.status,
+        Ok(_) => 200,
+    };
+    let form = match <Form<Only>>::extract(&[], &asked) {
+        Err(rejection) => rejection.head.status,
+        Ok(_) => 200,
+    };
+    let body = match <Body>::extract(&[], &asked) {
+        Err(rejection) => rejection.head.status,
+        Ok(_) => 200,
+    };
+    (json, form, body)
+}
+
+/// @req REQ-WEB-024
+#[test]
+fn refuses_a_part_of_a_resource()
+    panics_only_if { ⊤ }
+{
+    let json: &[u8] = b"application/json";
+    let form: &[u8] = b"application/x-www-form-urlencoded";
+    assert!(matches!(statuses_with_range(b"PUT", json, b"Content-Range", b"bytes 0-1/4"), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"PUT", json, b"Content-Range", b"bytes 9-1/4"), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"PUT", json, b"Content-Range", b"parts"), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"PUT", json, b"Content-Range", b""), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"PUT", form, b"CONTENT-RANGE", b"bytes 0-1/4"), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"PUT", b"text/plain", b"content-range", b"bytes 0-1/4"), (400, 400, 400)));
+    assert!(matches!(statuses_with_range(b"POST", json, b"Content-Range", b"bytes 0-1/4"), (200, 415, 200)));
+    assert!(matches!(statuses_with_range(b"PATCH", json, b"Content-Range", b"bytes 0-1/4"), (200, 415, 200)));
+    assert!(matches!(statuses_with_range(b"DELETE", json, b"Content-Range", b"bytes 0-1/4"), (200, 415, 200)));
+    assert!(matches!(statuses_with_range(b"put", json, b"Content-Range", b"bytes 0-1/4"), (200, 415, 200)));
+    assert!(matches!(statuses_with_range(b"PUT", json, b"Range", b"bytes=0-1"), (200, 415, 200)));
+    let mut asked = request(b"PUT", b"/sums/1");
+    asked.head.fields.push(named(b"Content-Type", b"application/json"));
+    asked.body.extend_from_slice(b"[1]");
+    let router = Router::<(), _>::new(Route::put(b"/sums/{day}", With(Sum), End));
+    let asking = asking::Router::<(), u64, u64, _>::new(asking::Route::put(b"/sums/{day}", asking::AtOnce(With(Sum)), End));
+    assert!(router.respond(&mut (), &asked).head.status == 204);
+    assert!(matches!(consult(&asking, &mut (), &asked, &mut Doubling(0), 0), Some(reply) if reply.head.status == 204));
+    asked.head.fields.push(named(b"Content-Range", b"bytes 0-1/4"));
+    assert!(router.respond(&mut (), &asked).head.status == 400);
+    assert!(matches!(consult(&asking, &mut (), &asked, &mut Doubling(0), 0), Some(reply) if reply.head.status == 400));
+}
+
 /// The text of a form's only pair.
 #[cfg(test)]
 #[derive(Drop)]
@@ -979,7 +1026,9 @@ impl rill_codec::FromForm for Only {
 }
 
 #[cfg(test)]
-fn status_of_form(media_type: &[u8], body: &[u8]) -> u16 {
+fn status_of_form(media_type: &[u8], body: &[u8]) -> u16
+    requires { specs.is_field_value media_type.now ≡ true }
+{
     let mut asked = request(b"POST", b"/notes");
     asked.head.fields.push(named(b"Content-Type", media_type));
     asked.body.extend_from_slice(body);
@@ -1015,6 +1064,15 @@ fn reads_a_form_argument()
     assert!(rejection.head.status == 415 && rejection.head.fields[0].name.as_slice() == b"Accept-Encoding");
 }
 
+#[cfg(test)]
+fn query_then(more: &[u8]) -> Request
+    requires { specs.all specs.is_vchar more.now ≡ true }
+{
+    let mut target = router::owned(b"/notes?q=a+b");
+    target.extend_from_slice(more);
+    request(b"GET", target.as_slice())
+}
+
 /// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-020
 #[test]
 fn reads_a_typed_query()
@@ -1022,16 +1080,10 @@ fn reads_a_typed_query()
 {
     let Ok(Query(Only(text))) = <Query<Only>>::extract(&[], &request(b"GET", b"/notes?q=a+b")) else { panic!() };
     assert!(text.as_slice() == b"a b");
-    let mut target = Vec::new();
-    target.extend_from_slice(b"/notes?q=a+b");
-    for _ in 0..999 {
-        target.push(b'&');
-    }
-    assert!(<Query<Only>>::extract(&[], &request(b"GET", target.as_slice())).is_ok());
-    target.push(b'&');
-    for target in [b"/notes".as_slice(), b"/notes?q=a&q=b", target.as_slice()] {
-        assert!(matches!(<Query<Only>>::extract(&[], &request(b"GET", target)), Err(rejection) if rejection.head.status == 400));
-    }
+    assert!(<Query<Only>>::extract(&[], &query_then(&[b'&'; 999])).is_ok());
+    assert!(matches!(<Query<Only>>::extract(&[], &request(b"GET", b"/notes")), Err(rejection) if rejection.head.status == 400));
+    assert!(matches!(<Query<Only>>::extract(&[], &request(b"GET", b"/notes?q=a&q=b")), Err(rejection) if rejection.head.status == 400));
+    assert!(matches!(<Query<Only>>::extract(&[], &query_then(&[b'&'; 1000])), Err(rejection) if rejection.head.status == 400));
 }
 
 #[cfg(test)]
@@ -1291,4 +1343,172 @@ fn logs_the_reply_of_a_handler_that_asks()
     assert!(matches!(reply, Some(reply) if reply.head.status == 200));
     let lines = logs.log.take();
     assert!(lines.starts_with(b"{\"method\":\"GET\",\"path\":\"/double/21\",\"status\":200,"));
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Kept(Current);
+
+#[cfg(test)]
+impl Model for Kept {
+    ghost Value = { specs.Current };
+    ghost Kept = { λ current. current };
+}
+
+#[cfg(test)]
+impl Answer for Kept {
+    type Input = (Precondition, Body);
+    type Output = Result<Status, Unmet>;
+
+    ghost outputs = {
+        λ current input _ output.
+          output ≡ elim (specs.precondition_check input.0 current) [ Ok _ ↦ Ok 204 | Err unmet ↦ Err unmet ]
+    };
+
+    fn answer(&self, input: (Precondition, Body), request: &Request) -> Result<Status, Unmet> {
+        match input.0.check(&self.0) {
+            Err(unmet) => Err(unmet),
+            Ok(()) => Ok(Status::no_content()),
+        }
+    }
+}
+
+#[cfg(test)]
+fn put(current: Current, asked: &Request) -> u16
+    panics_only_if { ⊤ }
+{
+    let route = Route::put(b"/note", With(Kept(current)), End);
+    Router::new(route).respond(&mut (), asked).head.status
+}
+
+#[cfg(test)]
+fn put_with(current: Current, name: &[u8], value: &[u8]) -> u16
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    panics_only_if { ⊤ }
+{
+    let mut asked = request(b"PUT", b"/note");
+    asked.head.fields.push(named(name, value));
+    put(current, &asked)
+}
+
+#[cfg(test)]
+fn tagged(opaque: &[u8]) -> Current {
+    match EntityTag::strong(router::owned(opaque)) {
+        None => Current::Untagged,
+        Some(tag) => Current::Tagged(tag),
+    }
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn changes_only_the_version_that_the_client_saw()
+    panics_only_if { ⊤ }
+{
+    assert!(put_with(tagged(b"a"), b"If-Match", b"\"a\"") == 204);
+    assert!(put_with(tagged(b"b"), b"If-Match", b"\"a\"") == 412);
+    let mut twice = request(b"PUT", b"/note");
+    twice.head.fields.push(named(b"if-match", b"\"a\""));
+    twice.head.fields.push(named(b"if-match", b"\"c\" ,, \"b\""));
+    assert!(put(tagged(b"b"), &twice) == 204);
+    assert!(put_with(tagged(b"a,b"), b"If-Match", b"\"a,b\"") == 204);
+    assert!(put_with(tagged(b"a"), b"If-Match", b"W/\"a\"") == 412);
+    assert!(put_with(Current::Missing, b"If-Match", b"*") == 412);
+    assert!(put_with(Current::Untagged, b"If-Match", b"*") == 204);
+    assert!(put_with(tagged(b"a"), b"If-Match", b"a") == 400);
+    assert!(put_with(tagged(b"a"), b"X-Other", b"\"b\"") == 204);
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn creates_only_what_is_not_there()
+    panics_only_if { ⊤ }
+{
+    assert!(put_with(Current::Missing, b"If-None-Match", b"*") == 204);
+    assert!(put_with(Current::Untagged, b"If-None-Match", b"*") == 412);
+    assert!(put_with(tagged(b"a"), b"If-None-Match", b"W/\"a\"") == 412);
+    assert!(put_with(tagged(b"a"), b"If-None-Match", b"\"b\"") == 204);
+    let mut twice = request(b"PUT", b"/note");
+    twice.head.fields.push(named(b"If-None-Match", b"*"));
+    twice.head.fields.push(named(b"If-None-Match", b"*"));
+    assert!(put(Current::Missing, &twice) == 400);
+
+    let mut asked = request(b"GET", b"/note");
+    asked.head.fields.push(named(b"If-None-Match", b"\"a\""));
+    match Precondition::extract(&[], &asked) {
+        Err(_) => assert!(false),
+        Ok(precondition) => assert!(precondition.check(&tagged(b"a")).is_ok()),
+    }
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn writes_entity_tags()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(EntityTag::weak(router::owned(b"v1")), Some(tag) if tag.text().as_slice() == b"W/\"v1\""));
+    assert!(matches!(EntityTag::strong(router::owned(b"v1")), Some(tag) if tag.text().as_slice() == b"\"v1\""));
+    assert!(EntityTag::strong(router::owned(b"v 1")).is_none());
+    assert!(EntityTag::weak(router::owned(b"\"")).is_none());
+}
+
+/// @req REQ-WEB-007, REQ-WEB-025
+#[test]
+fn says_why_a_precondition_refuses()
+    panics_only_if { ⊤ }
+{
+    let reply = Unmet::ConditionFalse.status().into_reply();
+    assert!(reply.head.status == 412 && reply.head.reason.as_slice() == b"Precondition Failed");
+}
+
+#[cfg(test)]
+fn has_only_no_store(reply: &Reply) -> bool
+    panics_only_if { ⊤ }
+{
+    let mut has_no_store = false;
+    for field in reply.head.fields.as_slice() {
+        if field.name.as_slice() == b"Cache-Control" && field.value.as_slice() == b"no-store" {
+            has_no_store = true;
+        } else if field.name.as_slice() != b"WWW-Authenticate" {
+            return false;
+        }
+    }
+    has_no_store
+}
+
+#[cfg(test)]
+fn guard_keeps_from_caches(method: &[u8], key: &[u8], status: u16) -> bool
+    requires { specs.is_token method.now ≡ true }
+    requires { specs.is_field_value key.now ≡ true }
+    panics_only_if { ⊤ }
+{
+    let mut asked = request(method, b"/me");
+    asked.head.fields.push(named(b"Authorization", key));
+    let reply = Guard::new(Keys, Whoami).handle(&mut 0, &[], &asked);
+    reply.head.status == status && has_only_no_store(&reply)
+}
+
+#[cfg(test)]
+fn asking_guard_keeps_from_caches(method: &[u8], key: &[u8], status: u16) -> bool
+    requires { specs.is_token method.now ≡ true }
+    requires { specs.is_field_value key.now ≡ true }
+    panics_only_if { ⊤ }
+{
+    let mut asked = request(method, b"/me");
+    asked.head.fields.push(named(b"Authorization", key));
+    let posted = asking::Route::post(b"/me", asking::Guard::new(Keys, Known), End);
+    let router = asking::Router::new(asking::Route::get(b"/me", asking::Guard::new(Keys, Known), posted));
+    match consult(&router, &mut 0, &asked, &mut Doubling(0), 1) {
+        None => false,
+        Some(reply) => reply.head.status == status && has_only_no_store(&reply),
+    }
+}
+
+/// @req REQ-WEB-027
+#[test]
+fn no_reply_of_a_guard_is_for_a_cache()
+    panics_only_if { ⊤ }
+{
+    assert!(guard_keeps_from_caches(b"GET", b"", 401) && asking_guard_keeps_from_caches(b"GET", b"", 401));
+    assert!(guard_keeps_from_caches(b"POST", b"Bearer s3cret", 403) && asking_guard_keeps_from_caches(b"POST", b"Bearer s3cret", 403));
+    assert!(guard_keeps_from_caches(b"GET", b"Bearer s3cret", 204) && asking_guard_keeps_from_caches(b"GET", b"Bearer s3cret", 204));
 }

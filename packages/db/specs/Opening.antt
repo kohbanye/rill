@@ -1,0 +1,321 @@
+-- @req REQ-DB-001
+-- A connection that is made and logged in on a step at a time, so that a program can do something else while it waits for the server.
+-- Where it stands is told by the bytes that came and went on its own socket, whatever other calls the program made in between.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Text.Str use is_utf8
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, eqb, false, leb, length, not, pos, true, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleDenotation.Platform use SystemRequest
+from RattleIntegers.Integer use negsuc, ℤ
+from Rattle.std.specs.System.Io use Exchange, Reads, Writes, bytes_read, bytes_written
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.rill_db.specs.Hmac use hmac, iterated
+from Rattle.rill_db.specs.Inquiry use is_empty, not_waiting, would_wait
+from Rattle.rill_db.specs.Login use Finishes, Outcome, Refuses, next
+from Rattle.rill_db.specs.Replies use next_reply
+from Rattle.rill_db.specs.Requests use is_name, startup
+from Rattle.rill_db.specs.Scram use Challenge, auth_message, challenge, is_password
+from Rattle.rill_db.specs.Base64 use encoded
+from Rattle.rill_db.specs.Session use Gives, is_descriptor, login_most, login_with, making, socket_address
+from Rattle.rill_db.specs.Wire use Holds, goes_on, read_fails, write_fails
+from Rattle.rill_db.types use
+  BadName, Begun, Challenged, Closed, Continue, Error, Failed, Finished, Idle, Login as LoginReply, Lost, Malformed, NoRandomBytes, NotLoggedIn, Notice, Open, SaslContinue,
+  Underway, Unexpected, Unreachable, login-Attempt as Attempt, login-Login as Login, login-Stage as Stage, opening-Headway as HeadwayWith, opening-Opening as OpeningWith, opening-Work as Work,
+  replies-Reply as Reply, scram-Rounds as Rounds, session-OpenFailure as OpenFailure, session-Server as Server, session-Session as Session,
+  wire-Lost as Reason
+from Rattle.rill_db.specs.Words use int32
+from Rattle.rill_spec.specs.Bytes use Bytes
+from native.List use get_or
+
+-- What is unsent is told as bytes.
+abbrev pub Opening : Type 0
+Opening = OpeningWith Bytes
+
+abbrev pub Headway : Type 0
+Headway = HeadwayWith Bytes
+
+-- These messages take the login from one stage to another, and it is not complete.
+abbrev pub Comes_to : Login → (from : Stage) → List Reply → (now : Stage) → Type 0
+Comes_to _ from [] now = from ≡ now
+Comes_to login from (reply ∷ more) now =
+  elim (next login from reply).0 [ Err _ ↦ ⊥ | Ok Finished ↦ ⊥ | Ok (Continue after) ↦ Comes_to login after more now ]
+
+-- All that the client says to these messages.
+abbrev pub said_to : Login → Stage → List Reply → Bytes
+said_to _ _ [] = []
+said_to login stage (reply ∷ more) =
+  (next login stage reply).1
+    ++ elim (next login stage reply).0 [ Err _ ↦ [] | Ok Finished ↦ [] | Ok (Continue after) ↦ said_to login after more ]
+
+abbrev pub is_transferred : (result : ℤ) → Bool
+is_transferred (pos _) = true
+is_transferred (negsuc _) = false
+
+abbrev pub is_working : Opening → Bool
+is_working opening = elim opening.work [ None ↦ false | Some _ ↦ true ]
+
+-- There is something to send. While the connection is being made, that is the first message.
+abbrev pub is_speaking : Opening → Bool
+is_speaking opening = not (is_empty opening.unsent)
+
+-- The most rounds that one step computes. The first round of all is computed when the challenge is read, perhaps between the same two
+-- waits as the first step, which makes 1024.
+abbrev pub most_rounds : ℕ
+most_rounds = 1023
+
+-- The work before any round is computed, all but the first of which are then missing.
+abbrev pub first_work : Login → (password message : Bytes) → Challenge → Work
+first_work login password message (nonce, salt, rounds) =
+  let first = hmac password (salt ++ int32 1) in
+  record { auth = auth_message (encoded login.random) message nonce; nonce = nonce; last = first; total = first; missing = rounds - 1 }
+
+-- A challenge that the login answers. Any other is refused at once, without computing anything.
+abbrev pub work_with : Login → (password : Option Bytes) → (message : Bytes) → Option Work
+work_with _ None _ = None
+work_with login (Some password) message =
+  elim (challenge (encoded login.random) message) [
+    None ↦ None
+  | Some (nonce, salt, rounds) ↦
+      cond (is_utf8 message && is_password password && leb login.rounds.least rounds && leb rounds login.rounds.most)
+        (Some (first_work login password message (nonce, salt, rounds))) None
+  ]
+
+abbrev pub work_for : Login → Stage → Reply → Option Work
+work_for login Challenged (LoginReply (SaslContinue message)) = work_with login login.password message
+work_for _ _ _ = None
+
+-- `later` is what is left of the work after `count` rounds.
+abbrev pub Has_worked : Login → (count : ℕ) → (work later : Work) → Type 0
+Has_worked login count work later =
+  (password : Bytes) × (login.password ≡ Some password) × (later.auth ≡ work.auth) × (later.nonce ≡ work.nonce) × (later.missing ≡ work.missing - count)
+    × ((more : ℕ) → iterated (more + (work.missing - later.missing)) password work.last work.total ≡ iterated more password later.last later.total)
+
+-- What comes while there is something to send is premature, unless it is an error or a notice: the database can't have read all that it
+-- would answer. The first byte of a message tells.
+abbrev pub is_premature : (unsent unread : Bytes) → Bool
+is_premature [] _ = false
+is_premature (_ ∷ _) [] = false
+is_premature (_ ∷ _) (kind ∷ _) = not (eqb kind 69 || eqb kind 78)
+
+-- The database can send this without having read what was said to it last.
+abbrev pub comes_unasked : Reply → Bool
+comes_unasked (Error _) = true
+comes_unasked (Notice _) = true
+comes_unasked _ = false
+
+-- Before each message but these was taken, all that there was to say until then was sent. `said` is that.
+abbrev pub Is_orderly : Login → Stage → (said output : Bytes) → List Reply → Type 0
+Is_orderly _ _ _ _ [] = ⊤
+Is_orderly login stage said output (reply ∷ more) =
+  ((comes_unasked reply ≡ true) ⊎ ((later : Bytes) × (said ++ later ≡ output)))
+    × elim (next login stage reply).0 [
+        Err _ ↦ ⊤
+      | Ok Finished ↦ ⊤
+      | Ok (Continue after) ↦ Is_orderly login after (said ++ (next login stage reply).1) output more
+      ]
+
+-- No whole message is left, but for the challenge whose answer is being computed and what came right after it.
+abbrev pub Rests : (most : ℕ) → (unsent unread : Bytes) → Attempt → Option Work → Type 0
+Rests most unsent unread _ None = (next_reply most unread ≡ Ok None) × (is_premature unsent unread ≡ false)
+Rests most unsent unread attempt (Some work) =
+  (reply : Reply) × (size : ℕ) × (first : Work) × (count : ℕ) × (unsent ≡ []) × (next_reply most unread ≡ Ok (Some (reply, size)))
+    × (work_for attempt.login attempt.stage reply ≡ Some first) × Has_worked attempt.login count first work
+
+mod _ (server : Server) (user database : Bytes) (login : Login) (file : ℕ) where
+  -- These messages have been taken, and all that there was to say to them was said but `unsent`.
+  abbrev pub Has_taken : (input output : Bytes) → List Reply → (unsent unread : Bytes) → Type 0
+  Has_taken input output replies unsent unread =
+    Holds (login_most server) input replies unread × (output ++ unsent ≡ startup user database ++ said_to login Begun replies)
+      × Is_orderly login Begun (startup user database) output replies
+
+  -- Where a connection stands after `input` came and `output` was sent.
+  abbrev pub Opening_Stands : Opening → (input output : Bytes) → Type 0
+  Opening_Stands opening input output =
+    (opening.file ≡ file) × (opening.most ≡ server.most) × (opening.login_most ≡ login_most server) × (opening.attempt.login ≡ login)
+      × (output ≢ [] → opening.is_connected ≡ true)
+      × ((replies : List Reply) × Has_taken input output replies opening.unsent opening.unread × Comes_to login Begun replies opening.attempt.stage)
+      × Rests opening.login_most opening.unsent opening.unread opening.attempt opening.work
+
+  abbrev pub session_with : (unread : Bytes) → (is_over : Bool) → Session
+  session_with unread is_over = record { file = file; unread = unread; most = server.most; is_over = is_over; status = Idle }
+
+  -- What the bytes alone say of a login that is over. It was open only once all that there was to say was sent.
+  abbrev pub Opening_Leads : (input output : Bytes) → Headway → Type 0
+  Opening_Leads input output (Underway opening) = Opening_Stands opening input output
+  Opening_Leads input output (Open session) =
+    (replies : List Reply) × Has_taken input output replies [] session.unread × Finishes login Begun replies × (session ≡ session_with session.unread false)
+  Opening_Leads input output (Failed session (NotLoggedIn failure)) =
+    (replies : List Reply) × (unsent : Bytes) × Has_taken input output replies unsent session.unread
+      × (Refuses login Begun replies failure
+        ⊎ ((stage : Stage) × Comes_to login Begun replies stage × (is_premature unsent session.unread ≡ true) × (failure ≡ Unexpected)))
+      × (session ≡ session_with session.unread true)
+  Opening_Leads input output (Failed session (Lost Malformed)) =
+    (replies : List Reply) × (unsent : Bytes) × (stage : Stage) × Has_taken input output replies unsent session.unread × Comes_to login Begun replies stage
+      × (next_reply (login_most server) session.unread ≡ Err tt) × (session ≡ session_with session.unread true)
+  Opening_Leads _ _ (Failed _ _) = ⊥
+
+-- The connection can only be closed.
+abbrev pub given_over : Opening → Session
+given_over opening = record { file = opening.file; unread = opening.unread; most = opening.most; is_over = true; status = Idle }
+
+-- Only a connection that was made can be closed by the other side, or fail with EPIPE, 32, or ECONNRESET, 104.
+abbrev pub shows_connection : Reason → Bool
+shows_connection Closed = true
+shows_connection (Failed error) = eqb error 32 || eqb error 104
+shows_connection _ = false
+
+-- As long as nothing could be sent, there may be no connection at all.
+abbrev pub failure_of : Opening → Reason → OpenFailure
+failure_of opening reason = cond (opening.is_connected || shows_connection reason) (Lost reason) Unreachable
+
+abbrev pub cut_short : Opening → Reason → Headway
+cut_short opening reason = Failed (given_over opening) (failure_of opening reason)
+
+-- What is looked at when bytes have come, or the answer to a challenge is there.
+abbrev pub looked_at : (file most login_most : ℕ) → (unsent unread : Bytes) → Attempt → Opening
+looked_at file most login_most unsent unread attempt =
+  record {
+    file = file; most = most; login_most = login_most; unsent = unsent; is_connected = true; unread = unread; attempt = attempt; work = None
+  }
+
+abbrev pub at_stage : Opening → Stage → (says left : Bytes) → Opening
+at_stage opening stage says left =
+  record opening { attempt = record { login = opening.attempt.login; stage = stage }; unsent = opening.unsent ++ says; unread = left }
+
+abbrev pub refused_with : Opening → OpenFailure → Headway
+refused_with opening reason = Failed (given_over opening) reason
+
+-- What follows once a message was taken.
+abbrev pub after_reply : Opening → (left : Bytes) → Outcome → (Opening → Type 0) → Headway → Type 0
+after_reply opening left (Err failure, _) _ headway = headway ≡ refused_with (record opening { unread = left }) (NotLoggedIn failure)
+after_reply opening left (Ok Finished, _) _ headway =
+  headway ≡ Open (record { file = opening.file; unread = left; most = opening.most; is_over = false; status = Idle })
+after_reply opening left (Ok (Continue stage), says) onwards _ = onwards (at_stage opening stage says left)
+
+-- @req REQ-DB-001
+-- All that has come is looked at: these are the messages that are taken, one after the other, and nothing premature is among them. A
+-- challenge that asks for work isn't taken but begins the work.
+abbrev pub Opening_Looks : List Reply → Opening → Headway → Type 0
+Opening_Looks [] opening headway =
+  cond (is_premature opening.unsent opening.unread) (headway ≡ refused_with opening (NotLoggedIn Unexpected))
+    (elim (next_reply opening.login_most opening.unread) [
+      Err _ ↦ headway ≡ refused_with opening (Lost Malformed)
+    | Ok None ↦ headway ≡ Underway opening
+    | Ok (Some (reply, _)) ↦
+        (work : Work) × (work_for opening.attempt.login opening.attempt.stage reply ≡ Some work) × (headway ≡ Underway (record opening { work = Some work }))
+    ])
+Opening_Looks (reply ∷ more) opening headway =
+  (is_premature opening.unsent opening.unread ≡ false) × (size : ℕ) × (next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size)))
+    × (work_for opening.attempt.login opening.attempt.stage reply ≡ None)
+    × after_reply opening (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+        (λ later. Opening_Looks more later headway) headway
+
+-- @req REQ-DB-001
+-- A write to a socket whose connection is still being made would have to wait, and it fails if there will be none (connect(2), EINPROGRESS).
+abbrev pub Opening_Follows : Opening → (call : Exchange) → (fails : ℤ → Reason → Bool) → (moved : Type 0) → Headway → Type 0
+Opening_Follows opening call fails moved headway =
+  cond (goes_on call.result || would_wait call.result) (cond (is_transferred call.result) moved (headway ≡ Underway opening))
+    ((reason : Reason) × (fails call.result reason ≡ true) × (headway ≡ cut_short opening reason))
+
+abbrev pub Opening_Listens : Opening → (before after : List Exchange) → Headway → Type 0
+Opening_Listens opening before after headway =
+  (it : Reads opening.file 16384 before after)
+    × Opening_Follows opening it.call read_fails
+        ((replies : List Reply) × Opening_Looks replies (record opening { is_connected = true; unread = opening.unread ++ bytes_read it.call }) headway) headway
+
+-- A write only sends: whatever had come was looked at before.
+abbrev pub Opening_Sends : Opening → (before after : List Exchange) → Headway → Type 0
+Opening_Sends opening before after headway =
+  (it : Writes opening.file opening.unsent before after)
+    × Opening_Follows opening it.call write_fails
+        (headway ≡ Underway (record opening { is_connected = true; unsent = drop (length (bytes_written it.call)) opening.unsent })) headway
+
+-- @req REQ-HTTP-025
+-- One step of the work on the answer to a challenge, which makes no call. No other step gives the answer.
+abbrev pub Opening_Works : Opening → Headway → Type 0
+Opening_Works opening headway =
+  (work : Work) × (opening.work ≡ Some work)
+    × cond (leb work.missing most_rounds)
+        ((reply : Reply) × (size : ℕ) × (more : List Reply) × (next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size)))
+          × after_reply (record opening { is_connected = true; work = None }) (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+              (λ later. Opening_Looks more later headway) headway)
+        ((later : Work) × Has_worked opening.attempt.login most_rounds work later × (headway ≡ Underway (record opening { work = Some later })))
+
+-- ---- How it begins
+
+-- GRND_NONBLOCK, 1: before the kernel has random bytes, early after the machine has started, the call fails instead of waiting.
+abbrev pub drawing_at_once : SystemRequest
+drawing_at_once = request "getrandom" [ 18, 1 ] []
+
+abbrev pub Draws_at_once : (random : Bytes) (before after : List Exchange) → Type 0
+Draws_at_once random before after =
+  (it : Appends drawing_at_once before after) × (it.call.result ≡ pos 18) × (get_or it.call.received 0 [] ≡ random)
+
+abbrev pub connecting : Server → (file : ℕ) → SystemRequest
+connecting server file = request "connect" [ file, 1, 16 ] [ socket_address server ]
+
+-- EINPROGRESS, 115: the connection is being made.
+abbrev pub is_connecting : (result : ℤ) → Bool
+is_connecting (pos count) = eqb count 0
+is_connecting (negsuc before) = eqb before 114
+
+-- The connection was made at once.
+abbrev pub is_made : (result : ℤ) → Bool
+is_made (pos _) = true
+is_made (negsuc _) = false
+
+-- A socket is told not to wait, and then begins to connect. If there will be no connection, it can only be closed.
+abbrev pub Sets_out : Server → (file : ℕ) → (before after : List Exchange) → Option Bool → Type 0
+Sets_out server file before after (Some is_connected) =
+  (told : List Exchange) × Gives (not_waiting file) (pos 0) before told × (it : Appends (connecting server file) told after)
+    × (is_connecting it.call.result ≡ true) × (is_connected ≡ is_made it.call.result)
+Sets_out server file before after None =
+  ((it : Appends (not_waiting file) before after) × (it.call.result ≢ pos 0))
+    ⊎ ((told : List Exchange) × Gives (not_waiting file) (pos 0) before told
+      × (it : Appends (connecting server file) told after) × (is_connecting it.call.result ≡ false))
+
+abbrev pub Is_setting_out : Server → (file : ℕ) → (before calls : List Exchange) → Type 0
+Is_setting_out server file before calls =
+  Appends (not_waiting file) before calls
+    ⊎ ((told : List Exchange) × Gives (not_waiting file) (pos 0) before told × Appends (connecting server file) told calls)
+
+mod _ (server : Server) (user database : Bytes) (password : Option Bytes) (rounds : Rounds) where
+  abbrev pub first_opening : (random : Bytes) → (file : ℕ) → (is_connected : Bool) → Opening
+  first_opening random file is_connected =
+    record {
+      file = file; most = server.most; login_most = login_most server; unsent = startup user database; is_connected = is_connected; unread = [];
+      attempt = record { login = login_with server user database password rounds random; stage = Begun }; work = None
+    }
+
+  -- A socket was made and told not to wait, and then it began to connect.
+  abbrev pub Begins_opening : (before after : List Exchange) → Opening → Type 0
+  Begins_opening before after opening =
+    (is_name user && is_name database ≡ true)
+      × (random : Bytes) × (file : ℕ) × (is_connected : Bool) × (drawn made : List Exchange) × Draws_at_once random before drawn
+      × Gives making (pos file) drawn made × Sets_out server file made after (Some is_connected) × (opening ≡ first_opening random file is_connected)
+
+  abbrev pub Begins_none : (before after : List Exchange) → OpenFailure → Type 0
+  Begins_none before after BadName = (is_name user && is_name database ≡ false) × (before ≡ after)
+  Begins_none before after NoRandomBytes =
+    (is_name user && is_name database ≡ true) × (it : Appends drawing_at_once before after) × (it.call.result ≢ pos 18)
+  Begins_none before after Unreachable =
+    (is_name user && is_name database ≡ true) × (random : Bytes) × (drawn : List Exchange) × Draws_at_once random before drawn
+      × (((it : Appends making drawn after) × (is_descriptor it.call.result ≡ false))
+        ⊎ ((file : ℕ) × (made held : List Exchange) × Gives making (pos file) drawn made × (is_descriptor (pos file) ≡ true) × Sets_out server file made held None
+          × Appends (request "close" [ file ] []) held after))
+  Begins_none _ _ _ = ⊥
+
+  abbrev pub Begins_with : (before after : List Exchange) → Result Opening OpenFailure → Type 0
+  Begins_with before after (Ok opening) = Begins_opening before after opening
+  Begins_with before after (Err reason) = Begins_none before after reason
+
+  -- The same, at any moment on the way.
+  abbrev pub Is_beginning : (before calls : List Exchange) → Type 0
+  Is_beginning before calls =
+    (is_name user && is_name database ≡ true)
+      × (Appends drawing_at_once before calls
+        ⊎ ((random : Bytes) × (drawn : List Exchange) × Draws_at_once random before drawn
+          × (Appends making drawn calls
+            ⊎ ((file : ℕ) × (made : List Exchange) × Gives making (pos file) drawn made
+              × (Is_setting_out server file made calls
+                ⊎ ((held : List Exchange) × Sets_out server file made held None × Appends (request "close" [ file ] []) held calls))))))

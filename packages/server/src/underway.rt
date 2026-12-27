@@ -1,10 +1,15 @@
 use rill_db::inquiry::{Inquiry, Progress};
+use rill_db::opening::{Headway, Opening};
+use rill_db::session::OpenFailure;
 use rill_db::{Lost, QueryFailure, Statement, Status};
 
 use crate::link::{AskFailure, Link, Question, Told};
 
 ghost { from Rattle.std.specs.System.Io use Reads, Writes, bytes_read, bytes_written };
 ghost { from Rattle.rill_db.specs.Inquiry use is_empty as has_none, is_sending };
+ghost { from Rattle.rill_db.specs.Opening use is_speaking, is_working };
+ghost { from Rattle.rill_db.types use opening-Headway as Came_to, session-OpenFailure as Why_unopened, session-Session as Kept_session };
+ghost { from Rattle.std.specs.System.Linux use Appends, request };
 
 /// A question that the database has not answered yet, on the connection of `link`, which comes back with the answer. Like that, it
 /// has no `Drop`.
@@ -15,6 +20,19 @@ pub struct OpenQuestion {
     before: Status,
     inquiry: Inquiry,
     ghost holds_session: { link.session ≡ None },
+}
+
+/// The connection of `link` while it is being opened. Like an `Opening`, it has no `Drop`.
+pub struct Entrance {
+    link: Link,
+    opening: Opening,
+    ghost has_no_session: { link.session ≡ None },
+}
+
+pub enum Entry {
+    Enters(Entrance),
+    /// The link has a session now, or the reason why it has none.
+    Entered(Link),
 }
 
 pub enum Standing {
@@ -45,39 +63,65 @@ fn stand_at(link: Link, statement: Statement, before: Status, progress: Progress
     }
 }
 
-impl Link {
-    /// Begins to ask the database, and does not wait for the answer. It waits only to open a connection. Until `clear`, all questions go to
-    /// one connection, so they may be those of a transaction. Once it has failed, or could not be opened, the others fail too.
-    /// @req REQ-APP-002, REQ-WEB-008, REQ-DB-004
-    pub fn pose(self, question: Question) -> Standing
-        always io {
-            specs.Own (λ calls. specs.IsPosing self io.old calls
-              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old calls)) io.log
+/// Closes a connection that could not be opened, and notes the reason.
+fn settle_at(link: Link, headway: Headway) -> Entry
+    requires { link.session ≡ None }
+    requires over { (session : Kept_session) (reason : Why_unopened) → headway ≡ Came_to.Failed session reason → session.is_over ≡ true }
+    always io {
+        specs.Own (λ calls. (session : Kept_session) × (reason : Why_unopened) × (headway ≡ Came_to.Failed session reason)
+          × Appends (request "close" [ session.file ] []) io.old calls) io.log
+    }
+    ensures io { specs.Settles_at link headway io.old io.new result }
+{
+    let mut link = link;
+    match headway {
+        Headway::Underway(opening) => Entry::Enters(Entrance { link, opening }),
+        Headway::Open(session) => {
+            link.keep(session);
+            Entry::Entered(link)
         }
-        ensures { specs.address_of (specs.link_of result) ≡ specs.address_of self }
+        Headway::Failed(session, reason) => {
+            session.shut();
+            link.failure = Some(reason);
+            Entry::Entered(link)
+        }
+    }
+}
+
+impl Link {
+    /// Begins to open the connection, and does not wait for the database.
+    /// @req REQ-APP-002, REQ-WEB-008, REQ-HTTP-025
+    pub(crate) fn enter(self) -> Entry
+        requires { (self.session ≡ None) × (self.failure ≡ None) }
+        always io {
+            specs.Own (λ calls. specs.IsStartingToEnter self io.old calls × specs.OnlyAsides (specs.address_of self) io.old calls) io.log
+        }
+        ensures { specs.address_of (specs.link_in result) ≡ specs.address_of self }
         ensures io {
-            specs.Poses self io.old io.new question result
-              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old io.new × specs.HasStanding result io.new)
+            specs.StartsEntering self io.old io.new result × specs.OnlyAsides (specs.address_of self) io.old io.new × specs.HasEntry result io.new
         }
     {
         let mut link = self;
-        if link.has_given_up {
-            return Standing::Answered(link, Err(AskFailure::GivenUp));
-        }
-        let is_new = link.session.is_none();
-        let mut session = match link.take_session() {
-            Ok(session) => session,
+        match link.begin() {
+            Ok(opening) => Entry::Enters(Entrance { link, opening }),
             Err(reason) => {
-                link.has_given_up = true;
-                return Standing::Answered(link, Err(AskFailure::NotOpened(reason)));
-            }
-        };
-        if is_new {
-            let is_done = session.stop_waiting();
-            if !is_done {
-                session.give_up();
+                link.failure = Some(reason);
+                Entry::Entered(link)
             }
         }
+    }
+
+    /// Begins to ask the database, and does not wait for the answer. Until `clear`, all questions go to one connection, so they may be
+    /// those of a transaction. Once it has failed, the others fail too.
+    /// @req REQ-APP-002, REQ-WEB-008, REQ-DB-004
+    pub(crate) fn pose(self, question: Question) -> Standing
+        requires { specs.is_open self ≡ true }
+        always io { specs.Own (λ _. ⊥) io.log }
+        ensures { specs.Poses self question result × (specs.address_of (specs.link_of result) ≡ specs.address_of self) }
+        ensures io { (io.old ≡ io.new) × (specs.HasLink self io.old → specs.HasStanding result io.new) }
+    {
+        let mut link = self;
+        let Some(session) = link.session.take() else { unreachable!() };
         let Question { statement, limit } = question;
         let before = session.status();
         if !statement.fits(before) {
@@ -86,6 +130,130 @@ impl Link {
         }
         let progress = session.pose(statement.text(), statement.arguments(), limit);
         stand_at(link, statement, before, progress)
+    }
+}
+
+impl Entrance {
+    /// The number of the socket to watch.
+    /// @req REQ-WEB-008
+    pub(crate) fn file(&self) -> u32
+        ensures { result ≡ self.now.opening.file }
+    {
+        self.opening.file()
+    }
+
+    /// The seconds that there are for making the connection and for the whole login.
+    /// @req REQ-HTTP-025
+    pub(crate) fn wait(&self) -> u32
+        ensures { result ≡ self.now.link.server.wait }
+    {
+        self.link.wait()
+    }
+
+    /// Whether to watch for room to write as well as for input.
+    /// @req REQ-WEB-008
+    pub(crate) fn is_speaking(&self) -> bool
+        ensures { result ≡ is_speaking self.now.opening }
+    {
+        self.opening.is_speaking()
+    }
+
+    /// Whether the next step is to work on the answer to the database, and needs nothing from it.
+    /// @req REQ-HTTP-025
+    pub(crate) fn is_working(&self) -> bool
+        ensures { result ≡ is_working self.now.opening }
+    {
+        self.opening.is_working()
+    }
+
+    /// Reads once what the database sent.
+    /// @req REQ-APP-002, REQ-WEB-008
+    pub(crate) fn listen(self) -> Entry
+        requires { is_working self.opening ≡ false }
+        always io {
+            specs.Own (λ calls. specs.IsHearing self io.old calls
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_in result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.HearsEntrance self io.old io.new result
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasEntry result io.new)
+        }
+    {
+        let Entrance { link, opening } = self;
+        let (headway, _) = opening.listen();
+        settle_at(link, headway)
+    }
+
+    /// Writes once what the login has to say.
+    /// @req REQ-APP-002, REQ-WEB-008
+    pub(crate) fn send(self) -> Entry
+        requires { is_speaking self.opening ≡ true }
+        always io {
+            specs.Own (λ calls. specs.IsTelling self io.old calls
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_in result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.TellsEntrance self io.old io.new result
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasEntry result io.new)
+        }
+    {
+        let Entrance { link, opening } = self;
+        let (headway, _) = opening.send();
+        settle_at(link, headway)
+    }
+
+    /// Does one step of the work that the login asks for.
+    /// @req REQ-APP-002, REQ-HTTP-025
+    pub(crate) fn work(self) -> Entry
+        requires { is_working self.opening ≡ true }
+        always io {
+            specs.Own (λ calls. (entry : specs.Entry) × specs.WorksOnEntrance self io.old calls entry
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_in result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.WorksOnEntrance self io.old io.new result
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasEntry result io.new)
+        }
+    {
+        let Entrance { link, opening } = self;
+        settle_at(link, opening.work())
+    }
+
+    /// Gives up, for this reason.
+    /// @req REQ-APP-002, REQ-HTTP-025
+    pub(crate) fn give_up(self, reason: Lost) -> Entry
+        always io {
+            specs.Own (λ calls. (entry : specs.Entry) × specs.CutsEntrance self reason io.old calls entry
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old calls)) io.log
+        }
+        ensures { specs.address_of (specs.link_in result) ≡ specs.address_of self.link }
+        ensures io {
+            specs.CutsEntrance self reason io.old io.new result
+              × (specs.HasEntrance self io.old → specs.OnlyAsides (specs.address_of self.link) io.old io.new × specs.HasEntry result io.new)
+        }
+    {
+        let Entrance { link, opening } = self;
+        let headway = match reason {
+            Lost::TimedOut => opening.cut_short(Lost::TimedOut),
+            reason => Headway::Failed(opening.abandon(), OpenFailure::Lost(reason)),
+        };
+        settle_at(link, headway)
+    }
+
+    /// The link, which can only be cleared.
+    /// @req REQ-WEB-008, REQ-DB-004
+    pub(crate) fn abandon(self) -> Link
+        always io { specs.Own (λ _. ⊥) io.log }
+        ensures { result ≡ specs.turned_away self }
+        ensures io { io.old ≡ io.new }
+    {
+        let Entrance { link, opening } = self;
+        let mut link = link;
+        link.keep(opening.abandon());
+        link
     }
 }
 
@@ -161,6 +329,7 @@ impl OpenQuestion {
         let OpenQuestion { link, statement, before, inquiry } = self;
         stand_at(link, statement, before, Progress::Back(inquiry.abandon(), Err(QueryFailure::Lost(reason))))
     }
+
     /// The link, on which nothing more can be asked before it is cleared.
     /// @req REQ-WEB-008, REQ-DB-004
     pub(crate) fn abandon(self) -> Link

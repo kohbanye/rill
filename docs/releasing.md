@@ -1,6 +1,6 @@
 # Releasing
 
-There has been no release yet. What Rill releases is its source, at a tag. The executables that come with it are those of `examples/`, one for each folder and named like it, as samples with evidence of how they were built. The build and the tests cover the whole repository, which `build-info.txt` says as `built_and_tested=//...`.
+There has been no release yet. What Rill releases is its source, at a tag. The executables that come with it are those of `examples/`, one for each folder and named like it, as samples with evidence of how they were built. The build and the tests cover the whole repository but for `tests/outside` and `tests/unfinished`, which are for CI. This is what `build-info.txt` means by `built_and_tested=//...`.
 
 A person releases Rill by pushing a tag such as `v1.0.0` or `v1.0.0-rc.1`, and `release.yml` builds, checks and attests it. The result is a draft, which a person publishes. A version with a suffix, such as `-rc.1`, is marked as a prerelease.
 
@@ -28,7 +28,7 @@ Before the tag:
 - [ ] `python3 tools/ci/trace.py --strict` passes.
 - [ ] CI is green on the commit of `main` that gets the tag.
 - [ ] `soak.py` has run for 8 hours on that commit, once for each server; see [development.md](development.md).
-- [ ] The nginx and systemd settings of [deployment.md](deployment.md) have been tried with `examples/configured`: a request over TLS is answered, and the program starts again after `kill -9` (REQ-HTTP-015, REQ-NFR-003).
+- [ ] CI has tried the nginx and systemd settings of [deployment.md](deployment.md) with `examples/configured` on that commit: a request over TLS is answered, and the program starts again after `kill -9` (REQ-HTTP-015, REQ-NFR-003). The versions of nginx and systemd are those of the runner.
 - [ ] Two rehearsals of the commit gave the same executables, or the difference is explained.
 - [ ] The requirements with the methods "Review" and "Operations" are met.
 

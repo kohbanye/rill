@@ -105,6 +105,25 @@ class ByDefault(ServerTest):
             self.assertEqual(connection.ask(body), posted(b"hello"))
             self.assertEqual(connection.end(), [])
 
+    def test_splits_lists_only_outside_quoted_strings(self):
+        """@req REQ-HTTP-004, REQ-HTTP-019"""
+        asked = Response(100, False, b"")
+        expecting = {
+            (b'a="b,c", 100-continue',): [asked],
+            (b'a="b', b'c", 100-continue'): [asked],
+            (b'a="b,100-continue,c"',): [],
+            (b'a="b\\",100-continue,c"',): [],
+            (b'a="b', b"100-continue"): [],
+        }
+        for values, before in expecting.items():
+            lines = b"".join(b"\r\nExpect: " + value for value in values)
+            with self.subTest(values=values):
+                self.assert_answers(post(b"hello").replace(b"\r\n\r\n", lines + b"\r\n\r\n"), answers=before + [posted(b"hello")])
+        codings = {b'gzip;a="b, chunked': 400, b'gzip;a="b, chunked"': 400, b'gzip;a="b, chunked, c", chunked': 501}
+        for value, status in codings.items():
+            with self.subTest(value=value):
+                self.assert_answers(CHUNKED.replace(b"chunked", value) + b"0\r\n\r\n", answers=[refused(status)])
+
     def test_reads_the_largest_body(self):
         largest = bytes(range(256)) * 8192
         self.assert_answers(post(largest) + GET, answers=[posted(largest), GREETING])

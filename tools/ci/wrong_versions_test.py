@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """@req REQ-VER-009"""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -115,6 +116,23 @@ class Refusal(unittest.TestCase):
         moved_range = ranged.replace("3:7–4:2", "4:7–5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
         self.assertIn("at lend-returns + 2, column 7 to lend-returns + 3, column 2", refusal(found(ranged)))
         self.assertEqual(refusal(found(ranged)), refusal(found(moved_range), proof="\n" + PROOF))
+        several = mismatch("the names at 3:7 and 4:2")
+        moved_several = several.replace("4:2", "5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("at lend-returns + 2, column 7 and lend-returns + 3, column 2", refusal(found(several)))
+        self.assertEqual(refusal(found(several)), refusal(found(moved_several), proof="\n" + PROOF))
+
+    def test_places_an_impl_by_itself(self):
+        source = SOURCE + "\nimpl Drop for Session {\n    const LEFT: u8 = 0;\n}\n"
+        self.assertIn("src/pool.rt, impl Drop for Session + 1, column 12", refusal(found(moved(12)), source=source))
+        longer = source.replace("}\n\nimpl", "\n}\n\nimpl")
+        self.assertEqual(refusal(found(moved(12)), source=source), refusal(found(moved(13)), source=longer))
+        in_a_macro = SOURCE + "\nmacro_rules! Row {\n    impl Row for $name {\n        const LEFT: u8 = 0;\n"
+        self.assertIn("src/pool.rt, impl Row for $name + 1, column 12", refusal(found(moved(13)), source=in_a_macro))
+
+    def test_takes_no_proof_for_an_impl(self):
+        proof = PROOF.replace("lend-returns", "impl-Pool-lend-returns")
+        equation = mismatch("listener").replace(":3:7", ":4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("proofs/Pool.antt, impl-Pool-lend-returns + 3, column 7", refusal(found(equation), proof=proof))
 
     def test_holds_both_sides_of_a_mismatch(self):
         self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
@@ -183,6 +201,34 @@ class Overlay(unittest.TestCase):
             self.assertEqual((copied / "other.rt").read_bytes(), b"other")
             self.assertTrue((copy / "logic").is_dir())
             self.assertEqual((sources / "lib.rt").read_bytes(), b"right\r\n")
+
+
+class PartTest(unittest.TestCase):
+    versions = [{"source": source, "is": str(number)} for number, source in enumerate(
+        ["packages/a/src/x.rt"] * 5 + ["packages/b/src/x.rt"] * 3 + ["examples/c/src/x.rt"] * 2 + ["packages/a/src/y.rt"])]
+
+    def test_parts_hold_each_version_once(self):
+        for count in range(1, 6):
+            parts = [wrong_versions.part_of(self.versions, number, count) for number in range(1, count + 1)]
+            self.assertCountEqual([version["is"] for part in parts for version in part], [version["is"] for version in self.versions])
+
+    def test_parts_hold_each_version_of_a_list_that_grows(self):
+        versions = json.loads(wrong_versions.VERSIONS.read_text(encoding="utf-8"))
+        for number in range(40):
+            parts = [wrong_versions.part_of(versions, part, 3) for part in (1, 2, 3)]
+            self.assertCountEqual([version["is"] for part in parts for version in part], [version["is"] for version in versions])
+            self.assertTrue(all(parts))
+            versions.append({"source": "packages/{}/src/lib.rt".format("abcdefg"[number % 7]), "is": "more {}".format(number)})
+
+    def test_a_package_is_in_one_part(self):
+        first, second = (wrong_versions.part_of(self.versions, number, 2) for number in (1, 2))
+        self.assertEqual({version["source"][:10] for version in first}, {"packages/a"})
+        self.assertEqual(len(second), 5)
+
+    def test_refuses_parts_that_do_not_exist(self):
+        for number, count in ((0, 3), (4, 3)):
+            with self.assertRaises(ValueError):
+                wrong_versions.part_of(self.versions, number, count)
 
 
 if __name__ == "__main__":

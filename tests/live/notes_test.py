@@ -12,6 +12,8 @@ import json
 import secrets
 import select
 import signal
+import socket
+import struct
 import threading
 import time
 import unittest
@@ -29,13 +31,68 @@ UNAVAILABLE = Response(503, False, b"")
 FULL = Response(409, False, b"")
 WAIT = 2
 DELAY = 2.5
+PROMPT = 1
 PATIENCE = 60
+MOST_ROUNDS = 1000000
+FIRST_WITH_ROUNDS = 160000
+NOTICE = b"SNOTICE\0C00000\0Mstill starting\0\0"
+TOO_MANY = b"SFATAL\0C53300\0Mtoo many clients\0\0"
 
 
 def add(text):
     body = json.dumps({"text": text}).encode()
     head = b"POST /notes HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body)
     return head + body
+
+
+def message(kind, body):
+    return kind + struct.pack("!I", len(body) + 4) + body
+
+
+def say_nothing(_):
+    pass
+
+
+def send_notices(connection):
+    while True:
+        connection.sendall(message(b"N", NOTICE))
+        time.sleep(0.01)
+
+
+def turn_away(connection):
+    connection.sendall(message(b"E", TOO_MANY))
+
+
+class OddDatabase:
+    """Takes connections on a port of its own, and does `answer` on each once a client has said hello. It keeps them all open."""
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.connections = []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        for one in [self.listener, *self.connections]:
+            with contextlib.suppress(OSError):
+                one.shutdown(socket.SHUT_RDWR)
+            one.close()
+
+    def accept(self):
+        with contextlib.suppress(OSError):
+            while True:
+                connection, _ = self.listener.accept()
+                self.connections.append(connection)
+                threading.Thread(target=self.talk, args=(connection,), daemon=True).start()
+
+    def talk(self, connection):
+        with contextlib.suppress(OSError):
+            if connection.recv(65536):
+                self.answer(connection)
 
 
 class NotesTest(unittest.TestCase):
@@ -52,10 +109,10 @@ class NotesTest(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def serving(self, wait=WAIT):
+    def serving(self, wait=WAIT, port=None, password=None):
         """A server that has to run until the end of the test. It gives up a database that is silent for `wait` seconds."""
         server = Server(
-            NOTES, DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=self.password,
+            NOTES, DB_PORT=port or self.database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=password or self.password,
             DB_WAIT_SECONDS=wait,
         )
         try:
@@ -88,6 +145,17 @@ class NotesTest(unittest.TestCase):
     def wait_for_blocked(self, count):
         """Until so many sessions of the servers wait for a lock."""
         self.wait_until(count, "pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted")
+
+    def serve_until_answered(self, other, *asking):
+        """How many requests the server answers on `other`, each at once, before there is an answer on any of `asking`."""
+        count, deadline = 0, time.monotonic() + PATIENCE
+        while not select.select([one.socket for one in asking], [], [], 0)[0]:
+            started = time.monotonic()
+            self.assertLess(started, deadline)
+            self.assertEqual(other.ask(HEALTH).status, 200)
+            self.assertLess(time.monotonic() - started, PROMPT)
+            count += 1
+        return count
 
     def test_keeps_notes(self):
         texts = ["a", "", "it's \"quoted\" \\ $1; DROP TABLE note", "日本語 🦀", "\n\t\x01", "x" * 1000]
@@ -305,6 +373,58 @@ class NotesTest(unittest.TestCase):
                 self.assertEqual(self.kept(), ["after"])
                 self.assert_ended_with("COMMIT")
                 self.database.ask("DELETE FROM note")
+
+    def test_answers_others_while_a_database_does_not_let_it_in(self):
+        """All that wait are told of the one failure, and only a later request has it try again."""
+        for answer in (say_nothing, send_notices):
+            with (
+                self.subTest(answer=answer.__name__), OddDatabase(answer) as odd, self.serving(port=odd.port) as server,
+                server.connect() as first, server.connect() as queued, server.connect() as other,
+            ):
+                for attempt in (1, 2):
+                    started = time.monotonic()
+                    first.send(LIST)
+                    queued.send(add("lost"))
+                    self.assertGreater(self.serve_until_answered(other, first, queued), 1)
+                    self.assertGreater(time.monotonic() - started, 0.9 * WAIT)
+                    self.assertEqual((first.response(), queued.response()), (UNAVAILABLE, UNAVAILABLE))
+                    passed = time.monotonic() - started
+                    self.assertLess(passed, WAIT + DELAY)
+                    self.assertEqual(len(odd.connections), attempt)
+
+    def test_tells_at_once_that_a_database_turns_it_away(self):
+        with (
+            OddDatabase(turn_away) as odd, self.serving(PATIENCE, port=odd.port) as server, server.connect() as connection,
+            server.connect() as other,
+        ):
+            for attempt in (1, 2):
+                started = time.monotonic()
+                self.assertEqual(connection.ask(LIST), UNAVAILABLE)
+                self.assertLess(time.monotonic() - started, PROMPT)
+                self.assertEqual(other.ask(HEALTH).status, 200)
+                self.assertEqual(len(odd.connections), attempt)
+
+    def test_logs_in_only_with_the_right_password(self):
+        other_password = secrets.token_hex(16)
+        with self.serving(password=other_password) as server, server.connect() as connection, server.connect() as other:
+            for request in (LIST, add("lost")):
+                self.assertEqual(connection.ask(request), UNAVAILABLE)
+                self.assertEqual(other.ask(HEALTH).status, 200)
+            self.addCleanup(self.database.ask, "ALTER ROLE notes PASSWORD '{}'".format(self.password))
+            self.database.ask("ALTER ROLE notes PASSWORD '{}'".format(other_password))
+            self.assert_lists(connection, [])
+
+    def test_answers_others_while_it_computes_the_key_of_a_password(self):
+        if int(self.database.ask("SHOW server_version_num")) < FIRST_WITH_ROUNDS:
+            self.skipTest("this PostgreSQL can't be told how many rounds a password takes")
+        self.addCleanup(self.database.ask, "ALTER ROLE notes PASSWORD '{}'".format(self.password))
+        self.database.ask("SET scram_iterations = {}".format(MOST_ROUNDS), "ALTER ROLE notes PASSWORD '{}'".format(self.password))
+        with self.serving(PATIENCE) as server, server.connect() as asking, server.connect() as other:
+            asking.send(LIST)
+            self.assertGreater(self.serve_until_answered(other, asking), 100)
+            self.assertEqual(json.loads(asking.response().body), [])
+        with self.serving(PATIENCE) as server, server.connect() as alone:
+            self.assert_lists(alone, [])
 
 
 if __name__ == "__main__":

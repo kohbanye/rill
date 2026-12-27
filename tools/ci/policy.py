@@ -26,10 +26,30 @@ PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
+NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-\s(?:\{-.*?-\}|.)*?-\}|/\*(?:/\*.*?\*/|.)*?\*/|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
+PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)\s+)*fn\s+(?:r#)?(\$?\w+)")
+TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
+OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
+CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
+BRACKETS = {"{": "}", "[": "]"}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
-CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps"}
+CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps", "tags"}
 PLAIN_ARGUMENTS = {"name", "deps", "test_deps", "crate", "size", "timeout", "visibility", "const_eval", "stack_size", "table_space"}
+COLLECTING_JOB = """
+  verify:
+    name: Verify (bazel build and test)
+    runs-on: ubuntu-26.04
+    needs: [OTHERS]
+    if: always()
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
+"""
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 
@@ -89,6 +109,8 @@ def rule_problems():
             if not is_proved or arguments.get("unproved") or arguments.get("unproved_tests"):
                 if package not in POLICY["unproved_allowed"]:
                     yield "{}: skips proofs (REQ-VER-003)".format(location)
+            if arguments.get("tags") and package not in POLICY["left_out_allowed"]:
+                yield "{}: has tags, which can leave it out of `bazel build //...` (REQ-VER-003)".format(location)
             for axiom in arguments.get("axioms", []):
                 if axiom not in POLICY["axioms_allowed"]:
                     yield "{}: axiom {} is not allowed (REQ-VER-004)".format(location, axiom)
@@ -197,6 +219,29 @@ def runner_problems(name, entries):
             yield "{}: the job {} doesn't name one version of its runner, as in ubuntu-26.04 (REQ-NFR-008)".format(name, job)
 
 
+def check_problems(name, text, entries):
+    """Whether a workflow runs all that `must_run` lists, whatever else happens, and its last job, which GitHub requires, needs all others."""
+    wanted = POLICY["must_run"].get(name)
+    if wanted is None:
+        return
+    jobs = list(dict.fromkeys(path[1] for path, _ in entries if path[0] == "jobs" and len(path) > 1))
+    if not text.endswith(COLLECTING_JOB.replace("OTHERS", ", ".join(jobs[:-1]))):
+        yield "{}: doesn't end with the job that fails unless all others succeeded, as COLLECTING_JOB in tools/ci/policy.py has it".format(name)
+    if {path[0] for path, _ in entries} != {"name", "on", "permissions", "concurrency", "jobs"} or [
+        (path, value) for path, value in entries if path[:2] == ("on", "pull_request")
+    ] != [(("on", "pull_request"), "")]:
+        yield "{}: has to run on each pull request, without other settings for all jobs".format(name)
+    for job, commands in wanted.items():
+        of_job = [(path[2:], value) for path, value in entries if path[:2] == ("jobs", job)]
+        if {path[0] for path, _ in of_job if path} - {"name", "runs-on", "needs", "timeout-minutes", "steps"}:
+            yield "{}: the job {} has a key that could leave it out or hide that it fails".format(name, job)
+        steps = re.search(r"^  {}:\n(?:(?!  [^\s#]).*\n)*".format(re.escape(job)), text, re.M)
+        for command in commands:
+            step = r"^      - name: .*\n        run: {}\n(?=(?: *#.*\n|\n)*(?:      - |  [^\s#]|\Z))".format(re.escape(command))
+            if not steps or not re.search(step, steps[0], re.M):
+                yield "{}: the job {} doesn't have a step of only a name and `run: {}`".format(name, job, command)
+
+
 def job_problems():
     folder = ROOT / ".github" / "workflows"
     for workflow in sorted(path for path in folder.glob("*") if path.suffix in (".yml", ".yaml")):
@@ -209,6 +254,10 @@ def job_problems():
         yield from token_problems(name, entries)
         yield from runner_problems(name, entries)
         yield from action_problems(name, entries)
+        yield from check_problems(name, workflow.read_text(encoding="utf-8"), entries)
+    for name in POLICY["must_run"]:
+        if not (ROOT / name).is_file():
+            yield "{}: is missing".format(name)
 
 
 def library_problems():
@@ -221,10 +270,75 @@ def library_problems():
             yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
 
+def after_bracket(code, start):
+    opening, depth = code[start], 0
+    for place in range(start, len(code)):
+        depth += (code[place] == opening) - (code[place] == BRACKETS[opening])
+        if not depth:
+            return place + 1
+    return len(code)
+
+
+def has_contract(code, place):
+    """Whether what comes before the body of the function named at this place has a clause on what it does, and not only on
+    when it may be called."""
+    while True:
+        found = re.compile(r"[{;\[]|\Z").search(code, place)
+        clause = CLAUSE.search(code, place, found.start())
+        if found[0] == "{" and clause and clause[1]:
+            return True
+        if found[0] != "[" and not (found[0] == "{" and clause):
+            return False
+        place = after_bracket(code, found.start())
+
+
+def type_named_in(header):
+    while re.search(r"<[^<>]*>", header):
+        header = re.sub(r"<[^<>]*>", "", header)
+    return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
+
+
+def public_functions(code):
+    """The name, with that of its type or trait, and the place of each public function."""
+    owners = [(owner, after_bracket(code, owner.end() - 1)) for owner in OWNER.finditer(code)]
+    named = {}
+    for owner, end in owners:
+        functions = TRAIT_FUNCTION if owner[1] and owner[2] == "trait" else PUBLIC_FUNCTION
+        for found in functions.finditer(code, owner.end(), end):
+            before = code[owner.end() : found.start()]
+            if before.count("{") == before.count("}"):
+                named[found.end()] = type_named_in(owner[3]) + "::" + found[1]
+    for found in PUBLIC_FUNCTION.finditer(code):
+        named.setdefault(found.end(), found[1])
+    for place, name in sorted(named.items()):
+        yield name, place
+
+
+def contract_problems():
+    excepted = set(POLICY["without_contract"])
+    for source in sorted(files_under("packages", lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",))):
+        code = NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+        path = source.relative_to(ROOT)
+        if code.count("{") != code.count("}"):
+            yield "{}: its braces can't be told apart from those in comments and texts (REQ-VER-001)".format(path)
+        for name, place in public_functions(code):
+            if has_contract(code, place):
+                continue
+            entry = "{}, {}".format(path, name)
+            if entry in excepted:
+                excepted.discard(entry)
+                if not (POLICY["without_contract"][entry] or "").strip():
+                    yield "tools/ci/policy.json: `without_contract` gives no reason for {} (REQ-VER-001)".format(entry)
+            else:
+                yield "{}:{}: no clause says what the public function {} does (REQ-VER-001)".format(path, code.count("\n", 0, place) + 1, name)
+    for name in sorted(excepted):
+        yield "tools/ci/policy.json: `without_contract` lists {}, which has a contract or doesn't exist (REQ-VER-001)".format(name)
+
+
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, layer_problems, job_problems)
+        for find in (library_problems, rule_problems, source_problems, contract_problems, layer_problems, job_problems)
         for problem in find()
     ]
 
