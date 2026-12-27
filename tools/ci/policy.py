@@ -52,6 +52,9 @@ COLLECTING_JOB = """
 """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
+PROGRAMS = ("examples", "templates", "apps")
+UNCONFINED = re.compile(r"\bunconfined\b")
+MAIN = re.compile(r"\bfn\s+main\b")
 
 
 def files_under(directory, accept):
@@ -95,8 +98,8 @@ def rules_of(build_file):
         yield statement.lineno, arguments if is_checked else None
 
 
-def rule_problems():
-    for build_file in build_files("."):
+def rule_problems(folders=(".",)):
+    for build_file in sorted({found for folder in folders for found in build_files(folder)}):
         package = str(build_file.parent.relative_to(ROOT))
         for line_number, arguments in rules_of(build_file):
             location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
@@ -118,8 +121,8 @@ def rule_problems():
                 yield "{}: links foreign code (REQ-VER-012)".format(location)
 
 
-def source_problems():
-    for source in files_under(".", lambda p: p.suffix in SOURCES):
+def source_problems(folders=(".",)):
+    for source in sorted({found for folder in folders for found in files_under(folder, lambda p: p.suffix in SOURCES)}):
         is_library = source.relative_to(ROOT).parts[0] == "packages"
         code = text_of(source)
         for pattern, problem in ((STUB, "stub in a library (REQ-VER-007)"), (FOREIGN_CODE, "foreign code (REQ-VER-012)")):
@@ -279,13 +282,18 @@ def after_bracket(code, start):
     return len(code)
 
 
-def has_contract(code, place):
-    """Whether what comes before the body of the function named at this place has a clause on what it does, and not only on
+def code_of(source):
+    """A source with a space for each comment and text, and the same lines."""
+    return NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+
+
+def has_contract(code, place, wanted=("ensures", "always", "spec")):
+    """Whether what comes before the body of the function named at this place has such a clause on what it does, and not only one on
     when it may be called."""
     while True:
         found = re.compile(r"[{;\[]|\Z").search(code, place)
         clause = CLAUSE.search(code, place, found.start())
-        if found[0] == "{" and clause and clause[1]:
+        if found[0] == "{" and clause and clause[1] in wanted:
             return True
         if found[0] != "[" and not (found[0] == "{" and clause):
             return False
@@ -317,7 +325,7 @@ def public_functions(code):
 def contract_problems():
     excepted = set(POLICY["without_contract"])
     for source in sorted(files_under("packages", lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",))):
-        code = NOT_CODE.sub(lambda left_out: " " + "\n" * left_out[0].count("\n"), source.read_text(encoding="utf-8"))
+        code = code_of(source)
         path = source.relative_to(ROOT)
         if code.count("{") != code.count("}"):
             yield "{}: its braces can't be told apart from those in comments and texts (REQ-VER-001)".format(path)
@@ -335,10 +343,23 @@ def contract_problems():
         yield "tools/ci/policy.json: `without_contract` lists {}, which has a contract or doesn't exist (REQ-VER-001)".format(name)
 
 
+def program_problems(folders=PROGRAMS):
+    """A program may be proved and still promise nothing: its `main` has to say what holds at any time."""
+    for source in sorted({found for folder in folders for found in files_under(folder, lambda p: p.suffix in SOURCES)}):
+        path, code = source.relative_to(ROOT), code_of(source)
+        for found in UNCONFINED.finditer(code):
+            yield "{}:{}: `unconfined` lets a function do any input and output, whatever is proved (REQ-APP-002)".format(path, code.count("\n", 0, found.start()) + 1)
+        if source.parent.name != "src" or source.stem != "main":
+            continue
+        mains = [found for found in MAIN.finditer(code) if code.count("{", 0, found.start()) == code.count("}", 0, found.start())]
+        if source.suffix != ".rt" or len(mains) != 1 or not has_contract(code, mains[0].end(), ("always",)):
+            yield "{}: needs one `main` with an `always` clause, which says what the program may have done at any time (REQ-APP-003)".format(path)
+
+
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, contract_problems, layer_problems, job_problems)
+        for find in (library_problems, rule_problems, source_problems, contract_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

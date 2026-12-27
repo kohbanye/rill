@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
+"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
 import json
 import os
 import re
@@ -68,6 +68,19 @@ class PolicyTest(unittest.TestCase):
                 passing=['extern "Rattle" fn a() {}', 'extern\n"Rattle" fn a() {}', "// extern", "external();", "r#extern: bool,"],
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
+
+    def test_finds_programs_that_promise_nothing(self):
+        kept = "fn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
+        for folder in ("examples/a", "templates/a", "apps/a/b"):
+            self.check(
+                policy.program_problems, folder + "/src/main.rt",
+                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, "#[never_panics]\npub " + kept],
+                failing=["", kept.replace("always io", "ensures io"), kept.replace("    always", "    // always"), "#[unconfined]\n" + kept,
+                         "#[cfg(a)]\nfn main() {}\n" + kept, "fn main() { always { ⊤ } }", "fn domain() -> u8 always { ⊤ } { 1 }"],
+            )
+        self.check(policy.program_problems, "apps/a/src/main.rs", failing=["fn main() {}"])
+        self.check(policy.program_problems, "apps/a/src/other.rt", passing=["fn main() {}"], failing=["#[unconfined] fn a() {}"])
+        self.check(policy.program_problems, "tests/a/src/main.rt", passing=["fn main() {}"])
 
     def test_finds_public_functions_without_a_contract(self):
         self.check(
