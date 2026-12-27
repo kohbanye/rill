@@ -82,12 +82,13 @@ python3 tests/live/soak.py --minutes 480 --notes
 
 It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both. It also fails if a v1 proof requirement that a `.rt` or `.antt` file cites has no wrong version in `tools/ci/wrong_versions.json`, unless `without_wrong_version` in `tools/ci/policy.json` gives a reason, and on a reason that isn't needed (REQ-VER-009).
 
 `policy.py` fails on:
 
 | Finding | Requirement |
 |---|---|
+| A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |

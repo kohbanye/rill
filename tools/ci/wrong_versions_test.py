@@ -116,6 +116,23 @@ class Refusal(unittest.TestCase):
         moved_range = ranged.replace("3:7–4:2", "4:7–5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
         self.assertIn("at lend-returns + 2, column 7 to lend-returns + 3, column 2", refusal(found(ranged)))
         self.assertEqual(refusal(found(ranged)), refusal(found(moved_range), proof="\n" + PROOF))
+        several = mismatch("the names at 3:7 and 4:2")
+        moved_several = several.replace("4:2", "5:2").replace("3:7", "4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("at lend-returns + 2, column 7 and lend-returns + 3, column 2", refusal(found(several)))
+        self.assertEqual(refusal(found(several)), refusal(found(moved_several), proof="\n" + PROOF))
+
+    def test_places_an_impl_by_itself(self):
+        source = SOURCE + "\nimpl Drop for Session {\n    const LEFT: u8 = 0;\n}\n"
+        self.assertIn("src/pool.rt, impl Drop for Session + 1, column 12", refusal(found(moved(12)), source=source))
+        longer = source.replace("}\n\nimpl", "\n}\n\nimpl")
+        self.assertEqual(refusal(found(moved(12)), source=source), refusal(found(moved(13)), source=longer))
+        in_a_macro = SOURCE + "\nmacro_rules! Row {\n    impl Row for $name {\n        const LEFT: u8 = 0;\n"
+        self.assertIn("src/pool.rt, impl Row for $name + 1, column 12", refusal(found(moved(13)), source=in_a_macro))
+
+    def test_takes_no_proof_for_an_impl(self):
+        proof = PROOF.replace("lend-returns", "impl-Pool-lend-returns")
+        equation = mismatch("listener").replace(":3:7", ":4:7").replace("\n3 |", "\n4 |")
+        self.assertIn("proofs/Pool.antt, impl-Pool-lend-returns + 3, column 7", refusal(found(equation), proof=proof))
 
     def test_holds_both_sides_of_a_mismatch(self):
         self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))

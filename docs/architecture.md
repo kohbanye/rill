@@ -92,7 +92,7 @@ Per-core executor with the task states `idle`, `scheduled`, `running`, `running_
 
 ### rill-http
 
-It has the types and, in `specs/`, what RFC 9112 asks of them. A head is specified by the texts that stand for it, a chunked body by a function that reads it byte by byte, and what a connection may send by an inductive relation, `ConversesFrom`. The state machine for a connection, in `connection.rt`, takes the bytes that arrived and gives those to send. It does no I/O, and hands each request to a service:
+It has the types and, in `specs/`, what RFC 9112 asks of them. A `Field`, a `RequestHead` and a `ResponseHead` hold only values in the ranges that the RFCs give them, as an invariant: code that makes a response with a status of 600, a line end in a field's value or a `Content-Length` of its own doesn't build. A 426 is refused too, since it needs an `Upgrade` field, which only the server could send. What else a status asks for, such as the challenge of a 401, is not part of this: `rill-web` asks its handlers for that one, and leaves others, such as the `Content-Range` of a 206, to the application. A head is specified by the texts that stand for it, a chunked body by a function that reads it byte by byte, and what a connection may send by an inductive relation, `ConversesFrom`. The state machine for a connection, in `connection.rt`, takes the bytes that arrived and gives those to send. It does no I/O, and hands each request to a service:
 
 ```rattle
 pub trait Respond<J> {
