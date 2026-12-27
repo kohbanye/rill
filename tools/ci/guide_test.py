@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "templates" / "service"
 SOURCE = "templates/service/src/main.rt"
 BLOCK = re.compile(r"^```(\w+)\n(.*?)^```$", re.M | re.S)
+FENCE = re.compile(r"^[ \t>]*(?:`{3}|~{3}).*$", re.M)
 PLACE = re.compile(r"line (?:\w+ \+ )?\d+ :")
 
 
@@ -26,9 +27,17 @@ class GuideTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.blocks = {}
-        for language, text in BLOCK.findall((ROOT / "docs" / "handlers.md").read_text(encoding="utf-8")):
+        guide = (ROOT / "docs" / "handlers.md").read_text(encoding="utf-8")
+        cls.fences = FENCE.findall(guide)
+        cls.found = BLOCK.findall(guide)
+        for language, text in cls.found:
             cls.blocks.setdefault(language, []).append(text)
         cls.version = next(v for v in json.loads((ROOT / "tools/ci/wrong_versions.json").read_text(encoding="utf-8")) if v["source"] == SOURCE)
+
+    def test_no_block_is_overlooked_or_empty(self):
+        self.assertEqual(self.fences, [fence for language, _ in self.found for fence in (f"```{language}", "```")])
+        for _, text in self.found:
+            self.assertTrue(text.strip())
 
     def test_each_kind_of_block_is_checked(self):
         self.assertEqual(set(self.blocks), {"sh", "rattle", "antt", "diff", "text"})
