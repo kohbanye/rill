@@ -27,6 +27,7 @@ IPV6 = re.compile(rb"[0-9A-Fa-f:.]+")
 
 QUOTED = rb'"(?:[\t \x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t \x21-\x7e\x80-\xff])*"'
 SIZE = re.compile(rb"[0-9A-Fa-f]+")
+ELEMENT = re.compile(rb'(?:[^",]|"(?:[^"\\]|\\.)*(?:"|\\?\Z))+', re.DOTALL)
 EXTENSIONS = re.compile(rb"(?:[\t ]*;[\t ]*%s(?:[\t ]*=[\t ]*(?:%s|%s))?)*" % (TOKEN, TOKEN, QUOTED))
 
 
@@ -79,9 +80,15 @@ def fits(method, target):
     return authority != b"" and is_host(authority) and is_origin(rest if rest[:1] == b"/" else b"/" + rest)
 
 
-def elements(values):
-    """The elements of a list. Like rill-http, it also splits at a comma in a quoted string."""
+def options(values):
+    """The elements of a list of tokens, which is split at each comma."""
     trimmed = (element.strip(b" \t") for value in values for element in value.split(b","))
+    return [element.lower() for element in trimmed if element]
+
+
+def elements(values):
+    """The elements of a list that may hold quoted strings. One that is not closed goes on to the end of the last value."""
+    trimmed = (element.strip(b" \t") for element in ELEMENT.findall(b", ".join(values)))
     return [element.lower() for element in trimmed if element]
 
 
@@ -192,7 +199,7 @@ def request_at(stream, at, most_body, answered):
     else:
         body, at = stream[at : at + length], at + length
     answered.append((method, target, body))
-    return at, is_http10 or b"close" in elements(named(b"connection"))
+    return at, is_http10 or b"close" in options(named(b"connection"))
 
 
 def expect(stream, most_body):

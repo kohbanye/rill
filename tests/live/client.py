@@ -32,12 +32,12 @@ Response = namedtuple("Response", "status closes body")
 
 @contextlib.contextmanager
 def uninterrupted():
-    """Puts SIGINT and SIGTERM off to the end, so that they can't leave a cleanup half done."""
+    """Puts SIGINT, SIGTERM and SIGHUP off to the end, so that they can't leave a cleanup half done."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
     came = []
-    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM)}
+    before = {number: signal.signal(number, lambda *it: came.append(it[0])) for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
@@ -234,6 +234,18 @@ class Server:
             return any(os.readlink(file) in listening for file in Path("/proc", str(self.process.pid), "fd").iterdir())
         except (FileNotFoundError, PermissionError):
             return False
+
+    def waiting_sockets(self):
+        """The descriptors of the server's sockets whose calls wait."""
+        process = Path("/proc", str(self.process.pid))
+        waiting = []
+        for file in (process / "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                if os.readlink(file).startswith("socket:"):
+                    flags = re.search(r"^flags:\s*(\d+)$", (process / "fdinfo" / file.name).read_text(), re.M)
+                    if not int(flags[1], 8) & os.O_NONBLOCK:
+                        waiting.append(file.name)
+        return waiting
 
     def connect(self):
         return Connection(self.port)

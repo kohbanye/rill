@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """@req REQ-VER-009"""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -183,6 +184,34 @@ class Overlay(unittest.TestCase):
             self.assertEqual((copied / "other.rt").read_bytes(), b"other")
             self.assertTrue((copy / "logic").is_dir())
             self.assertEqual((sources / "lib.rt").read_bytes(), b"right\r\n")
+
+
+class PartTest(unittest.TestCase):
+    versions = [{"source": source, "is": str(number)} for number, source in enumerate(
+        ["packages/a/src/x.rt"] * 5 + ["packages/b/src/x.rt"] * 3 + ["examples/c/src/x.rt"] * 2 + ["packages/a/src/y.rt"])]
+
+    def test_parts_hold_each_version_once(self):
+        for count in range(1, 6):
+            parts = [wrong_versions.part_of(self.versions, number, count) for number in range(1, count + 1)]
+            self.assertCountEqual([version["is"] for part in parts for version in part], [version["is"] for version in self.versions])
+
+    def test_parts_hold_each_version_of_a_list_that_grows(self):
+        versions = json.loads(wrong_versions.VERSIONS.read_text(encoding="utf-8"))
+        for number in range(40):
+            parts = [wrong_versions.part_of(versions, part, 3) for part in (1, 2, 3)]
+            self.assertCountEqual([version["is"] for part in parts for version in part], [version["is"] for version in versions])
+            self.assertTrue(all(parts))
+            versions.append({"source": "packages/{}/src/lib.rt".format("abcdefg"[number % 7]), "is": "more {}".format(number)})
+
+    def test_a_package_is_in_one_part(self):
+        first, second = (wrong_versions.part_of(self.versions, number, 2) for number in (1, 2))
+        self.assertEqual({version["source"][:10] for version in first}, {"packages/a"})
+        self.assertEqual(len(second), 5)
+
+    def test_refuses_parts_that_do_not_exist(self):
+        for number, count in ((0, 3), (4, 3)):
+            with self.assertRaises(ValueError):
+                wrong_versions.part_of(self.versions, number, count)
 
 
 if __name__ == "__main__":

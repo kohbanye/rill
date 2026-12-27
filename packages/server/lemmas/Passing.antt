@@ -11,22 +11,39 @@ from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.List use [], List, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from Rattle.rill_server.specs.Accounts use Served, service_from
-from Rattle.rill_server.specs.Conversations use Config, Service
-from Rattle.rill_server.specs.Holding use HasWritten, IsUsable, Left, MayEnd, Relates, Timely, TurnsTo
-from Rattle.rill_server.specs.Lemmas.Calling use changing-next, changing-permits, writing-next, writing-permits
-from Rattle.rill_server.specs.Lemmas.Saying use place-after_write, spent-after_write, watched, written-after_write, wrote-nothing, wrote-some
+from Rattle.rill_server.specs.Accounts use Served, Waiting_ones
+from Rattle.rill_server.specs.Conversations use Config, Service, no_tasks, reads_clock
+from Rattle.rill_server.specs.Holding use
+  HasWritten, IsUsable, Left, MayEnd, Proceeds, Relates, Timely, TurnsTo, own_service, proceeds, stays_there
+from Rattle.rill_server.specs.Lemmas.Calling use changing-next, changing-permits, muting-next, muting-permits, writing-next, writing-permits
+from Rattle.rill_server.specs.Lemmas.Saying use place-after_write, muted-so, spent-after_write, watched-so, written-after_write, wrote-nothing, wrote-some
 from Rattle.rill_server.specs.Lemmas.Turning use after_turn, after_watch, turn-changes, watch-changes, without-here
 from Rattle.rill_server.specs.Loop use
-  Matches, MayWrite, Peer, Permits, Server, Stage, Steps, after_write, begun, event, fails, in_farewell, interest, is_out, is_ready, is_zero, next, serving,
-  stepped, watching
-from Rattle.rill_server.specs.Holding use Connection
+  HasSentBefore, Matches, MayWrite, Peer, Permits, Server, Stage, Steps, after_write, begun, event, event_once, fails, in_farewell, interest, is_out, is_ready, is_zero, next, serving,
+  muting, stepped, waits, watching
+from Rattle.rill_server.specs.Holding use IsAmongClients, Connection
 
 pub one-step : (service : Service) (start later : Stage) {before after : List Exchange} (call : Exchange)
-    → next service.config (length before) start call ≡ Some later → Permits service start call → before ++ [ call ] ≡ after
+    → next service.config (length before) start call ≡ Some later → Permits (record service { tasks = no_tasks }) start call → before ++ [ call ] ≡ after
     → Steps service start before after later
 one-step service start later {before} call next_is may is =
-    subst (λ calls. Steps service start before calls later) is (stepped before start later call begun next_is may)
+    subst (λ calls. Steps service start before calls later) is (stepped before start later call begun next_is no_tasks (inl refl) may)
+
+-- One call of the server, from any stage.
+pub one-more : (config : Config) (callers : Waiting_ones) (served : List Served) (start later : Stage) {before after : List Exchange} (call : Exchange)
+    → next config (length before) start call ≡ Some later → Permits (own_service config callers served) start call → IsAmongClients callers start call → before ++ [ call ] ≡ after
+    → Proceeds config callers served start before after later
+one-more config callers served start later {before} call next_is may among is =
+    subst (λ calls. Proceeds config callers served start before calls later) is (proceeds before start later call stays_there next_is may among)
+
+-- One call of the server on a client.
+pub one-call : (config : Config) (callers : Waiting_ones) (served : List Served) (server : Server) (later : Stage) {before after : List Exchange} (call : Exchange)
+    → next config (length before) (serving server) call ≡ Some later → Permits (own_service config callers served) (serving server) call
+    → reads_clock call || waits server.poller call ≡ false → before ++ [ call ] ≡ after
+    → Proceeds config callers served (serving server) before after later
+one-call config callers served server later {before} call next_is may among is =
+    subst (λ calls. Proceeds config callers served (serving server) before calls later) is
+      (proceeds before (serving server) later call stays_there next_is may (among, λ never. absurd (cc never)))
 
 abbrev pub failed : ℕ → io-Errno
 failed error = record { field-0 = error }
@@ -78,26 +95,26 @@ place-in_farewell peer = by peer.farewell refl (is_out peer) refl
     by None is true out = rw (is, out) refl
     by None is false out = rw (is, out) refl
 
-mod _ (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (turns : TurnsTo server file peer) where
+mod _ (config : Config) (callers : Waiting_ones) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) (turns : TurnsTo server file peer) where
   abbrev service : Service
-  service = service_from config served
+  service = own_service config callers served
 
   pub wrote : (connection left : Connection) (goes_on : Bool) {before after : List Exchange} (it : Writes file connection.out before after)
     → MayWrite service peer connection.out → ends_it it.call ≡ cond goes_on false true
-    → (goes_on ≡ true → Relates config served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false) left)
-    → (later : Server) × Steps service (serving server) before after (serving later)
-      × Left server later file peer goes_on (λ later. HasWritten config served later left) (MayEnd config served)
+    → (goes_on ≡ true → Relates config callers served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false) left)
+    → (later : Server) × Proceeds config callers served (serving server) before after (serving later)
+      × Left server later file peer goes_on (λ later. HasWritten config callers served later left) (MayEnd config callers served)
   wrote connection left goes_on {before} it may ends related =
       let sent = take (count_of it.call) connection.out in
       let later = after_write (in_farewell peer) sent (ends_it it.call) in
       ( after_turn server file (Some later),
-        one-step service (serving server) (serving (after_turn server file (Some later))) it.call
+        one-call config callers served server (serving (after_turn server file (Some later))) it.call
           (writing-next service server file peer turns.1 it.call connection.out it.name it.arguments it.sent it.not_empty (length before))
-          (writing-permits service server file peer turns.1 it.call connection.out it.name it.arguments it.sent it.not_empty may) it.is_next,
+          (writing-permits service server file peer turns.1 it.call connection.out it.name it.arguments it.sent it.not_empty may) (rw it.name refl) it.is_next,
         ( later, turn-changes server file peer turns.1 (Some later), refl,
           place-after_write (in_farewell peer) sent (ends_it it.call) ∙ place-in_farewell peer, without-here server.ready file,
           λ goes.
-            ( subst (λ spent. Relates config served (after_write (in_farewell peer) sent spent) left)
+            ( subst (λ spent. Relates config callers served (after_write (in_farewell peer) sent spent) left)
                 (sym (ends ∙ ap (λ it. cond it false true) goes)) (related goes),
               written-after_write (in_farewell peer) sent (ends_it it.call) ),
           λ stops. inl (ap (λ spent. (after_write (in_farewell peer) sent spent).is_spent) (ends ∙ ap (λ it. cond it false true) stops)
@@ -105,30 +122,60 @@ mod _ (config : Config) (served : List Served) (server : Server) (file : ℕ) (p
 
   pub had-epoll_watch : (connection : Connection) (writes goes_on : Bool) {before after : List Exchange} (call : Exchange)
     → call.request ≡ request "epoll_ctl_mod" [ server.poller, 3, file, 1 ] [ event (interest writes) file ] → before ++ [ call ] ≡ after
-    → is_ready server file ≡ false → Relates config served peer connection → connection.writes ≡ not writes
+    → is_ready server file ≡ false → Relates config callers served peer connection
+    → (connection.is_unwatched ≡ true) ⊎ (connection.writes ≡ not writes)
     → (writes ≡ true → peer.has_written ≡ true) → Matches service peer writes → is_zero call ≡ goes_on
-    → (later : Server) × Steps service (serving server) before after (serving later)
-      × Left server later file peer goes_on (λ later. Relates config served later (record connection { writes = writes })) (MayEnd config served)
+    → (later : Server) × Proceeds config callers served (serving server) before after (serving later)
+      × Left server later file peer goes_on
+          (λ later. Relates config callers served later (record connection { writes = writes; is_unwatched = false; is_muted = false }))
+          (MayEnd config callers served)
   had-epoll_watch connection writes goes_on {before} call asked is_next ready related other tried may gave =
       let later = watching peer writes (is_zero call) in
+      let wrong : (peer.is_unwatched ≡ true) ⊎ (peer.writes ≡ not writes) =
+            elim other [ inl it ↦ inl (related.11 ∙ it) | inr it ↦ inr (related.2 ∙ it) ] in
       ( after_watch server file (Some later),
-        one-step service (serving server) (serving (after_watch server file (Some later))) call
-          (changing-next service server file peer turns.1 call writes asked related.0 (related.2 ∙ other) (length before))
-          (changing-permits service server file peer turns.1 call writes asked related.0 (related.2 ∙ other) related.1 tried may) is_next,
+        one-call config callers served server (serving (after_watch server file (Some later))) call
+          (changing-next service server file peer turns.1 call writes asked related.0 wrong (length before))
+          (changing-permits service server file peer turns.1 call writes asked related.0 wrong related.1 tried may) (rw asked refl) is_next,
         ( later, watch-changes server file peer turns.1 (Some later), refl, place (is_zero call), ready,
-          λ goes. subst (λ done. Relates config served (watching peer writes done) (record connection { writes = writes }))
-            (sym (gave ∙ goes)) (watched config served peer connection related writes),
+          λ goes. subst (λ done. Relates config callers served (watching peer writes done) (record connection { writes = writes; is_unwatched = false; is_muted = false }))
+            (sym (gave ∙ goes)) (watched-so config callers served peer connection related writes),
           λ stops. inl (ap (λ done. (watching peer writes done).is_spent) (gave ∙ stops)) ) )
     where
       place : (done : Bool) → (watching peer writes done).accepted_at ≡ peer.accepted_at
       place true = refl
       place false = refl
 
-  pub no-call : (left : Connection) {log : List Exchange} → is_ready server file ≡ false → Relates config served peer left
-    → (later : Server) × Steps service (serving server) log log (serving later)
-      × Left server later file peer true (λ later. Relates config served later left) (MayEnd config served)
+  pub had-epoll_mute : (connection : Connection) (goes_on : Bool) {before after : List Exchange} (call : Exchange)
+    → call.request ≡ request "epoll_ctl_mod" [ server.poller, 3, file, 1 ] [ event_once 0 file ] → before ++ [ call ] ≡ after
+    → is_ready server file ≡ false → Relates config callers served peer connection → connection.is_muted ≡ false → HasSentBefore service peer
+    → is_zero call ≡ goes_on
+    → (later : Server) × Proceeds config callers served (serving server) before after (serving later)
+      × Left server later file peer goes_on
+          (λ later. Relates config callers served later
+            (record connection { is_unwatched = true; is_muted = true; since = None; still_since = None; is_still = false; is_over = false }))
+          (MayEnd config callers served)
+  had-epoll_mute connection goes_on {before} call asked is_next ready related unmuted sent gave =
+      let later = muting peer (is_zero call) in
+      ( after_watch server file (Some later),
+        one-call config callers served server (serving (after_watch server file (Some later))) call
+          (muting-next service server file peer turns.1 call asked related.0 (related.12 ∙ unmuted) (length before))
+          (muting-permits service server file peer turns.1 call asked related.0 (related.12 ∙ unmuted) related.1 sent) (rw asked refl) is_next,
+        ( later, watch-changes server file peer turns.1 (Some later), refl, place (is_zero call), ready,
+          λ goes. subst (λ done. Relates config callers served (muting peer done)
+              (record connection { is_unwatched = true; is_muted = true; since = None; still_since = None; is_still = false; is_over = false }))
+            (sym (gave ∙ goes)) (muted-so config callers served peer connection related),
+          λ stops. inl (ap (λ done. (muting peer done).is_spent) (gave ∙ stops)) ) )
+    where
+      place : (done : Bool) → (muting peer done).accepted_at ≡ peer.accepted_at
+      place true = refl
+      place false = refl
+
+  pub no-call : (left : Connection) {log : List Exchange} → is_ready server file ≡ false → Relates config callers served peer left
+    → (later : Server) × Proceeds config callers served (serving server) log log (serving later)
+      × Left server later file peer true (λ later. Relates config callers served later left) (MayEnd config callers served)
   no-call left ready related =
-      ( server, begun,
+      ( server, stays_there,
         ( peer, record { same_listener = refl; same_poller = refl; same_rests = refl; same_size = refl; others = λ _ _. refl; here = turns.1;
             others_ready = λ _ _. refl; still_ready = λ it. it },
           turns.0, refl, ready, λ _. related, λ never. absurd (cc (never)) ) )
@@ -137,34 +184,34 @@ mod _ (config : Config) (served : List Served) (server : Server) (file : ℕ) (p
 pub data Wrote (call : Exchange) (connection left : Connection) (goes_on : Bool) : Type 0 where
   some_went : (count : ℕ) → 0 < count → count ≤ length connection.out → call.result ≡ pos count → goes_on ≡ true
     → left ≡ record connection {
-          out = drop count connection.out; since = None; still_since = None; is_still = false; is_over = false; has_tried = true
+          out = drop count connection.out; since = None; still_since = None; is_still = false; is_over = false; has_tried = true; has_written = true; is_muted = false
         }
     → Wrote call connection left goes_on
-  none_went : ends_it call ≡ false → count_of call ≡ 0 → goes_on ≡ true → left ≡ record connection { has_tried = true }
+  none_went : ends_it call ≡ false → count_of call ≡ 0 → goes_on ≡ true → left ≡ record connection { has_tried = true; has_written = true; is_muted = false }
     → Wrote call connection left goes_on
-  broke : ends_it call ≡ true → goes_on ≡ false → left ≡ record connection { has_tried = true } → Wrote call connection left goes_on
+  broke : ends_it call ≡ true → goes_on ≡ false → left ≡ record connection { has_tried = true; has_written = true; is_muted = false } → Wrote call connection left goes_on
 
-pub wrote-leaves : (config : Config) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) → TurnsTo server file peer
+pub wrote-leaves : (config : Config) (callers : Waiting_ones) (served : List Served) (server : Server) (file : ℕ) (peer : Peer) → TurnsTo server file peer
     → (connection left : Connection) (goes_on : Bool) {before after : List Exchange} (it : Writes file connection.out before after)
-    → Wrote it.call connection left goes_on → Relates config served (in_farewell peer) connection
-    → MayWrite (service_from config served) peer connection.out
-    → (later : Server) × Steps (service_from config served) (serving server) before after (serving later)
-      × Left server later file peer goes_on (λ later. HasWritten config served later left) (MayEnd config served)
-wrote-leaves config served server file peer turns connection left goes_on it (some_went count some few gave goes is) related may =
-    wrote config served server file peer turns connection left goes_on it may (gave-some it.call count gave some ∙ sym (ap (λ it. cond it false true) goes))
-      (λ _. subst (Relates config served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false)) (sym is)
-        (subst (λ sent. Relates config served (after_write (in_farewell peer) (take sent connection.out) false)
+    → Wrote it.call connection left goes_on → Relates config callers served (in_farewell peer) connection
+    → MayWrite (own_service config callers served) peer connection.out
+    → (later : Server) × Proceeds config callers served (serving server) before after (serving later)
+      × Left server later file peer goes_on (λ later. HasWritten config callers served later left) (MayEnd config callers served)
+wrote-leaves config callers served server file peer turns connection left goes_on it (some_went count some few gave goes is) related may =
+    wrote config callers served server file peer turns connection left goes_on it may (gave-some it.call count gave some ∙ sym (ap (λ it. cond it false true) goes))
+      (λ _. subst (Relates config callers served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false)) (sym is)
+        (subst (λ sent. Relates config callers served (after_write (in_farewell peer) (take sent connection.out) false)
             (record connection {
-              out = drop count connection.out; since = None; still_since = None; is_still = false; is_over = false; has_tried = true
+              out = drop count connection.out; since = None; still_since = None; is_still = false; is_over = false; has_tried = true; has_written = true; is_muted = false
             })) (sym (count_is it.call count gave))
-          (wrote-some config served (in_farewell peer) connection related count some few)))
-wrote-leaves config served server file peer turns connection left goes_on it (none_went ends none goes is) related may =
-    wrote config served server file peer turns connection left goes_on it may (ends ∙ sym (ap (λ it. cond it false true) goes))
-      (λ _. subst (Relates config served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false)) (sym is)
-        (subst (λ sent. Relates config served (after_write (in_farewell peer) (take sent connection.out) false) (record connection { has_tried = true }))
-          (sym none) (wrote-nothing config served (in_farewell peer) connection related)))
-wrote-leaves config served server file peer turns connection left goes_on it (broke ends stops _) related may =
-    wrote config served server file peer turns connection left goes_on it may (ends ∙ sym (ap (λ it. cond it false true) stops))
+          (wrote-some config callers served (in_farewell peer) connection related count some few)))
+wrote-leaves config callers served server file peer turns connection left goes_on it (none_went ends none goes is) related may =
+    wrote config callers served server file peer turns connection left goes_on it may (ends ∙ sym (ap (λ it. cond it false true) goes))
+      (λ _. subst (Relates config callers served (after_write (in_farewell peer) (take (count_of it.call) connection.out) false)) (sym is)
+        (subst (λ sent. Relates config callers served (after_write (in_farewell peer) (take sent connection.out) false) (record connection { has_tried = true; has_written = true; is_muted = false }))
+          (sym none) (wrote-nothing config callers served (in_farewell peer) connection related)))
+wrote-leaves config callers served server file peer turns connection left goes_on it (broke ends stops _) related may =
+    wrote config callers served server file peer turns connection left goes_on it may (ends ∙ sym (ap (λ it. cond it false true) stops))
       (λ goes. absurd (cc (goes, stops)))
 
 pub never_timely : Timely None
@@ -188,10 +235,10 @@ wrote-tried _ _ _ _ (none_went _ _ _ is) = ap (λ it. it.has_tried) is
 wrote-tried _ _ _ _ (broke _ _ is) = ap (λ it. it.has_tried) is
 
 pub wrote-behind : (call : Exchange) (connection left : Connection) (goes_on : Bool) → Wrote call connection left goes_on
-    → left.is_behind ≡ connection.is_behind
-wrote-behind _ _ _ _ (some_went _ _ _ _ _ is) = ap (λ it. it.is_behind) is
-wrote-behind _ _ _ _ (none_went _ _ _ is) = ap (λ it. it.is_behind) is
-wrote-behind _ _ _ _ (broke _ _ is) = ap (λ it. it.is_behind) is
+    → (left.is_behind ≡ connection.is_behind) × (left.waits ≡ connection.waits) × (left.has_written ≡ true) × (left.is_muted ≡ false)
+wrote-behind _ _ _ _ (some_went _ _ _ _ _ is) = (ap (λ it. it.is_behind) is, ap (λ it. it.waits) is, ap (λ it. it.has_written) is, ap (λ it. it.is_muted) is)
+wrote-behind _ _ _ _ (none_went _ _ _ is) = (ap (λ it. it.is_behind) is, ap (λ it. it.waits) is, ap (λ it. it.has_written) is, ap (λ it. it.is_muted) is)
+wrote-behind _ _ _ _ (broke _ _ is) = (ap (λ it. it.is_behind) is, ap (λ it. it.waits) is, ap (λ it. it.has_written) is, ap (λ it. it.is_muted) is)
 
 pub wrote-renewed : (call : Exchange) (connection left : Connection) (goes_on : Bool) → Wrote call connection left goes_on → 0 < length connection.out
     → goes_on ≡ true → left.out ≡ [] → (left.since ≡ None) × (left.is_still ≡ false) × (left.is_over ≡ false)

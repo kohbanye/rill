@@ -1,6 +1,7 @@
 use core::marker::Model;
 
 use crate::accept::{Framing, is_named, trim};
+use crate::list::{Quoting, joined_lines, quoting_after, separates};
 use crate::dechunk::{ChunkError, Dechunked, Decoder, resume};
 use crate::accept::accept;
 use crate::machine::{Field, HeadParse, Limits, RequestHead, parse_head};
@@ -129,7 +130,7 @@ fn reads_body(limits: &BodyLimits, framing: &Framing) -> bool
 fn expects_continue(head: &RequestHead) -> bool
     ensures { result ≡ specs.expects_continue head.now }
 {
-    !(head.major == 1 && head.minor == 0) && has_option(head.fields.as_slice(), b"expect", b"100-continue")
+    !(head.major == 1 && head.minor == 0) && seek_quoted_list(b"100-continue", joined_lines(head.fields.as_slice(), b"expect").as_slice())
 }
 
 fn interim(limits: &BodyLimits, head: &RequestHead, framing: &Framing) -> bool
@@ -161,6 +162,29 @@ fn seek_list(found: bool, wanted: &[u8], value: &[u8]) -> bool
         if value[i] == 44 {
             seen = seek_element(seen, wanted, &value[start..i]);
             start = i + 1;
+        }
+        i += 1;
+    }
+    seek_element(seen, wanted, &value[start..])
+}
+
+/// Like `seek_list`, but for a list that may hold quoted strings.
+fn seek_quoted_list(wanted: &[u8], value: &[u8]) -> bool
+    requires { specs.lower wanted.now ≡ wanted.now }
+    ensures { result ≡ specs.seek wanted.now false (specs.quoted_list_elements value.now) }
+{
+    let mut quoting = Quoting::Outside;
+    let mut seen = false;
+    let mut start = 0;
+    let mut i = 0;
+    while i < value.len() {
+        let byte = value[i];
+        if separates(quoting, byte) {
+            seen = seek_element(seen, wanted, &value[start..i]);
+            start = i + 1;
+            quoting = Quoting::Outside;
+        } else {
+            quoting = quoting_after(quoting, byte);
         }
         i += 1;
     }
@@ -407,6 +431,34 @@ fn continues_before_a_body()
         Progress::Closed => panic!(),
     }
     assert!(out.as_slice() == b"HTTP/1.1 100 Continue\r\n\r\n");
+}
+
+#[cfg(test)]
+fn expecting(lines: &[u8]) -> RequestHead
+    panics_only_if { ⊤ }
+{
+    let mut input = owned(b"PUT / HTTP/1.1\r\nHost: a\r\n");
+    input.extend_from_slice(lines);
+    input.extend_from_slice(b"\r\n");
+    match parse_head(&limits(), input.as_slice()) {
+        HeadParse::Complete(head, _) => head,
+        _ => panic!(),
+    }
+}
+
+/// @req REQ-HTTP-019
+#[test]
+fn expects_nothing_from_a_quoted_string()
+    panics_only_if { ⊤ }
+{
+    assert!(expects_continue(&expecting(b"Expect: test=\"a,b\", 100-Continue\r\n")));
+    assert!(expects_continue(&expecting(b"Expect: test=\"a\\\\\",100-continue\r\n")));
+    assert!(expects_continue(&expecting(b"Expect: a=\"b\r\nExpect: c\", 100-continue\r\n")));
+    assert!(expects_continue(&expecting(b"Expect: a=\"b,c\"\r\nExpect: 100-continue\r\n")));
+    assert!(!expects_continue(&expecting(b"Expect: test=\"a,100-continue,b\"\r\n")));
+    assert!(!expects_continue(&expecting(b"Expect: test=\"a\\\",100-continue,b\"\r\n")));
+    assert!(!expects_continue(&expecting(b"Expect: a=\"b\r\nExpect: 100-continue, c\"\r\n")));
+    assert!(!expects_continue(&expecting(b"Expect: a=\"b\r\nExpect: 100-continue\r\n")));
 }
 
 /// @req REQ-HTTP-007, REQ-HTTP-019

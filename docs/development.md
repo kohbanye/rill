@@ -6,11 +6,11 @@ Rill is built specification first.
 
 | Step | Written by | What | Gate |
 |---|---|---|---|
-| 1. Requirement | A person | A row in [requirements.md](requirements.md) | Code owner review |
-| 2. Specification | A person or AI, approved by a person | `specs/*.antt` and public contracts, citing requirements with `@req REQ-AREA-NNN` | Code owner review, traceability check |
+| 1. Requirement | A person | A row in [requirements.md](requirements.md) | The maintainer's approval |
+| 2. Specification | A person or AI, approved by a person | `specs/*.antt` and public contracts, citing requirements with `@req REQ-AREA-NNN` | The maintainer's approval, traceability check |
 | 3. Implementation and proof | A person or AI | `src/` bodies and `proofs/` | Local builds may skip proofs |
-| 4. Verification | CI | — | `bazel build //...` checks every proof; `bazel test //...` |
-| 5. Release | CI | — | Uncached rebuild, `trace.py --strict`, evidence and attestation |
+| 4. Verification | CI | — | `bazel build //...` checks every proof but those of `tests/outside`, which CI checks by itself, and `tests/unfinished`, which has to fail; `bazel test //...` |
+| 5. Release | A person, then CI, then a person | — | The checklist in [releasing.md](releasing.md), then an uncached rebuild, `trace.py --strict`, evidence and attestation |
 
 ```antt
 -- @req REQ-HTTP-004
@@ -50,32 +50,54 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | Workflow | Runs on | Does |
 |---|---|---|
 | `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
-| `ci.yml`, job `verify` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, then `tests/live` and `tools/ci/wrong_versions.py` |
-| `release.yml` | `v*` tags | Uncached verified build, `tools/ci/evidence.sh`, build provenance attestation |
+| `ci.yml`, job `build` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, a build without proofs, and `tests/outside` |
+| `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
+| `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
+| `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
+| `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.sh`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
-`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
+Only a run on `main` writes the Bazel cache. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
+
+`tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `full_test.py` takes all places of a server, and then all its descriptors, and tests what becomes of further clients. `unproved_test.py` tests `tools/build-unproved.sh`, also with `tests/unfinished`, whose proof fails on purpose and which `bazel build //...` therefore leaves out. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. To run them:
 
 ```sh
 bazel build //tests/live/echo_server //examples/notes
 python3 tests/live/server_test.py
+python3 tests/live/full_test.py
+python3 tests/live/unproved_test.py
 python3 tests/live/notes_test.py
 python3 tests/live/fuzz.py --seed 1 --streams 5000
+python3 tests/live/soak.py --minutes 3
 ```
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no specification or contract cites yet, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
+`tests/outside` is a Bazel module of its own that uses `rill_codec` and no other library but those below it (REQ-NFR-010). `bazel run //:outside` in that folder builds and checks its program. `bazel build //...` in the root folder leaves it out.
+
+`soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. CI runs it for 3 minutes. Before a release, run it for 8 hours, once for each server:
+
+```sh
+python3 tests/live/soak.py --minutes 480
+python3 tests/live/soak.py --minutes 480 --notes
+```
+
+It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
+
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both.
 
 `policy.py` fails on:
 
 | Finding | Requirement |
 |---|---|
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
+| `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |
 | The root of a library in `packages/` without `#![never_panics]` or `#![total]` | REQ-VER-006 |
 | `todo!` or `unimplemented!` in such a library | REQ-VER-007 |
 | `extern`, but for `extern "Rattle"`, in Rattle code, or foreign code in a `BUILD.bazel` | REQ-VER-012 |
 | A package that depends on one in its own layer or above, by `layers` in `tools/ci/policy.json` | REQ-NFR-010 |
 | Anything in a `BUILD.bazel` but the rules and arguments that `policy.py` lists, written as literals, since it can't be checked for the above | |
-| A workflow that uses an action by a tag instead of a commit | REQ-NFR-008 |
+| A workflow that uses an action by a tag instead of a commit, an action that isn't one of [GitHub's own](https://github.com/actions), or a runner such as `ubuntu-latest` | REQ-NFR-008 |
+| A `ci.yml` without one of the commands that `must_run` of `tools/ci/policy.json` lists, with a condition on one of them, or without the job that fails unless all others succeeded. To add a check, add it to both files | |
+| A workflow whose token can do more than read, but for the jobs, permissions and conditions in `may_write` of `tools/ci/policy.json`; or one written in more of YAML than `policy.py` can read | REQ-VER-010 |
 
 `wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
 
@@ -87,7 +109,7 @@ GitHub's runners cannot bootstrap Rattle, so CI uses a compiler built once on a 
 2. Upload `build/rattle` as the asset `rattle` of a release named `rattle-<first 12 digits of the commit>`.
 3. Put its SHA-256 in `tools/ci/rattle-toolchain.env`, in a reviewed pull request.
 
-`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Until a hash is pinned, the `verify` job skips verification with a notice. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
+`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Without a pinned hash it installs none, and CI fails, since nothing can be built. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
 
 ### Caches
 
@@ -95,4 +117,33 @@ Rattle's threat model forbids sharing AnTT or Bazel caches with untrusted jobs. 
 
 ### Repository settings
 
-Protect `main` by requiring the `Requirements and policy` and `Verify (bazel build and test)` checks, and by requiring review from code owners.
+`main` takes only squash merges of pull requests that are up to date and pass `Requirements and policy`, `Verify (bazel build and test)` and CodeQL. The maintainer approves changes to requirements and specifications before they are merged; the settings don't require that approval. `.github/CODEOWNERS` covers requirements, `specs/` and `lemmas/`, but not the public contracts in `src/`, so a pull request has to say if it changes one. A contract can cite a constant of the code, as those of `rill-codec` cite `types.json-MAX_DEPTH`. A change to such a constant changes what the contract claims, so it needs the same approval.
+
+## Throughput and latency
+
+`tests/load/measure.py` measures `tests/live/echo_server` and `examples/notes`, the latter with the PostgreSQL server of `tests/live/postgres.py`. It needs a C compiler. To measure this checkout, or to compare a change with the commit that it starts from:
+
+```sh
+bazel build //tests/live/echo_server //examples/notes
+python3 tests/load/measure.py --output after.json
+
+git worktree add ../rill-before origin/main
+git -C ../rill-before submodule update --init
+(cd ../rill-before && bazel build //tests/live/echo_server //examples/notes)
+python3 tests/load/measure.py ../rill-before . --output both.json
+```
+
+The second checkout also needs the compiler, `third_party/rattle/rattle/build/rattle`. `--only "100 rows"` picks cases by their names, and `--cores 2 4 8-11` the processors of the server, of the generator and of the database. The script pins only what it starts itself. It records the commits, the hashes of the programs, the machine, the settings and every run. The commit is that of the checkout, so build the programs right before.
+
+Each case first has every connection ask again as soon as it has its reply, which shows the most that the server does. Then requests come at half and at four fifths of that rate, whatever the server does. With two checkouts, both get the same rates, which are those shares of what the slower one does. Only these runs have latencies, which count from when a request was due: if the server stands still, the requests that it holds up count too. If some requests could not be sent even 5 s after the end, the script says that the server does not keep up, and gives no latencies. If all were answered, but fewer than 98% before the end, it says how many: the server was too slow, or stood still near the end, or its latency is long beside the run. A wrong or missing reply ends the script with an error.
+
+To read the results:
+
+- Figures hold only for the machine and the conditions that are printed with them. Server and client are on one machine, so they say nothing of a network.
+- The first figure is the median of the runs, and those in brackets are the lowest and the highest.
+- `reference.c` answers as the echo server does, but trusts its client and proves nothing. What it does is about the most that the generator can measure. A server that comes close to it may be faster than the figure.
+- `busy` is the share of the time that the server's thread was on a processor. Well below 100% at the most, the server waited for something else, such as the generator or the database.
+- The script measures the reference before and after. If that changed by more than 5%, it fails: the machine was not steady, so measure again.
+- With two checkouts, their runs take turns. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
+
+There are no targets yet, so REQ-NFR-001 is open. CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
