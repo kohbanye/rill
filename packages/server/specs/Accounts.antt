@@ -1,13 +1,22 @@
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
-from RattleGenerated.Prelude use None, Some, false, ⊤
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌<◌
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
+from Rattle.rill_db.specs.Inquiry use is_sending
 from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Request, continue_response
-from Rattle.rill_http.specs.Turns use Acts, Begins, Gives, Turn
-from Rattle.rill_server.specs.Asides use AsidesOf, OnlyAsides
-from Rattle.rill_server.specs.Conversations use Config, Service
-from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, is_late, next, peer_at, serving
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
+from Rattle.rill_http.specs.Interleaving use Finished
+from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
+from Rattle.rill_server.specs.Asides use AsidesOf
+from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneInLine, Rules, asks_on, in_line
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, longest_wait, reads_clock
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.specs.Loop use Peer, Permits, Server, Stage, asking, closing, is_late, next, peer_at, serving, waits
+from Rattle.rill_server.specs.Tending use Tended, IsGivenUp, is_tended, just_posed, may_arm, may_listen, may_send, silence_left, tended_since
+from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use GivesNew
 from Rattle.std.specs.System.Io use Exchange
-from native.List use length
+from native.Bool use eqb
+from native.List use drop, length
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
@@ -24,10 +33,6 @@ from_served [] _ _ _ _ = ⊥
 from_served (served ∷ later) accepted_at start request reply =
   (served ≡ record { accepted_at = accepted_at; turn = record { start = start; request = request; reply = reply } })
     ⊎ from_served later accepted_at start request reply
-
--- What the server itself does: none of its calls are of the application.
-abbrev pub service_from : Config → List Served → Service
-service_from config served = record { config = config; replies = from_served served; asks = false }
 
 -- Every request served so far on the connection accepted at call `accepted_at` starts before byte `start` of its input.
 abbrev pub ServedBelow : List Served → (accepted_at start : ℕ) → Type 0
@@ -53,51 +58,200 @@ IsNext config served peer start request =
       × (length written < length peer.output + most_before))
     × Begins config.limits config.body_limits peer.input start request
 
--- What an application does while it serves a request, on the journal and the calls that were there before. `deals` says how
--- it may give a reply, and `asks` which calls it may have made for a request to which it has not given one yet.
-pub record Dealings (Journal : Type 0) : Type 1 where
-  pub deals : Acts (Journal × List Exchange)
-  pub asks : (before : Journal × List Exchange) → Request → (calls : List Exchange) → Type 0
+-- What an application does with requests, and what goes from one to the next: `Kept` holds its journal and the connections to the
+-- database that no request has.
+pub record Dealings (Kept : Type 0) : Type 1 where
+  pub Journal : Type 0
+  pub Waiting : Type 0
+  pub moves : Moves Journal Question Told
+  pub waits : Awaits Question Told Waiting
+  pub journal_of : Kept → Journal
+  pub links_of : Kept → List Link
 
--- An application that makes no calls.
+-- An application that asks nothing.
 abbrev pub at_once : {Journal : Type 0} → Acts Journal → Dealings Journal
-at_once acts = record {
-  deals = λ before request reply after. acts before.0 request reply after.0 × (after.1 ≡ before.1);
-  asks = λ _ _ _. ⊥;
+at_once {Journal} acts = record {
+  Journal = Journal;
+  Waiting = ⊤;
+  moves = λ before request told move after. (told ≡ []) × elim move as (λ _. Type 0) [ asks _ ↦ ⊥ | replies reply ↦ acts before request reply after ];
+  waits = λ _ _ _ _. ⊥;
+  journal_of = λ journal. journal;
+  links_of = λ _. [];
+}
+
+-- A request is named by its connection, by the call that accepted it, and by the byte of its input where the request starts.
+pub record Place : Type 0 where
+  pub accepted_at : ℕ
+  pub start : ℕ
+
+abbrev pub Waiting_ones : Type 0
+Waiting_ones = List (Caller Place)
+
+abbrev pub Finished_ones : Type 0
+Finished_ones = List (Finished Place Question Told)
+
+abbrev pub served_of : Finished_ones → List Served
+served_of [] = []
+served_of (one ∷ rest) =
+  record { accepted_at = one.place.accepted_at; turn = record { start = one.place.start; request = one.request; reply = one.reply } }
+    ∷ served_of rest
+
+-- ---- What the server does for the requests that wait
+
+abbrev pub waiting_at : Waiting_ones → (accepted_at : ℕ) → Option ℕ
+waiting_at [] _ = None
+waiting_at (caller ∷ rest) accepted_at = cond (eqb caller.talk.place.accepted_at accepted_at) (Some caller.talk.place.start) (waiting_at rest accepted_at)
+
+abbrev pub file_of_question : OpenQuestion → ℕ
+file_of_question open_one = open_one.inquiry.session.file
+
+-- The question's time limit is that of the link's calls.
+abbrev pub tended : (poller : ℕ) → (calls : List Exchange) → (asked_at : ℕ) → OpenQuestion → Tended
+tended poller calls asked_at open_one =
+  tended_since poller open_one.link.server.wait (file_of_question open_one) just_posed (drop asked_at calls)
+
+-- What the server knows of each question that is open, by the call at which it was posed.
+abbrev pub Views : Type 0
+Views = (asked_at : ℕ) → OpenQuestion → Tended
+
+-- What the server knows is what the calls say, as long as the kernel gives no number that is still open. If it did, the calls on a
+-- client's socket could not be told from those on one to the database.
+abbrev pub AreTrue : (poller : ℕ) → (calls : List Exchange) → Views → Type 0
+AreTrue poller calls seen = GivesNew calls → (asked_at : ℕ) (open_one : OpenQuestion) → seen asked_at open_one ≡ tended poller calls asked_at open_one
+
+-- epoll is told of a question only once between two calls on its socket, or twice if the first call that tells it is the wrong one.
+abbrev pub may_arm_for : Views → Waiting_ones → (file : ℕ) → (adds sends : Bool) → Bool
+may_arm_for _ [] _ _ _ = false
+may_arm_for seen (caller ∷ rest) file adds sends =
+  elim caller.turned [
+    asks_on asked_at open_one ↦
+      eqb (file_of_question open_one) file && cond sends (is_sending open_one.inquiry) (not (is_sending open_one.inquiry))
+        && may_arm adds (seen asked_at open_one)
+  | _ ↦ false
+  ] || may_arm_for seen rest file adds sends
+
+abbrev pub first_left : Views → Waiting_ones → (now : ℕ) → ℕ
+first_left _ [] _ = longest_wait
+first_left seen (caller ∷ rest) now =
+  elim caller.turned [
+    asks_on asked_at open_one ↦ min (silence_left open_one.link.server.wait now (seen asked_at open_one)) (first_left seen rest now)
+  | _ ↦ first_left seen rest now
+  ]
+
+abbrev pub AllTended : Views → Waiting_ones → Type 0
+AllTended _ [] = ⊤
+AllTended seen (caller ∷ rest) =
+  elim caller.turned [
+    asks_on asked_at open_one ↦ is_tended (is_sending open_one.inquiry) (seen asked_at open_one) ≡ true
+  | _ ↦ ⊤
+  ] × AllTended seen rest
+
+-- @req REQ-HTTP-025
+-- Requests are in line only while others have all the connections.
+abbrev pub IsLineHeld : (links free : List Link) → Waiting_ones → Type 0
+IsLineHeld links free callers = NoneInLine callers ⊎ ((free ≡ []) × (links ≡ [] → ⊥))
+
+abbrev pub poller_of : Stage → ℕ
+poller_of (serving server) = server.poller
+poller_of _ = 0
+
+abbrev pub HasConnection : Stage → Place → Type 0
+HasConnection (serving server) place = (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
+HasConnection _ _ = ⊥
+
+-- The database is asked for a request only while its client is there, as far as the server knows.
+abbrev pub MayPose : Stage → Place → Type 0
+MayPose (serving server) place =
+  (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at) × (peer.is_spent ≡ false)
+MayPose _ _ = ⊥
+
+abbrev pub HasLeft : Stage → Place → Type 0
+HasLeft (serving server) place = HasConnection (serving server) place → ⊥
+HasLeft _ _ = ⊥
+
+-- @req REQ-HTTP-025
+-- The clients of all requests in line are still there. So no more requests wait than there are places and connections to the database.
+abbrev pub IsLinePresent : Stage → Waiting_ones → Type 0
+IsLinePresent _ [] = ⊤
+IsLinePresent stage (caller ∷ rest) =
+  elim caller.turned [ in_line ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
+
+-- @req REQ-HTTP-025
+-- All is done for the requests that wait that has to be done before the server waits. It is done before the server reads the clock for
+-- that, since the application does nothing between that reading and the wait.
+abbrev pub HasTended : (links : List Link) → Views → Stage → Waiting_ones → (free : List Link) → Type 0
+HasTended links seen stage callers free =
+  IsLineHeld links free callers × IsLinePresent stage callers × AllTended seen callers
+
+abbrev pub tasks_of : Views → Waiting_ones → Tasks
+tasks_of seen callers =
+  record {
+    waits_at = waiting_at callers; may_arm_at = may_arm_for seen callers;
+    question_left = first_left seen callers
+  }
+
+-- What the server itself does while these requests wait: none of its calls are of the application.
+abbrev pub service_from : Config → Tasks → Finished_ones → Service
+service_from config tasks finished = record { config = config; replies = from_served (served_of finished); asks = false; tasks = tasks }
+
+-- The application may take long, so the server reads the clock after it and before it waits.
+abbrev pub IsAwake : Stage → Type 0
+IsAwake (serving server) = server.now ≡ None
+IsAwake _ = ⊥
+
+abbrev pub IsServing : Stage → Type 0
+IsServing (serving _) = ⊤
+IsServing _ = ⊥
+
+abbrev pub IsStopping : Stage → Type 0
+IsStopping (closing (_ ∷ _)) = ⊤
+IsStopping _ = ⊥
+
+-- @req REQ-HTTP-006, REQ-WEB-008, REQ-HTTP-026
+-- The request is the next of a connection that has none waiting, so no request is given to the application twice.
+abbrev pub IsNextOn : Config → Waiting_ones → Finished_ones → Stage → Place → Request → Type 0
+IsNextOn config callers finished (serving server) place request =
+  (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
+    × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
+IsNextOn _ _ _ _ _ _ = ⊥
+
+-- Without a database no request waits, so a request is answered before another begins. Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
+-- turned to. Before a server that stops closes anything, it lets go of the requests that wait.
+abbrev pub rules_of : Config → (links : List Link) → Rules Place Stage
+rules_of config links = record {
+  Calls = λ callers finished free calls stage call later.
+    (next config (length calls) stage call ≡ Some later)
+      × ((seen : Views) × AreTrue (poller_of stage) calls seen × Permits (service_from config (tasks_of seen callers) finished) stage call
+        × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended links seen stage callers free))
+      × (links ≡ [] → callers ≡ []) × (IsStopping stage → callers ≡ []);
+  MayBegin = λ callers finished stage place request. IsNextOn config callers finished stage place request × (links ≡ [] → callers ≡ []);
+  MayAct = IsAwake;
+  MayListen = λ calls stage asked_at open_one. GivesNew calls → may_listen (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MaySend = λ calls stage asked_at open_one. GivesNew calls → may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
+  MayGiveUp = λ calls stage asked_at open_one reason. GivesNew calls → IsGivenUp (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) reason;
+  MayPose = MayPose;
+  HasLeft = HasLeft;
+  IsStopping = IsStopping;
+  Confined = AsidesOf config.database;
+  midway = asking;
 }
 
 -- @req REQ-WEB-008, REQ-WEB-012, REQ-HTTP-025
--- The calls since `before` took a server from `start` to `stage`. In between, one at a time, the application served
--- the requests `served` in this order, each with the journal that the one before it left, and its journal went from
--- `first` to `last`. A call can give a client only the reply of a request that was served before the call, so a client
--- that sends a request once it has the reply to another is served after that other, whatever their connections. The
--- application may take long, so the server reads the clock after it and before it waits. The calls of the application
--- itself, if it makes any, come in between.
-pub data Runs {Journal : Type 0} (config : Config) (acts : Dealings Journal) (start : Stage) (before : List Exchange) (first : Journal)
-    : List Served → (last : Journal) → (calls : List Exchange) → Stage → Type 0 where
-  not_begun : Runs config acts start before first [] first before start
-  calls_next : (served : List Served) (last : Journal) (calls : List Exchange) (stage later : Stage) (call : Exchange)
-    → Runs config acts start before first served last calls stage → next config (length calls) stage call ≡ Some later
-    → Permits (service_from config served) stage call
-    → Runs config acts start before first served last (calls ++ [ call ]) later
-  serves_next : (served : List Served) (between last : Journal) (calls later : List Exchange) (server : Server)
-    (file : ℕ) (peer : Peer) (turn : Turn)
-    → Runs config acts start before first served between calls (serving server) → server.now ≡ None → peer_at server file ≡ Some peer
-    → IsNext config served peer turn.start turn.request → Gives acts.deals (between, calls) turn.request turn.reply (last, later)
-    → AsidesOf config.database calls later
-    → Runs config acts start before first (served ++ [ record { accepted_at = peer.accepted_at; turn = turn } ]) last later
-        (serving server)
-  asks_next : (served : List Served) (last : Journal) (calls later : List Exchange) (server : Server)
-    (file : ℕ) (peer : Peer) (at : ℕ) (request : Request) (address : Bytes)
-    → Runs config acts start before first served last calls (serving server) → server.now ≡ None → peer_at server file ≡ Some peer
-    → IsNext config served peer at request → acts.asks (last, calls) request later → config.database ≡ Some address
-    → OnlyAsides address calls later
-    → Runs config acts start before first served last later (asking server)
+-- The calls since `before` took a server from `start` to `stage`, and `first` to `last`. The application takes one step at a time: it begins
+-- a request, or goes on with one once the database has answered, and then asks or replies. Each step finds the journal as the one
+-- before it left it, whatever request that was for. The requests of `callers` wait for the database, and those of `finished` have their
+-- replies, in this order. A call can give a client only the reply of a request that was finished before the call, so a request that a
+-- client sends once it has the reply to another begins after that other is finished, whatever their connections. The application may
+-- take long, so the server reads the clock after it and before it waits.
+abbrev pub Runs : {Kept : Type 0} → Config → Dealings Kept → (start : Stage) → (before : List Exchange) → (first : Kept) → Waiting_ones → Finished_ones
+  → (last : Kept) → (calls : List Exchange) → Stage → Type 0
+Runs config acts start before first callers finished last calls stage =
+  Consults acts.moves acts.waits (acts.links_of first) (rules_of config (acts.links_of first)) (acts.journal_of first) before start callers finished
+    (acts.journal_of last) (acts.links_of last) calls stage
 
-abbrev pub Accounted : {Journal : Type 0} → Config → Dealings Journal → (start : Stage) → (before calls : List Exchange)
-  → (first last : Journal) → Stage → Type 0
+abbrev pub Accounted : {Kept : Type 0} → Config → Dealings Kept → (start : Stage) → (before calls : List Exchange) → (first last : Kept) → Stage → Type 0
 Accounted config acts start before calls first last stage =
-  (served : List Served) × Runs config acts start before first served last calls stage
+  (callers : Waiting_ones) × (finished : Finished_ones) × Runs config acts start before first callers finished last calls stage
 
 -- The turns taken on the connection that was accepted at call `accepted_at`.
 abbrev pub served_on : (accepted_at : ℕ) → List Turn → List Served

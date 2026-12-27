@@ -3,11 +3,22 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from RattleGenerated.Prelude use None, Option, Some, cond, ⊤
 from Rattle.rill_http.specs.Awaiting use awaits, is_unfinished
 from Rattle.rill_http.specs.Connection use Answered, CaughtUp, Converses, Progresses, Resumes, continues_first, stays_open
+from Rattle.rill_http.specs.Hearing use Accepts
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Connection use BodyLimits, Request, body_read, interim, read_body, sent_before
+from Rattle.rill_http.specs.Parsing use Limits
 from Rattle.rill_http.specs.Dechunking use fresh as fresh_decoder
-from Rattle.rill_server.specs.Accounts use Dealings, Runs, Served, ServedBelow, from_served, service_from
-from Rattle.rill_server.specs.Conversations use Config, first_reading, is_empty
+from Rattle.rill_server.specs.Accounts use
+  Accounted, Dealings, Finished_ones, Runs, Served, ServedBelow, Waiting_ones, from_served, poller_of, served_of, waiting_at, Views, tended
+from Rattle.rill_server.specs.Answering use Kept, NeverWaits, Rooted, consulting
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_spec.specs.Descriptors use GivesNew
+from Rattle.rill_server.specs.Consulting use Caller, NoneTold, asks_on
+from Rattle.rill_server.specs.Conversations use Config, Service, first_reading, is_empty, no_tasks, reads_clock
 from Rattle.rill_server.specs.Loop use
-  MayClose, MayWrite, Peer, Server, Stage, Steps, all_read_time, all_woken, in_farewell, is_ready, number_from, peer_at, serving
+  MayClose, MayWrite, Peer, Permits, Server, Stage, all_read_time, all_woken, in_farewell, is_ready, next, number_from, pausing, peer_at, resuming, serving, turning_away, waits, waking
 from Rattle.rill_server.types use Connection as ConnectionWith
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
@@ -34,7 +45,8 @@ abbrev pub no_connection : Connection
 no_connection =
   record {
     buffer = []; continued = false; decoder = fresh_decoder; in_body = false; out = []; is_ending = false; is_behind = false; writes = false;
-    since = None; still_since = None; is_still = false; is_over = false; has_tried = false
+    since = None; still_since = None; is_still = false; is_over = false; has_tried = false; has_written = false; waits = None; owes_continue = false; is_unwatched = false;
+    is_muted = false
   }
 
 -- What the program works out from a connection, as `Loop` does from a peer.
@@ -55,18 +67,21 @@ abbrev pub time_left : Config → Connection → (now : ℕ) → ℕ
 time_left config connection now =
   let still = first_reading connection.still_since now + config.max_wait * 10 ^ 9 in
   let latest = cond connection.writes still (min still (first_reading connection.since now + time_of config connection * 10 ^ 9)) in
-  cond (is_too_still config connection now || is_too_long config connection now) 0 ((latest - now + 999999) / 1000000)
+  cond connection.is_muted 2147483647 (cond (is_too_still config connection now || is_too_long config connection now) 0 ((latest - now + 999999) / 1000000))
 
 abbrev pub time_read : (now : ℕ) → Connection → Connection
 time_read now connection =
-  record connection { since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now) }
+  cond connection.is_muted (record connection { since = None; still_since = None })
+    (record connection { since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now) })
 
 abbrev pub awake : Config → (now : ℕ) → Connection → Connection
 awake config now connection =
-  record connection {
-    since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now);
-    is_still = is_too_still config connection now; is_over = is_too_long config connection now; has_tried = false
-  }
+  cond connection.is_muted
+    (record connection { since = None; still_since = None; is_still = false; is_over = false; has_tried = false; has_written = false })
+    (record connection {
+      since = Some (first_reading connection.since now); still_since = Some (first_reading connection.still_since now);
+      is_still = is_too_still config connection now; is_over = is_too_long config connection now; has_tried = false; has_written = false
+    })
 
 abbrev pub in_each : (Connection → Connection) → List (Option Connection) → List (Option Connection)
 in_each _ [] = []
@@ -88,52 +103,92 @@ Hearable config connection =
     × (is_unfinished config.limits config.body_limits connection.buffer ≡ true)
     × CaughtUp config.limits connection.buffer connection.decoder
 
+-- The first `size` bytes of `input` are the whole of `request`. A `100 Continue` is due for it if it was sent, or if the server `owes` it: once
+-- the whole request is there, the client needs none, and gets it with the reply.
+abbrev pub IsHeld : Limits → BodyLimits → (input : Bytes) → (size : ℕ) → Request → (was_sent owes : Bool) → Type 0
+IsHeld limits body_limits input size request was_sent owes =
+  (head_size : ℕ) × (framing : Framing) × (used : ℕ) × Accepts limits input request.head head_size framing
+    × (read_body body_limits framing (drop head_size input) ≡ body_read request.body used) × (size ≡ head_size + used)
+    × (sent_before was_sent ++ sent_before owes ≡ interim body_limits request.head framing)
+
+abbrev pub is_waiting : Connection → Bool
+is_waiting connection = elim connection.waits [ None ↦ false | Some _ ↦ true ]
+
 -- The program can go on with the buffer. If it is behind with the requests there, it starts on the next one anew.
 abbrev pub MayAnswer : Config → Connection → Type 0
 MayAnswer config connection =
   (connection.is_behind ≡ true → (connection.is_ending ≡ false) × (connection.decoder ≡ fresh_decoder) × (connection.continued ≡ false))
-    × (connection.is_ending ≡ false → connection.is_behind ≡ false → Hearable config connection)
+    × (connection.is_ending ≡ false → connection.is_behind ≡ false → is_waiting connection ≡ false → Hearable config connection)
+    × ((size : ℕ) → connection.waits ≡ Some size
+      → (connection.decoder ≡ fresh_decoder) × (connection.in_body ≡ false) × (connection.is_behind ≡ false) × (connection.is_ending ≡ false) × (size ≤ length connection.buffer))
 
--- The program has written what it could.
+-- The program has written what it could. epoll watches a connection for nothing just when all that waits there is a request for the database.
 abbrev pub IsSaid : Config → Connection → Type 0
 IsSaid config connection =
-  IsTimely connection × (is_empty connection.out ≡ not connection.writes)
-    × (connection.writes ≡ false → (connection.is_ending ≡ false) × (connection.is_behind ≡ false))
+  IsTimely connection × (connection.is_muted ≡ connection.is_unwatched)
+    × (connection.is_muted ≡ is_empty connection.out && is_waiting connection)
+    × (connection.is_muted ≡ false → is_empty connection.out ≡ not connection.writes)
+    × (is_empty connection.out ≡ true → (connection.is_ending ≡ false) × (connection.is_behind ≡ false))
+    × (is_waiting connection ≡ true → (connection.is_ending ≡ false) × (connection.is_behind ≡ false))
     × MayAnswer config connection
 
 -- How the program leaves a connection until epoll reports it, or the client's time is up.
 abbrev pub IsSound : Config → Connection → Type 0
 IsSound config connection =
-  IsSaid config connection × (connection.has_tried ≡ true → connection.is_still || connection.is_over ≡ false)
+  IsSaid config connection × (connection.has_tried || connection.is_muted ≡ true → connection.is_still || connection.is_over ≡ false)
 
 abbrev pub AllSound : Config → List (Option Connection) → Type 0
 AllSound config places = (file : ℕ) (connection : Connection) → get_or places file None ≡ Some connection → IsSound config connection
 
+-- Where the request of this connection starts that waits for the database, and the request.
+abbrev pub waiting_for : Waiting_ones → (accepted_at : ℕ) → Option (ℕ × Request)
+waiting_for [] _ = None
+waiting_for (caller ∷ rest) accepted_at =
+  cond (eqb caller.talk.place.accepted_at accepted_at) (Some (caller.talk.place.start, caller.talk.request)) (waiting_for rest accepted_at)
+
 -- `connection.out` is what is left to write to `peer`: answers, after which the server waits for the rest of the request
 -- in the buffer; answers, after which it goes on with the requests there; answers, after which it closes; or a 408.
-pub data Says (config : Config) (served : List Served) (peer : Peer) (connection : Connection) : Type 0 where
-  answers : connection.is_ending ≡ false → connection.is_behind ≡ false → peer.farewell ≡ None
+pub data Says (config : Config) (callers : Waiting_ones) (served : List Served) (peer : Peer) (connection : Connection) : Type 0 where
+  answers : connection.waits ≡ None → connection.is_ending ≡ false → connection.is_behind ≡ false → peer.farewell ≡ None
     → (awaits config.limits config.body_limits peer.input).in_body ≡ connection.in_body
     → connection.buffer ≡ drop (awaits config.limits config.body_limits peer.input).start peer.input
     → Progresses config.limits config.body_limits (from_served served peer.accepted_at) peer.input (peer.output ++ connection.out)
         (stays_open (awaits config.limits config.body_limits peer.input).start connection.continued)
     → Converses config.limits config.body_limits (from_served served peer.accepted_at) peer.input (peer.output ++ connection.out) false
-    → Says config served peer connection
-  answers_first : connection.is_ending ≡ false → connection.is_behind ≡ true → peer.farewell ≡ None → (consumed : ℕ)
+    → Says config callers served peer connection
+  answers_first : connection.waits ≡ None → connection.is_ending ≡ false → connection.is_behind ≡ true → peer.farewell ≡ None → (consumed : ℕ)
     → connection.buffer ≡ drop consumed peer.input
     → Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input consumed (peer.output ++ connection.out)
-    → ServedBelow served peer.accepted_at consumed → Says config served peer connection
-  ends : connection.is_ending ≡ true → peer.farewell ≡ None
+    → ServedBelow served peer.accepted_at consumed → Says config callers served peer connection
+  -- The responses to the requests before the one that waits for the database, and the `100 Continue` for that if it was sent.
+  sends_before : (size start : ℕ) (request : Request) (written : Bytes) → connection.waits ≡ Some size → connection.is_ending ≡ false
+    → connection.is_behind ≡ false → peer.farewell ≡ None → waiting_for callers peer.accepted_at ≡ Some (start, request)
+    → connection.buffer ≡ drop start peer.input
+    → IsHeld config.limits config.body_limits (drop start peer.input) size request connection.continued connection.owes_continue
+    → (connection.continued ≡ true → connection.out ≡ []) → peer.output ++ connection.out ≡ written ++ sent_before connection.continued
+    → Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input start written
+    → ServedBelow served peer.accepted_at start → Says config callers served peer connection
+  ends : connection.waits ≡ None → connection.is_ending ≡ true → peer.farewell ≡ None
     → Converses config.limits config.body_limits (from_served served peer.accepted_at) peer.input (peer.output ++ connection.out) true
-    → Says config served peer connection
-  gives_up : connection.is_ending ≡ true → peer.farewell ≡ Some connection.out → Says config served peer connection
+    → Says config callers served peer connection
+  gives_up : connection.waits ≡ None → connection.is_ending ≡ true → peer.farewell ≡ Some connection.out → Says config callers served peer connection
 
-abbrev pub Relates : Config → List Served → Peer → Connection → Type 0
-Relates config served peer connection =
+abbrev pub Relates : Config → Waiting_ones → List Served → Peer → Connection → Type 0
+Relates config callers served peer connection =
   (peer.is_watched ≡ true) × (peer.is_spent ≡ false) × (peer.writes ≡ connection.writes) × (peer.since ≡ connection.since)
     × (peer.still_since ≡ connection.still_since) × (peer.is_still ≡ connection.is_still) × (peer.is_over ≡ connection.is_over)
-    × (peer.has_read || peer.has_written ≡ connection.has_tried) × Says config served peer connection
-    × (connection.is_ending ≡ false → ServedBelow served peer.accepted_at (awaits config.limits config.body_limits peer.input).start)
+    × (peer.has_read || peer.has_written ≡ connection.has_tried) × Says config callers served peer connection
+    × (connection.is_ending ≡ false → is_waiting connection ≡ false → ServedBelow served peer.accepted_at (awaits config.limits config.body_limits peer.input).start)
+    × (peer.has_written ≡ connection.has_written) × (peer.is_unwatched ≡ connection.is_unwatched) × (peer.is_muted ≡ connection.is_muted)
+    × (connection.waits ≡ None → waiting_at callers peer.accepted_at ≡ None)
+
+-- What the program does with a connection to have epoll watch for what the server waits for next.
+abbrev pub watched : Connection → Connection
+watched connection =
+  cond (is_empty connection.out && is_waiting connection)
+    (cond connection.is_muted connection
+      (record connection { is_unwatched = true; is_muted = true; since = None; still_since = None; is_still = false; is_over = false }))
+    (record connection { writes = not (is_empty connection.out); is_unwatched = false; is_muted = false })
 
 -- What calls on the connection at `file` changed: `later` is there now, and only they may have dealt with what epoll
 -- reported there.
@@ -147,31 +202,89 @@ pub record Changes (server after : Server) (file : ℕ) (later : Option Peer) : 
   pub others_ready : (other : ℕ) → eqb other file ≡ false → is_ready after other ≡ is_ready server other
   pub still_ready : is_ready after file ≡ true → is_ready server file ≡ true
 
-abbrev pub Goes : Config → List Served → Server → (before calls : List Exchange) → Type 0
-Goes config served server before calls = (stage : Stage) × Steps (service_from config served) (serving server) before calls stage
+-- What the server does with its clients while these requests wait.
+abbrev pub own_service : Config → Waiting_ones → List Served → Service
+own_service config callers served =
+  record { config = config; replies = from_served served; asks = false; tasks = record no_tasks { waits_at = waiting_at callers } }
+
+abbrev pub server_in : Stage → Option Server
+server_in (waking server) = Some server
+server_in (serving server) = Some server
+server_in (resuming server) = Some server
+server_in (pausing server) = Some server
+server_in (turning_away server _) = Some server
+server_in _ = None
+
+-- The call neither reads the clock nor waits. No request waits before the server serves, nor once it stops.
+abbrev pub IsAmongClients : Waiting_ones → Stage → Exchange → Type 0
+IsAmongClients callers stage call = (reads_clock call || waits (poller_of stage) call ≡ false) × (server_in stage ≡ None → callers ≡ [])
+
+-- Calls of the server on its own sockets, during which no request goes on.
+pub data Proceeds (config : Config) (callers : Waiting_ones) (served : List Served) (start : Stage) (before : List Exchange)
+    : List Exchange → Stage → Type 0 where
+  stays_there : Proceeds config callers served start before before start
+  proceeds : (calls : List Exchange) (stage later : Stage) (call : Exchange) → Proceeds config callers served start before calls stage
+    → next config (length calls) stage call ≡ Some later → Permits (own_service config callers served) stage call
+    → IsAmongClients callers stage call → Proceeds config callers served start before (calls ++ [ call ]) later
+
+-- What the program knows of the questions that are open is what the calls say.
+abbrev pub AreSeen : (poller : ℕ) → (calls : List Exchange) → Views → Waiting_ones → Type 0
+AreSeen _ _ _ [] = ⊤
+AreSeen poller calls seen (caller ∷ rest) =
+  elim caller.turned [
+    asks_on asked_at open_one ↦ (asked_at ≤ length calls) × (GivesNew calls → tended poller calls asked_at open_one ≡ seen asked_at open_one)
+  | _ ↦ ⊤
+  ] × AreSeen poller calls seen rest
+
+abbrev pub AreNumbered : (made : ℕ) → Waiting_ones → Type 0
+AreNumbered _ [] = ⊤
+AreNumbered made (caller ∷ rest) = (caller.talk.place.accepted_at ≤ made) × AreNumbered made rest
+
+-- Where an account began.
+pub record Origin (Kept : Type 0) : Type 0 where
+  pub start : Stage
+  pub before : List Exchange
+  pub first : Kept
+
+-- The account, as the program goes by it between two steps: no handler has an answer that it has not gone on with.
+pub record Stands {Journal Waiting : Type 0} (config : Config) (moves : Moves Journal Question Told) (waits : Awaits Question Told Waiting)
+    (origin : Origin (Kept Journal)) (seen : Views) (callers : Waiting_ones) (served : List Served) (last : Kept Journal) (calls : List Exchange)
+    (stage : Stage) : Type 0 where
+  pub finished : Finished_ones
+  pub same_served : served_of finished ≡ served
+  pub rooted : Rooted config origin.start origin.first
+  pub runs : Runs config (consulting moves waits) origin.start origin.before origin.first callers finished last calls stage
+  pub none_told : NoneTold callers
+  pub alone : origin.first.1 ≡ None → callers ≡ []
+  pub quiet : origin.first.1 ≡ None → NeverWaits waits
+  pub numbered : AreNumbered (length calls) callers
+  pub are_seen : (server : Server) → server_in stage ≡ Some server → AreSeen server.poller calls seen callers
+
+abbrev pub Goes : Config → Waiting_ones → List Served → Server → (before calls : List Exchange) → Type 0
+Goes config callers served server before calls = (stage : Stage) × Proceeds config callers served (serving server) before calls stage
 
 -- As `Relates`, and the program has written to the connection since it woke.
-abbrev pub HasWritten : Config → List Served → Peer → Connection → Type 0
-HasWritten config served peer connection = Relates config served peer connection × (peer.has_written ≡ true)
+abbrev pub HasWritten : Config → Waiting_ones → List Served → Peer → Connection → Type 0
+HasWritten config callers served peer connection = Relates config callers served peer connection × (peer.has_written ≡ true)
 
 -- As `Relates`, once the program has written what the client would take. If that was all, and there are more requests in the
 -- buffer, their time begins now.
-abbrev pub HasSent : Config → List Served → Peer → Connection → Type 0
-HasSent config served peer connection =
-  Relates config served peer connection × (is_empty connection.out ≡ false → peer.has_written ≡ true)
+abbrev pub HasSent : Config → Waiting_ones → List Served → Peer → Connection → Type 0
+HasSent config callers served peer connection =
+  Relates config callers served peer connection × (is_empty connection.out ≡ false → peer.has_written ≡ true)
     × (connection.is_behind ≡ true → (peer.has_written ≡ true)
       × (connection.out ≡ [] → (connection.since ≡ None) × (connection.is_still ≡ false) × (connection.is_over ≡ false)))
 
 -- The program may write what is left in `connection.out`.
-abbrev pub MaySay : Config → List Served → Server → (file : ℕ) → Peer → Connection → Type 0
-MaySay config served server file peer connection =
-  ((connection.out ≡ []) × (connection.is_behind ≡ false) × (is_ready server file ≡ false) × Relates config served peer connection)
+abbrev pub MaySay : Config → Waiting_ones → List Served → Server → (file : ℕ) → Peer → Connection → Type 0
+MaySay config callers served server file peer connection =
+  ((connection.out ≡ []) × (connection.is_behind ≡ false) × (is_ready server file ≡ false) × Relates config callers served peer connection)
     ⊎ ((is_empty connection.out ≡ false)
-      × Relates config served (in_farewell peer) connection
-      × MayWrite (service_from config served) peer connection.out)
+      × Relates config callers served (in_farewell peer) connection
+      × MayWrite (own_service config callers served) peer connection.out)
 
-abbrev pub MayEnd : Config → List Served → Peer → Type 0
-MayEnd config served peer = MayClose (service_from config served) peer
+abbrev pub MayEnd : Config → Waiting_ones → List Served → Peer → Type 0
+MayEnd config callers served peer = MayClose (own_service config callers served) peer
 
 -- The descriptor in event `index`.
 abbrev pub file_of : Bytes → (index : ℕ) → ℕ
@@ -183,20 +296,20 @@ files_before events (suc index) = files_before events index ++ [ file_of events 
 
 -- ---- The table
 
-pub data Paired (config : Config) (served : List Served) : Option Peer → Option Connection → Type 0 where
-  both_free : Paired config served None None
-  both_taken : (peer : Peer) (connection : Connection) → Relates config served peer connection
-    → Paired config served (Some peer) (Some connection)
+pub data Paired (config : Config) (callers : Waiting_ones) (served : List Served) : Option Peer → Option Connection → Type 0 where
+  both_free : Paired config callers served None None
+  both_taken : (peer : Peer) (connection : Connection) → Relates config callers served peer connection
+    → Paired config callers served (Some peer) (Some connection)
 
 abbrev pub ServedUpTo : List Served → (made : ℕ) → Type 0
 ServedUpTo [] _ = ⊤
 ServedUpTo (one ∷ rest) made = (one.accepted_at ≤ made) × ServedUpTo rest made
 
 -- `places` stands for the connections of `server`, but for the one at `besides`, after `made` calls.
-pub record Table (config : Config) (served : List Served) (server : Server) (places : List (Option Connection))
+pub record Table (config : Config) (callers : Waiting_ones) (served : List Served) (server : Server) (places : List (Option Connection))
     (besides : ℕ → Bool) (made : ℕ) : Type 0 where
   pub sized : length server.peers ≡ length places
-  pub paired : (file : ℕ) → besides file ≡ false → Paired config served (peer_at server file) (get_or places file None)
+  pub paired : (file : ℕ) → besides file ≡ false → Paired config callers served (peer_at server file) (get_or places file None)
   pub apart : (one other : ℕ) (peer another : Peer) → peer_at server one ≡ Some peer → peer_at server other ≡ Some another
     → peer.accepted_at ≡ another.accepted_at → one ≡ other
   pub numbered : (file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → peer.accepted_at ≤ made
@@ -205,10 +318,14 @@ pub record Table (config : Config) (served : List Served) (server : Server) (pla
 abbrev pub nowhere : ℕ → Bool
 nowhere _ = false
 
+-- No client is there but one that waits for the database, and that is left alone.
+abbrev pub IsLeftAlone : Option Peer → Type 0
+IsLeftAlone place = (peer : Peer) → place ≡ Some peer → peer.is_muted ≡ true
+
 -- The server has turned to all that epoll reported.
 abbrev pub AllTurned : Server → Type 0
 AllTurned server =
-  (file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false) × (peer_at server file ≡ None)
+  (file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false) × IsLeftAlone (peer_at server file)
 
 -- Where the program closes what it has open: the connections in the order of `places`, epoll and the listener.
 abbrev pub open_files : (from : ℕ) → List (Option Connection) → List ℕ
@@ -218,9 +335,14 @@ open_files from (Some _ ∷ rest) = from ∷ open_files (suc from) rest
 
 -- ---- What the functions of the program promise each other
 
-abbrev pub HasRun : {Journal : Type 0} → Config → Dealings Journal → (start : Stage) → (before calls : List Exchange) → (first last : Journal) → Type 0
-HasRun config acts start before calls first last =
-  (served : List Served) × (stage : Stage) × Runs config acts start before first served last calls stage
+abbrev pub HasRun : {Kept : Type 0} → Config → Dealings Kept → (start : Stage) → (before calls : List Exchange) → (first last : Kept) → Type 0
+HasRun config acts start before calls first last = (stage : Stage) × Accounted config acts start before calls first last stage
+
+-- The same at any moment, for an account that began at `origin`.
+abbrev pub IsRunning : {Journal Waiting : Type 0} → Config → Moves Journal Question Told → Awaits Question Told Waiting → Origin (Kept Journal)
+  → (calls : List Exchange) → Type 0
+IsRunning {Journal} config moves waits origin calls =
+  (last : Kept Journal) × HasRun config (consulting moves waits) origin.start origin.before calls origin.first last
 
 -- The program may go on with a connection while it can hear or answer its client.
 abbrev pub IsUsable : Config → Connection → Type 0
@@ -244,7 +366,7 @@ SameFiles server after =
 
 -- The server has turned to all that epoll reported, but for its listener.
 abbrev pub TurnedToClients : Server → Type 0
-TurnedToClients server = (file : ℕ) → is_ready server file ≡ true → eqb file server.listener ≡ false → peer_at server file ≡ None
+TurnedToClients server = (file : ℕ) → is_ready server file ≡ true → eqb file server.listener ≡ false → IsLeftAlone (peer_at server file)
 
 abbrev pub all_files : (listener poller : ℕ) → List (Option Connection) → List ℕ
 all_files listener poller places = open_files 0 places ++ [ poller, listener ]

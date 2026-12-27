@@ -22,6 +22,8 @@ These are missing: an async runtime with more than one core, streamed bodies, TL
 | [Requirements](docs/requirements.md) | What Rill must do, how each requirement is verified, and what it does not guarantee |
 | [Architecture](docs/architecture.md) | The theorem a Rill server carries, the layers, and the main design decisions |
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
+| [Rattle's known issues](docs/rattle-issues.md) | What each means for Rill, and which risks are still to be accepted |
 | [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
+| [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
 | [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |

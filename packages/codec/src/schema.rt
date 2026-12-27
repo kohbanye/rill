@@ -14,7 +14,9 @@ pub struct Property {
 
 /// The schema that every value meets.
 /// @req REQ-WEB-015
-pub fn any_schema() -> Json {
+pub fn any_schema() -> Json
+    ensures { result ≡ types.Boolean true }
+{
     Json::Boolean(true)
 }
 
@@ -24,24 +26,32 @@ pub const SCHEMA_LEVELS: usize = 8;
 
 /// The schema of a type inside another whose own schema has `levels` left. Without any left it is met by everything.
 /// @req REQ-WEB-015
-pub fn schema_inside<T: FromJson>(levels: usize) -> Json {
+pub fn schema_inside<T: FromJson>(levels: usize) -> Json
+    ensures { specs.IsNestedWithin (specs.room_inside levels) result }
+{
     if levels == 0 { any_schema() } else { T::schema(levels - 1) }
 }
 
 /// @req REQ-WEB-015
-pub fn push_property<T: FromJson>(properties: &mut Vec<Property>, spelled: &str, levels: usize) {
-    let name = String::from(field_name(spelled));
+pub fn push_property<T: FromJson>(properties: &mut Vec<Property>, spelled: &str, levels: usize)
+    ensures { (added : types.schema-Property) × (properties.new ≡ properties.old ++ [ added ]) × (added.name ≡ specs.field_name spelled.now) × specs.IsPropertyWithin (specs.room_inside levels) added }
+{
+    let name = text_of(field_name(spelled));
     properties.push(Property { name, is_required: T::from_missing().is_none(), schema: schema_inside::<T>(levels) });
 }
 
 /// @req REQ-WEB-015
-pub fn push_text_property<T: FromText>(properties: &mut Vec<Property>, spelled: &str) {
-    let name = String::from(field_name(spelled));
+pub fn push_text_property<T: FromText>(properties: &mut Vec<Property>, spelled: &str)
+    ensures { (added : types.schema-Property) × (properties.new ≡ properties.old ++ [ added ]) × (added.name ≡ specs.field_name spelled.now) × specs.IsPropertyWithin (specs.room_for 0) added }
+{
+    let name = text_of(field_name(spelled));
     properties.push(Property { name, is_required: T::from_missing().is_none(), schema: T::schema() });
 }
 
 /// @req REQ-WEB-015
-pub fn push_schema(schemas: &mut Vec<Json>, schema: Json) {
+pub fn push_schema(schemas: &mut Vec<Json>, schema: Json)
+    ensures { schemas.new ≡ schemas.old ++ [ schema ] }
+{
     schemas.push(schema);
 }
 
@@ -69,57 +79,103 @@ fn plain_type_of(schema: &Json) -> Option<&[u8]> {
     None
 }
 
-fn merged(one: Json, other: Json) -> Json {
-    let name = match (plain_type_of(&one), plain_type_of(&other)) {
-        (Some(first), Some(second)) => if first == second { String::from_utf8(first.to_vec()) } else { return any_schema() },
-        _ => return any_schema(),
-    };
-    let Ok(name) = name else { return any_schema() };
-    let mut schemas = Vec::new();
-    schemas.push(one);
-    schemas.push(other);
+/// What was told of one name.
+#[derive(Drop)]
+struct Group {
+    name: String,
+    is_required: bool,
+    schemas: Vec<Json>,
+}
+
+fn join(groups: &mut Vec<Group>, added: Property)
+    ensures text { specs.HaveGroupsText groups.old → specs.is_text added.name → specs.HasText added.schema → specs.HaveGroupsText groups.new }
+    ensures shallow { specs.deepest_group groups.new ≤ max (specs.deepest_group groups.old) (specs.depth added.schema) }
+{
+    let Property { name, is_required, schema } = added;
+    let before = std::mem::replace(groups, Vec::new());
+    let mut left = Some((is_required, schema));
+    for group in before {
+        let Group { name: other, is_required, mut schemas } = group;
+        if other.as_bytes() == name.as_bytes() {
+            if let Some((also_required, schema)) = left.take() {
+                schemas.push(schema);
+                groups.push(Group { name: other, is_required: is_required || also_required, schemas });
+                continue;
+            }
+        }
+        groups.push(Group { name: other, is_required, schemas });
+    }
+    if let Some((is_required, schema)) = left {
+        let mut schemas = Vec::new();
+        schemas.push(schema);
+        groups.push(Group { name, is_required, schemas });
+    }
+}
+
+fn common_type(schemas: &[Json]) -> Option<String> {
+    let mut common = None;
+    for schema in schemas {
+        let name = plain_type_of(schema)?;
+        match common {
+            None => common = Some(name),
+            Some(other) => if other != name { return None },
+        }
+    }
+    String::from_utf8(common?.to_vec()).ok()
+}
+
+fn intersection(schemas: Vec<Json>) -> Json
+    ensures text { specs.Each specs.HasText schemas → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest schemas + 2 }
+{
+    let mut schemas = schemas;
+    if schemas.len() == 1 {
+        return match schemas.pop() {
+            Some(schema) => schema,
+            None => any_schema(),
+        };
+    }
+    let Some(name) = common_type(schemas.as_slice()) else { return any_schema() };
     let mut members = typed(name.as_str());
     members.push(member("allOf", Json::Array(schemas)));
     Json::Object(members)
 }
 
-/// Adds a property, or merges it with the one of that name. This is required if one of the two is. It meets both
-/// schemas if they have the same `type`, other than an array or an object, and else it can be anything, since one text may be read as
-/// several types.
+/// The properties with each name only once. One is required if any of that name is. It meets the schemas of all if they have the same
+/// `type`, other than an array or an object, and else it can be anything, since one text may be read as several types.
 /// @req REQ-WEB-015
-pub fn add_property(properties: &mut Vec<Property>, added: Property) {
-    let before = std::mem::replace(properties, Vec::new());
-    let mut left = Some(added);
-    for property in before {
-        match left.take() {
-            Some(added) if added.name.as_bytes() == property.name.as_bytes() => {
-                properties.push(Property {
-                    name: property.name,
-                    is_required: property.is_required || added.is_required,
-                    schema: merged(property.schema, added.schema),
-                });
-            }
-            other => {
-                left = other;
-                properties.push(property);
-            }
-        }
+pub fn merged_properties(properties: Vec<Property>) -> Vec<Property>
+    ensures text { specs.HavePropertiesText properties → specs.HavePropertiesText result }
+    ensures shallow { specs.deepest_property result ≤ specs.deepest_property properties + 2 }
+{
+    let mut groups = Vec::new();
+    for property in properties {
+        join(&mut groups, property);
     }
-    if let Some(added) = left {
-        properties.push(added);
+    let mut merged = Vec::new();
+    for group in groups {
+        let Group { name, is_required, schemas } = group;
+        merged.push(Property { name, is_required, schema: intersection(schemas) });
     }
+    merged
 }
 
 /// An object with these fields. It may have others too, which are ignored when it is read.
 /// @req REQ-WEB-015
-pub fn object_schema(fields: Vec<Property>) -> Json {
+pub fn object_schema(fields: Vec<Property>) -> Json
+    ensures text { specs.HavePropertiesText fields → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest_property fields + 4 }
+{
+    object_of_merged(merged_properties(fields))
+}
+
+fn object_of_merged(fields: Vec<Property>) -> Json
+    ensures text { specs.HavePropertiesText fields → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest_property fields + 2 }
+{
     let mut properties = Vec::new();
     let mut required = Vec::new();
-    let mut merged = Vec::new();
     for field in fields {
-        add_property(&mut merged, field);
-    }
-    for field in merged {
         let Property { name, is_required, schema } = field;
         if is_required {
             required.push(Json::Text(name.clone()));
@@ -136,13 +192,12 @@ pub fn object_schema(fields: Vec<Property>) -> Json {
 /// properties for one that has to be empty. A field that can be anything is a text: without a `type` it would be taken for bytes that are
 /// no text (OpenAPI 3.2 §4.15.1.1).
 /// @req REQ-WEB-015
-pub fn form_schema(fields: Vec<Property>) -> Json {
-    let mut merged = Vec::new();
-    for field in fields {
-        add_property(&mut merged, field);
-    }
+pub fn form_schema(fields: Vec<Property>) -> Json
+    ensures text { specs.HavePropertiesText fields → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest_property fields + 4 }
+{
     let mut texts = Vec::new();
-    for field in merged {
+    for field in merged_properties(fields) {
         let Property { name, is_required, schema } = field;
         let schema = if is_any(&schema) { type_schema("string") } else { schema };
         texts.push(Property { name, is_required, schema });
@@ -152,12 +207,15 @@ pub fn form_schema(fields: Vec<Property>) -> Json {
         members.push(member("additionalProperties", Json::Boolean(true)));
         return Json::Object(members);
     }
-    object_schema(texts)
+    object_of_merged(texts)
 }
 
 /// An array with just these items.
 /// @req REQ-WEB-015
-pub fn tuple_schema(items: Vec<Json>) -> Json {
+pub fn tuple_schema(items: Vec<Json>) -> Json
+    ensures text { specs.Each specs.HasText items → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest items + 2 }
+{
     let count = items.len() as u64;
     let mut members = typed("array");
     if count != 0 {
@@ -170,14 +228,19 @@ pub fn tuple_schema(items: Vec<Json>) -> Json {
 
 /// A variant that holds nothing, which is its name.
 /// @req REQ-WEB-015
-pub fn name_schema(spelled: &str) -> Json {
+pub fn name_schema(spelled: &str) -> Json
+    ensures { specs.IsNestedWithin 1 result }
+{
     text_constant(field_name(spelled))
 }
 
 /// A variant that holds something: an object with its name as the only member.
 /// @req REQ-WEB-015
-pub fn variant_schema(spelled: &str, held: Json) -> Json {
-    let name = String::from(field_name(spelled));
+pub fn variant_schema(spelled: &str, held: Json) -> Json
+    ensures text { specs.HasText held → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.depth held + 2 }
+{
+    let name = text_of(field_name(spelled));
     let mut required = Vec::new();
     required.push(Json::Text(name.clone()));
     let mut properties = Vec::new();
@@ -190,13 +253,18 @@ pub fn variant_schema(spelled: &str, held: Json) -> Json {
 }
 
 /// @req REQ-WEB-015
-pub fn null_schema() -> Json {
+pub fn null_schema() -> Json
+    ensures { specs.IsNestedWithin 1 result }
+{
     type_schema("null")
 }
 
 /// What meets one of these. Nothing does if there are none.
 /// @req REQ-WEB-015
-pub fn choice_schema(choices: Vec<Json>) -> Json {
+pub fn choice_schema(choices: Vec<Json>) -> Json
+    ensures text { specs.Each specs.HasText choices → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.deepest choices + 2 }
+{
     if choices.len() == 0 {
         return Json::Boolean(false);
     }
@@ -205,54 +273,94 @@ pub fn choice_schema(choices: Vec<Json>) -> Json {
     Json::Object(members)
 }
 
-pub(crate) fn either(schema: Json, other: Json) -> Json {
+pub(crate) fn either(schema: Json, other: Json) -> Json
+    ensures text { specs.HasText schema → specs.HasText other → specs.HasText result }
+    ensures shallow { specs.depth result ≤ max (specs.depth schema) (specs.depth other) + 2 }
+{
     let mut choices = Vec::new();
     choices.push(schema);
     choices.push(other);
     choice_schema(choices)
 }
 
-pub(crate) fn type_schema(name: &str) -> Json {
+/// Every value of this `type`, such as `string`.
+/// @req REQ-WEB-015
+pub fn type_schema(name: &str) -> Json
+    ensures { specs.IsNestedWithin 1 result }
+{
     Json::Object(typed(name))
 }
 
-pub(crate) fn list_schema(item: Json) -> Json {
+/// An array of any length whose items meet `item`.
+/// @req REQ-WEB-015
+pub fn list_schema(item: Json) -> Json
+    ensures text { specs.HasText item → specs.HasText result }
+    ensures shallow { specs.depth result ≤ specs.depth item + 1 }
+{
     let mut members = typed("array");
     members.push(member("items", item));
     Json::Object(members)
 }
 
-pub(crate) fn integer_schema(format: &str, least: &str, most: &str) -> Json {
+/// An integer from `least` to `most`, with a `format` such as `uint64`.
+/// @req REQ-WEB-015
+pub fn integer_schema(format: &str, least: &str, most: &str) -> Json
+    requires { specs.number least.now ≡ true }
+    requires { specs.number most.now ≡ true }
+    ensures { specs.IsNestedWithin 1 result }
+{
     let mut members = typed("integer");
     members.push(member("minimum", Json::Number(String::from(least))));
     members.push(member("maximum", Json::Number(String::from(most))));
-    members.push(member("format", Json::Text(String::from(format))));
+    members.push(member("format", Json::Text(text_of(format))));
     Json::Object(members)
 }
 
 /// Has its `type` too: a form's field without one is taken for bytes that are no text (OpenAPI 3.2 §4.15.1.1).
-pub(crate) fn typed_text_constant(text: &str) -> Json {
+pub(crate) fn typed_text_constant(text: &str) -> Json
+    ensures { specs.IsNestedWithin 1 result }
+{
     let mut members = typed("string");
-    members.push(member("const", Json::Text(String::from(text))));
+    members.push(member("const", Json::Text(text_of(text))));
     Json::Object(members)
 }
 
-pub(crate) fn text_constant(text: &str) -> Json {
+pub(crate) fn text_constant(text: &str) -> Json
+    ensures { specs.IsNestedWithin 1 result }
+{
     let mut members = Vec::new();
-    members.push(member("const", Json::Text(String::from(text))));
+    members.push(member("const", Json::Text(text_of(text))));
     Json::Object(members)
 }
 
-fn typed(name: &str) -> Vec<Member> {
+fn typed(name: &str) -> Vec<Member>
+    ensures { result ≡ specs.typed name.now }
+    ensures text { specs.is_text name.now }
+{
     let mut members = Vec::new();
-    members.push(member("type", Json::Text(String::from(name))));
+    members.push(member("type", Json::Text(text_of(name))));
     members
 }
 
-fn member(name: &str, value: Json) -> Member {
-    Member { name: String::from(name), value }
+fn text_of(text: &str) -> String
+    ensures { result ≡ text.now }
+    ensures valid { specs.is_text result }
+{
+    let text = String::from(text);
+    // The contract of `as_str` tells the proof that the text is UTF-8.
+    let _ = text.as_str();
+    text
 }
 
-fn number(count: u64) -> Json {
+fn member(name: &str, value: Json) -> Member
+    ensures { result ≡ specs.member_of name.now value }
+    ensures text { specs.is_text name.now }
+{
+    Member { name: text_of(name), value }
+}
+
+fn number(count: u64) -> Json
+    ensures { specs.IsNestedWithin (0) result }
+{
     <u64 as crate::to_json::ToJson>::to_json(count)
 }

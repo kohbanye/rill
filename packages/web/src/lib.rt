@@ -12,6 +12,7 @@ mod logging;
 mod metrics;
 mod middleware;
 mod openapi;
+mod precondition;
 mod probes;
 mod record;
 mod reply;
@@ -28,6 +29,7 @@ pub use extract::{Answer, Body, Extract, FromHead, Number, Path, Query, Text, Tr
 pub use form::Form;
 pub use header::{single, FromHeader, Header};
 pub use json::Json;
+pub use precondition::{Current, EntityTag, Precondition, Unmet};
 pub use probes::{probes, Check, Health, Ready};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{pattern, End, Handle, Route, Router, Routes, Segment};
@@ -649,6 +651,31 @@ impl rill_codec::FromForm for Asked {
     }
 }
 
+/// How many values a field has, described as a list of numbers.
+#[cfg(test)]
+#[derive(Drop)]
+struct Listed(usize);
+
+#[cfg(test)]
+impl FromHeader for Listed {
+    ghost name = { [ 120, 45, 108, 105, 115, 116 ] };
+    ghost read = { λ values. Some (record { field-0 = length values }) };
+
+    fn name() -> Vec<u8> {
+        let mut name = Vec::new();
+        name.extend_from_slice(b"x-list");
+        name
+    }
+
+    fn from_values(values: Vec<Vec<u8>>) -> Option<Listed> {
+        Some(Listed(values.len()))
+    }
+
+    fn schema() -> rill_codec::Json {
+        <Vec<u64> as rill_codec::FromJson>::schema(rill_codec::SCHEMA_LEVELS)
+    }
+}
+
 /// @req REQ-WEB-015
 #[test]
 fn describes_each_kind_of_argument()
@@ -702,10 +729,17 @@ fn describes_each_kind_of_argument()
     assert!(
         description.into_operation().as_slice()
             == b"{\"parameters\":[{\"name\":\"q\",\"in\":\"query\",\"required\":true,\"schema\":{\"type\":\"integer\",\"allOf\":[\
-                  {\"type\":\"integer\",\"allOf\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":18446744073709551615,\"format\":\"uint64\"},\
-                  {\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295,\"format\":\"uint32\"}]},\
+                  {\"type\":\"integer\",\"minimum\":0,\"maximum\":18446744073709551615,\"format\":\"uint64\"},\
+                  {\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295,\"format\":\"uint32\"},\
                   {\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295,\"format\":\"uint32\"}]}},\
                   {\"name\":\"r\",\"in\":\"query\",\"required\":false,\"schema\":true}]}"
+    );
+    let mut description = Description::new();
+    <Header<Listed> as Extract>::describe(0, &mut description);
+    assert!(
+        description.into_operation().as_slice()
+            == b"{\"parameters\":[{\"name\":\"x-list\",\"in\":\"header\",\"required\":false,\"schema\":{\"type\":\"array\",\"items\":\
+                  {\"type\":\"integer\",\"minimum\":0,\"maximum\":18446744073709551615,\"format\":\"uint64\"}}}]}"
     );
     let mut description = Description::new();
     description.header(rill_codec::Property { name: String::from("ids"), is_required: false, schema: <Vec<u64> as rill_codec::FromJson>::schema(1) });
@@ -1308,4 +1342,107 @@ fn logs_the_reply_of_a_handler_that_asks()
     assert!(matches!(reply, Some(reply) if reply.head.status == 200));
     let lines = logs.log.take();
     assert!(lines.starts_with(b"{\"method\":\"GET\",\"path\":\"/double/21\",\"status\":200,"));
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+struct Kept(Current);
+
+#[cfg(test)]
+impl Model for Kept {
+    ghost Value = { specs.Current };
+    ghost Kept = { λ current. current };
+}
+
+#[cfg(test)]
+impl Answer for Kept {
+    type Input = (Precondition, Body);
+    type Output = Result<Status, Unmet>;
+
+    ghost outputs = {
+        λ current input _ output.
+          output ≡ elim (specs.precondition_check input.0 current) [ Ok _ ↦ Ok 204 | Err unmet ↦ Err unmet ]
+    };
+
+    fn answer(&self, input: (Precondition, Body), request: &Request) -> Result<Status, Unmet> {
+        match input.0.check(&self.0) {
+            Err(unmet) => Err(unmet),
+            Ok(()) => Ok(Status::no_content()),
+        }
+    }
+}
+
+#[cfg(test)]
+fn put_with(current: Current, name: &[u8], values: &[&[u8]]) -> u16
+    panics_only_if { ⊤ }
+{
+    let mut asked = request(b"PUT", b"/note");
+    for value in values {
+        asked.head.fields.push(named(name, value));
+    }
+    let route = Route::put(b"/note", With(Kept(current)), End);
+    Router::new(route).respond(&mut (), &asked).head.status
+}
+
+#[cfg(test)]
+fn tagged(opaque: &[u8]) -> Current {
+    match EntityTag::strong(router::owned(opaque)) {
+        None => Current::Untagged,
+        Some(tag) => Current::Tagged(tag),
+    }
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn changes_only_the_version_that_the_client_saw()
+    panics_only_if { ⊤ }
+{
+    assert!(put_with(tagged(b"a"), b"If-Match", &[b"\"a\""]) == 204);
+    assert!(put_with(tagged(b"b"), b"If-Match", &[b"\"a\""]) == 412);
+    assert!(put_with(tagged(b"b"), b"if-match", &[b"\"a\"", b"\"c\" ,, \"b\""]) == 204);
+    assert!(put_with(tagged(b"a,b"), b"If-Match", &[b"\"a,b\""]) == 204);
+    assert!(put_with(tagged(b"a"), b"If-Match", &[b"W/\"a\""]) == 412);
+    assert!(put_with(Current::Missing, b"If-Match", &[b"*"]) == 412);
+    assert!(put_with(Current::Untagged, b"If-Match", &[b"*"]) == 204);
+    assert!(put_with(tagged(b"a"), b"If-Match", &[b"a"]) == 400);
+    assert!(put_with(tagged(b"a"), b"X-Other", &[b"\"b\""]) == 204);
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn creates_only_what_is_not_there()
+    panics_only_if { ⊤ }
+{
+    assert!(put_with(Current::Missing, b"If-None-Match", &[b"*"]) == 204);
+    assert!(put_with(Current::Untagged, b"If-None-Match", &[b"*"]) == 412);
+    assert!(put_with(tagged(b"a"), b"If-None-Match", &[b"W/\"a\""]) == 412);
+    assert!(put_with(tagged(b"a"), b"If-None-Match", &[b"\"b\""]) == 204);
+    assert!(put_with(Current::Missing, b"If-None-Match", &[b"*", b"*"]) == 400);
+
+    let mut asked = request(b"GET", b"/note");
+    asked.head.fields.push(named(b"If-None-Match", b"\"a\""));
+    match Precondition::extract(&[], &asked) {
+        Err(_) => assert!(false),
+        Ok(precondition) => assert!(precondition.check(&tagged(b"a")).is_ok()),
+    }
+}
+
+/// @req REQ-WEB-025
+#[test]
+fn writes_entity_tags()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(EntityTag::weak(router::owned(b"v1")), Some(tag) if tag.text().as_slice() == b"W/\"v1\""));
+    assert!(matches!(EntityTag::strong(router::owned(b"v1")), Some(tag) if tag.text().as_slice() == b"\"v1\""));
+    assert!(EntityTag::strong(router::owned(b"v 1")).is_none());
+    assert!(EntityTag::weak(router::owned(b"\"")).is_none());
+}
+
+/// @req REQ-WEB-007, REQ-WEB-025
+#[test]
+fn says_why_a_precondition_refuses()
+    panics_only_if { ⊤ }
+{
+    let reply = Unmet::ConditionFalse.status().into_reply();
+    assert!(reply.head.status == 412 && reply.head.reason.as_slice() == b"Precondition Failed");
 }

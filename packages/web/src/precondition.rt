@@ -1,0 +1,476 @@
+//! Whether a request may change what it names: `If-Match` and `If-None-Match`.
+
+use core::marker::Model;
+use rill_codec::{any_schema, Property};
+use rill_http::{Reply, Request, RequestHead};
+
+use crate::describe::Description;
+use crate::extract::{Extract, FromHead};
+use crate::header::values_named;
+use crate::reply::{Failure, Status};
+
+/// A tag that stands for one version of a representation, as in an `ETag` field (RFC 9110 §8.8.3).
+/// @req REQ-WEB-025
+#[derive(Drop)]
+pub struct EntityTag {
+    is_weak: bool,
+    opaque: Vec<u8>,
+    ghost valid: { specs.all specs.is_etagc opaque ≡ true },
+}
+
+impl Model for EntityTag {
+    ghost Value = { specs.EntityTag };
+    ghost EntityTag = { λ is_weak opaque. record { is_weak = is_weak; opaque = opaque } };
+}
+
+impl EntityTag {
+    /// A tag that changes whenever a byte of the representation does. `opaque` goes between the quotation marks. `None` if it
+    /// has a byte that a tag can't hold, such as a space or a quotation mark.
+    /// @req REQ-WEB-025
+    pub fn strong(opaque: Vec<u8>) -> Option<EntityTag>
+        ensures { result ≡ specs.made_tag false opaque }
+    {
+        EntityTag::made(false, opaque)
+    }
+
+    /// A tag that may stay the same when the representation changes in a way that does not matter. `If-Match` never holds
+    /// for one, except as `*`. `opaque` is as in `strong`.
+    /// @req REQ-WEB-025
+    pub fn weak(opaque: Vec<u8>) -> Option<EntityTag>
+        ensures { result ≡ specs.made_tag true opaque }
+    {
+        EntityTag::made(true, opaque)
+    }
+
+    fn made(is_weak: bool, opaque: Vec<u8>) -> Option<EntityTag>
+        ensures { result ≡ specs.made_tag is_weak opaque }
+    {
+        if are_etagc(opaque.as_slice()) {
+            Some(EntityTag { is_weak, opaque })
+        } else {
+            None
+        }
+    }
+
+    /// The value of an `ETag` field for the tag.
+    /// @req REQ-WEB-025
+    pub fn text(&self) -> Vec<u8>
+        ensures { result ≡ specs.tag_text self.now }
+        ensures readable { specs.tag_of result ≡ Some self.now }
+    {
+        written(self.is_weak, self.opaque.as_slice())
+    }
+
+    fn is_weakly(&self, other: &EntityTag) -> bool
+        ensures { result ≡ specs.weakly_equal self.now other.now }
+    {
+        self.opaque.as_slice() == other.opaque.as_slice()
+    }
+
+    fn is_strongly(&self, other: &EntityTag) -> bool
+        ensures { result ≡ specs.strongly_equal self.now other.now }
+    {
+        !self.is_weak && !other.is_weak && self.is_weakly(other)
+    }
+}
+
+fn written(is_weak: bool, opaque: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.tag_text (record { is_weak = is_weak; opaque = opaque.now }) }
+{
+    let mut text = Vec::new();
+    if is_weak {
+        text.extend_from_slice(b"W/");
+    }
+    text.push(b'"');
+    text.extend_from_slice(opaque);
+    text.push(b'"');
+    text
+}
+
+/// What the resource that a request names has now.
+/// @req REQ-WEB-025
+#[derive(Drop)]
+pub enum Current {
+    Missing,
+    /// It is there, and has no entity tag.
+    Untagged,
+    Tagged(EntityTag),
+}
+
+impl Model for Current {
+    ghost Value = { specs.Current };
+    ghost Missing = { specs.missing };
+    ghost Untagged = { specs.untagged };
+    ghost Tagged = { specs.tagged };
+}
+
+/// Why a request may not change anything.
+/// @req REQ-WEB-025
+#[derive(Clone, Copy, Drop)]
+pub enum Unmet {
+    /// A condition is false: 412.
+    ConditionFalse,
+    /// A field is neither `*` nor a list of entity tags: 400.
+    ConditionUnreadable,
+}
+
+impl Model for Unmet {
+    ghost Value = { specs.Unmet };
+    ghost ConditionFalse = { specs.condition_false };
+    ghost ConditionUnreadable = { specs.condition_unreadable };
+}
+
+impl Failure for Unmet {
+    ghost status_of = { specs.unmet_status };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            Unmet::ConditionFalse => Status::precondition_failed(),
+            Unmet::ConditionUnreadable => Status::bad_request(),
+        }
+    }
+}
+
+#[derive(Drop)]
+enum Condition {
+    Absent,
+    Unreadable,
+    AnyTag,
+    ListedTags(Vec<EntityTag>),
+}
+
+impl Model for Condition {
+    ghost Value = { specs.Condition };
+    ghost Absent = { specs.absent };
+    ghost Unreadable = { specs.unreadable };
+    ghost AnyTag = { specs.any_tag };
+    ghost ListedTags = { specs.listed_tags };
+}
+
+/// The conditions under which a request wants its method performed: `If-Match`, so that it changes only the version its
+/// client has seen, and `If-None-Match`, which with `*` lets it create something but not replace it.
+/// Taking it as an argument refuses nothing. The handler has to ask `check`.
+/// @req REQ-WEB-025
+#[derive(Drop)]
+pub struct Precondition {
+    if_match: Condition,
+    if_none_match: Condition,
+}
+
+impl Model for Precondition {
+    ghost Value = { specs.Preconditions };
+    ghost Precondition = { λ if_match if_none_match. record { if_match = if_match; if_none_match = if_none_match } };
+}
+
+impl Precondition {
+    /// Whether the method may be performed, if the resource is as `current` says.
+    ///
+    /// Ask it after the checks that a request without conditions would have to pass before its content matters, such as whether
+    /// the client may do this and whether there is anything to delete: a request that fails those has no conditions (RFC 9110
+    /// §13.2.1). Ask it before you work on the content or change anything. A method of your own that neither selects nor changes
+    /// a representation has no conditions either, so don't ask it there.
+    ///
+    /// The answer is about `current` and nothing else. If others can change the resource between the look at it and the change,
+    /// as in a database, an update can still be lost unless you make the two one step:
+    /// - Look, check and change in one transaction that is serializable, or that looks with `SELECT ... FOR UPDATE`. Run it again
+    ///   only if it is known to be rolled back: one that may have been committed could change the resource twice.
+    /// - Or change with `UPDATE ... WHERE id = $1 AND version = $2`, where no version of a resource is ever used again, not even
+    ///   after it is deleted and created anew.
+    /// - A lock on a row does not guard one that isn't there. To create, insert under a unique key, don't replace on conflict, and
+    ///   see whether the row was inserted.
+    ///
+    /// If the update or the insert did nothing, someone else may have come first. That does not say that the condition is false,
+    /// nor that it still holds. Do all of it over, from reading what is there to working out what to write, and give up after a few
+    /// times.
+    ///
+    /// Nothing here proves that you did. A contract that promises it has to be your own.
+    /// @req REQ-WEB-025
+    pub fn check(&self, current: &Current) -> Result<(), Unmet>
+        ensures { result ≡ specs.precondition_check self.now current.now }
+    {
+        match self.if_match.if_match_check(current) {
+            Err(unmet) => Err(unmet),
+            Ok(()) => self.if_none_match.if_none_match_check(current),
+        }
+    }
+}
+
+impl Condition {
+    fn if_match_check(&self, current: &Current) -> Result<(), Unmet>
+        ensures { result ≡ specs.if_match_check self.now current.now }
+    {
+        match self {
+            Condition::Absent => Ok(()),
+            Condition::Unreadable => Err(Unmet::ConditionUnreadable),
+            Condition::AnyTag => holding(exists_now(current)),
+            Condition::ListedTags(tags) => match current {
+                Current::Missing => holding(false),
+                Current::Untagged => holding(false),
+                Current::Tagged(tag) => holding(any_strongly(tag, tags.as_slice())),
+            },
+        }
+    }
+
+    fn if_none_match_check(&self, current: &Current) -> Result<(), Unmet>
+        ensures { result ≡ specs.if_none_match_check self.now current.now }
+    {
+        match self {
+            Condition::Absent => Ok(()),
+            Condition::Unreadable => Err(Unmet::ConditionUnreadable),
+            Condition::AnyTag => holding(!exists_now(current)),
+            Condition::ListedTags(tags) => match current {
+                Current::Missing => holding(true),
+                Current::Untagged => holding(true),
+                Current::Tagged(tag) => holding(!any_weakly(tag, tags.as_slice())),
+            },
+        }
+    }
+}
+
+fn holding(holds: bool) -> Result<(), Unmet>
+    ensures { result ≡ specs.holding holds }
+{
+    if holds { Ok(()) } else { Err(Unmet::ConditionFalse) }
+}
+
+fn exists_now(current: &Current) -> bool
+    ensures { result ≡ specs.exists_now current.now }
+{
+    match current {
+        Current::Missing => false,
+        Current::Untagged => true,
+        Current::Tagged(_) => true,
+    }
+}
+
+fn any_strongly(tag: &EntityTag, tags: &[EntityTag]) -> bool
+    ensures { result ≡ specs.any_equal specs.strongly_equal tag.now tags.now }
+{
+    for other in tags {
+        if tag.is_strongly(other) {
+            return true;
+        }
+    }
+    false
+}
+
+fn any_weakly(tag: &EntityTag, tags: &[EntityTag]) -> bool
+    ensures { result ≡ specs.any_equal specs.weakly_equal tag.now tags.now }
+{
+    for other in tags {
+        if tag.is_weakly(other) {
+            return true;
+        }
+    }
+    false
+}
+
+impl FromHead for Precondition {
+    ghost taken = { 0 };
+    ghost read = { λ _ head. Ok (specs.preconditions_of head) };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn from_head(captures: &[Vec<u8>], head: &RequestHead) -> Result<Precondition, Reply> {
+        let method = head.method.as_slice();
+        let if_match = if has_no_preconditions(method) {
+            Condition::Absent
+        } else {
+            condition_of(values_named(head.fields.as_slice(), b"if-match"))
+        };
+        let if_none_match = if has_no_preconditions(method) || method == b"GET" || method == b"HEAD" {
+            Condition::Absent
+        } else {
+            condition_of(values_named(head.fields.as_slice(), b"if-none-match"))
+        };
+        Ok(Precondition { if_match, if_none_match })
+    }
+
+    fn describe(first: usize, out: &mut Description) {
+        out.header(Property { name: String::from("if-match"), is_required: false, schema: any_schema() });
+        out.header(Property { name: String::from("if-none-match"), is_required: false, schema: any_schema() });
+    }
+}
+
+impl Extract for Precondition {
+    ghost taken = { 0 };
+    ghost extracts = { λ _ request. specs.exactly (Ok (specs.preconditions_of request.head)) };
+
+    fn taken() -> usize {
+        0
+    }
+
+    fn extract(captures: &[Vec<u8>], request: &Request) -> Result<Precondition, Reply> {
+        Precondition::from_head(captures, &request.head)
+    }
+
+    fn describe(first: usize, out: &mut Description) {
+        <Precondition as FromHead>::describe(first, out);
+    }
+}
+
+fn has_no_preconditions(method: &[u8]) -> bool
+    ensures { result ≡ specs.has_no_preconditions method.now }
+{
+    method == b"CONNECT" || method == b"OPTIONS" || method == b"TRACE"
+}
+
+fn condition_of(values: Vec<Vec<u8>>) -> Condition
+    ensures { result ≡ specs.condition_of values }
+{
+    match values.as_slice() {
+        [] => Condition::Absent,
+        [value] => {
+            if value.as_slice() == b"*" {
+                Condition::AnyTag
+            } else {
+                listed_condition(values.as_slice())
+            }
+        }
+        _ => listed_condition(values.as_slice()),
+    }
+}
+
+fn listed_condition(values: &[Vec<u8>]) -> Condition
+    ensures { result ≡ specs.listed_condition values.now }
+{
+    let mut members = Vec::new();
+    for value in values {
+        push_members(value.as_slice(), &mut members);
+    }
+    match tags_of(members.as_slice()) {
+        None => Condition::Unreadable,
+        Some(tags) => Condition::ListedTags(tags),
+    }
+}
+
+fn push_members(value: &[u8], out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ specs.trimmed_non_empty (specs.split_tags_from false [] value.now) }
+{
+    let mut is_quoted = false;
+    let mut current = Vec::new();
+    for &byte in value {
+        if byte == b',' && !is_quoted {
+            push_member(current.as_slice(), out);
+            current = Vec::new();
+        } else {
+            if byte == b'"' {
+                is_quoted = !is_quoted;
+            }
+            current.push(byte);
+        }
+    }
+    push_member(current.as_slice(), out);
+}
+
+fn push_member(part: &[u8], out: &mut Vec<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ specs.trimmed_non_empty [ part.now ] }
+{
+    let member = trimmed(part);
+    if !member.is_empty() {
+        out.push(member);
+    }
+}
+
+fn trimmed(part: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.trim_end (specs.trim_start part.now) }
+{
+    let mut kept = Vec::new();
+    let mut spaces = Vec::new();
+    for &byte in part {
+        if is_whitespace(byte) {
+            if !kept.is_empty() {
+                spaces.push(byte);
+            }
+        } else {
+            kept.extend_from_slice(spaces.as_slice());
+            spaces = Vec::new();
+            kept.push(byte);
+        }
+    }
+    kept
+}
+
+fn is_whitespace(byte: u8) -> bool
+    ensures { result ≡ specs.is_whitespace byte }
+{
+    byte == b' ' || byte == b'\t'
+}
+
+fn tags_of(members: &[Vec<u8>]) -> Option<Vec<EntityTag>>
+    ensures { result ≡ specs.tags_of members.now }
+{
+    let mut tags = Vec::new();
+    for member in members {
+        match tag_of(member.as_slice()) {
+            None => return None,
+            Some(tag) => tags.push(tag),
+        }
+    }
+    Some(tags)
+}
+
+fn tag_of(member: &[u8]) -> Option<EntityTag>
+    ensures { result ≡ specs.tag_of member.now }
+{
+    match member {
+        [b'W', b'/', rest @ ..] => opened(true, rest),
+        [b'W', ..] => None,
+        _ => opened(false, member),
+    }
+}
+
+fn opened(is_weak: bool, text: &[u8]) -> Option<EntityTag>
+    ensures { result ≡ specs.opened is_weak text.now }
+{
+    match text {
+        [b'"', rest @ ..] => match closed(rest) {
+            None => None,
+            Some(opaque) => EntityTag::made(is_weak, opaque),
+        },
+        _ => None,
+    }
+}
+
+fn closed(text: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.closed text.now }
+{
+    let mut opaque = Vec::new();
+    let mut left = text;
+    'scan: loop {
+        match left.split_first() {
+            None => return None,
+            Some((byte, rest)) => {
+                if *byte == b'"' {
+                    return if rest.is_empty() { Some(opaque) } else { None };
+                }
+                if !is_etagc(*byte) {
+                    return None;
+                }
+                opaque.push(*byte);
+                left = rest;
+            }
+        }
+    }
+}
+
+fn is_etagc(byte: u8) -> bool
+    ensures { result ≡ specs.is_etagc byte }
+{
+    byte == 33 || (35 <= byte && byte <= 126) || 128 <= byte
+}
+
+fn are_etagc(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all specs.is_etagc bytes.now }
+{
+    for &byte in bytes {
+        if !is_etagc(byte) {
+            return false;
+        }
+    }
+    true
+}

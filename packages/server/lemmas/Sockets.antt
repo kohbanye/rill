@@ -1,0 +1,252 @@
+-- @req REQ-DB-004, REQ-HTTP-025, REQ-IO-004
+-- The sockets of several sessions stay apart, as long as the kernel gives no number that is still open.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, cond, ⊤
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from RattleLinuxDescriptors.Table use may_remove
+from RattleReordering.Proofs.Claims use named
+from Rattle.rill_db.specs.Apart use EndsApart, FailsApart, KeepsTo, MadeApart, MadeThen, connects, is_named_on, is_on, sends_just
+from Rattle.rill_db.specs.Session use drawing, making
+from Rattle.rill_server.specs.Asides use is_with, makes_socket, strays
+from Rattle.rill_server.specs.Lemmas.Separate use after_with, earlier-new, is_new, outside-open, with_is_outside, with_stays
+from Rattle.rill_server.specs.Conversations use same_parts
+from Rattle.rill_server.specs.Lemmas.Asking use either, same_parts-of
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use GivesNew, closes, gives, is_open
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+both : (one two : Bool) → one && two ≡ true → (one ≡ true) × (two ≡ true)
+both true true _ = (refl, refl)
+both true false never = absurd (cc never)
+both false _ never = absurd (cc never)
+
+-- ---- Lists
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each _ [] = ⊤
+Each holds (one ∷ rest) = holds one × Each holds rest
+
+pub each-out : {A : Type 0} (holds : A → Type 0) (earlier later : List A) {one : A} → Each holds (earlier ++ one ∷ later)
+    → holds one × Each holds (earlier ++ later)
+each-out _ [] _ all_of = all_of
+each-out holds (_ ∷ earlier) later (first, rest) = let (here, others) = each-out holds earlier later rest in (here, (first, others))
+
+pub each-in : {A : Type 0} (holds : A → Type 0) (earlier later : List A) {one : A} → holds one → Each holds (earlier ++ later)
+    → Each holds (earlier ++ one ∷ later)
+each-in _ [] _ here others = (here, others)
+each-in holds (_ ∷ earlier) later here (first, others) = (first, each-in holds earlier later here others)
+
+pub each-with : {A : Type 0} {One Two Then : A → Type 0} (them : List A) → ((it : A) → One it → Two it → Then it) → Each One them → Each Two them
+    → Each Then them
+each-with [] _ _ _ = tt
+each-with (it ∷ rest) step (one, ones) (two, twos) = (step it one two, each-with rest step ones twos)
+
+-- ---- Where a socket may be
+
+abbrev pub Differs : Option ℕ → Option ℕ → Type 0
+Differs None _ = ⊤
+Differs (Some _) None = ⊤
+Differs (Some one) (Some other) = eqb one other ≡ false
+
+differs-back : (one other : Option ℕ) → Differs one other → Differs other one
+differs-back None None _ = tt
+differs-back None (Some _) _ = tt
+differs-back (Some _) None _ = tt
+differs-back (Some one) (Some other) apart = grind apart
+
+abbrev pub Distinct : List (Option ℕ) → Type 0
+Distinct [] = ⊤
+Distinct (one ∷ rest) = Each (Differs one) rest × Distinct rest
+
+pub distinct-out : (earlier later : List (Option ℕ)) {one : Option ℕ} → Distinct (earlier ++ one ∷ later)
+    → Each (Differs one) (earlier ++ later) × Distinct (earlier ++ later)
+distinct-out [] _ apart = apart
+distinct-out (first ∷ earlier) later {one} (far, rest) =
+    let (first_apart, others_far) = each-out (Differs first) earlier later far in
+    let (one_far, others) = distinct-out earlier later rest in
+    ((differs-back first one first_apart, one_far), (others_far, others))
+
+pub distinct-in : (earlier later : List (Option ℕ)) {one : Option ℕ} → Each (Differs one) (earlier ++ later) → Distinct (earlier ++ later)
+    → Distinct (earlier ++ one ∷ later)
+distinct-in [] _ far others = (far, others)
+distinct-in (first ∷ earlier) later {one} (first_far, far) (firsts, others) =
+    (each-in (Differs first) earlier later (differs-back one first first_far) firsts, distinct-in earlier later far others)
+
+-- ---- Calls on one socket
+
+-- What a call does to the socket of a session: nothing, or it makes it, or closes it.
+pub data Goes : (from to : Option ℕ) → Exchange → Type 0 where
+  goes_on : (spot : Option ℕ) (call : Exchange) → ((file : ℕ) → closes file call ≡ false) → Goes spot spot call
+  makes_it : (file : ℕ) (call : Exchange) → ((other : ℕ) → closes other call ≡ false) → makes_socket call ≡ true → gives file call ≡ true
+    → may_remove call.request file ≡ false → Goes None (Some file) call
+  shuts_it : (file : ℕ) (call : Exchange) → ((other : ℕ) → closes other call ≡ true → file ≡ other) → Goes (Some file) None call
+
+mod _ (address : Bytes) where
+  abbrev pub HeldAt : List Exchange → Option ℕ → Type 0
+  HeldAt _ None = ⊤
+  HeldAt calls (Some file) = is_with address file calls ≡ true
+
+  -- The calls of one session after `before`, all of them on its own socket.
+  pub data Works (from : Option ℕ) (before : List Exchange) : (to : Option ℕ) → List Exchange → Type 0 where
+    rests : Works from before from before
+    works : (between to : Option ℕ) (calls : List Exchange) (call : Exchange) → Works from before between calls → Goes between to call
+      → ((file : ℕ) → strays address file call ≡ false) → Works from before to (calls ++ [ call ])
+
+  pub works-then : {from between : Option ℕ} {before middle : List Exchange} {to : Option ℕ} {after : List Exchange} → Works from before between middle → Works between middle to after
+      → Works from before to after
+  works-then one rests = one
+  works-then one (works between to calls call more goes stays) = works between to calls call (works-then one more) goes stays
+
+  -- `spot` is held, and is none of `others`, which are held as well.
+  abbrev pub IsAmong : Option ℕ → List (Option ℕ) → List Exchange → Type 0
+  IsAmong spot others calls = HeldAt calls spot × Each (HeldAt calls) others × Each (Differs spot) others
+
+  held-open : (file : ℕ) (calls : List Exchange) → is_with address file calls ≡ true → is_open file calls ≡ true
+  held-open file calls held = by (is_open file calls) refl
+    where
+      by : (it : Bool) → is_open file calls ≡ it → it ≡ true
+      by true _ = refl
+      by false free = absurd (cc (with_is_outside address file calls held, outside-open file calls false false (λ is. is) free))
+
+  stays-held : (calls : List Exchange) (call : Exchange) → ((file : ℕ) → closes file call ≡ false) → ((file : ℕ) → strays address file call ≡ false)
+      → (spot : Option ℕ) → HeldAt calls spot → HeldAt (calls ++ [ call ]) spot
+  stays-held _ _ _ _ None _ = tt
+  stays-held calls call keeps stays (Some file) held = with_stays address file calls call (keeps file) (stays file) held
+
+  one-goes : {from to : Option ℕ} (calls : List Exchange) (call : Exchange) → Goes from to call → ((file : ℕ) → strays address file call ≡ false)
+      → (others : List (Option ℕ)) → GivesNew (calls ++ [ call ]) → IsAmong from others calls → IsAmong to others (calls ++ [ call ])
+  one-goes calls _ (goes_on spot call keeps) stays others _ (held, all_held, apart) =
+      ( stays-held calls call keeps stays spot held,
+        each-with others (λ it one _. stays-held calls call keeps stays it one) all_held all_held, apart )
+  one-goes calls _ (makes_it file call keeps socket given fresh) stays others new (_, all_held, _) =
+      ( after_with address false file calls call ∙ rw (socket, given) refl,
+        each-with others (λ it one _. stays-held calls call keeps stays it one) all_held all_held,
+        each-with others (λ it one _. is_apart it one) all_held all_held )
+    where
+      is_apart : (it : Option ℕ) → HeldAt calls it → Differs (Some file) it
+      is_apart None _ = tt
+      is_apart (Some other) held = by (eqb file other) refl
+        where
+          by : (same : Bool) → eqb file other ≡ same → same ≡ false
+          by false _ = refl
+          by true is =
+              absurd (cc (is_new calls call file new given fresh, held-open other calls held,
+                ap (λ at. is_open at calls) ((eqb-eq-true_iff file other).0 is)))
+  one-goes calls _ (shuts_it file call shuts) stays others _ (_, all_held, apart) =
+      (tt, each-with others is_kept all_held apart, each-with others (λ _ _ _. tt) all_held all_held)
+    where
+      is_kept : (it : Option ℕ) → HeldAt calls it → Differs (Some file) it → HeldAt (calls ++ [ call ]) it
+      is_kept None _ _ = tt
+      is_kept (Some other) held far = with_stays address other calls call (by (closes other call) refl) (stays other) held
+        where
+          by : (closed : Bool) → closes other call ≡ closed → closed ≡ false
+          by false _ = refl
+          by true is = absurd (cc (far, (eqb-eq-true_iff file other).1 (shuts other is)))
+
+  pub works-apart : {from : Option ℕ} {before : List Exchange} {to : Option ℕ} {after : List Exchange} → Works from before to after → (others : List (Option ℕ))
+      → (GivesNew before → IsAmong from others before) → GivesNew after → IsAmong to others after
+  works-apart rests _ among new = among new
+  works-apart (works _ _ calls call more goes stays) others among new =
+      one-goes calls call goes stays others new (works-apart more others among (earlier-new calls call new))
+
+  -- ---- What the calls of a session are
+
+  -- The call closes nothing and connects nothing to anywhere else.
+  IsMild : Exchange → Type 0
+  IsMild call = (file : ℕ) → (closes file call ≡ false) × (strays address file call ≡ false)
+
+  on-mild : (own : ℕ) (call : Exchange) → is_on own call ≡ true → IsMild call
+  unfolding IsMild
+  on-mild own call is file =
+      elim (either (is_named "read" call.request.name || is_named "write" call.request.name || is_named "setsockopt_rcvtimeo" call.request.name || is_named "setsockopt_sndtimeo" call.request.name)
+          (is_named "ioctl_fionbio" call.request.name) (both (is_named_on call.request.name) _ is).0) [
+      | inr stops ↦ let name = sym (named "ioctl_fionbio" call.request.name stops) in (rw name refl, rw name refl)
+      | inl more ↦
+        elim (either (is_named "read" call.request.name || is_named "write" call.request.name || is_named "setsockopt_rcvtimeo" call.request.name) (is_named "setsockopt_sndtimeo" call.request.name) more) [
+        | inr sends ↦ let name = sym (named "setsockopt_sndtimeo" call.request.name sends) in (rw name refl, rw name refl)
+        | inl more ↦ elim (either (is_named "read" call.request.name || is_named "write" call.request.name) (is_named "setsockopt_rcvtimeo" call.request.name) more) [
+          | inr receives ↦ let name = sym (named "setsockopt_rcvtimeo" call.request.name receives) in (rw name refl, rw name refl)
+          | inl more ↦ elim (either (is_named "read" call.request.name) (is_named "write" call.request.name) more) [
+            | inr writes ↦ let name = sym (named "write" call.request.name writes) in (rw name refl, rw name refl)
+            | inl reads ↦ let name = sym (named "read" call.request.name reads) in (rw name refl, rw name refl)
+            ]
+          ]
+        ]
+      ]
+
+  step-mild : (own : ℕ) (call : Exchange) → is_on own call || connects address own call ≡ true → IsMild call
+  unfolding IsMild
+  step-mild own call is file =
+      elim (either (is_on own call) (connects address own call) is) [
+      | inl on ↦ let mild : IsMild call = on-mild own call on in mild file
+      | inr joins ↦
+          let parts = both _ (sends_just address call.request.sent) joins in
+          let name = sym (named "connect" call.request.name (both (is_named "connect" call.request.name) _ parts.0).0) in
+          (rw name refl, rw name (rw (same_parts-of address call.request.sent parts.1) refl))
+      ]
+
+  all-work : (test : Exchange → Bool) → ((call : Exchange) → test call ≡ true → IsMild call) → (spot : Option ℕ) (before added : List Exchange)
+      → all test added ≡ true → Works spot before spot (before ++ added)
+  unfolding IsMild
+  all-work _ _ spot before [] _ = subst (Works spot before spot) (sym (append-nil before)) rests
+  all-work test mild spot before (call ∷ rest) are =
+      let parts = both (test call) (all test rest) are in
+      let this = mild call parts.0 in
+      works-then (works spot spot before call rests (goes_on spot call (λ file. (this file).0)) (λ file. (this file).1))
+        (subst (Works spot (before ++ [ call ]) spot) (append_assoc before [ call ] rest) (all-work test mild spot (before ++ [ call ]) rest parts.1))
+
+  pub keeps-works : {file : ℕ} {before after : List Exchange} → KeepsTo file before after → Works (Some file) before (Some file) after
+  keeps-works {file} {before} (added, is, are) =
+      subst (Works (Some file) before (Some file)) is (all-work (is_on file) (on-mild file) (Some file) before added are)
+
+  shutting-works : {file : ℕ} {before after : List Exchange} → Appends (request "close" [ file ] []) before after → Works (Some file) before None after
+  shutting-works {file} {before} it =
+      subst (Works (Some file) before None) it.is_next
+        (works (Some file) None before it.call rests
+          (shuts_it file it.call (λ other is. (eqb-eq-true_iff file other).0 (sym (rw it.is_call.0 refl) ∙ is)))
+          (λ _. rw it.is_call.0 refl))
+
+  pub ends-works : {file : ℕ} {before after : List Exchange} → EndsApart file before after → Works (Some file) before None after
+  ends-works (_, keeps, closing) = works-then (keeps-works keeps) (shutting-works closing)
+
+  draws-works : {before after : List Exchange} → Appends drawing before after → Works None before None after
+  draws-works {before} it =
+      subst (Works None before None) it.is_next
+        (works None None before it.call rests (goes_on None it.call (λ _. rw it.is_call.0 refl)) (λ _. rw it.is_call.0 refl))
+
+  misses-works : {before after : List Exchange} → Appends making before after → Works None before None after
+  misses-works {before} it =
+      subst (Works None before None) it.is_next
+        (works None None before it.call rests (goes_on None it.call (λ _. rw it.is_call.0 refl)) (λ _. rw it.is_call.0 refl))
+
+  made_then-works : (file : ℕ) (to : Option ℕ) (rest : (reached after : List Exchange) → Type 0) {before after : List Exchange}
+      → ((reached last : List Exchange) → rest reached last → Works (Some file) reached to last) → MadeThen address rest file before after
+      → Works None before to after
+  made_then-works file to rest goes (drawn, made, reached, draws, (makes, given), (added, is, are), more) =
+      let first : Works None drawn (Some file) made =
+            subst (Works None drawn (Some file)) makes.is_next
+              (works None (Some file) drawn makes.call rests
+                (makes_it file makes.call (λ _. rw makes.is_call.0 refl) (rw makes.is_call.0 refl)
+                  (rw (makes.is_call.0, given, (eqb-eq-true_iff file file).1 refl) refl) (rw makes.is_call.0 refl))
+                (λ _. rw makes.is_call.0 refl)) in
+      let reaching : Works (Some file) made (Some file) reached =
+            subst (Works (Some file) made (Some file)) is
+              (all-work (λ call. is_on file call || connects address file call) (step-mild file) (Some file) made added are) in
+      works-then (works-then (works-then (draws-works draws) first) reaching) (goes reached _ more)
+
+  pub made-works : (file : ℕ) {before after : List Exchange} → MadeApart address file before after → Works None before (Some file) after
+  made-works file = made_then-works file (Some file) (KeepsTo file) (λ _ _ keeps. keeps-works keeps)
+
+  pub fails-works : {before after : List Exchange} → FailsApart address before after → Works None before None after
+  fails-works {before} (inl is) = subst (Works None before None) is rests
+  fails-works (inr (inl draws)) = draws-works draws
+  fails-works (inr (inr (inl (_, draws, makes, _)))) = works-then (draws-works draws) (misses-works makes)
+  fails-works (inr (inr (inr (file, made)))) = made_then-works file None (EndsApart file) (λ _ _ ends. ends-works ends) made
