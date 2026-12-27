@@ -9,6 +9,7 @@ use rill_db::{QueryFailure, Rounds, Statement, Status};
 ghost { from Rattle.rill_server.specs.Asides use HasOutside };
 ghost { from Rattle.rill_db.specs.Opening use Begins_with, Is_beginning };
 ghost { from Rattle.rill_db.specs.Pool use Departs, is_ready as is_usable };
+ghost { from Rattle.rill_db.specs.Session use socket_address as address_at };
 
 /// What a handler asks the database: `limit` rows at most, or all of them if it is 0.
 #[derive(Drop)]
@@ -34,11 +35,12 @@ pub enum AskFailure {
 
 pub type Told = Result<(Answer, Status), AskFailure>;
 
-/// The server's connection to the database. It is opened for the first request that asks something, and again for a later one if
+/// One of the server's connections to the database. It is opened when a request that asks something needs it, and again for a later one if
 /// `clear` closed it after an earlier one. It has no `Drop`: `close` ends it.
 ///
-/// All questions share the connection, whoever's request they are for. So what one of them changes for the session, itself or
-/// by a trigger, holds for the next ones: settings such as `search_path`, the role, temporary tables, advisory locks and `LISTEN`.
+/// All questions of one request go to the same connection, and once it has its reply, another request may get that connection. So what
+/// one request changes for the session, itself or by a trigger, holds for some later ones and not for others: settings such as
+/// `search_path`, the role, temporary tables, advisory locks and `LISTEN`.
 pub struct Link {
     server: Server,
     user: Vec<u8>,
@@ -79,6 +81,33 @@ impl Link {
         Link::new(server, user, database, password, rounds)
     }
 
+    /// As many links that have not connected yet as the settings allow, all to the database that the environment names.
+    ///
+    /// With more than one, the application has to allow for two things:
+    /// - What a request changes for its session, such as `search_path`, the role or a temporary table, reaches some later requests and
+    ///   not others. So set what all need for the user or the database, or in the transaction that needs it.
+    /// - Transactions of several requests may be open at once, so they can wait for each other's locks, and the database may refuse one
+    ///   with a serialization failure or a deadlock.
+    ///
+    /// With `RILL_DB_CONNECTIONS=1`, one request after the other has the connection, and what a request changes for the session reaches
+    /// every later one until the server has to connect again. Then transactions of this server meet only after a connection was given up,
+    /// such as when its time was over: the database may still work on what it was asked there while the next request asks.
+    /// @req REQ-WEB-004, REQ-NFR-007, REQ-HTTP-025
+    pub fn several(settings: &Settings) -> Vec<Link>
+        requires { 0 < settings.now.server.wait }
+        ensures { result ≡ specs.links_of settings.now }
+        ensures ready {
+            (length result ≡ settings.now.connections) × specs.AreConfigured result (Some (address_at settings.now.server))
+              × specs.AreAlike result × specs.AllUnopened result
+        }
+    {
+        let mut links = Vec::new();
+        while links.len() < settings.connections {
+            links.push(Link::new(settings.server, settings.user.clone(), settings.database.clone(), settings.password.clone(), settings.rounds));
+        }
+        links
+    }
+
     /// What `Config::database` has to be for a server that has this link.
     /// @req REQ-APP-002
     pub fn address(&self) -> [u8; 16]
@@ -97,6 +126,43 @@ impl Link {
         ensures { result ≡ specs.is_open self.now }
     {
         self.session.is_some()
+    }
+
+    /// Whether something came on the connection that no answer has taken in.
+    /// @req REQ-HTTP-025
+    pub(crate) fn has_unread(&self) -> bool
+        ensures { result ≡ specs.has_unread self.now }
+    {
+        match &self.session {
+            Some(session) => session.has_unread(),
+            None => false,
+        }
+    }
+
+    /// Looks once whether a connection that no request has is still there, and closes it if it is not, or if anything came on it.
+    /// @req REQ-HTTP-025
+    pub(crate) fn look(self) -> Link
+        requires { specs.is_open self ≡ true }
+        always io {
+            specs.Own (λ calls. specs.IsLooking self io.old calls
+              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old calls)) io.log
+        }
+        ensures { specs.address_of result ≡ specs.address_of self }
+        ensures io {
+            specs.LooksAt self io.old io.new result
+              × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old io.new × specs.HasLink result io.new)
+        }
+    {
+        let mut link = self;
+        let Some(session) = link.session.take() else { unreachable!() };
+        if session.has_unread() {
+            let mut session = session;
+            session.give_up();
+            session.shut();
+        } else if let Some(session) = session.look() {
+            link.keep(session);
+        }
+        link
     }
 
     /// Forgets why it could not be opened, so that another attempt may be made.
@@ -180,5 +246,24 @@ impl Link {
         if let Some(session) = session {
             session.close();
         }
+    }
+
+    /// Takes leave of the database on all of them, one after the other.
+    /// @req REQ-APP-002, REQ-DB-004
+    pub fn close_all(links: Vec<Link>)
+        always io {
+            specs.Own (λ calls. specs.AreEnding links io.old calls
+              × ((database : Option (List ℕ)) → specs.AreConfigured links database → specs.HaveLinks links io.old → specs.AsidesOf database io.old calls)) io.log
+        }
+        ensures io {
+            specs.HaveEnded links io.old io.new
+              × ((database : Option (List ℕ)) → specs.AreConfigured links database → specs.HaveLinks links io.old → specs.AsidesOf database io.old io.new)
+        }
+    {
+        let mut links = links;
+        while links.len() > 0 {
+            links.remove(0).close();
+        }
+        links.destroy_empty();
     }
 }

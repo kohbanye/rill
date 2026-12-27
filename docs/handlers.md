@@ -171,7 +171,15 @@ A goal that stays open means one of three things:
 
 Don't weaken the specification to close a goal, unless it was wrong. `dev` gives no verdict: only `bazel build` does.
 
-## 8. Where to go on
+## 8. Several connections to the database
+
+`Link::several` gives the server as many connections as `RILL_DB_CONNECTIONS` says, 8 if it is left out. Each request that asks has one to itself until its reply, so transactions of several requests are open at once. In a serializable transaction, as in `examples/notes`, PostgreSQL may then refuse one because of another. It keeps nothing of that one. The handler is told an error, and has to say what the client gets: `examples/notes` ends the transaction and answers 503. The server doesn't ask again by itself.
+
+- **How often:** this depends on how often requests touch the same rows. It is often if many clients add to one table all the time. In a soak test in which clients added to the table of `examples/notes` and read it for 8 hours without a pause, 16.8 million of 31.7 million inserts got 503. A note that was added while no other was got none.
+- **Sending again:** a request that PostgreSQL refused for this reason has changed nothing, so the client may send it again. But a 503 can also mean that the answer to the `COMMIT` was lost, and then it may have been done. If doing it twice is harmful, have the client send a key with each request and use `repeat::claim`, as rill-db in [architecture.md](architecture.md#rill-db) says.
+- **One connection:** with `RILL_DB_CONNECTIONS=1` one transaction of the server follows the other, and they don't refuse each other. A request then waits until those before it have their replies. Another server or program on the same tables can still get in the way, and so can what the database still does for a connection that was given up.
+
+## 9. Where to go on
 
 | For | See |
 |---|---|

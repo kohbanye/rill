@@ -36,6 +36,8 @@ SECONDS_TO_REFUSE = 10
 SECONDS_TO_FILL = 30
 SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT_SECONDS=60)
 SECONDS_TO_LEAVE = 10
+DATABASE_CONNECTIONS = 8
+LEAST_SHARE_ADDED = 0.1
 LATE = 1
 MOST_LATE_ROUNDS = 3
 LARGEST_BODY = 1 << 21
@@ -72,6 +74,7 @@ class Echo:
     unread = large[0]
     health = Response(200, False, b"GET /health\n")
     first = Response(200, False, b"GET /notes\n")
+    connections, database_port = 0, None
 
     def __init__(self, source):
         self.source = source
@@ -108,24 +111,32 @@ class Echo:
     def end(self):
         pass
 
+    def __str__(self):
+        return "{} requests answered".format(self.asked)
+
 
 class Notes:
     """Lists have all notes of earlier turns, and no others than those and the ones of this turn. Of two lists of a turn, one was
-    made first, so the other has all that is in it."""
+    made first, so the other has all that is in it.
+
+    With several connections, the database may refuse to add a note while others are added. Then the note is in no list. One that is
+    added alone is never refused, nor is any with one connection."""
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
     unread = get(b"/health") * 2000
     health = Response(200, False, b"")
     first = Response(200, False, b"[]")
 
-    def __init__(self, source):
+    def __init__(self, source, connections):
         self.source = source
-        self.asked = 0
-        self.kept, self.sent, self.lists = set(), set(), []
+        self.connections = connections
+        self.asked = self.added = self.refused = 0
+        self.kept, self.sent, self.unadded, self.lists = set(), set(), set(), []
 
     @contextlib.contextmanager
     def serving(self):
         self.database = Postgres()
+        self.database_port = int(self.database.port)
         try:
             password = secrets.token_hex(16)
             self.database.ask(
@@ -134,7 +145,7 @@ class Notes:
             )
             server = Server(
                 ROOT / "bazel-bin/examples/notes/notes", DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres",
-                DB_PASSWORD=password, **SETTINGS,
+                DB_PASSWORD=password, DB_CONNECTIONS=self.connections, **SETTINGS,
             )
             try:
                 yield server
@@ -149,11 +160,11 @@ class Notes:
             return [(get(b"/notes"), None)]
         text = "{} {}".format(self.asked, "x" * self.source.randrange(900))
         self.sent.add(text)
-        return [(post(b"/notes", json.dumps({"text": text}).encode()), Response(204, False, b""))]
+        return [(post(b"/notes", json.dumps({"text": text}).encode()), text)]
 
     def is_right(self, response, wanted):
-        if wanted:
-            return response == wanted
+        if wanted is not None:
+            return self.is_right_for_new(response, wanted)
         if (response.status, response.closes) != (200, False):
             return False
         try:
@@ -166,25 +177,50 @@ class Notes:
         self.lists.append(listed)
         return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent
 
+    def is_right_for_new(self, response, text):
+        if response == Response(204, False, b""):
+            self.added += 1
+            return True
+        self.refused += 1
+        self.unadded.add(text)
+        return response == Response(503, False, b"") and self.connections > 1 and len(self.sent) > 1
+
     def end_turn(self):
         lists = sorted(self.lists, key=len)
         if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
             raise Failure("two lists of a turn each have a note that the other doesn't")
-        self.kept |= self.sent
-        self.sent, self.lists = set(), []
+        if any(listed & self.unadded for listed in lists):
+            raise Failure("a list has a note that the server refused to add")
+        self.kept |= self.sent - self.unadded
+        self.sent, self.unadded, self.lists = set(), set(), []
         if len(self.kept) > 100 - 2 * CLIENTS:
-            self.end()
+            self.empty()
 
     def end(self):
-        """Nothing that was answered with 204 may be missing in the table, which is empty afterwards."""
+        self.empty()
+        if self.added < LEAST_SHARE_ADDED * (self.added + self.refused):
+            raise Failure("only {} notes were added, and {} were refused".format(self.added, self.refused))
+
+    def __str__(self):
+        return "{} requests answered, {} notes added, {} refused".format(self.asked, self.added, self.refused)
+
+    def empty(self):
+        """Nothing that was answered with 204 may be missing in the table, and nothing else may be there. The table is empty afterwards."""
         gone = self.database.ask("WITH gone AS (DELETE FROM note RETURNING text) SELECT coalesce(json_agg(text), '[]') FROM gone")
         if sorted(json.loads(gone)) != sorted(self.kept):
             raise Failure("{} notes in the table, and {} were added".format(len(json.loads(gone)), len(self.kept)))
         self.kept = set()
 
 
-def descriptors(server):
-    return len(os.listdir("/proc/{}/fd".format(server.process.pid)))
+def descriptors(server, database_port):
+    """How many the server has open: those that are connected to the database, and all others."""
+    lines = [line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]]
+    to_database = {"socket:[{}]".format(fields[9]) for fields in lines if int(fields[2].split(":")[1], 16) == database_port}
+    opened = []
+    for file in Path("/proc/{}/fd".format(server.process.pid)).iterdir():
+        with contextlib.suppress(FileNotFoundError):
+            opened.append(os.readlink(file) in to_database)
+    return sum(opened), len(opened) - sum(opened)
 
 
 def resident(server):
@@ -356,11 +392,16 @@ def round_of(server, load, source, times):
     return longest
 
 
-def wait_for_descriptors(server, before):
+def wait_for_descriptors(server, load, before):
+    """Returns how many are open."""
     deadline = time.monotonic() + SECONDS_TO_LEAVE
-    while descriptors(server) > before:
+    while True:
+        to_database, others = descriptors(server, load.database_port)
+        if to_database <= load.connections and others <= before:
+            return to_database + others
         if time.monotonic() > deadline:
-            raise Failure("{} descriptors are open without clients, and {} at the start".format(descriptors(server), before))
+            text = "without clients, {} descriptors are open and {} connections to the database; {} and {} may be"
+            raise Failure(text.format(others, to_database, before, load.connections))
         time.sleep(0.05)
 
 
@@ -378,10 +419,10 @@ def soak(server, load, source, rounds, times):
     with server.connect() as connection:
         check(connection.ask(get(b"/notes")), load.first)
         check_ended(connection)
-    before, memory, late = descriptors(server), [], 0
+    (_, before), memory, late = descriptors(server, load.database_port), [], 0
     for number in range(1, rounds + 1):
         longest = round_of(server, load, source, times)
-        wait_for_descriptors(server, before)
+        opened = wait_for_descriptors(server, load, before)
         memory.append(resident(server))
         if memory[-1] - memory[0] > FAR_TOO_MUCH:
             raise Failure("memory grew from {} to {} KiB".format(memory[0], memory[-1]))
@@ -389,7 +430,8 @@ def soak(server, load, source, rounds, times):
         if late == MOST_LATE_ROUNDS:
             raise Failure("a client waited longer than {} s in each of the last {} rounds".format(LATE, late))
         if number % 6 == 0 or number == rounds:
-            print("round {} of {}: {} KiB, {} descriptors, {}".format(number, rounds, memory[-1], before, times), flush=True)
+            held = "{} KiB, {} descriptors".format(memory[-1], opened)
+            print("round {} of {}: {}, {}, {}".format(number, rounds, held, load, times), flush=True)
     load.end()
     check_growth(memory)
 
@@ -399,12 +441,15 @@ def main():
     parser.add_argument("--minutes", type=float, default=3)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--notes", action="store_true", help="examples/notes with PostgreSQL instead of the echo server")
+    parser.add_argument(
+        "--connections", type=int, default=DATABASE_CONNECTIONS, help="to the database, with `--notes`. With 1, no note may be refused",
+    )
     arguments = parser.parse_args()
     rounds = round(arguments.minutes * 60 / ROUND_SECONDS)
     if rounds < LEAST_ROUNDS:
         parser.error("at least {:.1f} minutes".format(LEAST_ROUNDS * ROUND_SECONDS / 60))
     source = random.Random(arguments.seed)
-    load, times = (Notes if arguments.notes else Echo)(source), Times()
+    load, times = Notes(source, arguments.connections) if arguments.notes else Echo(source), Times()
     with load.serving() as server:
         try:
             soak(server, load, source, rounds, times)
@@ -414,7 +459,7 @@ def main():
             state = "" if server.is_running() else ", and the server has ended"
             print("seed {}, after {} requests: {!r}{}".format(arguments.seed, load.asked, error, state))
             return 1
-    print("seed {}: {} requests answered, {}".format(arguments.seed, load.asked, times))
+    print("seed {}: {}, {}".format(arguments.seed, load, times))
     return 0
 
 
