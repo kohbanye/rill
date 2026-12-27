@@ -109,11 +109,11 @@ class NotesTest(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def serving(self, wait=WAIT, port=None, password=None):
+    def serving(self, wait=WAIT, port=None, password=None, **settings):
         """A server that has to run until the end of the test. It gives up a database that is silent for `wait` seconds."""
         server = Server(
             NOTES, DB_PORT=port or self.database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=password or self.password,
-            DB_WAIT_SECONDS=wait,
+            DB_WAIT_SECONDS=wait, **settings,
         )
         try:
             yield server
@@ -168,7 +168,8 @@ class NotesTest(unittest.TestCase):
         with self.serving() as server, server.connect() as connection:
             self.assert_lists(connection, texts)
 
-    def test_serves_several_clients(self):
+    def serve_several_clients(self, add_one, **settings):
+        """Each of 8 clients adds 10 notes with `add_one`, and sees all of its own after each."""
         texts = ["{} {}".format(name, number) for name in range(8) for number in range(10)]
         all_added = threading.Barrier(8, timeout=PATIENCE)
 
@@ -176,7 +177,7 @@ class NotesTest(unittest.TestCase):
             try:
                 with server.connect() as connection:
                     for number in range(10):
-                        self.assertEqual(connection.ask(add("{} {}".format(name, number))), ADDED)
+                        add_one(connection, "{} {}".format(name, number))
                         listed = [note["text"] for note in json.loads(connection.ask(LIST).body)]
                         mine = [other for other in listed if other.startswith("{} ".format(name))]
                         self.assertCountEqual(mine, ["{} {}".format(name, earlier) for earlier in range(number + 1)])
@@ -186,10 +187,25 @@ class NotesTest(unittest.TestCase):
                 all_added.abort()
                 raise
 
-        with ThreadPoolExecutor(8) as clients, self.serving() as server:
+        with ThreadPoolExecutor(8) as clients, self.serving(**settings) as server:
             for done in [clients.submit(client, server, name) for name in range(8)]:
                 done.result()
         self.assertCountEqual(self.kept(), texts)
+
+    def test_serves_several_clients(self):
+        """The database refuses one of two transactions that don't fit together. Its client gets 503, and asks again."""
+
+        def add_until_added(connection, text):
+            deadline = time.monotonic() + PATIENCE
+            while (response := connection.ask(add(text))) != ADDED:
+                self.assertEqual(response, UNAVAILABLE)
+                self.assertLess(time.monotonic(), deadline)
+
+        self.serve_several_clients(add_until_added)
+
+    def test_refuses_no_client_with_one_connection(self):
+        """One transaction follows the other, so all fit together."""
+        self.serve_several_clients(lambda connection, text: self.assertEqual(connection.ask(add(text)), ADDED), DB_CONNECTIONS=1)
 
     def test_keeps_the_limit_when_two_servers_add(self):
         """The database refuses one of two transactions that don't fit together. Its client gets 503, and asks again."""
@@ -285,7 +301,10 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(self.kept(), ["after"])
 
     def test_answers_others_while_the_database_works(self):
-        with self.serving(PATIENCE) as server, server.connect() as slow, server.connect() as queued, server.connect() as other:
+        with (
+            self.serving(PATIENCE, DB_CONNECTIONS=1) as server,
+            server.connect() as slow, server.connect() as queued, server.connect() as other,
+        ):
             with self.database.holding("LOCK TABLE note"):
                 slow.send(add("slow"))
                 self.wait_for_blocked(1)
@@ -301,8 +320,33 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(json.loads(queued.response().body), [{"text": "slow"}])
             self.wait_until(1, "pg_stat_activity WHERE usename = 'notes'")
 
+    def test_asks_for_several_clients_at_once(self):
+        """Up to as many as the server may have connections. The rest wait in line, and those that ask nothing do not wait."""
+        with contextlib.ExitStack() as opened:
+            server = opened.enter_context(self.serving(PATIENCE, DB_CONNECTIONS=3))
+            asking = [opened.enter_context(server.connect()) for _ in range(5)]
+            other = opened.enter_context(server.connect())
+            with self.database.holding("LOCK TABLE note"):
+                for one in asking:
+                    one.send(LIST)
+                self.wait_for_blocked(3)
+                for _ in range(50):
+                    self.assertEqual(other.ask(HEALTH).status, 200)
+                self.wait_for_blocked(3)
+                self.assertEqual(server.waiting_sockets(), [])
+                self.assertEqual(select.select([one.socket for one in asking], [], [], 0)[0], [])
+            for one in asking:
+                self.assertEqual(json.loads(one.response().body), [])
+            self.wait_until(3, "pg_stat_activity WHERE usename = 'notes'")
+
+    def test_refuses_to_start_with_more_connections_than_places(self):
+        with self.assertRaisesRegex(RuntimeError, "status 2"), self.serving(DB_CONNECTIONS=995):
+            pass
+        with self.serving(DB_CONNECTIONS=994) as server, server.connect() as connection:
+            self.assert_lists(connection, [])
+
     def test_finishes_a_request_whose_client_has_left(self):
-        with self.serving(PATIENCE) as server, server.connect() as other:
+        with self.serving(PATIENCE, DB_CONNECTIONS=1) as server, server.connect() as other:
             with self.database.holding("LOCK TABLE note"):
                 with server.connect() as leaver:
                     leaver.send(add("left"))
@@ -326,14 +370,17 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertCountEqual(self.kept(), ["before", "after"])
 
-    def test_fails_one_request_after_a_restart_that_it_did_not_see(self):
-        for request in (LIST, add("lost")):
-            with self.subTest(request=request), self.serving() as server, server.connect() as connection:
-                self.assert_lists(connection, [])
+    def test_connects_again_after_a_restart_that_no_request_saw(self):
+        for connections, request, answer in ((1, LIST, 200), (1, add("one"), 204), (8, LIST, 200), (8, add("several"), 204)):
+            with (
+                self.subTest(connections=connections, request=request),
+                self.serving(DB_CONNECTIONS=connections) as server, server.connect() as connection,
+            ):
+                self.assertEqual(connection.ask(LIST).status, 200)
                 self.database.stop()
                 self.database.start()
-                self.assertEqual(connection.ask(request), UNAVAILABLE)
-                self.assert_lists(connection, [])
+                self.assertEqual(connection.ask(request).status, answer)
+        self.assertCountEqual(self.kept(), ["one", "several"])
 
     def test_starts_without_a_database(self):
         self.database.stop()
