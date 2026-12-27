@@ -208,7 +208,7 @@ int main(int count, char **arguments) {
             asked++;
             now = clock_now() - start;
             due = rate ? asked * SECOND / rate : now;
-            is_due = due < end && due <= now;
+            is_due = due < end && due <= now && now < end + PATIENCE;
         }
         if (now >= end && idle_count == places && !is_due)
             break;

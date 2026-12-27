@@ -83,7 +83,9 @@ static bool has_head(struct bytes received, struct frame *frame) {
         size_t count = strspn(digits, "0123456789");
         const char *rest = digits + count + strspn(digits + count, " \t");
         frame->is_malformed |= count == 0 || count > 12 || strncmp(rest, "\r\n", 2) != 0;
-        frame->body_size = strtoull(digits, NULL, 10);
+        frame->body_size = 0;
+        for (size_t i = 0; i < count && i < 12; i++)
+            frame->body_size = frame->body_size * 10 + (digits[i] - '0');
         frame->lengths++;
     }
     return true;

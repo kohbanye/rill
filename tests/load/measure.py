@@ -29,7 +29,7 @@ ECHO = "bazel-bin/tests/live/echo_server/echo_server"
 NOTES = "bazel-bin/examples/notes/notes"
 WARM_UP = 1
 SHARES_OF_MOST = (0.5, 0.8)
-KEEPS_UP = 0.98
+MOSTLY = 0.98
 MOST_DRIFT = 0.05
 ENOUGH_REPEATS = 5
 NOTE = "x" * 100
@@ -187,9 +187,9 @@ def row(name, case, rate, runs):
         return text
     if any(run["unsent"] for run in runs):
         return text + " | does not keep up"
-    falls_behind = any(run["on_time"] < run["replies"] * KEEPS_UP for run in runs)
+    in_time = min(run["on_time"] / max(run["replies"], 1) for run in runs)
     return text + " | " + ", ".join("{} {} us".format(title, spread(runs, key)) for title, key in (("p50", "p50"), ("p99", "p99"), ("p99.9", "p999"))) + (
-        " | falls behind" if falls_behind else ""
+        " | {:.0%} answered before the end".format(in_time) if in_time < MOSTLY else ""
     )
 
 
@@ -250,8 +250,8 @@ def parsed(arguments):
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
     parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
-    if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 3600:
-        parser.error("it takes one or two checkouts, and at least one run, of up to an hour")
+    if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 60:
+        parser.error("it takes one or two checkouts, and at least one run, of up to a minute")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
     if not options.echoes and not options.notes:

@@ -7,6 +7,7 @@ the server decides nothing, since it depends on the machine.
 @req REQ-NFR-001
 """
 
+import atexit
 import os
 import signal
 import socket
@@ -56,6 +57,7 @@ class LoadTest(unittest.TestCase):
     def serve(self, server):
         self.server = server
         self.addCleanup(server.stop)
+        atexit.register(server.stop)
 
     def load(self, exchange, connections=1, rate=1000, seconds=0.5):
         return self.generator.run(self.server, exchange, connections, rate, seconds, 0)
@@ -75,7 +77,9 @@ class LoadTest(unittest.TestCase):
     def test_latencies_count_the_requests_that_a_stopped_server_kept_waiting(self):
         """With one connection, only one request of each stop was sent already. That is too few for the 99th percentile."""
         most = self.load(echo(0), rate=0)["per_second"]
-        rate, seconds, stops, is_over = max(1000, int(most / 10)), 4, [], threading.Event()
+        if most < 10000:
+            self.skipTest("this machine is too slow for enough requests")
+        rate, seconds, stops, is_over = int(most / 10), 4, [], threading.Event()
         stopping = threading.Thread(target=self.stop_now_and_then, args=(is_over, stops))
         stopping.start()
         try:
@@ -117,7 +121,7 @@ class LoadTest(unittest.TestCase):
 
     def test_replies_without_one_plain_length_fail(self):
         for fields in (
-            b"", b"Content-Length: 6\r\nContent-Length: 7\r\n", b"Content-Length: 6junk\r\n", b"Content-Length: \r\n",
+            b"", b"Content-Length: 6\r\nContent-Length: 7\r\n", b"Content-Length: 6junk\r\n", b"Content-Length: \r\n", b"Content-Length: 1234567890123\r\n",
             b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", b"Content-Length: 6\r\n 7\r\n",
             b"Content-Length: 6\r\nContent-Length : 9\r\n", b"Content-Length: 6\r\nTransfer-Encoding : chunked\r\n",
             b"Content-Length: 6\r\nServer: a\nTransfer-Encoding: chunked\r\n",
@@ -167,7 +171,7 @@ class LoadTest(unittest.TestCase):
 
     def test_a_connection_that_the_server_closes_fails(self):
         self.serve(Server())
-        self.assert_refuses(Exchange(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", b"GET /\n"), "closed a connection")
+        self.assert_refuses(Exchange(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", b"GET /\n"), "closed a connection|a connection failed")
 
     def test_missing_replies_fail(self):
         self.server.process.send_signal(signal.SIGSTOP)

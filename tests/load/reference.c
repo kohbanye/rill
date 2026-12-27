@@ -20,7 +20,10 @@ static void grow(struct connection *connection, size_t needed) {
 
 static void answer(struct connection *connection, size_t head_size) {
     struct bytes request = connection->request;
-    size_t method_and_target = (const char *)memmem(request.data, head_size, " HTTP/", 6) - request.data;
+    const char *version = memmem(request.data, head_size, " HTTP/", 6);
+    if (!version)
+        fail("a malformed request");
+    size_t method_and_target = version - request.data;
     size_t body = request.size - head_size;
     char *reply = connection->reply.data;
     size_t size = sprintf(reply, "HTTP/1.1 200 OK\r\nContent-Length: %zu\r\n\r\n", method_and_target + 1 + body);
