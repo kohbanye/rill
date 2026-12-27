@@ -7,43 +7,50 @@ description: Write or change a web handler of a Rill application, with its speci
 
 `docs/handlers.md` explains each part, with a program to copy in `templates/service`. Read it first. This page is the order to work in, what to copy for which kind of handler, and what goes wrong. For the languages, use the `rattle` and `antt` skills.
 
-## Before any code
+## First, what it should do
 
-1. Say in one sentence for each endpoint what it answers, with which status, and what it refuses. If the request leaves that open, such as the status of a refusal or the largest number, ask or say what you chose. The build proves what the specification says, and can't tell that it says the wrong thing.
-2. Write the rule in `specs/Lib.antt` as a function without HTTP: input → `Result` of output and refusal.
-3. Cite the requirement that it states with `-- @req`, if the application has some.
-
-A specification that you write or change needs a person's approval. Show the rule and the table in your answer, in words too.
+Say in one sentence for each endpoint what it answers, with which status, and what it refuses. If the request leaves that open, such as the status of a refusal or the largest number, ask or say what you chose. The build proves what the specification says, and can't tell that it says the wrong thing.
 
 ## Find the form
 
 | The handler | Copy from | Its line in the specification |
 |---|---|---|
 | Reads JSON, gives JSON or a refusal | `templates/service`: `Price`, `prices` | `on_reading (ReadsJson default_limits order_of request)` |
-| Reads a part of the path as a number | `Input = Number`, with `Route::get(b"/doubles/{number}", …)` | `on_reading (exactly (number_at (take 1 captures)))`, and `take 1 captures` in the table too |
-| Reads a part of the path as text | `examples/users`: `User`, `user_at` | `on_reading (exactly (text_at (take 1 captures)))`, and `take 1 captures` in the table too |
+| Reads a part of the path as a number | The same, with `Input = Number` and `Route::get(b"/doubles/{number}", …)` | `on_reading (exactly (number_at (take 1 captures)))` |
+| Reads a part of the path as bytes, which need not be UTF-8 | `examples/users`: `User`, `user_at` | `on_reading (exactly (text_at (take 1 captures)))` |
+| Reads a part of the path as text, and refuses other bytes with 400 | The same, with `Input = Path<String>` | `on_reading (exactly (path_argument text_in (take 1 captures)))` |
 | Reads nothing and gives a status | `Health` of `rill_web`; `is_alive` in `examples/notes` | `on_reading (exactly (Ok tt))` |
-| Changes state that requests share | `examples/counter`: `Add` in `Tracking`, `add` | `answered_keeping`, with the state before and after |
-| Asks the database | `examples/notes` | `asking_moves`, in a table of another type |
-| Lets only some clients in | `examples/notice`: `Guard::new` | `guarded_keeping`, around the handler's own line |
+| Changes state that requests share | `examples/counter`: `Add` in `Tracking` | `answered_keeping`, with the state before and after |
+| Asks the database | `examples/notes`: `List`, `Add` in `Asking` | `asking_moves` in `table`, `asking_waits` in `table_waits` |
+| Lets only some clients in | `examples/notice`: `Editor`, `Change` in `Guard` | `guarded_keeping` |
 
-The first four go together in one table, each as `leaving_journal (… (take N captures))`, where N is the number of captures that the handler reads. `examples/counter` and `examples/notice` need more proof than `main` of the template: copy theirs as well. Handlers that ask the database need the router of `rill_web::asking`, and each other handler there stands in `AtOnce`.
+The steps below are for the first five, which are handlers of the kind `Answer` in `With`. For the last three, follow the example as a whole, since more belongs to them:
+
+- Shared state: the handler is a `Track`, and `main` needs more proof than that of the template.
+- The database: the handler is an `Ask`, with `begin` and `resume`, and what it keeps while it waits. Each route needs an entry in both `table` and `table_waits`, also one that asks nothing, which stands in `AtOnce`. The facts of the routes are in the proofs of `serve`.
+- Access: the handler is a `Protected`, and its `Access` has a contract of its own.
 
 ## The steps
 
-1. **Code.** A function for the rule, with `ensures { result ≡ specs.rule … }`. A struct for the handler, whose `answer` calls that function, and whose `outputs` says the same of its result. The proof of `answer` sees only the `ensures` of what it calls.
-2. **Specification.** The rule, the names of the JSON fields in the order of the struct, the reader or writer of each type, and a `Handler` that ties them together.
-3. **`specs/Impls.antt`.** The definitions for each type that derives `FromJson` or `ToJson`. Names are `impl-crate-FromJson-for-TYPE-within` and `-read`, and `impl-crate-ToJson-for-TYPE-written`, `-nesting` and `-exists`.
-4. **Route.** One line in `main`, and one entry in `table` at the same place. Each `Route::…` line takes the routes above it, so the line written last is the first entry of `table`.
-5. **Proof of `main`.** In both proofs, one fact for each route, that of the last line first:
+1. **Specification of the rule**, in `specs/Lib.antt`: a function without HTTP, from the input to the output, or to a `Result` of output and refusal.
+2. **Specification of the handler**, there too:
+   - the names of the JSON fields in the order of the struct, and the reader or writer of each type;
+   - a `Handler` that ties reading, rule and reply together;
+   - one entry in `table`, `λ captures. leaving_journal (HANDLER (take N captures))`, where N is the number of captures that it reads. A handler that reads from the path has `take` twice, here and in its own line. `is_alive` of `examples/notes` has `leaving_journal` in it: leave that out in one of the two places.
+   - `-- @req` with the requirement that it states, if the application has some.
+3. **`specs/Impls.antt`**: the definitions for each type that derives `FromJson` or `ToJson`. Names are `impl-crate-FromJson-for-TYPE-within` and `-read`, and `impl-crate-ToJson-for-TYPE-written`, `-nesting` and `-exists`.
+4. **Review.** The types that the specification names are those of `src/main.rt`, so write these too, but no function bodies yet. Review the specification with the `spec-review` skill, and show the rule and the table to the person who asked, in words too: a specification needs a person's approval.
+5. **Code.** A function for the rule, with `ensures { result ≡ specs.rule … }`. A struct for the handler, whose `answer` calls that function, and whose `outputs` says the same of its result. The proof of `answer` sees only the `ensures` of what it calls.
+6. **Route.** One line in `main`, at the same place as in `table`. Each `Route::…` line takes the routes above it, so the line written last is the first entry of `table`.
+7. **Proof of `main`.** In both proofs, one fact for each route, that of the last line first:
 
    ```antt
    rw (known.new.ensures.value, known.post-routes.ensures.value, known.get-routes-2.ensures.value, known.get-routes.ensures.value) at …
    ```
 
    This is for `let routes = Route::get(…, End); let routes = Route::get(…, routes); let routes = Route::post(…, routes);`. The method and the variable give the name. The first `Route::get` with this variable has no number, the second has `-2`. If a name isn't found, take the proof out for a moment: the error then lists all that is known.
-6. **Check.** `bazel run //PACKAGE:NAME.dev` until it finds no error, then `bazel build //PACKAGE`. Only the second is a verdict.
-7. **Run it.** Start the program, and send with `curl` one request that it takes and one for each refusal. The proof says that a reply is right, and not that one comes.
+8. **Check.** `bazel run //PACKAGE:NAME.dev` until it finds no error, then `bazel build //PACKAGE`. Only the second is a verdict.
+9. **Run it.** Start the program, and send with `curl` one request that it takes and one for each refusal. The proof says that a reply is right, and not that one comes.
 
 ## What goes wrong
 
@@ -56,7 +63,7 @@ The first four go together in one table, each as `leaving_journal (… (take N c
 
 - Don't weaken the specification, take out a precondition or skip a proof to get a build through. If a goal is false, the code or the rule is wrong: say which.
 - A name in AnTT text is the list of its bytes, such as `[ b'p', b'r' ]`. Compare each with the string in the code, since a wrong byte is a wrong promise that still can be proved if both have it.
-- After a change of the specification, have it reviewed with the `spec-review` skill.
+- If the specification has to change after its review, have it reviewed again.
 
 ## Your answer
 
