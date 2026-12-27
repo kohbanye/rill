@@ -1,0 +1,83 @@
+-- @req REQ-DB-006
+-- What `POST /notes` does to the table `note`, however many requests are at it at once. It is assumed that only this program writes to the
+-- table, that no trigger, rule or row security policy interferes, that the database keeps each text as it was sent, as one in UTF-8 does,
+-- and what `Transitions` of rill-db says of the server.
+from RattleGenerated.Prelude use [], Bool, List, None, Ok, Option, Result, Some, cond, eqb, false, length, ℕ, ⊤, ◌||◌, ◌++◌, ◌⊎◌, ◌≤◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.notes.specs use add_next, added_tag, adds, has_added, most_notes, note_columns, note_table, note_written
+from Rattle.notes.types use Note, Refused, Unavailable
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Tables use insert_text, mark_text, marks_in
+from Rattle.rill_db.specs.Transaction use commit_text
+from Rattle.rill_db.specs.Transitions use Answered, Asked, Fate, Gone, Kept, Unclear, Visit, transaction_in
+from Rattle.rill_db.types use Table
+from Rattle.rill_server.specs use Told
+from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.types use asynchronous-Stuck as Stuck
+
+-- The rows of the table, as they were written, in an order that means nothing.
+abbrev pub Rows_kept : Type 0
+Rows_kept = List (List (Option Bytes))
+
+-- An answer that was cut at the limit tells of as many rows as it may.
+abbrev pub Counted : Rows_kept → (limit : ℕ) → Answered → Type 0
+Counted now limit (Some (Table rows, _)) =
+  elim (marks_in rows) [ None ↦ ⊤ | Some count ↦ (count ≡ length now) ⊎ ((limit ≤ count) × (count ≤ length now)) ]
+Counted _ _ _ = ⊤
+
+abbrev pub Inserted : Rows_kept → List (Option Bytes) → Answered → Rows_kept → Type 0
+Inserted now arguments (Some (Table rows, _)) next = cond (list_eq eqb rows.tag added_tag) (next ≡ arguments ∷ now) (next ≡ now)
+Inserted _ _ _ _ = ⊤
+
+abbrev pub means : Rows_kept → Asked → Answered → Rows_kept → Type 0
+means now (statement, limit) answered next =
+  cond (is_text (mark_text note_table) statement.text) ((next ≡ now) × Counted now limit answered)
+    (cond (is_text (insert_text note_table note_columns) statement.text) (Inserted now statement.arguments answered next) ⊤)
+
+abbrev pub has_room : Rows_kept → Type 0
+has_room rows = length rows ≤ most_notes
+
+-- A step adds the note, once.
+abbrev pub adds_note : Note → (now next : Rows_kept) → Type 0
+adds_note note now next = next ≡ note_written note ∷ now
+
+abbrev pub asked_by : Question → Asked
+asked_by question = (question.statement, question.limit)
+
+abbrev pub answered_by : Told → Answered
+answered_by (Ok answer) = Some answer
+answered_by _ = None
+
+abbrev pub seen : List (Question × Told) → List (Asked × Answered)
+seen [] = []
+seen ((question, told) ∷ more) = (asked_by question, answered_by told) ∷ seen more
+
+abbrev pub visit_of : List (Question × Told) → Option Question → Visit
+visit_of turns None = (seen turns, None)
+visit_of turns (Some question) = (seen turns, Some (asked_by question))
+
+-- Each question is one that the specification of the route allows at its place. `before` are the turns so far.
+abbrev pub Asks_as_said : Note → (before turns : List (Question × Told)) → (pending : Option Question) → Type 0
+Asks_as_said _ _ [] None = ⊤
+Asks_as_said note before [] (Some question) = adds note before question
+Asks_as_said note before ((question, told) ∷ more) pending =
+  adds note before question × Asks_as_said note (before ++ (question, told) ∷ []) more pending
+
+-- All that a request asked, from its first question on.
+abbrev pub Whole_visit : Note → (turns : List (Question × Told)) → (pending : Option Question) → Type 0
+Whole_visit note turns pending = Asks_as_said note [] turns pending
+
+abbrev pub asks_to_commit : List (Question × Told) → Bool
+asks_to_commit [] = false
+asks_to_commit ((question, _) ∷ more) = is_text commit_text question.statement.text || asks_to_commit more
+
+-- What a reply tells of the note that a `Whole_visit` without a pending question sent. A 204: it was added. A refusal by the handler
+-- itself, such as 409: it was not. A 503 tells nothing, since nobody may have told how the commit ended. Nor does a 500, which
+-- `async_moves` allows at any time, also after the commit. Whoever knows what was asked can tell more of a 500: without a `COMMIT` the note
+-- was not added. A client doesn't know that.
+abbrev pub Tells_fate : List (Question × Told) → Result (Result ℕ Refused) Stuck → Fate → Type 0
+Tells_fate _ (Ok (Ok status)) fate = (status ≡ 204) × (fate ≡ Kept)
+Tells_fate _ (Ok (Result.Err Unavailable)) fate = (fate ≡ Gone) ⊎ (fate ≡ Unclear)
+Tells_fate _ (Ok (Result.Err _)) fate = fate ≡ Gone
+Tells_fate turns (Result.Err _) fate = asks_to_commit turns ≡ false → fate ≡ Gone
