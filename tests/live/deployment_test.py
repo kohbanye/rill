@@ -2,22 +2,21 @@
 """Runs `examples/configured` behind nginx and under systemd, with the settings that docs/deployment.md shows. Only ports, the paths
 of the certificate and the name of the program differ. Build //examples/configured first.
 
-The tests of systemd put a program into /usr/local/bin and start it as a service, so they run only in CI, where `sudo` asks for
-no password and the machine is thrown away.
+With `--as-root`, it also puts a program into /usr/local/bin and starts it as a service, with `sudo`. Use that only on a machine that is
+thrown away, as in CI. Without it, the tests of systemd are left out, and those of nginx too if there is none.
 
 @req REQ-HTTP-015, REQ-NFR-003
 """
 
 import contextlib
 import http.client
-import os
 import re
 import secrets
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -31,6 +30,7 @@ NAME = "example.com"
 HELLO = b"Hello, world!\n"
 LARGEST_BODY = 2 << 20
 KILLS = 7
+AS_ROOT = "--as-root"
 WRONG_SETTING = 2
 SYSTEM = Path("/run/systemd/system")
 INSTALLED = Path("/usr/local/bin")
@@ -67,7 +67,9 @@ def answer(port, method="GET", target="/", body=None, trusted=None):
     with contextlib.closing(http.client.HTTPConnection(NAME, port, timeout=PATIENCE)) as client:
         client.sock = socket.create_connection(("127.0.0.1", port), timeout=PATIENCE)
         if trusted:
-            client.sock = ssl.create_default_context(cafile=trusted).wrap_socket(client.sock, server_hostname=NAME)
+            context = ssl.create_default_context(cafile=trusted)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            client.sock = context.wrap_socket(client.sock, server_hostname=NAME)
         client.request(method, target, body)
         response = client.getresponse()
         return response.status, response.headers, response.read()
@@ -81,7 +83,7 @@ def answers_hello(port):
     return (status, body) == (200, HELLO)
 
 
-@unittest.skipUnless(shutil.which("nginx") or "CI" in os.environ, "there is no nginx")
+@unittest.skipUnless(shutil.which("nginx") or AS_ROOT in sys.argv, "there is no nginx")
 class BehindNginx(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -109,7 +111,8 @@ class BehindNginx(unittest.TestCase):
         folders = "".join("{}_temp_path {}/{};\n".format(kind, self.folder, kind) for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
         settings = self.folder / "nginx.conf"
         settings.write_text(
-            "daemon off;\nworker_processes 2;\nerror_log stderr;\npid {0}/pid;\nevents {{}}\nhttp {{\naccess_log off;\n{1}{2}}}\n".format(
+            "daemon off;\nworker_processes 2;\nerror_log stderr;\npid {0}/pid;\nevents {{}}\nhttp {{\n"
+            "log_format statuses '$status $upstream_status';\naccess_log {0}/statuses statuses;\n{1}{2}}}\n".format(
                 self.folder, folders, site
             ),
             encoding="utf-8",
@@ -132,6 +135,12 @@ class BehindNginx(unittest.TestCase):
     def ask(self, *request):
         return answer(self.port, *request, trusted=self.certificate)
 
+    def assertStatuses(self, *wanted):
+        """The status of each answer of nginx, and that of Rill's answer to the same request, or `-` if Rill wasn't asked."""
+        statuses = self.folder / "statuses"
+        wait_until(lambda: len(statuses.read_text().splitlines()) >= len(wanted), "a line in the log for each request")
+        self.assertEqual(statuses.read_text().splitlines(), list(wanted))
+
     def test_answers_over_tls(self):
         for _ in range(20):
             status, fields, body = self.ask()
@@ -141,9 +150,13 @@ class BehindNginx(unittest.TestCase):
     def test_takes_bodies_up_to_the_same_limit(self):
         self.assertEqual(self.ask("POST", "/", bytes(LARGEST_BODY))[0], 200)
         self.assertEqual(self.ask("POST", "/", bytes(LARGEST_BODY + 1))[0], 413)
+        self.assertStatuses("200 200", "413 -")
+        too_long = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n" % (LARGEST_BODY + 1)
+        self.assertEqual([response.status for response in self.server.exchange(too_long, ends_after=None)], [413])
 
     def test_passes_on_a_refusal(self):
         self.assertEqual(self.ask("GET", "/a%2Fb")[0], 400)
+        self.assertStatuses("400 400")
 
     def test_says_that_the_server_is_gone(self):
         self.server.stop()
@@ -154,7 +167,7 @@ def sudo(*command, **options):
     return subprocess.run(["sudo", "-n", *map(str, command)], check=True, capture_output=True, encoding="utf-8", timeout=PATIENCE, **options).stdout
 
 
-@unittest.skipUnless("CI" in os.environ, "only for a machine that is thrown away")
+@unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
 class UnderSystemd(unittest.TestCase):
     def setUp(self):
         self.name = "rill-test-" + secrets.token_hex(4)
@@ -171,11 +184,11 @@ class UnderSystemd(unittest.TestCase):
         file = SYSTEM / (self.name + ".service")
         self.addCleanup(sudo, "systemctl", "daemon-reload")
         self.addCleanup(sudo, "rm", "-f", file)
-        self.addCleanup(subprocess.run, ["sudo", "-n", "systemctl", "stop", self.name], timeout=PATIENCE)
         sudo("tee", file, input=unit)
         checked = subprocess.run(["systemd-analyze", "verify", file], capture_output=True, encoding="utf-8", timeout=PATIENCE)
         self.assertNotIn(self.name, checked.stderr)
         sudo("systemctl", "daemon-reload")
+        self.addCleanup(sudo, "systemctl", "stop", self.name)
         sudo("systemctl", "start", self.name)
 
     def state(self, name):
@@ -186,7 +199,8 @@ class UnderSystemd(unittest.TestCase):
         for _ in range(KILLS):
             wait_until(lambda: answers_hello(self.port), "an answer")
             before = self.state("MainPID")
-            sudo("kill", "-" + str(int(signal.SIGKILL)), before)
+            self.assertNotEqual(before, "0")
+            sudo("systemctl", "kill", "--kill-whom=main", "--signal=SIGKILL", self.name)
             wait_until(lambda: self.state("MainPID") not in ("0", before), "another process")
         wait_until(lambda: answers_hello(self.port), "an answer")
         self.assertEqual(self.state("NRestarts"), str(KILLS))
@@ -212,4 +226,4 @@ class UnderSystemd(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(argv=[argument for argument in sys.argv if argument != AS_ROOT])
