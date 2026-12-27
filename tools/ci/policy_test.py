@@ -78,7 +78,7 @@ class PolicyTest(unittest.TestCase):
                 "fn a() {}", "pub(crate) fn a() {}", "// pub fn a() {}", "trait A {\n    fn a();\n}", "impl A for B {\n    fn a() {}\n}",
                 "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
                 "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
-                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */",
+                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
             ],
             failing=[
                 "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
