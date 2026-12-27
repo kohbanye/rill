@@ -30,8 +30,8 @@ if root and "info output_base" in " ".join(sys.argv):
     for name, folder in {"rattle+": "third_party/rattle", **json.loads((here / "overrides").read_text())}.items():
         if not (external / name).exists():
             (external / name).symlink_to(Path(folder).resolve())
-    if (here / "real").exists() and not (external / "real").exists():
-        shutil.copytree(here.parent / "real", external / "real", symlinks=True)
+    if (here / "real").exists() and not (external / "copied").exists():
+        shutil.copytree(here.parent / "real", external, symlinks=True, dirs_exist_ok=True)
     sys.exit(print(external.parent))
 for part, says, status in json.loads((here / "answers").read_text()):
     if part in " ".join(sys.argv[1:]):
@@ -548,12 +548,27 @@ class ReleaseTest(ToolTest):
             (self.programs / "overrides").write_text(json.dumps({name: str(self.compiler.parents[1])}))
             self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.compiler.parents[1]))
             self.assertNothingLeft()
-        (self.root.parent / "real/src").mkdir(parents=True)
-        (self.root.parent / "real/src/lib.rt").symlink_to(self.root / "apps/shop/src/main.rt")
-        (self.root.parent / "real/cc").symlink_to("/usr/bin/env")
-        (self.programs / "real").write_text("")
+        (self.root.parent / "real/copied/src").mkdir(parents=True)
+        (self.root.parent / "real/copied/src/lib.rt").symlink_to(self.root / "apps/shop/src/main.rt")
+        (self.root.parent / "real/copied/cc").symlink_to("/usr/bin/env")
+        (self.programs / "real").touch()
         (self.programs / "overrides").write_text("{}")
         self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.root / "apps/shop/src/main.rt"))
+
+    def test_takes_the_jdk_of_the_system(self):
+        (self.root.parent / "jdk/bin").mkdir(parents=True)
+        for name in ("java+local_jdk", "copied"):
+            (self.root.parent / "real" / name).mkdir(parents=True)
+        (self.root.parent / "real/java+local_jdk/bin").symlink_to(self.root.parent / "jdk/bin")
+        (self.programs / "real").touch()
+        self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+
+    def test_releases_no_other_submodule(self):
+        (self.root / "apps/shop/checks").mkdir()
+        self.git(self.root, "update-index", "--add", "--cacheinfo", "160000,{},apps/shop/checks".format(self.head))
+        self.git(self.root, "commit", "--quiet", "--message", "a")
+        self.assertRefused(self.rill("release", "shop", self.output), "no other submodules than third_party/rattle: apps/shop/checks")
+        self.assertNothingLeft()
 
     def test_refuses_a_rattle_that_only_the_build_has(self):
         (self.programs / "swapped").touch()
