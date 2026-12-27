@@ -21,8 +21,6 @@ STUB = re.compile(r"\b(todo|unimplemented)\s*!(?!=)")
 FOREIGN_CODE = re.compile(r'(?<!r#)\bextern\b(?!\s*"Rattle")')
 WHOLE_LINE_COMMENT = re.compile(r"^[ \t]*//(?!.*(?:\*/|-\}|\")).*", re.M)
 LOCAL_LABEL = re.compile(r"(?:@@?(?:rill)?)?//(?:packages/([^:/]+)|([^:]*))")
-USED_ACTION = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?(?:&\S+[ \t]+)?|[\[{,]\s*)["']?uses["']?\s*:\s*["']?([^\s"',}\]]+)""", re.M)
-WORKFLOW_COMMENT = re.compile(r"^[ \t]*#.*", re.M)
 PINNED_ACTION = re.compile(r"[\w./-]+@[0-9a-f]{40}")
 PLAIN_KEY = re.compile(r" *(- )?([A-Za-z_][\w-]*):(?: +(.*))?")
 PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
@@ -134,18 +132,6 @@ def layer_problems():
                     yield "{}:{}: depends on {}, which is not in a layer below (REQ-NFR-010)".format(location, line_number, other)
 
 
-def workflow_problems():
-    def is_workflow(path):
-        return path.parent == ROOT / ".github" / "workflows" and path.suffix in (".yml", ".yaml") or path.name in ("action.yml", "action.yaml")
-
-    for workflow in sorted(files_under(".", is_workflow)):
-        text = WORKFLOW_COMMENT.sub("", workflow.read_text(encoding="utf-8"))
-        for used in USED_ACTION.finditer(text):
-            if not used[1].startswith("./") and not PINNED_ACTION.fullmatch(used[1]):
-                line_number = text.count("\n", 0, used.start()) + 1
-                yield "{}:{}: {} is not pinned to a commit (REQ-NFR-008)".format(workflow.relative_to(ROOT), line_number, used[1])
-
-
 class Unreadable(Exception):
     pass
 
@@ -198,9 +184,10 @@ def token_problems(name, entries):
 
 
 def action_problems(name, entries):
+    """Actions of this repository are refused too, since nothing here reads what those use."""
     for path, value in entries:
-        if path[-1] == "uses" and not value.startswith("./") and not PINNED_ACTION.fullmatch(value):
-            yield "{}: {} is not pinned to a commit (REQ-NFR-008)".format(name, value)
+        if path[-1] == "uses" and not PINNED_ACTION.fullmatch(value):
+            yield "{}: {} is not an action of another repository, pinned to a commit (REQ-NFR-008)".format(name, value)
 
 
 def runner_problems(name, entries):
@@ -237,7 +224,7 @@ def library_problems():
 def main():
     problems = [
         problem
-        for find in (library_problems, rule_problems, source_problems, layer_problems, workflow_problems, job_problems)
+        for find in (library_problems, rule_problems, source_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

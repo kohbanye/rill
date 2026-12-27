@@ -86,7 +86,6 @@ class PolicyTest(unittest.TestCase):
         for path in ("a/third_party/BUILD", "a/bazel-a/BUILD"):
             self.check(policy.rule_problems, path, failing=["rattle_library(name = 'a', proved = False)"])
         self.check(policy.rule_problems, "third_party/a/BUILD", passing=["cc_library(name = 'a')"])
-        self.check(policy.workflow_problems, "tools/a/action.yml", failing=["- uses: a/b@v4"])
 
     def test_refuses_what_it_can_not_check(self):
         self.check(
@@ -120,18 +119,6 @@ class PolicyTest(unittest.TestCase):
         self.check(policy.layer_problems, "packages/new/BUILD", failing=[""])
         with mock.patch.dict(POLICY, layers=[["low"], ["low", "high"]]):
             self.assertEqual(len(list(policy.layer_problems())), 1)
-
-    def test_finds_actions_that_a_tag_names(self):
-        commit = "a/b@" + "0" * 40
-        self.check(
-            policy.workflow_problems, ".github/workflows/a.yml",
-            passing=["  - uses: {} # v4".format(commit), '  - uses: "{}"'.format(commit), "- {uses: " + commit + "}", "steps: [uses: " + commit + "]", "- uses: ./a", "# uses: a/b@v4",
-                     "- uses: {} # not uses: a/b@v4".format(commit), "- run: echo 'uses: a/b@v4'"],
-            failing=[
-                "  - uses: a/b@v4", "  - uses: a/b", "- { uses: a/b@v4 }", "steps: [uses: a/b@v4]", "- {name: c, 'uses': 'a/b@v4'}", "  uses: " + commit[:-1],
-                "- uses:\n    a/b@v4", "- uses: >-\n    " + commit, "- &a uses: a/b@v4", '- {name: "c #1", uses: a/b@v4}',
-            ],
-        )
 
 
 class ReleaseTest(unittest.TestCase):
@@ -201,7 +188,11 @@ class ReleaseTest(unittest.TestCase):
             for new in (pinned + ",latest", pinned + "x", pinned[:-1], action + "@v4", '"' + pinned + ',latest"'):
                 self.assertNotEqual(self.problems_after(pinned, new), [], new)
         step = "      - name: Verification policy\n"
-        self.assertNotEqual(self.problems_after(step, "      - Uses: a/b@v4\n" + step), [])
+        commit = "a/b@" + "0" * 40
+        for used in ("uses: " + commit, "Uses: {} # v4".format(commit)):
+            self.assertEqual(self.problems_after(step, "      - {}\n".format(used) + step), [])
+        for used in ("Uses: a/b@v4", "uses: a/b", "uses: ./tools/a", "uses: docker://a:latest", "uses:\n          " + commit, "'uses': " + commit, "{uses: a/b@v4}"):
+            self.assertNotEqual(self.problems_after(step, "      - {}\n".format(used) + step), [], used)
 
     def test_allows_other_keys_named_permissions(self):
         limit = "    timeout-minutes: 360\n"
@@ -214,7 +205,7 @@ class ReleaseTest(unittest.TestCase):
         publish = self.text.split("\n  publish:\n")[1]
         for name in ("checkout", "run-id", "github-token", "repository:"):
             self.assertNotIn(name, publish)
-        steps = [publish.index(step) for step in ("needs: build", "actions/download-artifact@", "xargs -0r sha256sum | cmp - SHA256SUMS", "tar -czf evidence.tar.gz evidence", "actions/attest-build-provenance@", "gh release create")]
+        steps = [publish.index(step) for step in ("needs: build", "actions/download-artifact@", "xargs -0r sha256sum | cmp - SHA256SUMS", "releases\" --paginate", "tar -czf evidence.tar.gz evidence", "actions/attest-build-provenance@", "gh release create")]
         self.assertEqual(steps, sorted(steps))
         self.assertIn("--draft --verify-tag", publish)
         self.assertIn('case "$TAG" in *-*) prerelease=true ;; *) prerelease=false ;; esac', publish)

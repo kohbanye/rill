@@ -29,7 +29,7 @@ gh attestation verify evidence.tar.gz --repo kohbanye/rill --deny-self-hosted-ru
     --signer-workflow kohbanye/rill/.github/workflows/release.yml --source-ref "refs/tags/$tag" --source-digest "$commit"
 tar -xzf evidence.tar.gz
 (cd evidence && sha256sum --check --strict SHA256SUMS)
-cmp "$installed" evidence/bin/examples_configured_configured
+cmp "$installed" evidence/bin/configured
 cat evidence/build-info.txt
 ```
 

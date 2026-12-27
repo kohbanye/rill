@@ -9,25 +9,19 @@ cd "$(dirname "$0")/../.."
 mkdir "$output" "$output/bin" "$output/verdicts"
 
 bazel_bin=$(bazel info bazel-bin)
-executables=0
-while IFS= read -r verdict; do
-  name=$(echo "${verdict#"$bazel_bin"/}" | sed 's/\.verdict$//' | tr / _)
-  [ ! -e "$output/bin/$name" ] || { echo "::error::two executables have the name $name" >&2; exit 1; }
+for build_file in examples/*/BUILD.bazel; do
+  name=$(basename "$(dirname "$build_file")")
+  verdict=$bazel_bin/examples/$name/$name.verdict
+  [ -s "$verdict" ] || { echo "::error::examples/$name has no verified executable" >&2; exit 1; }
   cp "$verdict" "$output/bin/$name"
   if [ -f "$verdict.axioms" ]; then
     cp "$verdict.axioms" "$output/verdicts/$name.axioms"
   else
     echo "none: the rule of this program lists no axiom, and Rattle refuses a proof that uses one which isn't listed" > "$output/verdicts/$name.axioms"
   fi
-  executables=$((executables + 1))
-done < <(find "$bazel_bin/examples" -name '*.verdict' -type f -size +0)
+done
 
 cp "$build_log" "$output/verdicts/build.log"
-
-if [ "$executables" -eq 0 ]; then
-  echo "::error::no verified executable was found" >&2
-  exit 1
-fi
 
 rill_commit=$(git rev-parse HEAD)
 rattle_commit=$(git -C third_party/rattle rev-parse HEAD)
