@@ -60,6 +60,19 @@ class VerifyTest(unittest.TestCase):
         shutil.rmtree(below)
 
         source = APPLICATION / "src/main.rt"
+        with (APPLICATION / "BUILD.bazel").open("a") as rules:
+            rules.write('\nload("@rattle//bazel:rules.bzl", "rattle_test")\n\nrattle_test(name = "{0}_test", crate = ":{0}")\n'.format(NAME))
+        with source.open("a") as code:
+            code.write("\n#[test]\nfn runs() {}\n")
+        tested = rill("verify", NAME)
+        self.assertEqual(tested.returncode, 0, tested.stdout)
+        forgotten = APPLICATION / "src/forgotten.rt"
+        forgotten.write_text("#[test]\nfn is_in_no_module() {}\n")
+        untested = rill("verify", NAME)
+        self.assertEqual(untested.returncode, 1, untested.stdout)
+        self.assertIn("src/forgotten.rt: is_in_no_module", untested.stdout)
+        forgotten.unlink()
+
         text = source.read_text(encoding="utf-8")
         self.assertEqual(text.count("total > MOST_TOTAL"), 1)
         source.write_text(text.replace("total > MOST_TOTAL", "total >= MOST_TOTAL"), encoding="utf-8")

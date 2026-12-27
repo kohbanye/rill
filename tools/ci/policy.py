@@ -56,6 +56,7 @@ SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
 TEST = re.compile(r"#\s*\[\s*test\s*\]")
 IGNORED = re.compile(r"#\s*\[\s*ignore\b")
+NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
 MAIN = re.compile(r"\bfn\s+main\b")
 PLAIN_MAIN = re.compile(r"\s*\(\s*\)\s*(?:->\s*\w+\s+)?(?=\w|\{)")
@@ -409,6 +410,8 @@ def program_problems(packages=None):
         mains = [found for found in MAIN.finditer(code) if code.count("{", 0, found.start()) == code.count("}", 0, found.start())]
         if source.suffix != ".rt" or len(mains) != 1 or not says_always(code, mains[0].end()):
             yield "{}: needs one `fn main()`, which returns nothing or a type of one name, with an `always` clause on what the program may have done at any time (REQ-APP-003)".format(path)
+        elif not NEVER_PANICS.search(code, 0, mains[0].start()):
+            yield "{}: `main` needs #[never_panics] (REQ-APP-004)".format(path)
 
 
 def test_problems(packages=None):
@@ -418,11 +421,11 @@ def test_problems(packages=None):
         rules = [arguments for _, arguments in rules_of(build_file) if arguments]
         tested = {rule["crate"] for rule in rules if "crate" in rule}
         crates = [rule.get("name") for rule in rules if "crate" not in rule]
-        untested = [name for name in crates if not tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)}]
+        is_tested = any(tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)} for name in crates)
         for source in sorted(files_of(package, lambda p: p.suffix in SOURCES)):
             code, path = code_of(source), source.relative_to(ROOT)
-            if TEST.search(code) and (untested or not crates):
-                yield "{}: has a test, but {} has no rattle_test with the crate {}".format(path, build_file.relative_to(ROOT), ", ".join(map(str, untested)) or "that it is in")
+            if TEST.search(code) and not is_tested:
+                yield "{}: has a test, but {} has no rattle_test of its crate".format(path, build_file.relative_to(ROOT))
             if IGNORED.search(code):
                 yield "{}: `#[ignore]` leaves out a test".format(path)
 

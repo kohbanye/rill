@@ -24,6 +24,8 @@ for part, says, status in json.loads((here / "answers").read_text()):
         report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
         if report:
             Path(report[0]).write_text(says)
+            if (here / "saved").exists():
+                Path((here / "saved").read_text()).write_text("saved")
         elif says:
             print(says)
         sys.exit(status)
@@ -62,6 +64,13 @@ class ToolTest(unittest.TestCase):
         events += [{"id": {"targetCompleted": {"label": "//apps/{}:other".format(name)}}, "completed": {}}, {"id": {"started": {}}},
                    {"id": {"targetCompleted": {"label": "//apps/{0}:{0}".format(name)}}, "completed": completed}]
         return "\n".join(map(json.dumps, events))
+
+    def results(self, *lines):
+        """The events of a test whose log has these lines."""
+        log = self.programs / "test.log"
+        log.write_text("\n".join(lines))
+        files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
+        return json.dumps({"id": {"testResult": {"label": "//apps/shop:shop_test"}}, "testResult": {"testActionOutput": files}})
 
     def says(self, name, packages=(), tests=""):
         self.answer(**{
@@ -172,6 +181,27 @@ class VerifyTest(ToolTest):
             self.fail("test", status=status)
             self.assertRefused(self.rill("verify", "shop"), "a test failed")
 
+    def test_misses_a_test_that_did_not_run(self):
+        application = self.make()
+        with (application / "BUILD.bazel").open("a") as rules:
+            rules.write('\nrattle_test(name = "shop_test", crate = ":shop")\n')
+        (application / "src/more.rt").write_text("#[test]\nfn a() {}\n\n#[test]\n#[should_panic]\nfn b() {}\n\n// #[test] fn c() {}\n")
+        self.says("shop", tests="//apps/shop:shop_test")
+        passed = ["ok      shop::more::a", "ok      shop::b", "2 passed, 0 failed"]
+        self.fail("test", self.results(*passed), 0)
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
+        for lines in (passed[:1], ["ignored shop::b", *passed[:1]], []):
+            self.fail("test", self.results(*lines), 0)
+            self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
+        (application / "src/other.rt").write_text("#[test]\nfn a() {}\n")
+        self.fail("test", self.results(*passed), 0)
+        self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: a")
+
+    def test_refuses_files_that_change_meanwhile(self):
+        application = self.make()
+        (self.programs / "saved").write_text(str(application / "specs/Lib.antt"))
+        self.assertRefused(self.rill("verify", "shop"), "its files changed meanwhile")
+
     def test_refuses_what_a_build_would_not_show(self):
         for file, old, new, reason in (
             ("BUILD.bazel", '    name = "shop",', '    name = "shop",\n    proved = False,', "skips proofs"),
@@ -181,6 +211,7 @@ class VerifyTest(ToolTest):
             ("BUILD.bazel", '    name = "shop",', '    name = "shop",\n    rust_deps = [],', "links foreign code"),
             ("BUILD.bazel", "rattle_binary(", "genrule(", "can be checked"),
             ("src/main.rt", "fn main()", "#[unconfined]\nfn main()", "unconfined"),
+            ("src/main.rt", "#[never_panics]\n", "", "needs #[never_panics]"),
             ("src/main.rt", "    always io", "    requires io", "`always` clause"),
             ("src/main.rt", "fn main()", "fn main() -> always { 7 }\nfn other()", "`always` clause"),
             ("src/main.rt", "fn main()", 'extern "C" { fn exit(); }\nfn main()', "foreign code"),
@@ -290,6 +321,7 @@ class VerifyTest(ToolTest):
 
     def test_says_what_is_missing(self):
         self.assertRefused(self.rill("verify"), "no application")
+        self.assertRefused(self.rill("verify", ""), "is no name")
         self.assertRefused(self.rill("verify", "shop"), "there is no apps/shop/BUILD.bazel")
         self.make()
         python = Path(shutil.which("python3")).resolve()

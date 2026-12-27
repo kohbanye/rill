@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
 import json
 import os
 import re
@@ -57,8 +57,8 @@ class PolicyTest(unittest.TestCase):
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
         self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}"])
-        for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//packages/low:a", 1), (":b", 1)):
-            build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
+        for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
+            build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
             self.check(policy.test_problems, source, **{"failing" if count else "passing": texts})
         build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = ":a")')
@@ -89,12 +89,12 @@ class PolicyTest(unittest.TestCase):
             )
 
     def test_finds_programs_that_promise_nothing(self):
-        kept = "fn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
+        kept = "#[never_panics]\nfn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
         for folder in ("examples/a", "templates/a", "apps/a/b"):
             self.check(
                 policy.program_problems, folder + "/src/main.rt",
-                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, "#[never_panics]\npub " + kept, "fn main() always io { ⊤ } {}"],
-                failing=["", kept.replace("always io", "ensures io"), kept.replace("    always", "    // always"), "#[unconfined]\n" + kept,
+                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, kept.replace("fn main", "#[doc = \"a\"]\npub fn main"), "#[never_panics] fn main() always io { ⊤ } {}"],
+                failing=["", kept.replace("#[never_panics]", ""), kept.replace("#[never_panics]", "#[partial]"), kept.replace("#[never_panics]", "#[never_panics] fn a() {}"), kept.replace("always io", "ensures io"), kept.replace("    always", "    // always"), "#[unconfined]\n" + kept,
                          "#[cfg(a)]\nfn main() {}\n" + kept, "fn main() { always { ⊤ } }", "fn domain() -> u8 always { ⊤ } { 1 }", "type always = u8;\nfn main() -> always { 7 }", "fn main() -> a::always { 7 }", "fn main() -> &always { 7 }"],
             )
         self.check(policy.program_problems, "apps/a/src/main.rs", failing=["fn main() {}"])
