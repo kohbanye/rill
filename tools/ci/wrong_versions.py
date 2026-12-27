@@ -31,18 +31,20 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
+CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
-DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|\s*(impl(?=[\s<]|$).*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
+DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?(?:async )?fn (\w+)|\s*(impl(?=[\s<]|$).*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
 PASSES = "passes its trial"
 REFUSED = 1
 
 
 def script_of(source):
-    folder, crate = source.split("/")[:2]
-    return "{}/{}/{}{}.dev".format(folder, crate, "rill_" if folder == "packages" else "", crate)
+    folder = CRATE.match(source).group(1)
+    crate = folder.rsplit("/", 1)[1]
+    return "{}/{}{}.dev".format(folder, "rill_" if folder == "packages/" + crate else "", crate)
 
 
 def overlay(runfiles, copy, source, text):

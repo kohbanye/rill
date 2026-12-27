@@ -1,0 +1,134 @@
+use core::marker::Model;
+use rill_http::Request;
+
+use crate::asking::{Ask, Turn};
+use crate::extract::{Answer, Extract, Track};
+use crate::reply::IntoReply;
+
+/// What `main` sets up, and handlers may take a `T` of, by `State<T>`. An application implements it for each type that its handlers
+/// take. Each request gets a `T` of its own, so it is something small, or an `Arc` of what isn't.
+/// @req REQ-WEB-004
+pub trait Holds<T>: Drop {
+    ghost held: { Self → T };
+
+    fn held(&self) -> T
+        ensures { result ≡ Self-Holds.held self.now };
+}
+
+impl<T, S: Holds<T>> Holds<T> for &S {
+    ghost held = { λ shared. S-Holds.held shared.now };
+
+    fn held(&self) -> T {
+        (**self).held()
+    }
+}
+
+/// An argument that isn't read from the request: the `T` that the application set up. A handler that takes one works only in a
+/// `Sharing`, since `State` is no `Extract`, unless an application imports a named implementation of its own that makes it one. It is
+/// the same `T` for every request. That says nothing of what lies behind it: if `T` refers to something that others may change, such as a
+/// `Shared` machine, then a handler is promised nothing about its content here. A `Track` whose journal is a `Client` states what it
+/// does to such a machine.
+/// @req REQ-WEB-004
+#[derive(Drop)]
+pub struct State<T>(pub T);
+
+impl<T> Model for State<T> {
+    ghost Value = { T };
+    ghost State = { λ value. value };
+}
+
+/// The arguments of a handler, some of which come from an `S`. They are what `Read` extracts from the request, and before that the
+/// `State`s: `State<T>` alone, or `(State<T>, I)` where `I` is `Supplied` as well, such as by an `Extract`.
+/// @req REQ-WEB-004
+pub trait Supplied<S>: Drop {
+    type Read: Extract;
+
+    ghost supplied: { S → Self-Read → Self };
+
+    fn supply(shared: &S, read: Self::Read) -> Self
+        ensures { result ≡ Self-Supplied.supplied shared.now read };
+}
+
+impl<S, I: Extract> Supplied<S> for I {
+    type Read = I;
+
+    ghost supplied = { λ _ read. read };
+
+    fn supply(shared: &S, read: I) -> I {
+        read
+    }
+}
+
+impl<T: Drop, S: Holds<T>> Supplied<S> for State<T> {
+    type Read = ();
+
+    ghost supplied = { λ shared _. S-Holds.held shared };
+
+    fn supply(shared: &S, read: ()) -> State<T> {
+        State(shared.held())
+    }
+}
+
+impl<T: Drop, S: Holds<T>, I: Supplied<S>> Supplied<S> for (State<T>, I) {
+    type Read = I::Read;
+
+    ghost supplied = { λ shared read. (S-Holds.held shared, I-Supplied.supplied shared read) };
+
+    fn supply(shared: &S, read: I::Read) -> (State<T>, I) {
+        (State(shared.held()), I::supply(shared, read))
+    }
+}
+
+/// A handler that takes `State`s, and the value that they come from, as in `Tracking(Sharing(app, Order))`. It is a handler of the same
+/// kind, an `Answer`, a `Track` or an `asking::Ask`, for the arguments that are read from the request, so it goes inside `With`, `Tracking` or
+/// `asking::Asking` and not around them. The value is named for each route, and two routes may have different ones, also by
+/// mistake. The value is a part of the `Sharing`, and what the handler does with it is in the router's table as far as the handler's contract
+/// says it. If that says only that the output is some text, the table is the same for any value.
+/// @req REQ-WEB-004
+#[derive(Drop)]
+pub struct Sharing<S, H>(pub S, pub H);
+
+impl<S, H> Model for Sharing<S, H> {
+    ghost Value = { S × H };
+    ghost Sharing = { λ shared handler. (shared, handler) };
+}
+
+impl<S: Drop, I: Supplied<S>, H: Answer<Input = I>> Answer for Sharing<S, H> {
+    type Input = I::Read;
+    type Output = H::Output;
+
+    ghost outputs = { λ it read. H-Answer.outputs it.1 (I-Supplied.supplied it.0 read) };
+
+    fn answer(&self, input: I::Read, request: &Request) -> H::Output {
+        self.1.answer(I::supply(&self.0, input), request)
+    }
+}
+
+impl<J, S: Drop, I: Supplied<S>, H: Track<J, Input = I>> Track<J> for Sharing<S, H> {
+    type Input = I::Read;
+    type Output = H::Output;
+
+    ghost outputs = { λ it read. H-Track.outputs it.1 (I-Supplied.supplied it.0 read) };
+
+    fn answer(&self, journal: &mut J, input: I::Read, request: &Request) -> H::Output {
+        self.1.answer(journal, I::supply(&self.0, input), request)
+    }
+}
+
+impl<J, Question, Told, S: Drop, I: Supplied<S>, H: Ask<J, Question, Told, Input = I>> Ask<J, Question, Told> for Sharing<S, H> {
+    type Input = I::Read;
+    type Output = H::Output;
+    type Waiting = H::Waiting;
+
+    ghost poses = { λ it read. H-Ask.poses it.1 (I-Supplied.supplied it.0 read) };
+    ghost outputs = { λ it read. H-Ask.outputs it.1 (I-Supplied.supplied it.0 read) };
+    ghost waits = { λ it read. H-Ask.waits it.1 (I-Supplied.supplied it.0 read) };
+
+    fn begin(&self, journal: &mut J, input: I::Read, request: &Request) -> Turn<Question, H::Waiting, H::Output> {
+        self.1.begin(journal, I::supply(&self.0, input), request)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Told) -> Turn<Question, H::Waiting, H::Output> {
+        self.1.resume(journal, waiting, told)
+    }
+}

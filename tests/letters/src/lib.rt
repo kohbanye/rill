@@ -19,8 +19,13 @@ use rill_server::{AskFailure, Question, Told};
 use rill_web::{Access, Extract, Failure, IntoReply, Json, Path, Status};
 use rill_web::asking::Protected;
 #[cfg(test)]
-use rill_web::{asking::{Behind, Router, Secured}, End};
+use rill_web::{asking::{Behind, Router, Secured}, single, End, FromHead, FromHeader, Header};
+#[cfg(test)]
+use rill_codec::FromText;
 use std::marker::PhantomData;
+
+#[cfg(test)]
+ghost { from Rattle.rill_spec.specs use ascii };
 
 /// @req REQ-DB-003, REQ-CODEC-006
 #[derive(Drop, rill_db::Row, rill_codec::ToJson)]
@@ -132,6 +137,45 @@ fn owned(text: &[u8]) -> Vec<u8>
     bytes
 }
 
+/// Whose key is in the field `Authorization`. `examples/notice` compares a secret key, and reads `Bearer` in any case.
+#[cfg(test)]
+#[derive(Drop)]
+struct Key(String);
+
+#[cfg(test)]
+impl core::marker::Model for Key {
+    ghost Value = { List ℕ };
+    ghost Key = { λ reader. reader };
+}
+
+#[cfg(test)]
+impl FromText for Key {
+    ghost read = { specs.reader_with };
+
+    fn from_text(text: Vec<u8>) -> Option<Key> {
+        let is_first = text.as_slice() == b"Bearer a";
+        if is_first {
+            return Some(Key(String::from("Aiko")));
+        }
+        let is_second = text.as_slice() == b"Bearer b";
+        if is_second { Some(Key(String::from("Ben"))) } else { None }
+    }
+}
+
+#[cfg(test)]
+impl FromHeader for Key {
+    ghost name = { specs.authorization };
+    ghost read = { specs.single_of specs.reader_with None };
+
+    fn name() -> Vec<u8> {
+        owned(b"authorization")
+    }
+
+    fn from_values(values: Vec<Vec<u8>>) -> Option<Key> {
+        single(values)
+    }
+}
+
 #[cfg(test)]
 #[derive(Drop)]
 struct Keys;
@@ -147,13 +191,10 @@ impl Access for Keys {
     ghost denial = { λ _ _ _. None };
 
     fn authenticate(&self, head: &RequestHead) -> Option<String> {
-        let (field, _) = head.fields.split_first()?;
-        let is_first = field.value.as_slice() == b"Bearer a";
-        if is_first {
-            return Some(String::from("Aiko"));
+        match <Header<Key>>::from_head(&[], head) {
+            Ok(Header(Key(reader))) => Some(reader),
+            Err(_) => None,
         }
-        let is_second = field.value.as_slice() == b"Bearer b";
-        if is_second { Some(String::from("Ben")) } else { None }
     }
 
     fn permits(&self, who: &String, operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
@@ -200,12 +241,28 @@ impl Source<Question, Told> for Shelf {
 }
 
 #[cfg(test)]
+fn named(name: &[u8], value: &[u8]) -> Field
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    ensures { result ≡ specs.field name.now value.now }
+{
+    Field { name: owned(name), value: owned(value) }
+}
+
+#[cfg(test)]
 fn reply_to(key: &[u8], target: &[u8], shelf: &mut Shelf) -> Option<Reply>
-    requires { specs.is_field (specs.signing_in key.now) ≡ true }
+    requires { specs.is_field (specs.field (ascii "Authorization") key.now) ≡ true }
     requires target { specs.is_target target.now ≡ true }
 {
     let mut fields = Vec::new();
-    fields.push(Field { name: owned(b"Authorization"), value: owned(key) });
+    fields.push(named(b"Authorization", key));
+    reply_with(fields, target, shelf)
+}
+
+#[cfg(test)]
+fn reply_with(fields: Vec<Field>, target: &[u8], shelf: &mut Shelf) -> Option<Reply>
+    requires { specs.are_fields fields ≡ true }
+    requires target { specs.is_target target.now ≡ true }
+{
     let head = RequestHead { method: owned(b"GET"), target: owned(target), major: 1, minor: 1, fields };
     let group = Secured::get(b"/letters/{code}", Read { access: PhantomData }, End);
     consult(&Router::new(Behind::new(Keys, group, End)), &mut (), &Request { head, body: Vec::new() }, shelf, 1)
@@ -227,4 +284,24 @@ fn gives_a_letter_to_its_reader_only()
         && missing.head.status == 404 && refused.body.is_empty() && missing.body.is_empty()));
     assert!(matches!(reply_to(b"Bearer a", b"/letters/x2", &mut shelf), Some(reply) if reply.head.status == 404));
     assert!(shelf.asked == 3);
+}
+
+/// @req REQ-WEB-010, REQ-WEB-011
+#[test]
+fn takes_a_key_from_one_authorization_only()
+    panics_only_if { ⊤ }
+{
+    let mut shelf = Shelf { asked: 0, is_there: true };
+    let mut elsewhere = Vec::new();
+    elsewhere.push(named(b"X-Note", b"Bearer a"));
+    assert!(matches!(reply_with(elsewhere, b"/letters/x1", &mut shelf), Some(reply) if reply.head.status == 401));
+    let mut twice = Vec::new();
+    twice.push(named(b"Authorization", b"Bearer a"));
+    twice.push(named(b"Authorization", b"Bearer a"));
+    assert!(matches!(reply_with(twice, b"/letters/x1", &mut shelf), Some(reply) if reply.head.status == 401));
+    assert!(shelf.asked == 0);
+    let mut behind = Vec::new();
+    behind.push(named(b"X-Note", b"Bearer b"));
+    behind.push(named(b"AUTHORIZATION", b"Bearer a"));
+    assert!(matches!(reply_with(behind, b"/letters/x1", &mut shelf), Some(reply) if reply.head.status == 200));
 }

@@ -1,0 +1,240 @@
+-- @req REQ-DB-007
+-- The steps by which a program that only asks questions, such as a handler, does once what a request asks for, however often the
+-- request comes. They are those of `Once`, for a program that doesn't hold the session, with one more before the insert: whether
+-- another transaction is at work with the key, which PostgreSQL tells without waiting for it (PostgreSQL 19, §9.28.10 and §13.3.5).
+-- That a request acts once doesn't rest on what this tells, but on the insert.
+from RattleGenerated.Prelude use
+  [], Bool, cond, Err, false, List, None, Ok, Option, Some, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌⊎◌, ◌∷◌, ◌≡◌
+from Rattle.rill_db.specs.Hex use bytea, hex
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Once use
+  KeyRow, Repeated, Replied, TellsEnd, TellsInsert, TellsRow, Unanswered_row, Untold, find_text, found, held_tag, new_tag, not_stored, replied
+from Rattle.rill_db.specs.Rows use text_read
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use Told, begin_text, commit_text, has_begun, rollback_text, told_ending
+from Rattle.rill_db.types use
+  Acts, Asks, Beginning, Busy, Committing, Differs, Different, Ended, Ends, Entered, Free, Leaving, Looking, NotEntered, NotFound, NotStored, Odd, Open,
+  Over, Present, Rejected, RefusedBy, Repeats, Same, StillRuns, Storing, Table, Taking, Trying, Unasked, Unclaimed, Undoing, Unknown, Untried,
+  once-Failure as Failure, once-Finished as Finished, once-Found as Found, query-Answer as Answer, replies-Status as Status, repeat-Claiming as Claiming,
+  repeat-Entry as Entry, repeat-Finishing as Finishing, repeat-Hold as Hold, repeat-Key as Key, repeat-Outcome as Outcome, repeat-Place as Place, repeat-Step as Step, repeat-Trial as Trial,
+  table-Statement as Statement, transaction-Ending as Ending
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- No hexadecimal digit is a colon, so two keys are joined alike only if all their parts are the same.
+abbrev pub joined_key : Key → Bytes
+joined_key key = hex key.holder ++ 58 ∷ (hex key.action ++ 58 ∷ hex key.chosen)
+
+-- What is stored as the key. No text begins with the byte 255, so it is never a key that `claim` was given.
+abbrev pub stored_key : Key → Bytes
+stored_key key = 255 ∷ joined_key key
+
+-- The stored key as the server takes it, which is `bytea` of it: "\xff" and the digits of the rest.
+abbrev pub spelled_key : Key → Bytes
+spelled_key key = [ 92, 120, 102, 102 ] ++ hex (joined_key key)
+
+-- SELECT pg_catalog.pg_try_advisory_xact_lock(1919511660, pg_catalog.hashtext($1)) AS "free"
+abbrev pub attempt_text : Bytes
+attempt_text = [ 83, 69, 76, 69, 67, 84, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 116, 114, 121, 95, 97, 100, 118, 105, 115, 111, 114, 121, 95, 120, 97, 99, 116, 95, 108, 111, 99, 107, 40, 49, 57, 49, 57, 53, 49, 49, 54, 54, 48, 44, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 104, 97, 115, 104, 116, 101, 120, 116, 40, 36, 49, 41, 41, 32, 65, 83, 32, 34, 102, 114, 101, 101, 34 ]
+
+abbrev pub attempt : (key : Bytes) → Statement
+attempt key = statement attempt_text (Some key ∷ [])
+
+abbrev pub unbegun_by : Answer → Failure
+unbegun_by (Rejected details _) = RefusedBy details
+unbegun_by _ = Odd
+
+-- Why no transaction is open, if none is.
+abbrev pub unbegun : Told → Option Failure
+unbegun (Ok (answer, status)) = cond (has_begun answer status) None (Some (unbegun_by answer))
+unbegun (Err reason) = Some (Unasked reason)
+
+-- "t" and "f" are how PostgreSQL writes a boolean.
+abbrev pub trial_of : (value : Bytes) → Trial
+trial_of value = cond (is_text [ 116 ] value) Free (cond (is_text [ 102 ] value) Busy (Untried Odd))
+
+abbrev pub trial_in : List (List (Option Bytes)) → Trial
+trial_in ((Some value ∷ []) ∷ []) = trial_of value
+trial_in _ = Untried Odd
+
+abbrev pub tried : Told → Trial
+tried (Ok (Table table, Open)) = trial_in table.rows
+tried (Ok (Rejected details _, _)) = Untried (RefusedBy details)
+tried (Ok _) = Untried Odd
+tried (Err reason) = Untried (Unasked reason)
+
+-- INSERT INTO "rill_once" ("key", "request") VALUES ($1, $2) ON CONFLICT ("key") DO NOTHING RETURNING pg_catalog.pg_current_xact_id()::pg_catalog.text AS "turn"
+-- The number of a transaction names no other one of the server, before or after it (PostgreSQL 19, §9.27.9).
+abbrev pub take_text : Bytes
+take_text = [ 73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 34, 114, 105, 108, 108, 95, 111, 110, 99, 101, 34, 32, 40, 34, 107, 101, 121, 34, 44, 32, 34, 114, 101, 113, 117, 101, 115, 116, 34, 41, 32, 86, 65, 76, 85, 69, 83, 32, 40, 36, 49, 44, 32, 36, 50, 41, 32, 79, 78, 32, 67, 79, 78, 70, 76, 73, 67, 84, 32, 40, 34, 107, 101, 121, 34, 41, 32, 68, 79, 32, 78, 79, 84, 72, 73, 78, 71, 32, 82, 69, 84, 85, 82, 78, 73, 78, 71, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 99, 117, 114, 114, 101, 110, 116, 95, 120, 97, 99, 116, 95, 105, 100, 40, 41, 58, 58, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 116, 101, 120, 116, 32, 65, 83, 32, 34, 116, 117, 114, 110, 34 ]
+
+abbrev pub turn_read : Option Bytes → Entry
+turn_read None = NotEntered Odd
+turn_read (Some turn) = Entered turn
+
+abbrev pub turn_in : List (List (Option Bytes)) → Entry
+turn_in ((Some value ∷ []) ∷ []) = turn_read (text_read value)
+turn_in _ = NotEntered Odd
+
+abbrev pub entered : Told → Entry
+entered (Ok (Table table, Open)) = cond (is_text new_tag table.tag) (turn_in table.rows) (cond (is_text held_tag table.tag) Present (NotEntered Odd))
+entered (Ok (Rejected details _, _)) = NotEntered (RefusedBy details)
+entered (Ok _) = NotEntered Odd
+entered (Err reason) = NotEntered (Unasked reason)
+
+abbrev pub claiming_at : (key request : Bytes) → Place → Claiming
+claiming_at key request place = record { key = key; request = request; place = place }
+
+abbrev pub claiming : Key → (request : Bytes) → Claiming
+claiming key request = claiming_at (spelled_key key) request Beginning
+
+abbrev pub left_with : (key request : Bytes) → Outcome → Step Claiming Outcome
+left_with key request outcome = Asks (statement rollback_text []) (claiming_at key request (Leaving outcome))
+
+abbrev pub outcome_of : Found → Outcome
+outcome_of (Same answer) = Repeats answer
+outcome_of Different = Differs
+outcome_of (NotFound failure) = Unclaimed failure
+
+-- What a request on its way to its key asks next, once it is told this.
+abbrev pub told_at : (key request : Bytes) → Place → Told → Step Claiming Outcome
+told_at key request Beginning told =
+  elim (unbegun told) [ None ↦ Asks (attempt key) (claiming_at key request Trying) | Some failure ↦ Ends (Unclaimed failure) ]
+told_at key request Trying told =
+  elim (tried told) [
+    Free ↦ Asks (statement take_text (Some key ∷ Some (bytea request) ∷ [])) (claiming_at key request Taking)
+  | Busy ↦ left_with key request StillRuns
+  | Untried failure ↦ left_with key request (Unclaimed failure)
+  ]
+told_at key request Taking told =
+  elim (entered told) [
+    Entered turn ↦ Ends (Acts (record { key = key; request = request; turn = turn }))
+  | Present ↦ Asks (statement find_text (Some key ∷ [])) (claiming_at key request Looking)
+  | NotEntered failure ↦ left_with key request (Unclaimed failure)
+  ]
+told_at key request Looking told = left_with key request (outcome_of (found request told))
+told_at _ _ (Leaving outcome) _ = Ends outcome
+
+abbrev pub claiming_told : Claiming → Told → Step Claiming Outcome
+claiming_told claiming told = told_at claiming.key claiming.request claiming.place told
+
+-- UPDATE "rill_once" SET "answer" = $1 WHERE "key" OPERATOR(pg_catalog.=) $2 AND "answer" IS NULL AND pg_catalog.pg_current_xact_id() OPERATOR(pg_catalog.=) $3::pg_catalog.xid8 RETURNING pg_catalog.encode("request", 'hex') AS "request", pg_catalog.encode("answer", 'hex') AS "answer"
+-- It changes nothing outside of the transaction that took the key.
+abbrev pub keep_text : Bytes
+keep_text = [ 85, 80, 68, 65, 84, 69, 32, 34, 114, 105, 108, 108, 95, 111, 110, 99, 101, 34, 32, 83, 69, 84, 32, 34, 97, 110, 115, 119, 101, 114, 34, 32, 61, 32, 36, 49, 32, 87, 72, 69, 82, 69, 32, 34, 107, 101, 121, 34, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 36, 50, 32, 65, 78, 68, 32, 34, 97, 110, 115, 119, 101, 114, 34, 32, 73, 83, 32, 78, 85, 76, 76, 32, 65, 78, 68, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 99, 117, 114, 114, 101, 110, 116, 95, 120, 97, 99, 116, 95, 105, 100, 40, 41, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 36, 51, 58, 58, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 120, 105, 100, 56, 32, 82, 69, 84, 85, 82, 78, 73, 78, 71, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 101, 110, 99, 111, 100, 101, 40, 34, 114, 101, 113, 117, 101, 115, 116, 34, 44, 32, 39, 104, 101, 120, 39, 41, 32, 65, 83, 32, 34, 114, 101, 113, 117, 101, 115, 116, 34, 44, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 101, 110, 99, 111, 100, 101, 40, 34, 97, 110, 115, 119, 101, 114, 34, 44, 32, 39, 104, 101, 120, 39, 41, 32, 65, 83, 32, 34, 97, 110, 115, 119, 101, 114, 34 ]
+
+abbrev pub keep_arguments : Hold → (answer : Bytes) → List (Option Bytes)
+keep_arguments hold answer = Some (bytea answer) ∷ Some hold.key ∷ Some hold.turn ∷ []
+
+abbrev pub finishing : Hold → (answer : Bytes) → Finishing
+finishing hold answer = record { request = hold.request; answer = answer; closing = Storing }
+
+abbrev pub ending_in : Told → Ending
+ending_in (Ok (answer, status)) = told_ending answer status
+ending_in (Err reason) = Unknown reason
+
+-- What a request that has acted asks next. It asks to commit only if the row that the update leaves has its request and its answer.
+abbrev pub finishing_told : Finishing → Told → Step Finishing Finished
+finishing_told finishing told =
+  elim finishing.closing [
+    Storing ↦
+      elim (not_stored finishing.request finishing.answer told) [
+        None ↦ Asks (statement commit_text []) (record finishing { closing = Committing })
+      | Some failure ↦ Asks (statement rollback_text []) (record finishing { closing = Undoing failure })
+      ]
+  | Committing ↦ Ends (Ended (ending_in told))
+  | Undoing failure ↦ Ends (NotStored failure)
+  ]
+
+-- Where these answers lead, one after the other. If it still asks, the program stopped before it was told more.
+abbrev pub claiming_led : Step Claiming Outcome → List Told → Step Claiming Outcome
+claiming_led (Asks _ claiming) (told ∷ more) = claiming_led (claiming_told claiming told) more
+claiming_led step _ = step
+
+abbrev pub finishing_led : Step Finishing Finished → List Told → Step Finishing Finished
+finishing_led (Asks _ finishing) (told ∷ more) = finishing_led (finishing_told finishing told) more
+finishing_led step _ = step
+
+-- From here on it is said what is assumed of the server, as in `Once`, and what follows for the requests with one key. The
+-- transactions that insert or find one key take turns, and `row` is what is committed when a turn begins.
+abbrev pub TellsPlace : KeyRow → Place → Told → Type 0
+TellsPlace row Taking told = TellsInsert row told
+TellsPlace row Looking told = TellsRow row told
+TellsPlace _ _ _ = ⊤
+
+abbrev pub TellsClaiming : KeyRow → Step Claiming Outcome → List Told → Type 0
+TellsClaiming row (Asks _ claiming) (told ∷ more) = TellsPlace row claiming.place told × TellsClaiming row (claiming_told claiming told) more
+TellsClaiming _ _ _ = ⊤
+
+-- What is committed of a request that was not finished. Its transaction was never asked to commit, so there is nothing, unless the handler
+-- itself has ended it by a question of its own before it finished, which `strayed` tells. Then the key may be there without an answer.
+-- From the first question of `claim` to its last, and from the first of `finish` to its last, it is assumed that the handler asks nothing else on this connection.
+abbrev pub Unfinished : (strayed : Bool) → (request : Bytes) → KeyRow → Type 0
+Unfinished strayed request next = cond strayed (Unanswered_row request next) (next ≡ None)
+
+-- The server lets the answer be stored only in the transaction that took the key, so not after the handler has ended that one.
+abbrev pub Keeps : (strayed : Bool) → Option Failure → Type 0
+Keeps strayed None = strayed ≡ false
+Keeps _ (Some _) = ⊤
+
+-- What is committed when a request that has acted comes to its end, or its program stops on the way. `stored` is what the update told.
+abbrev pub TellsFinishing : (strayed : Bool) → (request : Bytes) → KeyRow → (stored : Told) → Step Finishing Finished → List Told → Type 0
+TellsFinishing strayed request next stored (Asks _ finishing) [] =
+  elim finishing.closing [
+    Storing ↦ Unfinished strayed request next
+  | Committing ↦ (next ≡ None) ⊎ TellsRow next stored
+  | Undoing _ ↦ Unfinished strayed request next
+  ]
+TellsFinishing strayed request next stored (Asks _ finishing) (told ∷ more) =
+  elim finishing.closing [ Storing ↦ Keeps strayed (not_stored finishing.request finishing.answer told) | Committing ↦ ⊤ | Undoing _ ↦ ⊤ ]
+    × TellsFinishing strayed request next (elim finishing.closing [ Storing ↦ told | Committing ↦ stored | Undoing _ ↦ stored ])
+    (finishing_told finishing told) more
+TellsFinishing _ request next stored (Ends (Ended ending)) _ = TellsEnd request next stored (Ended ending)
+TellsFinishing strayed request next _ (Ends (NotStored _)) _ = Unfinished strayed request next
+
+abbrev pub replied_by : (answer : Bytes) → Step Finishing Finished → Replied
+replied_by _ (Asks _ _) = Untold
+replied_by answer (Ends finished) = replied answer finished
+
+abbrev pub first_question : Hold → (answer : Bytes) → Step Finishing Finished
+first_question hold answer = Asks (statement keep_text (keep_arguments hold answer)) (finishing hold answer)
+
+-- A request that acts is finished with an answer, or it is abandoned or stops without that. Any other leaves the key as it is.
+abbrev pub Follows_step : (strayed : Bool) → (row next : KeyRow) → Step Claiming Outcome → Replied → Type 0
+Follows_step strayed _ next (Ends (Acts hold)) reply =
+  ((answer : Bytes) × (tolds : List Told) × TellsFinishing strayed hold.request next (Err Over) (first_question hold answer) tolds
+    × (reply ≡ replied_by answer (finishing_led (first_question hold answer) tolds)))
+    ⊎ (Unfinished strayed hold.request next × (reply ≡ Untold))
+Follows_step _ row next (Ends (Repeats answer)) reply = (next ≡ row) × (reply ≡ Repeated answer)
+Follows_step _ row next _ reply = (next ≡ row) × (reply ≡ Untold)
+
+abbrev pub first_step : (begin key request : Bytes) → Step Claiming Outcome
+first_step begin key request = Asks (statement begin []) (claiming_at key request Beginning)
+
+-- A request with a key: whether its handler ended the transaction by a question of its own before it finished, and what it was told.
+abbrev pub Visit : Type 0
+Visit = Bool × Replied
+
+-- One request with this key, from its `BEGIN` to the end of its transaction.
+abbrev pub Asks_once : (key : Bytes) → (row next : KeyRow) → Visit → Type 0
+Asks_once key row next (strayed, reply) =
+  (begin : Bytes) × (request : Bytes) × (tolds : List Told) × TellsClaiming row (first_step begin key request) tolds
+    × Follows_step strayed row next (claiming_led (first_step begin key request) tolds) reply
+
+-- The requests with this key, one after the other, while no key is deleted.
+abbrev pub Asked_often : (key : Bytes) → KeyRow → List Visit → Type 0
+Asked_often _ _ [] = ⊤
+Asked_often key row (visit ∷ visits) = (next : KeyRow) × Asks_once key row next visit × Asked_often key next visits
+
+-- What a request did is committed just when its key is.
+abbrev pub acted_in : Step Claiming Outcome → (next : KeyRow) → ℕ
+acted_in (Ends (Acts _)) (Some _) = 1
+acted_in _ _ = 0
+
+abbrev pub acts_in : (key : Bytes) (row : KeyRow) (visits : List Visit) → Asked_often key row visits → ℕ
+acts_in _ _ [] _ = 0
+acts_in key _ (_ ∷ visits) (next, (begin, request, tolds, _, _), more) =
+  acted_in (claiming_led (first_step begin key request) tolds) next + acts_in key next visits more
+
+abbrev pub replies_of : List Visit → List Replied
+replies_of [] = []
+replies_of ((_, reply) ∷ visits) = reply ∷ replies_of visits
