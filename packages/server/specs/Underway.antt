@@ -1,0 +1,98 @@
+-- @req REQ-WEB-008, REQ-DB-004, REQ-DB-005, REQ-HTTP-025
+-- A question of a handler that is asked a step at a time, so that the server can turn to others while the database works on it.
+-- The questions of one request are asked on one connection, and the link has the connection again once the handler can be told.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, cond, false, true, ⊤, ◌≡◌, ◌⊎◌
+from Rattle.rill_db.specs.Inquiry use Inquiry, Listens, Posed, Progress, Sends, Stands, StopsWaiting, is_sending, not_waiting
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Transaction use fits_in, settled, shut
+from Rattle.rill_db.types use
+  Back, Lost, TimedOut, Underway, query-Answer as Answer, replies-Status as Status, session-OpenFailure as OpenFailure, session-Session as Session,
+  table-Statement as Statement, wire-Lost as Reason, wire-QueryFailure as QueryFailure
+from Rattle.rill_server.specs.Asides use HasOutside
+from Rattle.rill_server.specs.Link use Connects, HasLink, Reaches, Told, address_of, told_by
+from Rattle.rill_server.types use
+  Answered, GivenUp, NotOpened, OutOfPlace, Waits, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion,
+  underway-Standing as Standing
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends
+
+-- The database answered on this session, or it failed. It is kept only if it is where the statement leads.
+abbrev pub answered_on : Link → Statement → (before : Status) → (heard : Session) → Result (Answer × Status) QueryFailure → Standing
+answered_on link statement before heard result =
+  Answered (record link { session = Some (settled statement before heard result) }) (told_by result)
+
+-- Where the link stands with a question, by where its session does.
+abbrev pub stands_at : Link → Statement → (before : Status) → Progress → Standing
+stands_at link statement before (Underway inquiry) = Waits (record { link = link; statement = statement; before = before; inquiry = inquiry })
+stands_at link statement before (Back heard result) = answered_on link statement before heard result
+
+-- @req REQ-HTTP-025
+-- A connection that was just opened is told not to wait. If that fails, nothing is asked on it, since the server would wait in the calls.
+abbrev pub Readies : Link → (made session : Session) → (before after : List Exchange) → Type 0
+Readies link made session before after =
+  elim link.session [
+    Some _ ↦ (session ≡ made) × (before ≡ after)
+  | None ↦ (is_done : Bool) × StopsWaiting made.file before after is_done × (session ≡ cond is_done made (shut made))
+  ]
+
+-- @req REQ-WEB-008, REQ-DB-004, REQ-DB-005
+-- The question is put to the session that is there or to a new one, and nothing of it is sent yet. The handler is told at once if
+-- there is no such session, or if the question is out of place there.
+abbrev pub Poses : Link → (before after : List Exchange) → Question → Standing → Type 0
+Poses link before after question standing =
+  cond link.has_given_up ((standing ≡ Answered link (Err GivenUp)) × (before ≡ after))
+    (((reason : OpenFailure) × Reaches link before after (Err reason)
+        × (standing ≡ Answered (record link { session = None; has_given_up = true }) (Err (NotOpened reason))))
+      ⊎ ((made session : Session) × (opened : List Exchange) × Reaches link before opened (Ok made) × Readies link made session opened after
+        × cond (fits_in question.statement session.status)
+            ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+              × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+            (standing ≡ Answered (record link { session = Some session }) (Err OutOfPlace))))
+
+-- The same, at any moment on the way.
+abbrev pub IsPosing : Link → (before calls : List Exchange) → Type 0
+IsPosing link before calls =
+  (link.has_given_up ≡ false) × (link.session ≡ None)
+    × (Connects link before calls
+      ⊎ ((session : Session) × (opened : List Exchange) × Reaches link before opened (Ok session) × Appends (not_waiting session.file) opened calls))
+
+-- @req REQ-WEB-008, REQ-DB-001
+-- One reading of what the database sent, or one writing of what is left of the question.
+abbrev pub ListensOnce : OpenQuestion → (before after : List Exchange) → Standing → Type 0
+ListensOnce open_one before after standing =
+  (progress : Progress) × Listens open_one.inquiry before after progress
+    × (standing ≡ stands_at open_one.link open_one.statement open_one.before progress)
+
+abbrev pub SendsOnce : OpenQuestion → (before after : List Exchange) → Standing → Type 0
+SendsOnce open_one before after standing =
+  (is_sending open_one.inquiry ≡ true) × (progress : Progress) × Sends open_one.inquiry before after progress
+    × (standing ≡ stands_at open_one.link open_one.statement open_one.before progress)
+
+-- @req REQ-WEB-008, REQ-DB-004
+-- The server waits no longer, for this reason. The session can only be closed, and what was asked may still be done.
+abbrev pub cut_off : OpenQuestion → Reason → Standing
+cut_off open_one reason =
+  answered_on open_one.link open_one.statement open_one.before (shut open_one.inquiry.session) (Err (Lost reason))
+
+-- @req REQ-WEB-008, REQ-DB-001
+-- The question was posed on some session, and stands where the bytes that came and went on its socket since have taken it.
+abbrev pub WasPosed : Inquiry → Type 0
+WasPosed inquiry = (posed_on : Session) × (question : Bytes) × (limit : ℕ) × (input : Bytes) × (output : Bytes) × Stands posed_on question limit inquiry input output
+
+-- At the number of the session is an open socket for the link's database, as `HasLink` says of a link that has its session.
+abbrev pub HasOpen : OpenQuestion → List Exchange → Type 0
+HasOpen open_one calls = HasOutside (address_of open_one.link) open_one.inquiry.session.file calls × WasPosed open_one.inquiry
+
+abbrev pub link_of : Standing → Link
+link_of (Waits open_one) = open_one.link
+link_of (Answered link _) = link
+
+-- The link after its question was given up.
+abbrev pub given_up : OpenQuestion → Link
+given_up open_one = link_of (cut_off open_one TimedOut)
+
+abbrev pub HasStanding : Standing → List Exchange → Type 0
+HasStanding (Waits open_one) calls = HasOpen open_one calls
+HasStanding (Answered link _) calls = HasLink link calls

@@ -6,24 +6,24 @@ What you have to trust to believe a Rill theorem, what Rill assumes, and what it
 
 | | Contents |
 |---|---|
-| **Proved by Rill** | The contracts of every Rill package and of the application, down to the executable through Rattle's verified backend. |
+| **Proved by Rill** | `main`'s contract, of the executable that a verified build makes, through Rattle's verified backend. The contracts of Rill's packages and of the application's other functions are proved of Rattle's intermediate code (MIR), and count once a verified program uses them. `tools/ci/trace.py` lists the v1 proof requirements that no `.rt` or `.antt` file cites, and the gaps that `tools/ci/partial.json` records by hand. There may be gaps that neither shows. |
 | **Reviewed by people** | Rill's and the application's `specs/` and `lemmas/`, `main`'s contract, route declarations, and the list of axioms in each verdict (empty by policy). |
 | **Trusted from Rattle** | AnTT's kernel, elaborator and cache; Rattle's front end; the semantics of MIR and the program logic; the standard library's contracts; the `rattle` executable; Bazel and its rules. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md). |
 | **Assumed about the environment** | The premises below. |
 
 ## Premises
 
-None of these is an axiom. Each one appears as a hypothesis of the theorems it affects.
+None of these is an axiom. E7, and E4 for idempotency keys, are written in Rill's theorems as hypotheses. The others say how a theorem's words relate to the world. Nothing checks at run time that any of them holds.
 
-| ID | Premise | Affects |
-|---|---|---|
-| E1 | The kernel behaves as Rattle's Linux model says. | Everything |
-| E2 | Bytes read from a socket are what the peer sent. | Authenticity without TLS; this is why the proxy link must be trusted |
-| E3 | The monotonic clock never goes back. | What the deadlines of REQ-HTTP-023 mean; they are proved of the clock's readings, whatever those are |
-| E4 | PostgreSQL honours the declared isolation level and constraints. | Transaction properties |
-| E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity |
-| E6 | A supervisor restarts the process after an abort. | Availability |
-| E7 | The kernel gives out no descriptor number that is still open (`GivesNew`). | That the server and the application's database connections never use each other's descriptors (REQ-APP-002), and that a new client is no other's (REQ-HTTP-025) |
+| ID | Premise | Affects | Where it stands |
+|---|---|---|---|
+| E1 | The kernel behaves as Rattle's Linux model says. | Everything | In Rattle's model, which every verdict rests on |
+| E2 | Bytes read from a socket are what the peer sent. | Authenticity without TLS; this is why the proxy link must be trusted | Here only. The theorems are about the bytes that the system calls gave |
+| E3 | The monotonic clock never goes back. | What the deadlines of REQ-HTTP-022 and REQ-HTTP-023 mean | Here only. They are proved of the clock's readings, whatever those are: a reading before the start of a wait counts as time that is up, and a clock that goes back less far makes the wait longer |
+| E4 | PostgreSQL honours the declared isolation level and constraints. | What a committed transaction means | For the requests with one key (REQ-DB-007), hypotheses in `specs/Once.antt` of `rill-db`: such transactions take turns, the server tells of the row that is there, and a commit keeps it, also through a crash. Besides PostgreSQL, this rests on the application and whoever runs the database: all sessions see the same table, only `rill-db` writes to it, and no key is deleted while its request may come again. For any other transaction, here only: REQ-DB-006 has no specification yet |
+| E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity | Here and in [deployment.md](deployment.md) |
+| E6 | A supervisor restarts the process after an abort. | Availability | Here and in [deployment.md](deployment.md) |
+| E7 | In the log of system calls, no call gives out a descriptor number that is still open, unless it asks to replace it (`GivesNew`). Linux keeps to this if the calls that hand out, replace or close descriptors don't overlap, as in a program with one thread. | That the server and the application's database connections never use each other's descriptors (REQ-APP-002), and that a new client is no other's (REQ-HTTP-025) | A hypothesis in `Asides` and in the lemmas `Separate` of `rill-server` and `Apart` of `rill-db` |
 
 Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, and wrong readiness can only delay work.
 
@@ -31,12 +31,12 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 
 | Property | Why | Covered by |
 |---|---|---|
-| Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, timeouts, watchdogs |
-| Latency and throughput | No notion of time in the logic | Benchmarks under recorded conditions |
-| No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, configured stack sizes, tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
-| No heap exhaustion | Only partly expressible | Connection and size limits, container memory limits |
+| Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, and the server's timeouts |
+| Latency and throughput | No notion of time in the logic | `tests/live` fails if a small load gets no answer within a generous bound. `tests/load` measures both under recorded conditions, when someone runs it. Targets, and measuring them continuously, are planned (REQ-NFR-001) |
+| No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
+| No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
 | What becomes of a transaction that a handler left open, or whose `COMMIT` got no answer | Rill proves that it closes the connection and commits nothing itself after the reply. PostgreSQL then rolls back what it has not committed yet, but it may have committed before its answer was lost | PostgreSQL, and reading the data again |
-| Timing side channels | Not expressible | Constant-time code by review |
+| Timing side channels | Not expressible | Little. In `rill-db`, the login compares the server's signature, and `base64` picks digits, without a branch on the secret. Nothing checks how long the compiled code takes |
 | Correctness across processes or with the database | Rattle verifies a single process | Premise E4 and idempotency |
 
 ## TLS
@@ -50,16 +50,17 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 ## Guarding against weak proofs
 
 - Library crates default to `#![never_panics]` or `#![total]`. A panicking stub would otherwise satisfy any `ensures`.
-- Preconditions come with satisfiability lemmas.
-- Negative tests check that deliberately wrong implementations fail verification.
-- Releases fail on any axiom outside the allowlist and on any skipped proof.
-- Contracts are linted for the misleading forms listed in Rattle's threat model.
-- Changes to specifications need code-owner approval.
+- `tools/ci/wrong_versions.py` checks that deliberately wrong implementations fail verification. Not every requirement has one yet.
+- `tools/ci/policy.py` fails if a `BUILD.bazel` of this repository lists an axiom or skips a proof that `tools/ci/policy.json` doesn't allow. It reads declarations, not verdicts, and doesn't look at Rattle's own libraries.
+- The maintainer approves each change to a requirement or a specification before it is merged. No setting of the repository enforces it.
+- Specifications and contracts are reviewed for forms that mislead, with the `spec-review` skill. Rattle refuses a few of them, and Rill has no tool of its own for the rest.
+- Some files in `proofs/` show by an example that a premise can hold. Nothing checks that every precondition can be met.
 
 ## Releases and deployment
 
-- Releases are built without caches, because Rattle lists stale caches as a known hole.
-- Each release publishes the executables, their SHA-256, their verdicts and axioms, the commits that built them, and a build provenance attestation.
-- A deployment checks its executable against that evidence.
-- Caches are written only by trusted builds on `main`.
-- Rattle is pinned in `third_party/rattle`, and its known issues are tracked against REQ-REL-001.
+There has been no release yet.
+
+- `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. For a pushed tag it attests how the executables of `examples/` were built, and drafts a release with them, their SHA-256, the build's log, their axioms and the commits that built them. A person publishes the draft. See [releasing.md](releasing.md).
+- [deployment.md](deployment.md) says how to check an executable against that evidence. This can't be tried before the first release.
+- CI's cache is written only by builds on `main`.
+- Rattle is pinned in `third_party/rattle`. Planned: a list of its known issues, with what each means for Rill (REQ-REL-001).
