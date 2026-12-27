@@ -367,3 +367,117 @@ pub fn begin(
         work: None,
     })
 }
+
+#[cfg(test)]
+#[partial]
+fn halfway(password: Option<String>, stage: Stage) -> (Opening, Session)
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let mut ends = [0; 8];
+    assert!(linux::socketpair(1, 1, 0, &mut ends) == 0);
+    let file = u32::from_le_bytes([ends[0], ends[1], ends[2], ends[3]]);
+    let client = Session { file, unread: Vec::new(), most: 1000, is_over: false, status: Status::Idle };
+    assert!(client.stop_waiting());
+    let Session { file, unread, most, is_over: _, status: _ } = client;
+    let rounds = Rounds { least: 1, most: 5000 };
+    let attempt = Attempt { login: Login { password, rounds, random: [0; 18] }, stage };
+    let opening = Opening {
+        file, most, login_most: 1000, unsent: Remaining::of(Vec::new()), is_connected: false, unread, attempt, work: None,
+    };
+    let server = u32::from_le_bytes([ends[4], ends[5], ends[6], ends[7]]);
+    (opening, Session { file: server, unread: Vec::new(), most: 1000, is_over: false, status: Status::Idle })
+}
+
+#[cfg(test)]
+#[partial]
+fn tells(server: &Session, bytes: &[u8])
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    assert!(bytes.len() > 0);
+    assert!(matches!(io::write(server.file, bytes), Ok(count) if count == bytes.len()));
+}
+
+#[cfg(test)]
+fn on_its_way(headway: Headway) -> Opening
+    panics_only_if { ⊤ }
+{
+    match headway {
+        Headway::Underway(opening) => opening,
+        _ => panic!(),
+    }
+}
+
+/// @req REQ-DB-001
+#[test]
+#[partial]
+fn logs_in_as_the_messages_come()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (opening, server) = halfway(None, Stage::Begun);
+    assert!(!opening.is_working());
+    let opening = on_its_way(opening.listen().0);
+    assert!(!opening.is_working());
+    tells(&server, b"R\x00\x00\x00\x08\x00\x00");
+    let opening = on_its_way(opening.listen().0);
+    tells(&server, b"\x00\x00S\x00\x00\x00\x08a\x00b\x00Z\x00\x00\x00\x05I");
+    assert!(!opening.is_working());
+    match opening.listen().0 {
+        Headway::Open(session) => session.close(),
+        _ => panic!(),
+    }
+    server.close();
+}
+
+/// @req REQ-DB-001, REQ-HTTP-025
+#[test]
+#[partial]
+fn computes_an_answer_in_steps()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (opening, server) = halfway(Some(String::from("pencil")), Stage::Challenged);
+    assert!(!opening.is_working());
+    tells(&server, b"R\x00\x00\x00\x49\x00\x00\x00\x0br=AAAAAAAAAAAAAAAAAAAAAAAAthere,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+    let mut opening = on_its_way(opening.listen().0);
+    let mut steps = 0;
+    while steps < 5 {
+        assert!(opening.is_working() && !opening.is_speaking());
+        opening = on_its_way(opening.work());
+        steps += 1;
+    }
+    assert!(!opening.is_working() && opening.is_speaking());
+    let opening = on_its_way(opening.send().0);
+    assert!(!opening.is_speaking());
+    let mut answer = [0; 1000];
+    assert!(matches!(io::read(server.file, &mut answer), Ok(_)));
+    assert!(answer[0] == b'p');
+    opening.abandon().close();
+    server.close();
+}
+
+/// @req REQ-DB-001
+#[test]
+#[partial]
+fn tells_a_connection_that_ended_from_one_that_never_was()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (opening, server) = halfway(None, Stage::Begun);
+    match opening.cut_short(Lost::TimedOut) {
+        Headway::Failed(session, OpenFailure::Unreachable) => session.close(),
+        _ => panic!(),
+    }
+    server.close();
+    let (opening, server) = halfway(None, Stage::Begun);
+    let mut server = server;
+    server.give_up();
+    server.close();
+    assert!(!opening.is_working());
+    match opening.listen().0 {
+        Headway::Failed(session, OpenFailure::Lost(Lost::Closed)) => session.close(),
+        _ => panic!(),
+    }
+}
