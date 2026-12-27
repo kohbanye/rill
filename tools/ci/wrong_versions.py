@@ -3,16 +3,19 @@
 
 A wrong version replaces one text in a copy of one source file. The repository's own files are not changed.
 Arguments pick versions whose source or description contains one of them. With --record, the reasons found are
-written to refusals.txt instead, to be read before they are committed.
+written to refusals.txt instead, to be read before they are committed. With --part 1/3, only the first of three
+parts is tried, where all versions of one package are in the same part.
 
 @req REQ-VER-009
 """
+import argparse
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from difflib import unified_diff
 from pathlib import Path
 
@@ -28,10 +31,11 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
-MENTIONED = re.compile(r"(?<= at )(\d+):(\d+)\b(?:–(\d+):(\d+)\b)?")
+POSITION = re.compile(r"(\d+):(\d+)")
+MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
-DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
+DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|\s*(impl(?=[\s<]|$).*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
 PASSES = "passes its trial"
 REFUSED = 1
 
@@ -76,14 +80,14 @@ def place_of(path, line_number):
     for number in range(line_number, 0, -1):
         declaration = DECLARATION.match(lines[number - 1])
         if declaration:
-            return "{} + {}".format(declaration.group(1) or declaration.group(2), line_number - number)
+            return "{} + {}".format(declaration.group(declaration.lastindex), line_number - number)
     return "+ {}".format(line_number)
 
 
 def mention_of(path, mention):
-    line, column, last_line, last_column = mention.groups()
-    start = "{}, column {}".format(place_of(path, int(line)), column)
-    return start if last_line is None else "{} to {}, column {}".format(start, place_of(path, int(last_line)), last_column)
+    return POSITION.sub(
+        lambda m: "{}, column {}".format(place_of(path, int(m.group(1))), m.group(2)), mention.group().replace("–", " to ")
+    )
 
 
 def reason_in(error, folder):
@@ -156,16 +160,32 @@ def builds(sources):
     return True
 
 
+def part_of(versions, number, count):
+    """Of `count` parts of about the same size, the one with this number, from 1 on."""
+    if not 1 <= number <= count:
+        raise ValueError("there is no part {}/{}".format(number, count))
+    sizes = Counter(script_of(version["source"]) for version in versions)
+    parts = [[] for _ in range(count)]
+    for script, _ in sorted(sizes.items(), key=lambda it: (-it[1], it[0])):
+        min(parts, key=lambda scripts: sum(sizes[it] for it in scripts)).append(script)
+    return [version for version in versions if script_of(version["source"]) in parts[number - 1]]
+
+
 def main(arguments):
-    records = "--record" in arguments
-    words = [argument for argument in arguments if argument != "--record"]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--record", action="store_true")
+    parser.add_argument("--part", default="1/1")
+    parser.add_argument("words", nargs="*")
+    given = parser.parse_intermixed_args(arguments)
+    records, words = given.record, given.words
     versions = json.loads(VERSIONS.read_text(encoding="utf-8"))
     names = [version["is"] for version in versions]
     refusals = read_refusals(REFUSALS.read_text(encoding="utf-8")) if REFUSALS.exists() else {}
     if refusals is None or len(set(names)) != len(names) or not records and list(refusals) != names:
         print("refusals.txt has to hold one refusal for each version, in the same order")
         return 1
-    chosen = [v for v in versions if not words or any(word in v["source"] + v["is"] for word in words)]
+    part = part_of(versions, *map(int, given.part.split("/")))
+    chosen = [v for v in part if not words or any(word in v["source"] + v["is"] for word in words)]
     requirements = set(REQUIREMENT.findall((ROOT / "docs" / "requirements.md").read_text(encoding="utf-8")))
     if not chosen or not builds({script_of(v["source"]): v["source"] for v in chosen}.values()):
         return 1

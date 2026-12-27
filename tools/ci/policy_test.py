@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
+"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
 import json
 import os
 import re
@@ -11,7 +11,7 @@ from unittest import mock
 
 import policy
 
-POLICY = {"unproved_allowed": {}, "axioms_allowed": {"Known": "a reason"}, "layers": [["low"], ["middle", "other"], ["high"]]}
+POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "without_contract": {}, "must_run": {}, "layers": [["low"], ["middle", "other"], ["high"]]}
 
 
 class PolicyTest(unittest.TestCase):
@@ -69,6 +69,49 @@ class PolicyTest(unittest.TestCase):
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
 
+    def test_finds_public_functions_without_a_contract(self):
+        self.check(
+            policy.contract_problems, "packages/low/src/a.rt",
+            passing=[
+                "pub fn a() ensures { x } {}", "pub fn a()\n    ensures named { x }\n{\n}", "pub fn a() -> [[u8; 2]; 3] ensures { x } {}",
+                "pub fn a(b: [u8; 2])\n    requires { { x } }\n    ensures { y }\n{\n}", "pub fn a() ghost b: { x } always c { y } {}",
+                "fn a() {}", "pub(crate) fn a() {}", "// pub fn a() {}", "trait A {\n    fn a();\n}", "impl A for B {\n    fn a() {}\n}",
+                "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
+                "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
+                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
+            ],
+            failing=[
+                "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
+                "pub fn a() panics_only_if { x } {}", "pub fn a() {}\npub fn b() ensures { x } {}", "pub const unsafe fn a() {}", 'pub extern "Rattle" fn a() {}',
+                "#[inline] pub fn r#a() {}", "pub fn a(spec: &[u8]) -> usize {}", "pub fn a(r#always: u8) {}", "pub fn $name() {}", "pub async fn a() canceled { x } {}", "pub fn a() spec defaults { x } {}",
+                "pub trait A {\n    fn a()\n        ensures {\n            x -- }\n        };\n    fn b();\n}",
+                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
+                'const A: &[u8] = br#"{"b\\"}"#;\npub fn a() {}\nconst B: &str = "";', "#[c] pub trait A {\n    fn a();\n}", "pub trait A {} pub trait B { fn a(); }", '#[doc = "https://a"] pub fn a() {}',
+                "impl A for B {} // c\npub trait A {\n    fn a();\n}", "impl A for B { const C: char = '}'; }\npub trait A {\n    fn a();\n}", "impl A { pub fn a() {} }", "pub trait A {\n    fn a();\n    fn b() ensures { x };\n}",
+                "pub trait A: B {\n    ghost b: { x };\n    fn a() {\n    }\n}", "macro_rules! A {\n    () => {\n        pub fn a() {}\n    };\n}",
+            ],
+        )
+
+    def test_looks_at_all_sources_of_a_library(self):
+        self.check(policy.contract_problems, "packages/low/src/a.rs", passing=["fn a() {}"], failing=["pub fn a() {}"])
+        for path in ("packages/low/tests/a/src/lib.rt", "packages/a.rs"):
+            self.check(policy.contract_problems, path, passing=["pub fn a() {}"])
+
+    def test_allows_only_the_exceptions_that_it_lists(self):
+        listed = {"packages/low/src/a.rt, A::a": "a reason"}
+        with mock.patch.dict(POLICY, without_contract=listed):
+            self.check(
+                policy.contract_problems, "packages/low/src/a.rt",
+                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
+                failing=["", "impl A {\n    pub fn a() ensures { x } {}\n}", "impl A {\n    pub fn a() {}\n    pub fn b() {}\n}",
+                         "impl A {\n    pub fn a() {}\n}\nmod b {\n    impl A {\n        pub fn a() {}\n    }\n}"],
+            )
+
+    def test_wants_a_reason_for_an_exception(self):
+        for reason in (None, "", " "):
+            with mock.patch.dict(POLICY, without_contract={"packages/low/src/a.rt, a": reason}):
+                self.check(policy.contract_problems, "packages/low/src/a.rt", failing=["pub fn a() {}"])
+
     def test_checks_the_arguments_of_rules(self):
         self.check(
             policy.rule_problems, "apps/a/BUILD",
@@ -83,6 +126,12 @@ class PolicyTest(unittest.TestCase):
                 "rattle_binary(name = 'a', axioms = ['Other'])",
             ],
         )
+
+    def test_finds_what_a_build_of_everything_leaves_out(self):
+        left_out = "rattle_library(name = 'a', tags = ['manual'])"
+        for path in ("packages/low/BUILD", "tests/failing/more/BUILD", "tests/BUILD"):
+            self.check(policy.rule_problems, path, failing=[left_out])
+        self.check(policy.rule_problems, "tests/failing/BUILD", passing=[left_out], failing=["rattle_library(name = 'a', proved = False)"])
 
     def test_looks_into_each_folder_of_ours(self):
         for path in ("a/third_party/BUILD", "a/bazel-a/BUILD"):
@@ -123,26 +172,32 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(len(list(policy.layer_problems())), 1)
 
 
-class ReleaseTest(unittest.TestCase):
-    """What may write in the release workflow, and when."""
+class WorkflowTest(unittest.TestCase):
+    """Changes a copy of a workflow."""
 
-    source = policy.ROOT / ".github/workflows/release.yml"
-    granted = json.loads((policy.ROOT / "tools/ci/policy.json").read_text(encoding="utf-8"))["may_write"][".github/workflows/release.yml:publish"]
+    must_run = {}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.text = self.source.read_text(encoding="utf-8")
-        self.copy = Path(directory.name) / ".github/workflows/release.yml"
+        self.text = (policy.ROOT / self.name).read_text(encoding="utf-8")
+        self.copy = Path(directory.name) / self.name
         self.copy.parent.mkdir(parents=True)
-        patch = mock.patch.object(policy, "ROOT", Path(directory.name))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for target in (mock.patch.object(policy, "ROOT", Path(directory.name)), mock.patch.dict(policy.POLICY, must_run=self.must_run)):
+            target.start()
+            self.addCleanup(target.stop)
 
     def problems_after(self, old, new):
         self.assertEqual(self.text.count(old), 1, old)
         self.copy.write_text(self.text.replace(old, new), encoding="utf-8")
         return list(policy.job_problems())
+
+
+class ReleaseTest(WorkflowTest):
+    """What may write in the release workflow, and when."""
+
+    name = ".github/workflows/release.yml"
+    granted = json.loads((policy.ROOT / "tools/ci/policy.json").read_text(encoding="utf-8"))["may_write"][".github/workflows/release.yml:publish"]
 
     def test_only_a_pushed_tag_of_a_release_reaches_publish(self):
         condition = self.granted["if"].replace("&&", "and").replace("github.event_name", "event").replace("github.ref", "ref")
@@ -222,6 +277,66 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('case "$TAG" in *-*) prerelease=true ;; *) prerelease=false ;; esac', publish)
         self.assertEqual(publish.count("\"$(tagged)\" = \"$GITHUB_SHA\""), 2)
         self.assertEqual(self.text.count("gh release create"), 1)
+
+
+class ChecksTest(WorkflowTest):
+    """What the workflow of pull requests has to run.
+
+    @req REQ-PROC-005, REQ-VER-009
+    """
+
+    name = ".github/workflows/ci.yml"
+    must_run = policy.POLICY["must_run"]
+
+    def test_misses_each_check(self):
+        for commands in self.must_run[self.name].values():
+            for command in commands:
+                step = "        run: {}\n".format(command)
+                for same in (step, step + "  # a\n", step + "\n# a\n        # b\n"):
+                    self.assertEqual(self.problems_after(step, same), [], same)
+                named = re.search(r"      - (name: .*\n){}".format(re.escape(step)), self.text)
+                for first in ("if: false", "continue-on-error: true"):
+                    self.assertNotEqual(self.problems_after(named[0], "      - {}\n        {}{}".format(first, named[1], step)), [], first)
+                for new in (
+                    step + "\n        if: false\n", "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
+                    step + "  # a\n        if: false\n", step + "# a\n\n      # b\n        if: false\n", step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
+                ):
+                    self.assertNotEqual(self.problems_after(step, new), [], new)
+
+    def test_misses_the_job_that_collects_the_results(self):
+        verify, needs = re.search(r"^(  verify:\n(?:    .*\n)*?    needs: )\[(.*)\]\n", self.text, re.M).groups()
+        others = needs.split(", ")
+        for left_out in others:
+            fewer = ", ".join(job for job in others if job != left_out)
+            self.assertNotEqual(self.problems_after("{}[{}]\n".format(verify, needs), "{}[{}]\n".format(verify, fewer)), [], left_out)
+        for old, new in (
+            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), ("|| exit 1", "|| true"),
+            ("name: Verify (bazel build and test)", "name: Verify"), ("  verify:\n", "  other:\n    runs-on: ubuntu-26.04\n  verify:\n"),
+            ('for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n', 'for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n    continue-on-error: true\n'),
+        ):
+            self.assertNotEqual(self.problems_after(old, new), [], new)
+
+    def test_misses_jobs_and_runs_that_may_be_left_out(self):
+        soak = "  soak:\n"
+        for new in ("  soak:\n    if: false\n", "  soak:\n    continue-on-error: true\n", "  soak:\n    strategy:\n      matrix:\n        a: []\n", "  other:\n"):
+            self.assertNotEqual(self.problems_after(soak, new), [], new)
+        asked = "  pull_request:\n"
+        for new in ("", asked + "    paths: [docs]\n", "  pull_request: [a]\n", "  workflow_dispatch:\n"):
+            self.assertNotEqual(self.problems_after(asked, new), [], new)
+        self.assertNotEqual(self.problems_after("jobs:\n", "defaults:\n  run:\n    shell: echo {0}\njobs:\n"), [])
+
+    def test_collects_only_success(self):
+        script = self.text.split("run: |\n")[-1]
+        for results, passes in (("success success", True), ("success failure", False), ("skipped success", False), ("cancelled", False)):
+            ran = subprocess.run(["bash", "--norc", "-e", "-c", script], env={"RESULTS": results}, stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertEqual(ran.returncode == 0, passes, results)
+
+    def test_tries_each_part_of_the_wrong_versions(self):
+        tried = [command for commands in self.must_run[self.name].values() for command in commands if "wrong_versions.py" in command]
+        self.assertEqual(tried, ["python3 -I tools/ci/wrong_versions.py --part {}/3".format(number) for number in (1, 2, 3)])
+
+    def test_misses_the_workflow_itself(self):
+        self.assertEqual(len(list(policy.job_problems())), 1)
 
 
 if __name__ == "__main__":

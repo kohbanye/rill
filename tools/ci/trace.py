@@ -9,6 +9,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 REQUIREMENTS = ROOT / "docs" / "requirements.md"
 PARTIAL = ROOT / "tools" / "ci" / "partial.json"
+WRONG_VERSIONS = ROOT / "tools" / "ci" / "wrong_versions.json"
+POLICY = ROOT / "tools" / "ci" / "policy.json"
 REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
@@ -127,6 +129,18 @@ def find_citations(report):
     return citations
 
 
+def wrong_version_problems(stated, tried, excepted):
+    """What keeps each v1 proof requirement that is stated from having either a wrong version or a reason to have none."""
+    for requirement_id in stated:
+        if requirement_id not in tried and not (excepted.get(requirement_id) or "").strip():
+            yield "{}: {} has no wrong version, and `without_wrong_version` in {} gives no reason (REQ-VER-009)".format(
+                WRONG_VERSIONS.relative_to(ROOT), requirement_id, POLICY.relative_to(ROOT))
+    for requirement_id in excepted:
+        if requirement_id in tried or requirement_id not in stated:
+            yield "{}: `without_wrong_version` lists {}, which has a wrong version or needs none (REQ-VER-009)".format(
+                POLICY.relative_to(ROOT), requirement_id)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Check that @req tags match docs/requirements.md.")
     parser.add_argument("--strict", action="store_true",
@@ -156,6 +170,10 @@ def main():
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
     partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
+    tried = {version["requirement"] for version in json.loads(WRONG_VERSIONS.read_text(encoding="utf-8"))}
+    excepted = json.loads(POLICY.read_text(encoding="utf-8"))["without_wrong_version"]
+    for problem in wrong_version_problems([rid for rid in proof_requirements if rid in specified], tried, excepted):
+        report.error(problem)
 
     report.lines += [
         "## Requirement traceability",
