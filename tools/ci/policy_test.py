@@ -11,7 +11,7 @@ from unittest import mock
 
 import policy
 
-POLICY = {"unproved_allowed": {}, "axioms_allowed": {"Known": "a reason"}, "layers": [["low"], ["middle", "other"], ["high"]]}
+POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "layers": [["low"], ["middle", "other"], ["high"]]}
 
 
 class PolicyTest(unittest.TestCase):
@@ -83,6 +83,12 @@ class PolicyTest(unittest.TestCase):
                 "rattle_binary(name = 'a', axioms = ['Other'])",
             ],
         )
+
+    def test_finds_what_a_build_of_everything_leaves_out(self):
+        left_out = "rattle_library(name = 'a', tags = ['manual'])"
+        for path in ("packages/low/BUILD", "tests/failing/more/BUILD", "tests/BUILD"):
+            self.check(policy.rule_problems, path, failing=[left_out])
+        self.check(policy.rule_problems, "tests/failing/BUILD", passing=[left_out], failing=["rattle_library(name = 'a', proved = False)"])
 
     def test_looks_into_each_folder_of_ours(self):
         for path in ("a/third_party/BUILD", "a/bazel-a/BUILD"):

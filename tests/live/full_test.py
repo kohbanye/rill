@@ -11,27 +11,14 @@ import signal
 import time
 import unittest
 
-from client import GONE, PATIENCE, Reset, Response, Server
+from client import PATIENCE, Response, Server
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 GREETING = Response(200, False, b"GET /\n")
 PLACES = 1000
 FEW_DESCRIPTORS = 64
 NEWCOMERS = 10
-
-
-def is_served(connection):
-    try:
-        answer = connection.ask(GET)
-    except Reset:
-        return False
-    except OSError as error:
-        if error.errno not in GONE:
-            raise
-        return False
-    if answer not in (GREETING, None):
-        raise AssertionError(answer)
-    return answer is not None
+MOST_SECONDS_TO_REFUSE = 5
 
 
 class FullTest(unittest.TestCase):
@@ -40,6 +27,7 @@ class FullTest(unittest.TestCase):
         resource.setrlimit(resource.RLIMIT_NOFILE, (most, most))
         self.server = Server()
         self.addCleanup(self.server.stop)
+        self.assertEqual(self.server.exchange(GET), [GREETING])
         self.own = self.descriptors()
 
     def descriptors(self):
@@ -50,10 +38,20 @@ class FullTest(unittest.TestCase):
         self.addCleanup(connection.socket.close)
         return connection
 
+    def assert_refuses(self, newcomers):
+        """The server closes them, without a byte, before they ask for anything."""
+        deadline = time.monotonic() + MOST_SECONDS_TO_REFUSE
+        for newcomer in newcomers:
+            newcomer.socket.settimeout(max(deadline - time.monotonic(), 0.01))
+            try:
+                self.assertEqual(newcomer.socket.recv(1), b"")
+            except ConnectionResetError:
+                pass
+
     def fill(self, room):
         clients = [self.connect() for _ in range(room - self.own)]
         for client in clients:
-            self.assertTrue(is_served(client))
+            self.assertEqual(client.ask(GET), GREETING)
         self.assertEqual(self.descriptors(), room)
         return clients
 
@@ -68,14 +66,13 @@ class FullTest(unittest.TestCase):
 
     def test_closes_newcomers_while_all_places_are_taken(self):
         clients = self.fill(PLACES)
-        for _ in range(NEWCOMERS):
-            self.assertFalse(is_served(self.connect()))
+        self.assert_refuses([self.connect() for _ in range(NEWCOMERS)])
         for client in clients:
-            self.assertTrue(is_served(client))
+            self.assertEqual(client.ask(GET), GREETING)
         self.leave(clients[:NEWCOMERS])
         for _ in range(NEWCOMERS):
-            self.assertTrue(is_served(self.connect()))
-        self.assertFalse(is_served(self.connect()))
+            self.assertEqual(self.connect().ask(GET), GREETING)
+        self.assert_refuses([self.connect()])
         self.leave(clients[NEWCOMERS:])
         self.assertTrue(self.server.ends_well())
 
@@ -86,7 +83,7 @@ class FullTest(unittest.TestCase):
         for newcomer in newcomers:
             newcomer.send(GET)
         for client in clients:
-            self.assertTrue(is_served(client))
+            self.assertEqual(client.ask(GET), GREETING)
         self.assertEqual(select.select([newcomer.socket for newcomer in newcomers], [], [], 1)[0], [])
         for client in clients[:NEWCOMERS]:
             client.socket.close()
