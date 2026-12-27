@@ -36,8 +36,8 @@ For the last three, take the contracts, the code and the proofs from the example
 
 - Shared state: the handler is a `Track`, and `main` needs more proof than that of the template.
 - The database: the handler is an `Ask`, with `begin` and `resume`, and what it keeps while it waits. Each route needs an entry in both `table` and `table_waits`, also one that asks nothing, which stands in `AtOnce`. The facts of the routes are in the proofs of `serve`.
-- Access: the handler is a `Protected`, and its `Access` has a contract of its own. `permits` gets the captures still percent-encoded, and `/%61` and `/a` name the same resource. A policy that compares one has to read it as the handler does, such as by `Text::from_head`. Try both spellings with `curl`.
-- Access and the database together: `rill_web::asking` has its own `Protected` and `Guard`, with `guarded_moves` and `guarded_waits` in the specification. No example shows them. `Known` in `packages/web/src/lib.rt` is a small one from the tests, whose `waits` fixes only the principal, since its reply is always the same. If the reply depends on more, `Waiting` has to keep the principal, the captures and what the access reads of the request, `waits` has to say that they are those of the request, and nothing else may be able to make a `Waiting`. Otherwise code that calls `resume` by itself could name another request than the admitted one. See the comment on `Protected` in `packages/web/src/asking.rt`.
+- Access: the handler is a `Protected`, and its `Access` has a contract of its own. `permits` gets the captures still percent-encoded, and `/%61` and `/a` name the same resource. A policy that compares one has to read it as the handler does, such as by `Text::from_head`, which takes exactly one capture. Nothing tells `permits` how many it gets, so check that there is one, and deny if not or if it can't be read, in the code and in the predicate. Try both spellings with `curl`.
+- Access and the database together: `rill_web::asking` has its own `Protected` and `Guard`, with `guarded_moves` and `guarded_waits` in the specification. No example shows them. `Known` in `packages/web/src/lib.rt` shows their form, but is no model for what to keep: its `Waiting` is `()`, which is enough only since it asks nothing more and changes nothing once it is told. If yours goes on to ask or to change anything, or if its reply depends on the request, `Waiting` has to keep the principal, the captures and what the access reads of the request, `waits` has to say that they are those of the request, and nothing else may be able to make a `Waiting`. Otherwise code that calls `resume` by itself could name another request than the admitted one. See the comment on `Protected` in `packages/web/src/asking.rt`.
 
 ## The steps
 
@@ -71,7 +71,7 @@ For the last three, take the contracts, the code and the proofs from the example
 | A goal on an overflow | The rule counts without a bound, and the code doesn't: widen the type, or use `checked_…` and refuse |
 
 - Don't weaken the specification, take out a precondition or skip a proof to get a build through. If a goal is false, the code or the rule is wrong: say which.
-- A name in AnTT text is the list of its bytes, such as `[ b'p', b'r' ]`. Compare each with the string in the code, since a wrong byte is a wrong promise that still can be proved if both have it.
+- A name in the specification is written as `ascii "price"`, with `ascii` from `Rattle.rill_spec.specs`. Compare each with the string in the code: a misspelled name is a wrong promise that still can be proved if both have it.
 - If the specification has to change after its review, have it reviewed again.
 
 ## Your answer
