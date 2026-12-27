@@ -53,7 +53,7 @@ While you work on the code, `tools/rill run NAME` builds the application in seco
 - `verify` checks the application, and what it uses of Rill, by the same rules. `packages/` of that repository may hold libraries of its own, for which only the rule on layers doesn't hold, since `tools/ci/policy.json` lists those of Rill.
 - `release` clones that repository and its Rill, and records the commits of both.
 
-The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and remove the line with `--override_module=rattle=` from `user.bazelrc`. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
+The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and add the line `common --override_module=rattle=` at the end of `user.bazelrc`, which takes back what is named before. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
 
 ## Building without proofs
 

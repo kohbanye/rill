@@ -784,8 +784,8 @@ class RepositoryTest(ToolTest):
             self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
             self.assertEqual((other / "user.bazelrc").read_text(), settings)
             shutil.rmtree(other)
-        for name in ("%workspace%/rattle", "rattle"):
-            settings = "common --package_path=%workspace%:/opt\ncommon --override_module=rattle={}\n".format(name)
+        for option in ("=rattle=%workspace%/rattle", "=rattle=rattle", " rattle=%workspace%/rattle"):
+            settings = "common --package_path=%workspace%:/opt\ncommon --override_module{}\n".format(option)
             (self.root / "user.bazelrc").write_text(settings)
             self.assertEqual(self.rill("new", "bank", "--repository", other).returncode, 0)
             self.assertEqual((other / "user.bazelrc").read_text(), settings + 'common "--override_module=rattle={}/rattle"\n'.format(self.root))
@@ -810,6 +810,12 @@ class RepositoryTest(ToolTest):
         self.change(self.root / "MODULE.bazel", "'my.own'", "'my.' + 'own'")
         (application / "BUILD.bazel").write_text(rules + 'rattle_test(name = "shop_test", crate = ":shop")\n')
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
+
+    def test_finds_a_rattle_in_the_home_of_the_user(self):
+        (self.of_rill / "user.bazelrc").write_text("common --override_module=rattle=~/rattle\n")
+        with mock.patch.dict(os.environ, HOME="/me"):
+            self.assertEqual(self.rill("new", "shop", "--repository", self.root).returncode, 0)
+        self.assertTrue((self.root / "user.bazelrc").read_text().endswith('common "--override_module=rattle=/me/rattle"\n'))
 
     def test_makes_the_repository_that_it_names_even_from_a_hook(self):
         head = self.git(self.of_rill, "symbolic-ref", "HEAD")
