@@ -38,15 +38,18 @@ class FullTest(unittest.TestCase):
         self.addCleanup(connection.socket.close)
         return connection
 
-    def assert_refuses(self, newcomers):
-        """The server closes them, without a byte, before they ask for anything."""
+    def assert_refuses(self, count):
+        """The server closes newcomers, without a byte, before they ask for anything, and keeps no descriptor of theirs."""
         deadline = time.monotonic() + MOST_SECONDS_TO_REFUSE
-        for newcomer in newcomers:
-            newcomer.socket.settimeout(max(deadline - time.monotonic(), 0.01))
+        for newcomer in [self.connect() for _ in range(count)]:
             try:
                 self.assertEqual(newcomer.socket.recv(1), b"")
             except ConnectionResetError:
                 pass
+        while self.descriptors() > PLACES:
+            time.sleep(0.01)
+            self.assertLess(time.monotonic(), deadline)
+        self.assertLess(time.monotonic(), deadline)
 
     def fill(self, room):
         clients = [self.connect() for _ in range(room - self.own)]
@@ -66,13 +69,13 @@ class FullTest(unittest.TestCase):
 
     def test_closes_newcomers_while_all_places_are_taken(self):
         clients = self.fill(PLACES)
-        self.assert_refuses([self.connect() for _ in range(NEWCOMERS)])
+        self.assert_refuses(NEWCOMERS)
         for client in clients:
             self.assertEqual(client.ask(GET), GREETING)
         self.leave(clients[:NEWCOMERS])
         for _ in range(NEWCOMERS):
             self.assertEqual(self.connect().ask(GET), GREETING)
-        self.assert_refuses([self.connect()])
+        self.assert_refuses(1)
         self.leave(clients[NEWCOMERS:])
         self.assertTrue(self.server.ends_well())
 

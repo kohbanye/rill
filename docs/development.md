@@ -9,7 +9,7 @@ Rill is built specification first.
 | 1. Requirement | A person | A row in [requirements.md](requirements.md) | The maintainer's approval |
 | 2. Specification | A person or AI, approved by a person | `specs/*.antt` and public contracts, citing requirements with `@req REQ-AREA-NNN` | The maintainer's approval, traceability check |
 | 3. Implementation and proof | A person or AI | `src/` bodies and `proofs/` | Local builds may skip proofs |
-| 4. Verification | CI | — | `bazel build //...` checks every proof; `bazel test //...` |
+| 4. Verification | CI | — | `bazel build //...` checks every proof but those of `tests/outside`, which CI checks by itself, and `tests/unfinished`, which has to fail; `bazel test //...` |
 | 5. Release | A person, then CI, then a person | — | The checklist in [releasing.md](releasing.md), then an uncached rebuild, `trace.py --strict`, evidence and attestation |
 
 ```antt
