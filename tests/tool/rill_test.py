@@ -120,7 +120,7 @@ class ToolTest(unittest.TestCase):
         log = self.programs / "{}.log".format(len(list(self.programs.iterdir())))
         log.write_text("\n".join(lines))
         files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
-        return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"testActionOutput": files}})
+        return json.dumps({"id": {"testResult": {"label": package + (":shop_test" if package.endswith("shop") else ":a_test")}}, "testResult": {"status": "PASSED", "testActionOutput": files}})
 
     def says(self, name, packages=(), tests=""):
         self.answer(**{
@@ -223,11 +223,15 @@ class VerifyTest(ToolTest):
 
     def test_runs_each_test_whatever_the_settings_of_bazel_leave_out(self):
         self.make()
-        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:more test")
+        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:a_test")
+        results = [self.results(), self.results(package="//apps/shop/more")]
+        self.fail("test", results[0], 0)
+        self.assertRefused(self.rill("verify", "shop"), "Bazel doesn't report that these tests passed: //apps/shop/more:a_test\n")
+        self.fail("test", "\n".join(results), 0)
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
-        [test] = [call for call in self.calls() if call.startswith("test")]
+        [_, test] = [call for call in self.calls() if call.startswith("test")]
         self.assertIn("--test_tag_filters= ", test)
-        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:more test"))
+        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:a_test"))
         for status in (1, 3, 4):
             self.fail("test", status=status)
             self.assertRefused(self.rill("verify", "shop"), "a test failed")
