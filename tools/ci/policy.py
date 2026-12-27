@@ -54,7 +54,10 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
-TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\((?:[^()\]]|\([^()]*\))*,\s*test\s*[,)][^\]]*)\s*\]")
+CONDITION = r"[^()\]]"
+for _ in range(5):
+    CONDITION = r"(?:[^()\]]|\(" + CONDITION + r"*\))"
+TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\(" + CONDITION + r"*,\s*test\s*[,)][^\]]*)\s*\]")
 IGNORED = re.compile(r"#\s*\[\s*ignore\b")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
@@ -133,10 +136,10 @@ def rules_of(build_file):
         try:
             values = [ast.literal_eval(value) for value in call.args] if name else []
             arguments = {argument.arg: ast.literal_eval(argument.value) for argument in call.keywords} if name else {}
-        except ValueError:
+        except (TypeError, ValueError):
             yield statement.lineno, None
             continue
-        if name == "load" and values[:1] == [RATTLE_RULES] and set(values[1:]) <= CHECKED_RULES and not arguments:
+        if name == "load" and values[:1] == [RATTLE_RULES] and all(value in list(CHECKED_RULES) for value in values[1:]) and not arguments:
             continue
         is_checked = name in CHECKED_RULES and not values and set(arguments) <= CHECKED_ARGUMENTS | PLAIN_ARGUMENTS
         yield statement.lineno, arguments if is_checked else None
