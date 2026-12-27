@@ -129,7 +129,7 @@ class PolicyTest(unittest.TestCase):
             passing=[
                 "impl rill_db::Query for A {", named + "impl<'a> Query for A<'a> {", named + "impl<'a, 'b: 'a,> Query for A<'a, 'b> {", named + "impl<> Query for A {",
                 named + "impl<T> Extract for web::Query<T> {", named + "impl<T> Queryable for A<T> {", "// impl<T> rill_db::Query for A<T> {",
-                'f("impl<T> rill_db::Query for A<T> {")', "impl<T> search::Query for A<T> {", "impl<T> Query for A<T> {",
+                'f("impl<T> rill_db::Query for A<T> {")', "impl<T> search::Query for A<T> {",
                 "impl<T> Query<T> {", named + "impl<T> crate::search::Query for A<T> {",
             ],
             failing=[
@@ -138,7 +138,7 @@ class PolicyTest(unittest.TestCase):
                 named + "impl<F: Fn(u8) -> u8> Query for A<F> {", named + "impl<const N: usize = { 1 }> Query for A<N> {",
                 "impl</* a */ T> rill_db :: Query for A<T> {", "impl<T> rill_db::Query<> for A<T> {", "impl<T> rill_db::Query::<> for A<T> {",
                 "impl<T: B<[u8; 1 << 10]>> rill_db::Query for A<T> {", "impl<T: B<[u8; 9 >> 1]>, U> rill_db::Query for A<T> {",
-                named + "impl<T> self::Query for A<T> {", named + "mod b { pub trait Query {} }\nimpl<T> Query for A<T> {",
+                "impl<T> self::Query for A<T> {", "impl<T> super::Query for A<T> {", "impl<T> Query for A<T> {", named + "mod b { pub trait Query {} }\nimpl<T> Query for A<T> {",
             ],
         )
 

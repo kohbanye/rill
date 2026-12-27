@@ -200,22 +200,22 @@ def parameters_at(code, start):
     return parameters, len(code)
 
 
-def may_be_of_database(path, code):
-    """Whether a `Query` that is named with this path before it can be that of rill-db. Without a path it can in each file that names
-    rill-db, since nothing here follows imports."""
+def may_be_of_database(path):
+    """Whether a `Query` that is named with this path before it can be that of rill-db. Nothing here follows imports, so it can unless
+    the path names another module."""
     names = re.findall(r"\w+", path)
-    return names[-1] == "rill_db" if names and names[-1] not in ("self", "super", "crate") else "rill_db" in code
+    return not names or names[-1] in ("rill_db", "self", "super", "crate")
 
 
 def query_problems(packages=None):
     """A query with parameters has a text for each instance. This finds it where it is written out, not what a macro, a renamed import or
-    a re-export hides."""
+    the path of another module hides."""
     for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
         code = code_of(source)
         for found in GENERIC_IMPL.finditer(code):
             parameters, end = parameters_at(code, found.end())
             query = OF_QUERY.match(code, end)
-            if query and may_be_of_database(query[1], code) and any(parameter and not parameter.startswith("'") for parameter in parameters):
+            if query and may_be_of_database(query[1]) and any(parameter and not parameter.startswith("'") for parameter in parameters):
                 yield "{}:{}: a `Query` with type or const parameters has more than one text; if it is another trait, name it with its module (REQ-DB-002)".format(
                     source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1)
 
