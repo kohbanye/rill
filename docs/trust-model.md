@@ -32,6 +32,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 | Property | Why | Covered by |
 |---|---|---|
 | Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, and the server's timeouts |
+| What a system call does that never returns, as when the process is killed during it | `always io` is about system calls that have returned. Rattle also proves that an unfinished call keeps to it with some reply, which may be an error. That limits which call is made, but not the bytes that it sends | Nothing |
 | Latency and throughput | No notion of time in the logic | `tests/live` fails if a small load gets no answer within a generous bound. `tests/load` measures both under recorded conditions, when someone runs it. Targets, and measuring them continuously, are planned (REQ-NFR-001) |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
@@ -60,7 +61,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 
 There has been no release yet.
 
-- `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. It keeps the executables, their SHA-256, the build's log, their axioms and the commits that built them as an artifact of its run, and attests how the executables were built.
-- Planned: publishing that evidence with the release, and instructions for checking a deployed executable against it.
+- `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. For a pushed tag it attests how the executables of `examples/` were built, and drafts a release with them, their SHA-256, the build's log, their axioms and the commits that built them. A person publishes the draft. See [releasing.md](releasing.md).
+- [deployment.md](deployment.md) says how to check an executable against that evidence. This can't be tried before the first release.
 - CI's cache is written only by builds on `main`.
-- Rattle is pinned in `third_party/rattle`. Planned: a list of its known issues, with what each means for Rill (REQ-REL-001).
+- Rattle is pinned in `third_party/rattle`. [rattle-issues.md](rattle-issues.md) lists its known issues with what each means for Rill. None of those risks has been accepted yet (REQ-REL-001).

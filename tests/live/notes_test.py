@@ -4,12 +4,13 @@
 The proofs take the database at its word. These tests are of what it then does: that it knows the messages, keeps or rolls
 back what it is told, and can go away and come back.
 
-@req REQ-DB-001, REQ-DB-005, REQ-WEB-004
+@req REQ-DB-001, REQ-DB-005, REQ-HTTP-025, REQ-WEB-004
 """
 
 import contextlib
 import json
 import secrets
+import select
 import signal
 import threading
 import time
@@ -214,6 +215,34 @@ class NotesTest(unittest.TestCase):
                     self.assert_ended_with(end)
             self.assertEqual(connection.ask(add("after")), ADDED)
         self.assertEqual(self.kept(), ["after"])
+
+    def test_answers_others_while_the_database_works(self):
+        with self.serving(PATIENCE) as server, server.connect() as slow, server.connect() as queued, server.connect() as other:
+            with self.database.holding("LOCK TABLE note"):
+                slow.send(add("slow"))
+                self.wait_for_blocked(1)
+                queued.send(LIST)
+                for _ in range(50):
+                    self.assertEqual(other.ask(HEALTH).status, 200)
+                with server.connect() as late:
+                    self.assertEqual(late.ask(HEALTH).status, 200)
+                    self.assertEqual(server.waiting_sockets(), [])
+                self.assertEqual(select.select([slow.socket, queued.socket], [], [], 0)[0], [])
+                self.wait_for_blocked(1)
+            self.assertEqual(slow.response(), ADDED)
+            self.assertEqual(json.loads(queued.response().body), [{"text": "slow"}])
+            self.wait_until(1, "pg_stat_activity WHERE usename = 'notes'")
+
+    def test_finishes_a_request_whose_client_has_left(self):
+        with self.serving(PATIENCE) as server, server.connect() as other:
+            with self.database.holding("LOCK TABLE note"):
+                with server.connect() as leaver:
+                    leaver.send(add("left"))
+                    self.wait_for_blocked(1)
+                self.assertEqual(other.ask(HEALTH).status, 200)
+            self.assertEqual(other.ask(add("after")), ADDED)
+            self.assert_ended_with("COMMIT")
+        self.assertCountEqual(self.kept(), ["left", "after"])
 
     def test_connects_again_after_the_database_has_restarted(self):
         with self.serving() as server, server.connect() as connection:
