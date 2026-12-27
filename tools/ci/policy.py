@@ -30,6 +30,20 @@ RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
 CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps", "tags"}
 PLAIN_ARGUMENTS = {"name", "deps", "test_deps", "crate", "size", "timeout", "visibility", "const_eval", "stack_size", "table_space"}
+COLLECTING_JOB = """
+  verify:
+    name: Verify (bazel build and test)
+    runs-on: ubuntu-26.04
+    needs: [OTHERS]
+    if: always()
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || exit 1; done
+"""
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 
@@ -199,6 +213,33 @@ def runner_problems(name, entries):
             yield "{}: the job {} doesn't name one version of its runner, as in ubuntu-26.04 (REQ-NFR-008)".format(name, job)
 
 
+def check_problems(name, text, entries):
+    """Whether a workflow runs all that `must_run` lists, whatever else happens, and its last job, which GitHub requires, needs all others."""
+    wanted = POLICY["must_run"].get(name)
+    if wanted is None:
+        return
+    jobs = list(dict.fromkeys(path[1] for path, _ in entries if path[0] == "jobs" and len(path) > 1))
+    if not text.endswith(COLLECTING_JOB.replace("OTHERS", ", ".join(jobs[:-1]))):
+        yield "{}: doesn't end with the job that fails unless all others succeeded, as COLLECTING_JOB in tools/ci/policy.py has it".format(name)
+    if {path[0] for path, _ in entries} != {"name", "on", "permissions", "concurrency", "jobs"} or [
+        (path, value) for path, value in entries if path[:2] == ("on", "pull_request")
+    ] != [(("on", "pull_request"), "")]:
+        yield "{}: has to run on each pull request, without other settings for all jobs".format(name)
+    for job, commands in wanted.items():
+        of_job = [(path[2:], value) for path, value in entries if path[:2] == ("jobs", job)]
+        if {path[0] for path, _ in of_job if path} - {"name", "runs-on", "needs", "timeout-minutes", "steps"}:
+            yield "{}: the job {} has a key that could leave it out or hide that it fails".format(name, job)
+        steps = []
+        for path, value in of_job:
+            if path[:1] == ("steps",) and len(path) == 2 and (path[1] == "name" or path[1] == "uses" and (not steps or "uses" in steps[-1] or "run" in steps[-1])):
+                steps.append({})
+            if path[:1] == ("steps",) and len(path) > 1 and steps:
+                steps[-1][path[1]] = value
+        for command in commands:
+            if not any(step.keys() == {"name", "run"} and step["run"] == command for step in steps):
+                yield "{}: the job {} doesn't have a step of only a name and `run: {}`".format(name, job, command)
+
+
 def job_problems():
     folder = ROOT / ".github" / "workflows"
     for workflow in sorted(path for path in folder.glob("*") if path.suffix in (".yml", ".yaml")):
@@ -211,6 +252,10 @@ def job_problems():
         yield from token_problems(name, entries)
         yield from runner_problems(name, entries)
         yield from action_problems(name, entries)
+        yield from check_problems(name, workflow.read_text(encoding="utf-8"), entries)
+    for name in POLICY["must_run"]:
+        if not (ROOT / name).is_file():
+            yield "{}: is missing".format(name)
 
 
 def library_problems():

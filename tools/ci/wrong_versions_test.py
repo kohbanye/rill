@@ -185,5 +185,25 @@ class Overlay(unittest.TestCase):
             self.assertEqual((sources / "lib.rt").read_bytes(), b"right\r\n")
 
 
+class PartTest(unittest.TestCase):
+    versions = [{"source": source, "is": str(number)} for number, source in enumerate(
+        ["packages/a/src/x.rt"] * 5 + ["packages/b/src/x.rt"] * 3 + ["examples/c/src/x.rt"] * 2 + ["packages/a/src/y.rt"])]
+
+    def test_parts_hold_each_version_once(self):
+        for count in range(1, 6):
+            parts = [wrong_versions.part_of(self.versions, number, count) for number in range(1, count + 1)]
+            self.assertCountEqual([version["is"] for part in parts for version in part], [version["is"] for version in self.versions])
+
+    def test_a_package_is_in_one_part(self):
+        first, second = (wrong_versions.part_of(self.versions, number, 2) for number in (1, 2))
+        self.assertEqual({version["source"][:10] for version in first}, {"packages/a"})
+        self.assertEqual(len(second), 5)
+
+    def test_refuses_parts_that_do_not_exist(self):
+        for number, count in ((0, 3), (4, 3)):
+            with self.assertRaises(ValueError):
+                wrong_versions.part_of(self.versions, number, count)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ from unittest import mock
 
 import policy
 
-POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "layers": [["low"], ["middle", "other"], ["high"]]}
+POLICY = {"unproved_allowed": {}, "left_out_allowed": {"tests/failing": "a reason"}, "axioms_allowed": {"Known": "a reason"}, "must_run": {}, "layers": [["low"], ["middle", "other"], ["high"]]}
 
 
 class PolicyTest(unittest.TestCase):
@@ -129,26 +129,32 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(len(list(policy.layer_problems())), 1)
 
 
-class ReleaseTest(unittest.TestCase):
-    """What may write in the release workflow, and when."""
+class WorkflowTest(unittest.TestCase):
+    """Changes a copy of a workflow."""
 
-    source = policy.ROOT / ".github/workflows/release.yml"
-    granted = json.loads((policy.ROOT / "tools/ci/policy.json").read_text(encoding="utf-8"))["may_write"][".github/workflows/release.yml:publish"]
+    must_run = {}
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.text = self.source.read_text(encoding="utf-8")
-        self.copy = Path(directory.name) / ".github/workflows/release.yml"
+        self.text = (policy.ROOT / self.name).read_text(encoding="utf-8")
+        self.copy = Path(directory.name) / self.name
         self.copy.parent.mkdir(parents=True)
-        patch = mock.patch.object(policy, "ROOT", Path(directory.name))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for target in (mock.patch.object(policy, "ROOT", Path(directory.name)), mock.patch.dict(policy.POLICY, must_run=self.must_run)):
+            target.start()
+            self.addCleanup(target.stop)
 
     def problems_after(self, old, new):
         self.assertEqual(self.text.count(old), 1, old)
         self.copy.write_text(self.text.replace(old, new), encoding="utf-8")
         return list(policy.job_problems())
+
+
+class ReleaseTest(WorkflowTest):
+    """What may write in the release workflow, and when."""
+
+    name = ".github/workflows/release.yml"
+    granted = json.loads((policy.ROOT / "tools/ci/policy.json").read_text(encoding="utf-8"))["may_write"][".github/workflows/release.yml:publish"]
 
     def test_only_a_pushed_tag_of_a_release_reaches_publish(self):
         condition = self.granted["if"].replace("&&", "and").replace("github.event_name", "event").replace("github.ref", "ref")
@@ -228,6 +234,50 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn('case "$TAG" in *-*) prerelease=true ;; *) prerelease=false ;; esac', publish)
         self.assertEqual(publish.count("\"$(tagged)\" = \"$GITHUB_SHA\""), 2)
         self.assertEqual(self.text.count("gh release create"), 1)
+
+
+class ChecksTest(WorkflowTest):
+    """What the workflow of pull requests has to run."""
+
+    name = ".github/workflows/ci.yml"
+    must_run = policy.POLICY["must_run"]
+
+    def test_misses_each_check(self):
+        for commands in self.must_run[self.name].values():
+            for command in commands:
+                step = "        run: {}\n".format(command)
+                self.assertEqual(self.problems_after(step, step), [])
+                for new in (
+                    "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
+                    step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
+                ):
+                    self.assertNotEqual(self.problems_after(step, new), [], new)
+
+    def test_misses_the_job_that_collects_the_results(self):
+        for old, new in (
+            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), (", wrong-3]", "]"), ("[policy, build,", "[build,"), ("|| exit 1", "|| true"),
+            ("name: Verify (bazel build and test)", "name: Verify"), ("  verify:\n", "  other:\n    runs-on: ubuntu-26.04\n  verify:\n"),
+            ('for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n', 'for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n    continue-on-error: true\n'),
+        ):
+            self.assertNotEqual(self.problems_after(old, new), [], new)
+
+    def test_misses_jobs_and_runs_that_may_be_left_out(self):
+        soak = "  soak:\n"
+        for new in ("  soak:\n    if: false\n", "  soak:\n    continue-on-error: true\n", "  soak:\n    strategy:\n      matrix:\n        a: []\n", "  other:\n"):
+            self.assertNotEqual(self.problems_after(soak, new), [], new)
+        asked = "  pull_request:\n"
+        for new in ("", asked + "    paths: [docs]\n", "  pull_request: [a]\n", "  workflow_dispatch:\n"):
+            self.assertNotEqual(self.problems_after(asked, new), [], new)
+        self.assertNotEqual(self.problems_after("jobs:\n", "defaults:\n  run:\n    shell: echo {0}\njobs:\n"), [])
+
+    def test_collects_only_success(self):
+        script = self.text.split("run: |\n")[-1]
+        for results, passes in (("success success", True), ("success failure", False), ("skipped success", False), ("cancelled", False)):
+            ran = subprocess.run(["bash", "--norc", "-e", "-c", script], env={"RESULTS": results}, stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertEqual(ran.returncode == 0, passes, results)
+
+    def test_misses_the_workflow_itself(self):
+        self.assertEqual(len(list(policy.job_problems())), 1)
 
 
 if __name__ == "__main__":
