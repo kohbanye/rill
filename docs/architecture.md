@@ -171,6 +171,7 @@ MODULE.bazel           depends on third_party/rattle/rattle
 third_party/rattle/    Rattle, pinned as a submodule
 packages/<name>/       one Rattle crate each: BUILD.bazel, src/, specs/, proofs/, lemmas/
 examples/              verified example programs
+templates/             a verified program to copy and change, which docs/handlers.md explains
 tools/ci/              CI checks
 docs/                  requirements, architecture, trust model, roadmap, development
 ```
