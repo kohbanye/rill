@@ -35,7 +35,7 @@ POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
 GOAL_LINE = re.compile(r"(?<=, line )(\d+)(?= : )")
 GUTTER = re.compile(r"^ *\d* *\|", re.M)
-DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
+DECLARATION = re.compile(r"\s*(?:pub(?:\(crate\))? )?fn (\w+)|(impl\b.*?)(?: \{.*)?$|(?:(?:pub|abbrev|unfoldable) )*(\S+)(?: \{[^}]*\})? :(?:\s|$)")
 PASSES = "passes its trial"
 REFUSED = 1
 
@@ -80,7 +80,7 @@ def place_of(path, line_number):
     for number in range(line_number, 0, -1):
         declaration = DECLARATION.match(lines[number - 1])
         if declaration:
-            return "{} + {}".format(declaration.group(1) or declaration.group(2), line_number - number)
+            return "{} + {}".format(declaration.group(declaration.lastindex), line_number - number)
     return "+ {}".format(line_number)
 
 

@@ -121,6 +121,12 @@ class Refusal(unittest.TestCase):
         self.assertIn("at lend-returns + 2, column 7 and lend-returns + 3, column 2", refusal(found(several)))
         self.assertEqual(refusal(found(several)), refusal(found(moved_several), proof="\n" + PROOF))
 
+    def test_places_an_impl_by_itself(self):
+        source = SOURCE + "\nimpl Drop for Session {\n    const LEFT: u8 = 0;\n}\n"
+        self.assertIn("src/pool.rt, impl Drop for Session + 1, column 12", refusal(found(moved(12)), source=source))
+        longer = source.replace("}\n\nimpl", "\n}\n\nimpl")
+        self.assertEqual(refusal(found(moved(12)), source=source), refusal(found(moved(13)), source=longer))
+
     def test_holds_both_sides_of_a_mismatch(self):
         self.assertIn("proofs/Pool.antt, lend-returns + 2, column 7", refusal(found(mismatch("listener"))))
         self.assertDiffer(found(mismatch("listener")), found(mismatch("connection")))
