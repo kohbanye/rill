@@ -72,7 +72,7 @@ python3 tests/live/fuzz.py --seed 1 --streams 5000
 python3 tests/live/soak.py --minutes 3
 ```
 
-`tests/outside` is a Bazel module of its own, with a program for each library of `packages/` that names no other one, so that Bazel brings only those below it (REQ-NFR-010). `tools/ci/outside.sh` builds, checks and runs them, and fails if a library has none. `bazel build //...` in the root folder leaves it out.
+`tests/outside` is a Bazel module of its own, with a program for each library of `packages/` that names no other one, so that Bazel brings only those below it (REQ-NFR-010). `tools/ci/outside.sh` builds, checks and runs them, and fails unless each library has exactly one. `bazel build //...` in the root folder leaves it out.
 
 `soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. CI runs it for 3 minutes. Before a release, run it for 8 hours, once for each server:
 
