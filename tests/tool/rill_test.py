@@ -18,7 +18,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 BAZEL = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, shutil, sys
 from pathlib import Path
 here = Path(__file__).parent
 with open(here / "calls", "a") as calls:
@@ -30,11 +30,17 @@ if root and "info output_base" in " ".join(sys.argv):
     for name, folder in {"rattle+": "third_party/rattle", **json.loads((here / "overrides").read_text())}.items():
         if not (external / name).exists():
             (external / name).symlink_to(Path(folder).resolve())
+    if (here / "real").exists() and not (external / "real").exists():
+        shutil.copytree(here.parent / "real", external / "real", symlinks=True)
     sys.exit(print(external.parent))
 for part, says, status in json.loads((here / "answers").read_text()):
     if part in " ".join(sys.argv[1:]):
         report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
         if report:
+            if (here / "swapped").exists():
+                there = here.parent / "base/external/rattle+"
+                there.rename(there.with_name("before"))
+                there.symlink_to("before/build")
             Path(report[0]).write_text(says)
             (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
             by = here / "saved-by"
@@ -432,8 +438,14 @@ class ReleaseTest(ToolTest):
         self.make()
         self.output = self.root.parent / "shop-1"
         (self.root / ".gitignore").write_text("/out")
+        (self.root / "third_party/rattle").mkdir(parents=True)
+        self.git(self.root, "init", "--quiet")
+        self.link(self.git(self.compiler.parents[1], "rev-parse", "HEAD"))
         self.head = self.commit(self.root)
         self.answer(version=("--version", ("bazel 1", 0)), shutdown=("shutdown", ("", 0)))
+
+    def link(self, commit):
+        self.git(self.root, "update-index", "--add", "--cacheinfo", "160000,{},third_party/rattle".format(commit))
 
     def assertNothingLeft(self):
         self.assertFalse(self.output.exists())
@@ -536,6 +548,22 @@ class ReleaseTest(ToolTest):
             (self.programs / "overrides").write_text(json.dumps({name: str(self.compiler.parents[1])}))
             self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.compiler.parents[1]))
             self.assertNothingLeft()
+        (self.root.parent / "real/src").mkdir(parents=True)
+        (self.root.parent / "real/src/lib.rt").symlink_to(self.root / "apps/shop/src/main.rt")
+        (self.root.parent / "real/cc").symlink_to("/usr/bin/env")
+        (self.programs / "real").write_text("")
+        (self.programs / "overrides").write_text("{}")
+        self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.root / "apps/shop/src/main.rt"))
+
+    def test_refuses_a_rattle_that_only_the_build_has(self):
+        (self.programs / "swapped").touch()
+        self.assertRefused(self.rill("verify", "shop"), "do settings for `build` or `test` alone override it?")
+
+    def test_releases_only_the_rattle_of_the_commit(self):
+        self.link(self.head)
+        self.git(self.root, "commit", "--quiet", "--message", "a")
+        self.assertRefused(self.rill("release", "shop", self.output), "has another Rattle in third_party/rattle")
+        self.assertNothingLeft()
 
     def test_takes_a_build_file_of_either_name(self):
         rules = self.root / "apps/shop/BUILD.bazel"

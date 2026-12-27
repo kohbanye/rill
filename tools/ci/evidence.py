@@ -66,6 +66,11 @@ def main():
     if len(sys.argv) != 4 or sys.argv[3] not in ("release", "rehearsal"):
         sys.exit(__doc__.split(",")[0])
     output, build_log, kind = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3]
+    try:
+        # Before any query, which could put another one there than the build had.
+        compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
+    except ValueError as reason:
+        sys.exit("::error::{}".format(reason))
     programs = sorted(said("bazel", "query", 'kind("^_binary rule", //examples/...)').splitlines())
     expected = sorted("//examples/{0}:{0}".format(folder.name) for folder in (ROOT / "examples").iterdir() if folder.is_dir())
     if programs != expected:
@@ -75,10 +80,6 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    try:
-        compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
-    except ValueError as reason:
-        sys.exit("::error::{}".format(reason))
     collect(output, build_log, kind, verdicts, {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **compiler})
 
 

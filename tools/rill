@@ -45,6 +45,7 @@ TAKEN = set(
     " record refl renaming rewrite rw sym then types variable with".split()
 )
 GRACE = 5
+SYSTEM = {Path("/usr"), Path("/etc")}
 PAUSE = 0.05
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
@@ -311,7 +312,7 @@ def run(name, arguments):
     return status if status >= 0 else 128 - status
 
 
-def verify_one(name):
+def verify_one(name, rattle):
     """The executable that a build of an application gave, and the state of the files that it is built from."""
     application(name)
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
@@ -328,11 +329,13 @@ def verify_one(name):
     events = events_of("build", program, *(rule for rule in asked('{0} except attr(tags, "manual", {0})'.format(rules)) if rule != program))
     if events is None:
         raise Refused("the build refused it, with the reason above")
+    check_rattle(rattle)
     outputs = outputs_of(program, events)
     tests = asked("tests({})".format(everything))
     results = events_of("test", *ALL_TESTS, *tests) if tests else []
     if results is None:
         raise Refused("a test failed")
+    check_rattle(rattle)
     left_out = tests_that_did_not_run(name, results)
     if left_out:
         raise Refused("these tests didn't run. Does a `mod` name their file, is their rattle_test in apps/{}, and does no attribute leave them out?\n".format(name) + "\n".join("  " + test for test in left_out))
@@ -373,7 +376,10 @@ def clone(name, commit, rattle, target):
     if outside:
         raise Refused("the commit {} has links to what isn't in it: {}".format(commit, ", ".join(outside)))
     repository, submodule = evidence.said("git", "-C", rattle, "rev-parse", "--show-toplevel"), target / "third_party/rattle"
-    cloned(repository, evidence.said("git", "-C", rattle, "rev-parse", "HEAD"), submodule)
+    pin, linked = evidence.said("git", "-C", rattle, "rev-parse", "HEAD"), evidence.said("git", "-C", target, "ls-tree", "HEAD", "third_party/rattle").split()
+    if linked[1:3] != ["commit", pin]:
+        raise Refused("the commit {} has another Rattle in third_party/rattle than the pinned {}".format(commit, pin))
+    cloned(repository, pin, submodule)
     build = submodule / rattle.relative_to(repository) / "build"
     build.mkdir(exist_ok=True)
     shutil.copy(rattle / "build/rattle", build)
@@ -391,9 +397,22 @@ def rattle_in_use():
     return (others() / "rattle+").resolve()
 
 
+def check_rattle(expected):
+    """To be called right after a build, before a query puts another Rattle there."""
+    used = (others() / "rattle+").resolve()
+    if used != expected:
+        raise Refused("Bazel used the Rattle in {} and not that in {}: do settings for `build` or `test` alone override it?".format(used, expected))
+
+
 def borrowed(place):
-    """The folders outside this one that Bazel uses as they are, such as those of a local_path_override."""
-    return sorted(str(path.resolve()) for path in others().iterdir() if Path(place).resolve() not in path.resolve().parents)
+    """What Bazel uses from outside this folder and is not of the system, such as the files of a local_path_override."""
+    allowed, found = {Path(place).resolve(), *SYSTEM}, set()
+    for repository in others().iterdir():
+        links = (Path(parent, name) for parent, folders, files in os.walk(repository) for name in folders + files)
+        for path in (repository, *filter(Path.is_symlink, links)):
+            if not allowed & {path.resolve(), *path.resolve().parents}:
+                found.add(str(path.resolve()))
+    return sorted(found)
 
 
 def pinned(rattle, root=ROOT):
@@ -415,7 +434,8 @@ def release(name, folder, rehearsal, jobs):
     output, commit = Path(folder).resolve(), committed()
     if output.exists() or not output.parent.is_dir() or ROOT in output.parents:
         raise Refused("{} has to be a new folder, outside this checkout, in one that exists".format(output))
-    rattle = rattle_in_use()
+    submodule = ROOT / "third_party/rattle/rattle"
+    rattle = submodule if not rehearsal and (submodule / "build/rattle").is_file() else rattle_in_use()
     compiler = pinned(rattle)
     stopped = watched()
     with tempfile.TemporaryDirectory(prefix=".rill-release-", dir=output.parent) as place:
@@ -455,11 +475,12 @@ def verify(name, tell=None, place=None):
         raise Refused("there is no application in apps/: `tools/rill new NAME` makes one")
     if name is not None:
         application(name)
-    compiler = pinned(rattle_in_use())
+    rattle = rattle_in_use()
+    compiler = pinned(rattle)
     built, failed = {}, []
     for each in names:
         try:
-            built[each] = verify_one(each)
+            built[each] = verify_one(each, rattle)
         except Refused as reason:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, reason), file=sys.stderr)
