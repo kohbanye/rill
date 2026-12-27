@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Makes an application with `tools/rill`, verifies it with Bazel, and breaks it. It works in apps/ of this checkout.
+"""Makes an application with `tools/rill`, runs it, verifies it with Bazel, and breaks it. It works in apps/ of this checkout.
 
-@req REQ-DX-003, REQ-DX-002
+@req REQ-DX-003, REQ-DX-002, REQ-DX-005
 """
 
 import os
 import random
 import shutil
+import signal
+import socket
 import string
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "trial" + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
 APPLICATION = ROOT / "apps" / NAME
+PATIENCE = 60
+TIME_TO_BUILD = 1800
 # With these a plain `bazel build` succeeds and leaves what an earlier one has built.
 FORGOTTEN = "build --build_tests_only --build_tag_filters=none --nobuild --norun_validations --output_groups=code\n"
 
@@ -40,10 +48,51 @@ class VerifyTest(unittest.TestCase):
         if not any(APPLICATION.parent.iterdir()):
             APPLICATION.parent.rmdir()
 
-    def test_a_new_application_verifies_until_its_code_breaks_the_rule(self):
+    def answer(self, process, port):
+        order = urllib.request.Request("http://127.0.0.1:{}/prices".format(port), b'{"price": 3, "quantity": 4}', {"Content-Type": "application/json"})
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        until = time.monotonic() + TIME_TO_BUILD
+        while True:
+            try:
+                with direct.open(order, timeout=PATIENCE) as response:
+                    return response.read()
+            except urllib.error.HTTPError:
+                raise
+            except urllib.error.URLError:
+                self.assertIsNone(process.poll())
+                self.assertLess(time.monotonic(), until)
+                time.sleep(0.1)
+
+    def test_runs_a_new_application_until_it_is_told_to_end(self):
+        self.make()
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        source = APPLICATION / "src/main.rt"
+        text = source.read_text(encoding="utf-8")
+        self.assertEqual(text.count("PORT: u16 = 8080;"), 1)
+        source.write_text(text.replace("PORT: u16 = 8080;", "PORT: u16 = {};".format(port)), encoding="utf-8")
+        said = []
+        process = subprocess.Popen([ROOT / "tools/rill", "run", NAME], stderr=subprocess.PIPE, encoding="utf-8")
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        reader = threading.Thread(target=lambda: said.extend(process.stderr), daemon=True)
+        reader.start()
+        self.assertEqual(self.answer(process, port), b'{"total":12}')
+        process.send_signal(signal.SIGINT)
+        self.assertEqual(process.wait(timeout=PATIENCE), 130)
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), PATIENCE)
+        reader.join(PATIENCE)
+        self.assertIn("NOTHING IS PROVED", "".join(said))
+
+    def make(self):
         made = rill("new", NAME)
         self.assertEqual(made.returncode, 0, made.stdout)
         self.addCleanup(self.clean_up)
+
+    def test_a_new_application_verifies_until_its_code_breaks_the_rule(self):
+        self.make()
         ignored = subprocess.run(["git", "check-ignore", "--quiet", APPLICATION / "BUILD.bazel"], cwd=ROOT)
         self.assertEqual(ignored.returncode, 1)
         verified = rill("verify", NAME)
