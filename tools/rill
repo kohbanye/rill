@@ -42,7 +42,7 @@ TAKEN = set(
 )
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
-WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default", "--build_tests_only=false")
+WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default", "--build_tests_only=false", "--remote_download_outputs=all")
 ALL_TESTS = ("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=", "--test_lang_filters=", "--test_filter=", "--flaky_test_attempts=1",
              "--runs_per_test=1")
 
@@ -121,10 +121,11 @@ def packages_of(name):
 
 
 def state_of(name, packages):
-    """A hash of these packages and all their files, and of what else is in the folder of the application."""
+    """A hash of these packages and all their files, and of what else is in the folder of the application. It has the times of the files,
+    since a build may see what is taken back before the end."""
     state = hashlib.sha256("\n".join(sorted(packages)).encode())
     for path in sorted({*policy.chosen(Path.is_file, packages=packages), *policy.files_under("apps/" + name, Path.is_file)}):
-        state.update("{}\n{}\n".format(path, hashlib.sha256(path.read_bytes()).hexdigest()).encode())
+        state.update("{}\n{}\n{}\n".format(path, path.stat().st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest()).encode())
     return state.digest()
 
 
@@ -163,11 +164,12 @@ def tests_that_did_not_run(name, events):
     """The names of tests in the sources that no log has as passed, such as those in a file that no `mod` names."""
     ran = set()
     for event in events:
+        package = event["id"].get("testResult", {}).get("label", "").split(":")[0]
         for file in event.get("testResult", {}).get("testActionOutput", []):
             if file.get("name") == "test.log":
-                ran.update(PASSED.findall(path_of(file).read_text(encoding="utf-8", errors="replace")))
+                ran.update((package, path) for path in PASSED.findall(path_of(file).read_text(encoding="utf-8", errors="replace")))
     sources = sorted(policy.files_under("apps/" + name, lambda path: path.suffix in policy.SOURCES))
-    passed, missing = Counter(path.split("::")[-1] for path in ran), []
+    passed, missing = Counter(path.split("::")[-1] for _, path in ran), []
     for source in sources:
         code = policy.code_of(source)
         names = TEST_NAME.findall(code)
@@ -181,7 +183,7 @@ def tests_that_did_not_run(name, events):
 
 
 def verify_one(name):
-    """The verified executable of an application, and the state of the files that it is built from."""
+    """The executable that a build of an application gave, and the state of the files that it is built from."""
     if (APPS / checked_name(name)).is_symlink() or not (APPS / name / "BUILD.bazel").is_file():
         raise Refused("there is no apps/{0}/BUILD.bazel: `tools/rill new {0}` makes one".format(name))
     program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
@@ -209,28 +211,33 @@ def verify_one(name):
 
     if [output.name for output in outputs] != [name]:
         raise Refused("the build gave {} and not the executable {} alone".format(", ".join(map(str, outputs)) or "nothing", name))
-    executable = outputs[0]
+    return outputs[0], state
+
+
+def problem_at_the_end(name, executable, state):
+    """What has changed since the build, or is not as it should be of itself."""
     verdict = executable.with_name(name + ".verdict")
     if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
-        raise Refused("{} is not the program that the proofs are of".format(executable))
-    return executable, state
+        return "{} is not the program that the proofs are of".format(executable)
+    return "" if state_of(name, packages_of(name)) == state else "its files changed meanwhile"
 
 
 def verify(name):
     names = applications() if name is None else [name]
     if not names:
         raise Refused("there is no application in apps/: `tools/rill new NAME` makes one")
-    verified, failed = {}, []
+    built, failed = {}, []
     for each in names:
         try:
-            verified[each] = verify_one(each)
+            built[each] = verify_one(each)
         except Refused as reason:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, reason), file=sys.stderr)
-    for each, (executable, state) in verified.items():
-        if state_of(each, packages_of(each)) != state:
+    for each, (executable, state) in built.items():
+        problem = problem_at_the_end(each, executable, state)
+        if problem:
             failed.append(each)
-            print("{} is NOT verified: its files changed meanwhile".format(each), file=sys.stderr)
+            print("{} is NOT verified: {}".format(each, problem), file=sys.stderr)
             continue
         linked = Path("bazel-bin/apps", each, each)
         shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable

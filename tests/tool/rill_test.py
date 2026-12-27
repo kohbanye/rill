@@ -26,7 +26,9 @@ for part, says, status in json.loads((here / "answers").read_text()):
             Path(report[0]).write_text(says)
             by = here / "saved-by"
             if (here / "saved").exists() and (not by.exists() or by.read_text() in sys.argv):
-                Path((here / "saved").read_text()).write_text("saved")
+                saved = Path((here / "saved").read_text())
+                before = saved.read_text() if (here / "undone").exists() else None
+                saved.write_text("saved" if before is None else before)
         elif says:
             print(says)
         sys.exit(status)
@@ -66,12 +68,12 @@ class ToolTest(unittest.TestCase):
                    {"id": {"targetCompleted": {"label": "//apps/{0}:{0}".format(name)}}, "completed": completed}]
         return "\n".join(map(json.dumps, events))
 
-    def results(self, *lines):
+    def results(self, *lines, package="//apps/shop"):
         """The events of a test whose log has these lines."""
         log = self.programs / "test.log"
         log.write_text("\n".join(lines))
         files = [{"name": "test.xml", "uri": "file:///none"}, {"name": "test.log", "uri": log.as_uri()}]
-        return json.dumps({"id": {"testResult": {"label": "//apps/shop:shop_test"}}, "testResult": {"testActionOutput": files}})
+        return json.dumps({"id": {"testResult": {"label": package + ":shop_test"}}, "testResult": {"testActionOutput": files}})
 
     def says(self, name, packages=(), tests=""):
         self.answer(**{
@@ -201,12 +203,32 @@ class VerifyTest(ToolTest):
             (application / "src/other.rt").write_text(text)
             self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/other.rt: " + name)
 
+    def test_tells_the_tests_of_two_packages_apart(self):
+        application = self.make()
+        for folder in ("one", "two"):
+            (application / folder / "src").mkdir(parents=True)
+            (application / folder / "BUILD.bazel").write_text('rattle_library(name = "a")\nrattle_test(name = "a_test", crate = ":a")\n')
+            (application / folder / "src/lib.rt").write_text("#![never_panics]\n#[test]\nfn works() {}\n")
+        packages = ["apps/shop/one", "apps/shop/two"]
+        self.says("shop", packages=packages, tests="//apps/shop/one:a_test\n//apps/shop/two:a_test")
+        results = [self.results("ok      a::works", package="//" + package) for package in packages]
+        self.fail("test", "\n".join(results), 0)
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
+        self.fail("test", "\n".join([results[0]] * 2), 0)
+        self.assertRefused(self.rill("verify", "shop"), "apps/shop/two/src/lib.rt: works")
+
     def test_refuses_files_that_change_meanwhile(self):
         application = self.make()
         (application / "new").mkdir()
         for file in ("specs/Lib.antt", "new/BUILD.bazel"):
             (self.programs / "saved").write_text(str(application / file))
             self.assertRefused(self.rill("verify", "shop"), "shop is NOT verified: its files changed meanwhile")
+
+    def test_refuses_a_change_that_is_taken_back(self):
+        application = self.make()
+        (self.programs / "saved").write_text(str(application / "specs/Lib.antt"))
+        (self.programs / "undone").touch()
+        self.assertRefused(self.rill("verify", "shop"), "its files changed meanwhile")
 
     def test_refuses_one_that_changes_while_another_is_verified(self):
         self.make("bank")

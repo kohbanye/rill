@@ -414,19 +414,31 @@ def program_problems(packages=None):
             yield "{}: `main` needs #[never_panics] (REQ-APP-004)".format(path)
 
 
+def whole_label(label, build_file):
+    """The label with its package and name, as it is meant in this build file."""
+    label = re.sub(r"^@@?(?:rill)?(?=//)", "", label)
+    if not label.startswith("//"):
+        return "//{}:{}".format(build_file.parent.relative_to(ROOT).as_posix(), label.lstrip(":"))
+    return label if ":" in label else "{}:{}".format(label, label.rsplit("/", 1)[-1])
+
+
+def crates_of(build_file, tested):
+    """The crates that a build file has, or those that it has a test of."""
+    rules = [arguments for _, arguments in rules_of(build_file) if arguments]
+    names = [rule["crate"] for rule in rules if "crate" in rule] if tested else [rule.get("name") for rule in rules if "crate" not in rule]
+    return {whole_label(name, build_file) for name in names if isinstance(name, str)}
+
+
 def test_problems(packages=None):
     """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
+    near = [file for folder in packages or ["."] for file in files_under(folder, lambda p: p.name in BUILD_FILES)]
+    tested = set().union(*(crates_of(file, True) for file in near))
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
-        package = build_file.parent.relative_to(ROOT)
-        rules = [arguments for _, arguments in rules_of(build_file) if arguments]
-        tested = {rule["crate"] for rule in rules if "crate" in rule}
-        crates = [rule.get("name") for rule in rules if "crate" not in rule]
-        by_folder = {"//{}".format(package.as_posix())} if package.name in crates else set()
-        is_tested = bool(tested & by_folder) or any(tested & {name, ":{}".format(name), "//{}:{}".format(package.as_posix(), name)} for name in crates)
-        for source in sorted(files_of(package, lambda p: p.suffix in SOURCES)):
+        is_tested = tested & crates_of(build_file, False)
+        for source in sorted(files_of(build_file.parent.relative_to(ROOT), lambda p: p.suffix in SOURCES)):
             code, path = code_of(source), source.relative_to(ROOT)
             if TEST.search(code) and not is_tested:
-                yield "{}: has a test, but {} has no rattle_test of its crate".format(path, build_file.relative_to(ROOT))
+                yield "{}: has a test, but {} or a package below has no rattle_test of its crate".format(path, build_file.relative_to(ROOT))
             if IGNORED.search(code):
                 yield "{}: `#[ignore]` leaves out a test".format(path)
 
