@@ -181,7 +181,7 @@ A handler of `rill-server` does the same with `repeat::claim`, whose steps are q
 | still runs, on another connection | ends with `StillRuns`, for a 409, and can be sent again |
 | is done, but a third with this key is just being told so, on another connection | may end with `StillRuns` too |
 | commits just as the later one begins | is told the answer at `READ COMMITTED`. At the other levels the server may refuse it with the code 40001; it ends with `Unclaimed`, for a 503, and is told the answer when it is sent again |
-| was given up with `abandon`, such as for a 503, or was rolled back | acts |
+| was given up with `abandon`, such as for a 503, or was rolled back | acts, once the server has taken the `ROLLBACK`. If the connection was lost before that, it ends with `StillRuns` until the server is done with the first one, and then acts |
 | lost the connection at its `COMMIT` | ends with `StillRuns` until the server is done with the first one. Then it is told the answer if it was committed, and else acts |
 | asked for something else | ends with `Differs`, for a 422 |
 
