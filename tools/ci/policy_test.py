@@ -249,19 +249,25 @@ class ChecksTest(WorkflowTest):
         for commands in self.must_run[self.name].values():
             for command in commands:
                 step = "        run: {}\n".format(command)
-                self.assertEqual(self.problems_after(step, step), [])
+                for same in (step, step + "  # a\n", step + "\n# a\n        # b\n"):
+                    self.assertEqual(self.problems_after(step, same), [], same)
                 named = re.search(r"      - (name: .*\n){}".format(re.escape(step)), self.text)
                 for first in ("if: false", "continue-on-error: true"):
                     self.assertNotEqual(self.problems_after(named[0], "      - {}\n        {}{}".format(first, named[1], step)), [], first)
                 for new in (
                     step + "\n        if: false\n", "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
-                    step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
+                    step + "  # a\n        if: false\n", step + "# a\n\n      # b\n        if: false\n", step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
                 ):
                     self.assertNotEqual(self.problems_after(step, new), [], new)
 
     def test_misses_the_job_that_collects_the_results(self):
+        [needs] = re.findall(r"    needs: \[.*\]\n", self.text)
+        others = re.findall(r"[\w-]+", needs)[1:]
+        for left_out in others:
+            fewer = "    needs: [{}]\n".format(", ".join(job for job in others if job != left_out))
+            self.assertNotEqual(self.problems_after(needs, fewer), [], left_out)
         for old, new in (
-            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), (", wrong-3]", "]"), ("[policy, build,", "[build,"), ("|| exit 1", "|| true"),
+            ("    if: always()\n", ""), ("    if: always()\n", "    if: success()\n"), ("|| exit 1", "|| true"),
             ("name: Verify (bazel build and test)", "name: Verify"), ("  verify:\n", "  other:\n    runs-on: ubuntu-26.04\n  verify:\n"),
             ('for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n', 'for result in $RESULTS; do [ "$result" = success ] || exit 1; done\n    continue-on-error: true\n'),
         ):
