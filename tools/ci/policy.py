@@ -28,7 +28,7 @@ PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
-CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps"}
+CHECKED_ARGUMENTS = {"proved", "proves_on_build", "unproved", "unproved_tests", "axioms", "cc_deps", "rust_deps", "tags"}
 PLAIN_ARGUMENTS = {"name", "deps", "test_deps", "crate", "size", "timeout", "visibility", "const_eval", "stack_size", "table_space"}
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
@@ -89,6 +89,8 @@ def rule_problems():
             if not is_proved or arguments.get("unproved") or arguments.get("unproved_tests"):
                 if package not in POLICY["unproved_allowed"]:
                     yield "{}: skips proofs (REQ-VER-003)".format(location)
+            if arguments.get("tags") and package not in POLICY["left_out_allowed"]:
+                yield "{}: has tags, which can leave it out of `bazel build //...` (REQ-VER-003)".format(location)
             for axiom in arguments.get("axioms", []):
                 if axiom not in POLICY["axioms_allowed"]:
                     yield "{}: axiom {} is not allowed (REQ-VER-004)".format(location, axiom)
