@@ -188,7 +188,7 @@ class PolicyTest(unittest.TestCase):
         with mock.patch.dict(POLICY, without_contract=listed):
             self.check(
                 policy.contract_problems, "packages/low/src/a.rt",
-                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
+                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "impl<B, C: Fn(D<B>) -> B> A<B, C> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
                 failing=["", "impl A {\n    pub fn a() ensures { x } {}\n}", "impl A {\n    pub fn a() {}\n    pub fn b() {}\n}",
                          "impl A {\n    pub fn a() {}\n}\nmod b {\n    impl A {\n        pub fn a() {}\n    }\n}"],
             )

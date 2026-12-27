@@ -27,6 +27,7 @@ pub trait Handle<J, Question, Told>: Drop {
     ghost moves: { Self → List (List ℕ) → Moves J Question Told };
     ghost waits: { Self → List (List ℕ) → Awaits Question Told Self-Waiting };
     ghost reads: { ℕ };
+    ghost tells: { specs.Telling } = { specs.tells_nothing };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Handle.reads };
@@ -50,9 +51,13 @@ pub trait Handle<J, Question, Told>: Drop {
                   (before ++ [ (question, told) ]) result journal.old journal.new
         };
 
-    /// Tells OpenAPI what the handler reads. By default it tells nothing.
+    /// Tells OpenAPI what the handler reads. By default it tells nothing. `tells` says what it adds to the
+    /// description.
     /// @req REQ-WEB-015
-    fn describe(out: &mut Description) {}
+    fn describe(out: &mut Description)
+        ensures { tells out.old out.new }
+        ensures writable { specs.IsWritable out.old → specs.IsWritable out.new }
+    {}
 }
 
 /// A table of routes, tried in order, as `rill_web::Routes`. `waits` says what the table keeps while a question is open, given
@@ -62,6 +67,7 @@ pub trait Routes<J, Question, Told>: Drop {
     type Waiting: Drop;
 
     ghost table: { Self → specs.MovesTable J Question Told };
+    ghost tells: { Self → List specs.Telling };
     ghost waits: { Self → (method : List ℕ) → (path : List (List ℕ)) → Awaits Question Told Self-Waiting };
 
     fn begin(
@@ -95,7 +101,7 @@ pub trait Routes<J, Question, Told>: Drop {
     fn describe(&self, out: &mut Vec<Endpoint>)
         ensures {
             (endpoints : List specs.Endpoint) × (out.new ≡ out.old ++ endpoints)
-              × specs.Describes (specs.routes_of (Self-Routes.table self.now)) endpoints
+              × specs.Describes (specs.routes_of (Self-Routes.table self.now)) (Self-Routes.tells self.now) endpoints
         };
 }
 
@@ -103,6 +109,7 @@ impl<J, Question, Told> Routes<J, Question, Told> for End {
     type Waiting = ();
 
     ghost table = { λ _. [] };
+    ghost tells = { λ _. [] };
     ghost waits = { λ _ _ _ _ _ _ _. ⊥ };
 
     fn begin(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Step<Question, ()>> {
@@ -209,6 +216,7 @@ impl<J, Question, Told, H: Handle<J, Question, Told>, Next: Routes<J, Question, 
             λ captures. H-Handle.moves route.2 (take (specs.taken_count H-Handle.reads) captures))
             ∷ Next-Routes.table route.3
     };
+    ghost tells = { λ route. H-Handle.tells ∷ Next-Routes.tells route.3 };
     ghost waits = {
         λ route method path. specs.placed (specs.same route.0 method && specs.matches route.1 path)
           (H-Handle.waits route.2 (take (specs.taken_count H-Handle.reads) (specs.captured route.1 path)))
@@ -303,7 +311,7 @@ impl<J, Question, Told, T: Routes<J, Question, Told>> Router<J, Question, Told, 
         requires title { specs.is_json_text title.now ≡ true }
         requires version { specs.is_json_text version.now ≡ true }
         ensures {
-            (endpoints : List specs.Endpoint) × specs.Describes (specs.routes_of (T-Routes.table self.now)) endpoints
+            (endpoints : List specs.Endpoint) × specs.Describes (specs.routes_of (T-Routes.table self.now)) (T-Routes.tells self.now) endpoints
               × (result ≡ specs.openapi title.now version.now endpoints)
         }
     {
@@ -371,6 +379,7 @@ impl<J, Question, Told, H: crate::router::Handle<J>> Handle<J, Question, Told> f
     ghost moves = { λ handler captures. specs.at_once (H-Handle.acts handler captures) };
     ghost waits = { λ _ _ _ _ _ _. ⊥ };
     ghost reads = { H-Handle.reads };
+    ghost tells = { H-Handle.tells };
 
     fn reads() -> usize {
         H::reads()
@@ -401,7 +410,7 @@ pub enum Turn<Question, Waiting, Output> {
 /// that it has asked so far and what it was told. `waits` says what it keeps while a question is open.
 /// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007, REQ-WEB-008
 pub trait Ask<J, Question, Told>: Drop {
-    type Input: Extract;
+    type Input: Drop;
     type Output: IntoReply;
     type Waiting: Drop;
 
@@ -444,25 +453,26 @@ impl<H> Model for Asking<H> {
     ghost Asking = { λ handler. handler };
 }
 
-impl<J, Question, Told, H: Ask<J, Question, Told>> Handle<J, Question, Told> for Asking<H> {
+impl<J, Question, Told, I: Extract, H: Ask<J, Question, Told, Input = I>> Handle<J, Question, Told> for Asking<H> {
     type Waiting = H::Waiting;
 
-    ghost reads = { H-Input-Extract.taken };
+    ghost reads = { I-Extract.taken };
+    ghost tells = { I-Extract.tells 0 };
     ghost moves = {
-        λ handler. specs.asking_moves H-Input-Extract.taken H-Input-Extract.extracts H-Output-IntoReply.exists
+        λ handler. specs.asking_moves I-Extract.taken I-Extract.extracts H-Output-IntoReply.exists
           H-Output-IntoReply.reply_of (H-Ask.poses handler) (H-Ask.outputs handler)
     };
     ghost waits = {
-        λ handler. specs.asking_waits H-Input-Extract.taken H-Input-Extract.extracts (H-Ask.waits handler)
+        λ handler. specs.asking_waits I-Extract.taken I-Extract.extracts (H-Ask.waits handler)
     };
 
     fn reads() -> usize {
-        H::Input::taken()
+        I::taken()
     }
 
     fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, H::Waiting> {
-        let (own, _) = split_captures(captures, H::Input::taken());
-        match H::Input::extract(own, request) {
+        let (own, _) = split_captures(captures, I::taken());
+        match I::extract(own, request) {
             Err(rejection) => Step::Replies(rejection),
             Ok(input) => step(self.0.begin(journal, input, request)),
         }
@@ -473,7 +483,7 @@ impl<J, Question, Told, H: Ask<J, Question, Told>> Handle<J, Question, Told> for
     }
 
     fn describe(out: &mut Description) {
-        H::Input::describe(0, out);
+        I::describe(0, out);
     }
 }
 
@@ -503,6 +513,7 @@ pub trait Protected<J, Question, Told>: Drop {
     ghost relies: { Self → Self-Access → Type 0 } = { λ _ _. ⊤ };
     ghost operation: { Self → Self-Access-Operation };
     ghost reads: { ℕ };
+    ghost tells: { specs.Telling } = { specs.tells_nothing };
     ghost moves: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → Moves J Question Told };
     ghost waits: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → Awaits Question Told Self-Waiting };
 
@@ -560,9 +571,13 @@ pub trait Protected<J, Question, Told>: Drop {
         }
         ensures uncached { specs.gives_uncached result };
 
-    /// Tells OpenAPI what the handler reads. By default it tells nothing.
+    /// Tells OpenAPI what the handler reads. By default it tells nothing. `tells` says what it adds to the
+    /// description.
     /// @req REQ-WEB-015
-    fn describe(out: &mut Description) {}
+    fn describe(out: &mut Description)
+        ensures { tells out.old out.new }
+        ensures writable { specs.IsWritable out.old → specs.IsWritable out.new }
+    {}
 }
 
 /// A protected handler behind its access control, as `rill_web::Guard`: 401 with the challenge if no principal is authenticated,
@@ -597,6 +612,7 @@ impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Tol
     type Waiting = H::Waiting;
 
     ghost reads = { H-Protected.reads };
+    ghost tells = { H-Protected.tells };
     ghost moves = {
         λ guard captures.
           specs.guarded_moves (H-Access-Access.authenticated guard.0)
