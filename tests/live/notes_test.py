@@ -226,6 +226,7 @@ class NotesTest(unittest.TestCase):
                     self.assertEqual(other.ask(HEALTH).status, 200)
                 with server.connect() as late:
                     self.assertEqual(late.ask(HEALTH).status, 200)
+                self.assertEqual(server.waiting_sockets(), [])
                 self.assertEqual(select.select([slow.socket, queued.socket], [], [], 0)[0], [])
                 self.wait_for_blocked(1)
             self.assertEqual(slow.response(), ADDED)
