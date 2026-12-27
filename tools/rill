@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Makes a Rill application in apps/, runs it while you write it, verifies it, and builds a release of it.
 
+If this checkout is a submodule of another repository, as `new --repository` makes it, apps/ is there and not here.
+
 An application is a folder of your own files. Git shows it like any other new folder, and nothing here ignores or commits it.
 
 @req REQ-DX-003
 """
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -29,7 +32,22 @@ sys.dont_write_bytecode = True
 import evidence  # noqa: E402
 import policy  # noqa: E402
 
-APPS = ROOT / "apps"
+
+
+def repository():
+    """The repository that the applications are in: the one of which this checkout is a submodule, or else this one."""
+    try:
+        asked = subprocess.run(["git", "-C", ROOT, "rev-parse", "--show-superproject-working-tree"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return ROOT
+    above = os.fsdecode(asked.stdout.rstrip(b"\n"))
+    return Path(above).resolve() if above and Path(above, "MODULE.bazel").is_file() else ROOT
+
+
+HOME = repository()
+IS_APART = HOME != ROOT
+HERE = os.path.relpath(ROOT, HOME)
+APPS = HOME / "apps"
 TEMPLATE = ROOT / "templates/service"
 # A test that writes to its output may leave its last line open.
 PASSED = re.compile(r"ok {6}(\S+)$", re.M)
@@ -48,6 +66,11 @@ GRACE = 5
 SYSTEM = {Path("/usr"), Path("/etc")}
 JDK_OF_THE_SYSTEM = "local_jdk"
 RATTLE = "third_party/rattle"
+RILL = "rill"
+SOURCE = "https://github.com/kohbanye/rill.git"
+OVERRIDE = "--override_module=rattle="
+# As a query names it, and in its canonical form.
+OF_RILL = re.compile(r"@rill//|@@rill\+//")
 PAUSE = 0.05
 MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
 # These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
@@ -68,7 +91,23 @@ class Refused(Exception):
     pass
 
 
-def bazel(*arguments, at=ROOT, **options):
+# The exceptions in policy.json are for files of Rill.
+IN_HOME = (HOME, dict(policy.POLICY, unproved_allowed={}, left_out_allowed={}, without_contract={}) if IS_APART else policy.POLICY)
+OF_ROOT = (policy.ROOT, policy.POLICY)
+policy.ROOT, policy.POLICY = IN_HOME
+
+
+@contextlib.contextmanager
+def rules_of_rill():
+    """Has policy.py look at this checkout, and not at the repository of the applications."""
+    policy.ROOT, policy.POLICY = OF_ROOT
+    try:
+        yield
+    finally:
+        policy.ROOT, policy.POLICY = IN_HOME
+
+
+def bazel(*arguments, at=HOME, **options):
     try:
         return subprocess.run(["bazel", *STARTUP, *arguments], cwd=at, encoding="utf-8", **options)
     except FileNotFoundError:
@@ -96,9 +135,10 @@ def renamed(text, name):
     return re.sub(r'^(    name = )"service",$', r'\1"{}",'.format(name), text, flags=re.M)
 
 
-def new(name):
-    target = APPS / checked_name(name)
-    if APPS.is_symlink():
+def make(name, apps, is_apart):
+    """Copies the template to a new folder in `apps`, which is in this checkout or in a repository apart from it."""
+    target = apps / checked_name(name)
+    if apps.is_symlink():
         raise Refused("apps is a link to another folder, and has to be one of this checkout")
     if target.is_symlink() or target.exists():
         raise Refused("apps/{} exists already".format(name))
@@ -111,12 +151,75 @@ def new(name):
         for path, text in texts.items():
             file = target / path
             file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_text(renamed(text, name), encoding="utf-8")
+            text = renamed(text, name)
+            file.write_text(text.replace('"//packages/', '"@rill//packages/') if is_apart and path.name in policy.BUILD_FILES else text, encoding="utf-8")
     except BaseException:
         shutil.rmtree(target)
         raise
+
+
+def new(name):
+    make(name, APPS, IS_APART)
     print("apps/{0} is a server that answers POST /prices, to change into yours. docs/handlers.md explains its files.".format(name))
     print("Next: tools/rill verify {}".format(name))
+
+
+def replaced(text, *changes):
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise Refused("MODULE.bazel of this checkout has {!r} {} times and not once".format(old, text.count(old)))
+        text = text.replace(old, new)
+    return text
+
+
+def settings():
+    """The user.bazelrc of this checkout, which also names its Rattle if the compiler is built there, since that takes hours."""
+    file, rattle = ROOT / "user.bazelrc", ROOT / RATTLE / "rattle"
+    text = file.read_text(encoding="utf-8") if file.is_file() else ""
+    if OVERRIDE not in text and (rattle / "build/rattle").is_file():
+        text += "{}common {}{}\n".format("\n" if text and not text.endswith("\n") else "", OVERRIDE, rattle)
+    return text
+
+
+def new_repository(name, folder):
+    checked_name(name)
+    target = Path(folder).resolve()
+    if target.exists() or not target.parent.is_dir() or {ROOT, HOME} & set(target.parents):
+        raise Refused("{} has to be a new folder, outside this checkout, in one that exists".format(target))
+    commit, mine = evidence.said("git", "rev-parse", "HEAD"), settings()
+    module = replaced(
+        (ROOT / "MODULE.bazel").read_text(encoding="utf-8"),
+        ('module(name = "rill")\n', 'module(name = "application")\n\nbazel_dep(name = "rill")\nlocal_path_override(\n    module_name = "rill",\n    path = "{}",\n)\n'.format(RILL)),
+        ('path = "{}/'.format(RATTLE), 'path = "{}/{}/'.format(RILL, RATTLE)),
+    )
+    texts = {
+        "MODULE.bazel": module, ".bazelrc": (ROOT / ".bazelrc").read_text(encoding="utf-8"), ".bazelversion": (ROOT / ".bazelversion").read_text(encoding="utf-8"),
+        ".bazelignore": RILL + "\n", ".gitignore": "/bazel-*\n/user.bazelrc\n",
+        ".gitmodules": '[submodule "{0}"]\n\tpath = {0}\n\turl = {1}\n'.format(RILL, SOURCE), **({"user.bazelrc": mine} if mine else {}),
+    }
+    target.mkdir()
+    try:
+        for path, text in texts.items():
+            # The settings of a machine may hold what is for its user alone.
+            (target / path).touch(mode=0o600 if path == "user.bazelrc" else 0o666)
+            (target / path).write_text(text, encoding="utf-8")
+        make(name, target / "apps", True)
+        for folder in (target, target / RILL):
+            evidence.said("git", "init", "--quiet", folder)
+        # Unlike a clone, it brings no other branches of this checkout.
+        evidence.said("git", "-C", target / RILL, "fetch", "--quiet", "--update-shallow", ROOT, "HEAD")
+        evidence.said("git", "-c", "core.hooksPath=/dev/null", "-C", target / RILL, "checkout", "--quiet", "--detach", commit)
+        evidence.said("git", "-C", target / RILL, "remote", "add", "origin", SOURCE)
+        evidence.said("git", "-C", target, "update-index", "--add", "--cacheinfo", "160000,{},{}".format(commit, RILL))
+        evidence.said("git", "-C", target, "submodule", "--quiet", "init")
+    except BaseException:
+        shutil.rmtree(target)
+        raise
+    print("{0} is a Git repository with apps/{1}, a server that answers POST /prices, to change into yours, and with Rill at {2} as its submodule {3}.".format(target, name, commit[:12], RILL))
+    if OVERRIDE not in mine:
+        print("It has no compiler yet: see Setup in {}/docs/development.md".format(RILL))
+    print("Next, from there: {}/tools/rill verify {}".format(RILL, name))
+    print("Then commit all files, with the MODULE.bazel.lock that Bazel makes.")
 
 
 def applications():
@@ -124,24 +227,43 @@ def applications():
 
 
 def problems_of(name, packages):
-    """What policy.py wouldn't accept in the application, or in anything of this checkout that it is built from."""
-    folders = {file.parent.relative_to(ROOT).as_posix() for file in policy.files_under("apps/" + name, lambda path: path.name in policy.BUILD_FILES)}
+    """What policy.py wouldn't accept in the application, or in anything of its repository and of this checkout that it is built from."""
+    packages, of_rill = split(packages)
+    folders = {file.parent.relative_to(HOME).as_posix() for file in policy.files_under("apps/" + name, lambda path: path.name in policy.BUILD_FILES)}
     left_out = ["{}: is left out by the settings of Bazel, such as --deleted_packages or .bazelignore".format(folder) for folder in sorted(folders - set(packages))]
-    checks = (policy.link_problems, policy.rule_problems, policy.source_problems, policy.library_problems, policy.contract_problems, policy.program_problems,
-              policy.layer_problems, policy.test_problems)
-    return left_out + [problem for find in checks for problem in find(packages)]
+    checks = [policy.link_problems, policy.rule_problems, policy.source_problems, policy.library_problems, policy.contract_problems, policy.program_problems,
+              policy.test_problems]
+    found = [problem for find in checks + [policy.layer_problems] * (not IS_APART) for problem in find(packages)]
+    if IS_APART:
+        with rules_of_rill():
+            found += ["{}/{}".format(HERE, problem) for find in checks + [policy.layer_problems] for problem in find(of_rill)]
+    return left_out + found
+
+
+def split(packages):
+    """Those of the repository of the applications, and those of this checkout if it is another."""
+    own, others = [package for package in packages if not package.startswith("@")], [package for package in packages if package.startswith("@")]
+    unknown = [package for package in others if not (IS_APART and OF_RILL.match(package))]
+    if unknown:
+        raise Refused("it can't tell where these packages are: {}".format(", ".join(unknown)))
+    return own, [OF_RILL.sub("", package, count=1) for package in others]
 
 
 def packages_of(name):
-    """The packages of an application, and those of this checkout that it is built from."""
-    return asked('filter("^//", deps(//apps/{}/...:*))'.format(name), "--output=package")
+    """The packages of an application, and those of its repository and of this checkout that it is built from."""
+    return asked('filter("^(@@rill[+])?//", deps(//apps/{}/...:*))'.format(name), "--output=package")
 
 
 def state_of(name, packages):
     """A hash of these packages and all their files, and of what else is in the folder of the application. It has the times at which
     the files changed, since a build may see what is taken back before the end."""
     state = hashlib.sha256("\n".join(sorted(packages)).encode())
-    for path in sorted({*policy.chosen(Path.is_file, packages=packages), *policy.files_under("apps/" + name, Path.is_file)}):
+    own, of_rill = split(packages)
+    files = {*policy.chosen(Path.is_file, packages=own), *policy.files_under("apps/" + name, Path.is_file)}
+    if IS_APART:
+        with rules_of_rill():
+            files.update(policy.chosen(Path.is_file, packages=of_rill))
+    for path in sorted(files):
         state.update("{}\n{}\n{}\n".format(path, path.stat().st_ctime_ns, hashlib.sha256(path.read_bytes()).hexdigest()).encode())
     return state.digest()
 
@@ -197,11 +319,11 @@ def tests_that_did_not_run(name, events):
     for source in sources:
         names = policy.tests_of(policy.code_of(source))
         if None in names:
-            missing.append("{}: one whose name this can't read".format(source.relative_to(ROOT)))
+            missing.append("{}: one whose name this can't read".format(source.relative_to(HOME)))
         for test in filter(None, names):
             passed[test] -= 1
             if passed[test] < 0:
-                missing.append("{}: {}".format(source.relative_to(ROOT), test))
+                missing.append("{}: {}".format(source.relative_to(HOME), test))
     return missing
 
 
@@ -331,14 +453,14 @@ def verify_one(name, rattle):
     events = events_of("build", program, *(rule for rule in asked('{0} except attr(tags, "manual", {0})'.format(rules)) if rule != program))
     if events is None:
         raise Refused("the build refused it, with the reason above")
-    check_rattle(rattle)
+    check_used(rattle)
     outputs = outputs_of(program, events)
     made = hash_of(outputs[0]) if outputs else None
     tests = asked("tests({})".format(everything))
     results = events_of("test", *ALL_TESTS, *tests) if tests else []
     if results is None:
         raise Refused("a test failed")
-    check_rattle(rattle)
+    check_used(rattle)
     passed = {event["id"]["testResult"]["label"] for event in results if event.get("testResult", {}).get("status") == "PASSED"}
     if not passed >= set(tests):
         raise Refused("Bazel doesn't report that these tests passed: {}".format(", ".join(sorted(set(tests) - passed))))
@@ -364,11 +486,11 @@ def problem_at_the_end(name, executable, made, state):
 
 
 def committed():
-    """The commit that the files of this checkout are those of."""
-    changes = evidence.said("git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").splitlines()
+    """The commit that the files of the repository are those of."""
+    changes = evidence.said("git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", at=HOME).splitlines()
     if changes:
         raise Refused("a release is of a commit, and these files are not as in the last one:\n" + "\n".join("  " + change for change in changes))
-    return evidence.said("git", "rev-parse", "HEAD")
+    return evidence.said("git", "rev-parse", "HEAD", at=HOME)
 
 
 def cloned(repository, commit, target):
@@ -398,28 +520,38 @@ def check_settings(source):
         raise Refused("a release takes the settings of Bazel from .bazelrc alone, and that imports others: {}".format(", ".join(others)))
 
 
-def clone(name, commit, rattle, target):
-    """Clones this checkout and its Rattle, with nothing that Git doesn't know but the compiler, and returns what evidence says of that Rattle."""
-    cloned(ROOT, commit, target)
-    if not policy.is_package(target / "apps" / name):
-        raise Refused("the commit {} has no apps/{}: does Git ignore it?".format(commit, name))
+def checked_clone(repository, commit, target, submodule, pin):
+    """Clones a commit, which may have links only to what is in it, and only this submodule, at this commit."""
+    cloned(repository, commit, target)
     files = [line.split("\t", 1) for line in evidence.said("git", "-C", target, "ls-files", "--stage", "-z").split("\0") if line]
-    submodules = [path for about, path in files if about.startswith("160000") and path != RATTLE]
-    if submodules:
-        raise Refused("a release holds no other submodules than {}: {}".format(RATTLE, ", ".join(submodules)))
+    submodules = {path: about.split()[1] for about, path in files if about.startswith("160000")}
+    if set(submodules) - {submodule}:
+        raise Refused("a release holds no other submodules than {}: {}".format(submodule, ", ".join(sorted(set(submodules) - {submodule}))))
+    if submodules.get(submodule) != pin:
+        raise Refused("the commit {} has another commit in {} than {}, which is in use".format(commit, submodule, pin))
     links = [path for about, path in files if about.startswith("120000")]
     outside = [link for link in links if target.resolve() not in (target / link).resolve().parents]
     if outside:
         raise Refused("the commit {} has links to what isn't in it: {}".format(commit, ", ".join(outside)))
-    repository, submodule = evidence.said("git", "-C", rattle, "rev-parse", "--show-toplevel"), target / RATTLE
-    pin, linked = evidence.said("git", "-C", rattle, "rev-parse", "HEAD"), evidence.said("git", "-C", target, "ls-tree", "HEAD", RATTLE).split()
-    if linked[1:3] != ["commit", pin]:
-        raise Refused("the commit {} has another Rattle in {} than the pinned {}".format(commit, RATTLE, pin))
-    cloned(repository, pin, submodule)
-    build = submodule / rattle.relative_to(repository) / "build"
+
+
+def clone(name, commit, rattle, target):
+    """Clones the repository, this checkout and its Rattle, with nothing that Git doesn't know but the compiler, and returns what evidence says of that Rattle."""
+    of_rill = target / HERE
+    of_rattle, pin = Path(evidence.said("git", "-C", rattle, "rev-parse", "--show-toplevel")), evidence.said("git", "-C", rattle, "rev-parse", "HEAD")
+    if IS_APART:
+        here = evidence.said("git", "rev-parse", "HEAD")
+        checked_clone(HOME, commit, target, HERE, here)
+        checked_clone(ROOT, here, of_rill, RATTLE, pin)
+    else:
+        checked_clone(ROOT, commit, target, RATTLE, pin)
+    if not policy.is_package(target / "apps" / name):
+        raise Refused("the commit {} has no apps/{}: does Git ignore it?".format(commit, name))
+    cloned(of_rattle, pin, of_rill / RATTLE)
+    build = of_rill / RATTLE / rattle.relative_to(of_rattle) / "build"
     build.mkdir(exist_ok=True)
     shutil.copy(rattle / "build/rattle", build)
-    return pinned(build.parent, target)
+    return pinned(build.parent, of_rill)
 
 
 def others():
@@ -433,11 +565,12 @@ def rattle_in_use():
     return (others() / "rattle+").resolve()
 
 
-def check_rattle(expected):
-    """To be called right after a build, before a query puts another Rattle there."""
-    used = (others() / "rattle+").resolve()
-    if used != expected:
-        raise Refused("Bazel used the Rattle in {} and not that in {}: do settings for `build` or `test` alone override it?".format(used, expected))
+def check_used(rattle):
+    """Whether Bazel used this Rattle and this checkout. To be called right after a build, before a query puts others there."""
+    for name, expected in {"rattle+": rattle, **({"rill+": ROOT} if IS_APART else {})}.items():
+        used = (others() / name).resolve()
+        if used != expected:
+            raise Refused("Bazel used the {} in {} and not that in {}: do settings for `build` or `test` alone override it?".format(name.rstrip("+").capitalize(), used, expected))
 
 
 def borrowed(place):
@@ -469,14 +602,14 @@ def alone(place):
 def release(name, folder, rehearsal, jobs):
     application(name)
     output, commit = Path(folder).resolve(), committed()
-    if output.exists() or not output.parent.is_dir() or ROOT in output.parents:
+    if output.exists() or not output.parent.is_dir() or {ROOT, HOME} & set(output.parents):
         raise Refused("{} has to be a new folder, outside this checkout, in one that exists".format(output))
     submodule = ROOT / RATTLE / "rattle"
     rattle = submodule if not rehearsal and (submodule / "build/rattle").is_file() else rattle_in_use()
     compiler = pinned(rattle)
     stopped = watched()
     with tempfile.TemporaryDirectory(prefix=".rill-release-", dir=output.parent) as place:
-        source, log, told_by_verify, options = ROOT, Path(place, "build.log"), Path(place, "told"), ["--jobs={}".format(jobs)] if jobs else []
+        source, log, told_by_verify, options = HOME, Path(place, "build.log"), Path(place, "told"), ["--jobs={}".format(jobs)] if jobs else []
         if not rehearsal:
             source, options = Path(place, "source"), ["--alone", place, *options]
             plain_git()
@@ -488,7 +621,7 @@ def release(name, folder, rehearsal, jobs):
                 raise Refused("a release needs Bazel {}, and this is {}: Bazelisk takes the right one".format(wanted, used))
         try:
             with log.open("wb") as file:
-                status = finished([source / "tools/rill", "verify", name, "--tell", told_by_verify, *options], stopped, file)
+                status = finished([source / HERE / "tools/rill", "verify", name, "--tell", told_by_verify, *options], stopped, file)
             if stopped:
                 return 128 + stopped[0]
             if status:
@@ -499,7 +632,8 @@ def release(name, folder, rehearsal, jobs):
             if changes:
                 raise Refused("the build changed files of the commit, as Bazel does if MODULE.bazel.lock isn't up to date:\n" + changes)
             told = json.loads(told_by_verify.read_text(encoding="utf-8"))
-            about = {"built": "//apps/{}/...".format(name), "tests_passed": " ".join(told["tests"]) or "none, since there are none", "executables_here": "//apps/{0}:{0}".format(name), "rill_commit": commit, **compiler}
+            commits = {"application_commit": commit, "rill_commit": evidence.said("git", "rev-parse", "HEAD", at=source / HERE)} if IS_APART else {"rill_commit": commit}
+            about = {"built": "//apps/{}/...".format(name), "tests_passed": " ".join(told["tests"]) or "none, since there are none", "executables_here": "//apps/{0}:{0}".format(name), **commits, **compiler}
             verdict = Path(told["executable"]).with_name(name + ".verdict")
             collected = Path(place, "evidence")
             evidence.collect(collected, log, "rehearsal" if rehearsal else "release", {name: verdict}, about, source)
@@ -546,7 +680,7 @@ def verify(name, tell=None, place=None):
         if tell:
             Path(tell).write_text(json.dumps({"executable": str(executable), "sha256": made, "tests": tests}), encoding="utf-8")
         linked = Path("bazel-bin/apps", each, each)
-        shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
+        shown = linked if (HOME / linked).resolve() == executable.resolve() else executable
         print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
         print("Whether that is what you want is yours to read. docs/trust-model.md says what a proof rests on.")
     if len(names) > 1:
@@ -565,6 +699,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     of_new = commands.add_parser("new", help="make apps/NAME from templates/service, a server that verifies as it is")
     of_new.add_argument("name", metavar="NAME", help="lower-case letters")
+    of_new.add_argument("--repository", metavar="FOLDER", help="make a Git repository there, outside this checkout, with apps/NAME in it and this commit of Rill as its submodule")
     of_verify = commands.add_parser("verify", help="check the rules, sources, proofs and tests of one application, or of all in apps/",
                                     description="Checks the rules, sources, proofs and tests of one application, or of all in apps/. It finds mistakes."
                                     " It isn't made to withstand someone who sets out to deceive it.")
@@ -593,7 +728,7 @@ def main():
             if arguments.alone:
                 alone(arguments.alone)
             return verify(arguments.name, arguments.tell, arguments.alone)
-        return new(arguments.name)
+        return new_repository(arguments.name, arguments.repository) if arguments.repository else new(arguments.name)
     except (Refused, subprocess.CalledProcessError) as reason:
         print("rill: {}".format(reason), file=sys.stderr)
         return 1

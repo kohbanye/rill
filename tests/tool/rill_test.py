@@ -41,7 +41,7 @@ for part, says, status in json.loads((here / "answers").read_text()):
                 there = here.parent / "base/external/rattle+"
                 there.rename(there.with_name("before"))
                 there.symlink_to("before/build")
-            checkout = here.parent / "rill"
+            checkout = here.parent / ("own" if (here.parent / "own").exists() else "rill")
             if Path.cwd() != checkout and (checkout / "out").exists():
                 shutil.copytree(checkout / "out", "out", dirs_exist_ok=True)
                 for program in filter(Path.is_file, Path("out").rglob("*")):
@@ -50,6 +50,8 @@ for part, says, status in json.loads((here / "answers").read_text()):
             Path(report[0]).write_text(says)
             if (here / "locks").exists():
                 Path("MODULE.bazel.lock").write_text("new")
+            if (here / "moves").exists():
+                os.system("git -C '{}' -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty --message b".format((here / "moves").read_text()))
             if (here / "keep").exists():
                 shutil.copy("apps/shop/src/main.rt", here / "kept")
             (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
@@ -74,6 +76,7 @@ class ToolTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name, "rill")
+        self.tool = self.root / "tools/rill"
         self.programs = Path(folder.name, "programs")
         self.programs.mkdir()
         for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
@@ -152,7 +155,7 @@ class ToolTest(unittest.TestCase):
     def rill(self, *arguments, path=None):
         environment = dict(os.environ, PATH=path or "{}:{}".format(self.programs, os.environ["PATH"]))
         environment.pop("GITHUB_ACTIONS", None)
-        return subprocess.run([self.root / "tools/rill", *arguments], cwd="/", env=environment, capture_output=True, encoding="utf-8")
+        return subprocess.run([self.tool, *arguments], cwd="/", env=environment, capture_output=True, encoding="utf-8")
 
     def assertRefused(self, done, reason):
         self.assertEqual(done.returncode, 1, done)
@@ -684,7 +687,7 @@ class ReleaseTest(ToolTest):
     def test_releases_only_the_rattle_of_the_commit(self):
         self.link(self.head)
         self.git(self.root, "commit", "--quiet", "--message", "a")
-        self.assertRefused(self.rill("release", "shop", self.output), "has another Rattle in third_party/rattle")
+        self.assertRefused(self.rill("release", "shop", self.output), "has another commit in third_party/rattle")
         self.assertNothingLeft()
 
     def test_takes_a_build_file_of_either_name(self):
@@ -704,6 +707,140 @@ class ReleaseTest(ToolTest):
         for folder in (self.output, self.root / "shop-1", self.root.parent / "none/shop-1"):
             self.assertRefused(self.rill("release", "shop", folder), "has to be a new folder")
         self.assertEqual(list(self.output.iterdir()), [])
+
+
+class RepositoryTest(ToolTest):
+    """An application in a repository of its own, which has Rill as a submodule."""
+
+    def setUp(self):
+        super().setUp()
+        self.of_rill, self.output = self.root, self.root.parent / "shop-1"
+        for name in ("MODULE.bazel", ".bazelrc", ".bazelversion"):
+            shutil.copy(ROOT / name, self.of_rill / name)
+        (self.of_rill / ".gitignore").write_text("/user.bazelrc\n")
+        (self.of_rill / "user.bazelrc").write_text("build --jobs=4")
+        (self.of_rill / "user.bazelrc").chmod(0o600)
+        (self.of_rill / "packages/web/src").mkdir(parents=True)
+        (self.of_rill / "packages/web/src/lib.rt").write_text("#![never_panics]\n")
+        (self.of_rill / "packages/web/BUILD.bazel").write_text("")
+        self.git(self.of_rill, "init", "--quiet")
+        self.git(self.of_rill, "update-index", "--add", "--cacheinfo", "160000,{},third_party/rattle".format(self.git(self.compiler.parents[1], "rev-parse", "HEAD")))
+        (self.of_rill / "third_party/rattle").mkdir(parents=True)
+        self.commit(self.of_rill)
+        self.git(self.of_rill, "branch", "another")
+        self.root = self.root.parent / "own"
+
+    def make(self, name="shop"):
+        made = self.rill("new", name, "--repository", self.root)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.tool = self.root / "rill/tools/rill"
+        executable = self.says(name, packages=["@rill//packages/web"])
+        executable.parent.mkdir(parents=True)
+        for path in (executable, executable.with_name(name + ".verdict")):
+            path.write_text("a program")
+        with (self.root / ".gitignore").open("a") as ignored:
+            ignored.write("/out\n")
+        (self.compiler.parents[2] / "rill+").symlink_to(self.root / "rill")
+        (self.programs / "overrides").write_text(json.dumps({"rattle+": "rill/third_party/rattle", "rill+": "rill"}))
+        (self.root / "rill/third_party/rattle").mkdir(parents=True, exist_ok=True)
+        self.answer(version=("--version", ("bazel " + (ROOT / ".bazelversion").read_text().strip(), 0)), shutdown=("shutdown", ("", 0)))
+        return self.root / "apps" / name
+
+    def test_makes_a_repository_with_this_commit_as_its_submodule(self):
+        application = self.make()
+        self.assertEqual((self.root / "user.bazelrc").read_text(), "build --jobs=4")
+        self.assertEqual((self.root / "user.bazelrc").stat().st_mode & 0o777, 0o600)
+        self.assertIn(self.git(self.of_rill, "rev-parse", "HEAD"), self.git(self.root, "submodule", "status"))
+        self.assertEqual(self.git(self.root / "rill", "branch", "--all", "--format=%(refname)").split("\n")[1:], [])
+        self.assertIn('"@rill//packages/web:rill_web"', (application / "BUILD.bazel").read_text())
+        self.assertNotIn('"//packages', (application / "BUILD.bazel").read_text())
+        module = (self.root / "MODULE.bazel").read_text()
+        self.assertIn('path = "rill",', module)
+        self.assertIn('path = "rill/third_party/rattle/rattle",', module)
+        self.git(self.root, "add", "--all")
+        self.assertEqual(set(self.git(self.root, "ls-files").split("\n")), {
+            "MODULE.bazel", ".bazelrc", ".bazelversion", ".bazelignore", ".gitignore", ".gitmodules", "rill",
+            *(path.relative_to(self.root).as_posix() for path in application.rglob("*") if path.is_file())})
+
+    def test_names_the_rattle_whose_compiler_is_built(self):
+        compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"
+        compiler.parent.mkdir(parents=True)
+        compiler.touch()
+        self.make()
+        self.assertEqual((self.root / "user.bazelrc").read_text(), "build --jobs=4\ncommon --override_module=rattle={}\n".format(compiler.parents[1]))
+
+    def test_makes_no_repository_where_something_is(self):
+        self.assertRefused(self.rill("new", "Shop", "--repository", self.root), "is no name")
+        for folder in (self.of_rill / "own", self.of_rill.parent, self.root / "own"):
+            self.assertRefused(self.rill("new", "shop", "--repository", folder), "has to be a new folder")
+        (self.of_rill / "MODULE.bazel").write_text("")
+        self.assertRefused(self.rill("new", "shop", "--repository", self.root), "MODULE.bazel of this checkout has")
+        self.assertFalse(self.root.exists())
+
+    def test_makes_another_application_in_the_repository(self):
+        self.make()
+        self.assertEqual(self.rill("new", "bank").returncode, 0)
+        self.assertIn('"@rill//packages/web:rill_web"', (self.root / "apps/bank/BUILD.bazel").read_text())
+        self.assertFalse((self.root / "rill/apps").exists())
+
+    def test_verifies_with_the_rules_of_rill(self):
+        application = self.make()
+        done = self.rill("verify", "shop")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        library = self.root / "rill/packages/web/src/lib.rt"
+        library.write_text("")
+        for name in ("@rill//packages/web", "@@rill+//packages/web"):
+            self.says("shop", packages=[name])
+            self.assertRefused(self.rill("verify", "shop"), "rill/packages/web/src/lib.rt: needs #![never_panics]")
+        self.says("shop", packages=["@other//packages/web"])
+        self.assertRefused(self.rill("verify", "shop"), "can't tell where these packages are: @other//packages/web")
+        self.says("shop", packages=["@rill//packages/web"])
+        library.write_text("#![never_panics]\n")
+        with (application / "BUILD.bazel").open("a") as rules:
+            rules.write('rattle_library(name = "more", proved = False)\n')
+        self.assertRefused(self.rill("verify", "shop"), " apps/shop/BUILD.bazel:")
+
+    def test_sees_a_change_of_rill_during_the_build(self):
+        self.make()
+        (self.programs / "saved").write_text(str(self.root / "rill/packages/web/src/lib.rt"))
+        (self.programs / "saved-by").write_text("//apps/shop:shop")
+        self.assertRefused(self.rill("verify", "shop"), "its files changed meanwhile")
+
+    def test_refuses_another_rill_than_its_own(self):
+        self.make()
+        used = self.compiler.parents[2] / "rill+"
+        used.unlink()
+        used.symlink_to(self.of_rill)
+        self.assertRefused(self.rill("verify", "shop"), "Bazel used the Rill in {} and not".format(self.of_rill))
+
+    def test_releases_both_commits(self):
+        self.make()
+        commit = self.commit(self.root)
+        done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual((self.output / "bin/shop").read_text(), "a program of a clone")
+        facts = (self.output / "build-info.txt").read_text().splitlines()
+        self.assertIn("application_commit=" + commit, facts)
+        self.assertIn("rill_commit=" + self.git(self.of_rill, "rev-parse", "HEAD"), facts)
+        self.assertEqual((self.programs / "settings").read_text(), "[]None")
+
+    def test_names_the_rill_that_it_built(self):
+        self.make()
+        self.commit(self.root)
+        built = self.git(self.root / "rill", "rev-parse", "HEAD")
+        (self.programs / "moves").write_text(str(self.root / "rill"))
+        self.assertEqual(self.rill("release", "shop", self.output).returncode, 0)
+        self.assertNotEqual(self.git(self.root / "rill", "rev-parse", "HEAD"), built)
+        self.assertIn("rill_commit=" + built, (self.output / "build-info.txt").read_text().splitlines())
+
+    def test_releases_only_the_rill_of_the_commit(self):
+        self.make()
+        self.commit(self.root)
+        (self.root / "rill/new").touch()
+        self.assertRefused(self.rill("release", "shop", self.output), "a release is of a commit")
+        self.commit(self.root / "rill")
+        self.assertRefused(self.rill("release", "shop", self.output), "a release is of a commit")
+        self.assertFalse(self.output.exists())
 
 
 class RunTest(ToolTest):
