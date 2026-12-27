@@ -78,7 +78,9 @@ order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦
 | `String` | `text_of` | `Text` |
 | `Option<String>` | `option_of text_of` | `option_written (λ text. Text text)` |
 
-The third argument of `field_of` is what a field that is left out gives: `None` refuses the order, and `(Some None)` reads it as `None`. So an `Option<String>` that may be left out is read by `field_of (option_of text_of) (Some None) note`.
+The second argument of `field_of` says what a field that is left out gives. The derived code refuses the order then, which is `None`, except for an `Option`, which it reads as `None`: write `(Some None)` for that. So an `Option<String>` is read by `field_of (option_of text_of) (Some None) note`.
+
+A wider number may also need a change in the rule's code. `quote` multiplies two `u32` as `u64`, which always fits. With a `u64` price the product might not, and the build refuses that. Multiply with `checked_mul` then, and answer `Err(Refused::TooLarge)` if it gives `None`; this needs no proof of yours.
 
 Add the names that you use to the imports at the top of the file: `Text` comes from `Rattle.rill_codec.types`, all the others from `Rattle.rill_codec.specs`. `packages/codec/tests/derived/specs/Lib.antt` has a type with such fields, read and written.
 
