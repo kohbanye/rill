@@ -32,6 +32,16 @@ bazel build //examples/hello
 
 Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in `user.bazelrc`, which is not checked in.
 
+## Applications
+
+`tools/rill` makes and verifies applications in `apps/` (REQ-DX-003). `tools/rill new NAME` copies `templates/service`. `tools/rill verify NAME`, or without a name for all in `apps/`,
+
+1. looks for what `policy.py` refuses in our own code, such as `proved = False`, an axiom, `unconfined` or a `#[test]` that nothing runs, in the packages of the application and those of this checkout that it is built from
+2. builds everything in its folder with its proofs, also if `user.bazelrc` turns these off, and runs the tests that have their rule there. Each `#[test]` in its sources has to pass
+3. checks in Bazel's report on this build that it made the program `NAME`, which is the one that the proofs are of, and that it lists no axioms
+
+It names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want. What it doesn't do yet is to run an application without proofs, release one, or make one in a repository of its own.
+
 ## Building without proofs
 
 While you work on the code of a program, `tools/build-unproved.sh` builds it in seconds, without checking any proof (REQ-DX-005):
@@ -49,8 +59,8 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py` and the tests of the scripts in `tools/ci` |
-| `ci.yml`, job `build` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, a build without proofs, and `tests/outside` |
+| `ci.yml`, job `policy` | Pull requests and `main` | `tools/ci/trace.py`, `tools/ci/policy.py`, the tests of the scripts in `tools/ci`, and `tests/tool/rill_test.py` |
+| `ci.yml`, job `build` | Pull requests and `main` | Verified `bazel build //...` and `bazel test //...` with the pinned compiler, a build without proofs, `tests/tool/verify_test.py`, and `tests/outside` |
 | `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
@@ -90,6 +100,7 @@ It prints how long replies took, but sets no targets for latency or throughput. 
 | Finding | Requirement |
 |---|---|
 | A `pub` function in `packages/*/src`, or one of a `pub` trait, without an `ensures`, `always` or `spec` clause, unless `without_contract` in `tools/ci/policy.json` lists it with a reason; or an entry of that list that isn't needed | REQ-VER-001 |
+| A program in `examples/`, `templates/` or `apps/` without an `always` clause on its one `main`, or with `unconfined` in its sources: it would be proved and could still do anything | REQ-APP-002, REQ-APP-003 |
 | `proved = False`, `proves_on_build = False`, `unproved` or `unproved_tests` in a `BUILD.bazel`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | `tags` in a `BUILD.bazel`, since `manual` leaves a target out of `bazel build //...`, unless excepted in `tools/ci/policy.json` | REQ-VER-003 |
 | An axiom outside the allowlist in `tools/ci/policy.json` | REQ-VER-004 |

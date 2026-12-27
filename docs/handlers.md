@@ -9,11 +9,11 @@ A verified build proves that the program does what its specification says. So th
 From the root of a checkout of Rill, choose a name of lower-case letters, here `shop`:
 
 ```sh
-mkdir -p apps && cp -r templates/service apps/shop
-sed -i 's/Rattle\.service\./Rattle.shop./' apps/shop/specs/*.antt apps/shop/proofs/*.antt
-sed -i 's/"service"/"shop"/' apps/shop/BUILD.bazel
-bazel build //apps/shop && bazel-bin/apps/shop/shop
+tools/rill new shop
+tools/rill verify shop
 ```
+
+It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
 
 Then, from another terminal:
 
@@ -22,6 +22,8 @@ curl -i -H 'Content-Type: application/json' -d '{"price": 3, "quantity": 4}' htt
 ```
 
 It answers `{"total":12}`. An application in a repository of its own, outside a checkout of Rill, is untried.
+
+`tools/rill new` copies the template to `apps/shop` under the new name. The files are yours: Git shows them as new, and nothing ignores or commits them.
 
 | File | Holds |
 |---|---|

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
 import json
 import os
 import re
@@ -43,7 +43,60 @@ class PolicyTest(unittest.TestCase):
     def test_refuses_linked_folders(self):
         (self.root / "packages/low").mkdir(parents=True)
         (self.root / "packages/low/src").symlink_to(self.root)
-        self.assertEqual(len(list(policy.library_problems())), 1)
+        self.assertEqual(len(list(policy.link_problems())), 1)
+        (self.root / "packages/low/tests").mkdir()
+        (self.root / "packages/low/tests/BUILD").write_text("")
+        (self.root / "packages/low/tests/src").symlink_to(self.root)
+        (self.root / "linked").symlink_to("packages")
+        for packages, count in ((["packages/low"], 1), (["packages/low/tests"], 1), (["linked/low/tests"], 2), ([], 0)):
+            self.assertEqual(len(list(policy.link_problems(packages))), count, packages)
+
+    def test_finds_tests_that_nothing_runs(self):
+        build_file = self.root / "apps/a/BUILD"
+        build_file.parent.mkdir(parents=True)
+        build_file.write_text('rattle_binary(\n    name = "a",\n)')
+        source = "apps/a/src/a.rt"
+        self.check(policy.test_problems, source, passing=[
+            "fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}",
+            "#[test::skip] fn a() {}", "#[cfg_attr] #[cfg_attr()] fn a() {}"
+        ], failing=[
+            "#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}",
+            "#[cfg_attr({}test{}, inline, test)] fn a() {{}}".format("all(" * 9, ")" * 9), "#[cfg_attr(test, cfg_attr(unix, test))] fn a() {}",
+            "#[doc(a[b])] #[inline] #[test] fn a() {}", "$(#[$a:meta])* #[test] fn a() {}",
+            "#[cfg(test)\n#[test] fn a() {}", "mod b { #[cfg(test] #[test] fn a() {} }", "#[inline] #[cfg(test #[test] fn a() {}",
+            "#[test\nfn a() {}", "#[test)\nfn a() {}", "#[inline] #[cfg_attr(unix, test]\nfn a() {}",
+            "#[{}test{}] fn a() {{}}".format("cfg_attr(a, " * 1100, ")" * 1100)
+        ])
+        for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
+            build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
+            texts = ["#[test]\nfn a() {}"]
+            self.check(policy.test_problems, source, **{"failing" if count else "passing": texts})
+        build_file.write_text('rattle_binary(name = "a")')
+        below = self.root / "tests/a/BUILD"
+        below.parent.mkdir(parents=True)
+        for crate, count in (("//apps/a", 0), ("@rill//apps/a:a", 0), (":a", 1)):
+            below.write_text('rattle_test(name = "a_test", crate = "{}")'.format(crate))
+            for packages in (None, ["apps/a"]):
+                self.check(lambda: policy.test_problems(packages), source, **{"failing" if count else "passing": texts})
+        below.write_text('rattle_test(name = "a_test", crate = "//apps/a")')
+        below.with_name("BUILD.bazel").write_text("")
+        self.check(lambda: policy.test_problems(["apps/a"]), source, failing=texts)
+        build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = ":a")')
+        self.check(policy.test_problems, source, passing=["// #[ignore]", "#[cfg_attr(ignore, test)] fn a() {}"],
+                   failing=["#[test]\n#[ignore]\nfn a() {}", "#[cfg_attr(test, test, ignore)] fn a() {}", '#[test] #[cfg_attr(unix, ignore = "slow")] fn a() {}', '#[ignore = "slow"] fn a() {}'])
+
+    def test_refuses_a_build_file_that_it_can_not_read(self):
+        self.check(policy.rule_problems, "apps/a/BUILD", failing=["rattle_binary(", "rattle_library(name = 'a', deps = {[]: []})", "load('@rattle//bazel:rules.bzl', ['rattle_test'])"])
+        ignored = self.root / "apps/a/BUILD"
+        ignored.write_bytes(b"\xff")
+        self.assertEqual(len(list(policy.rule_problems())), 1)
+        ignored.write_text("")
+        ignored.with_name("BUILD.bazel").write_text("")
+        self.assertEqual(len(list(policy.rule_problems())), 1)
+        unfinished = self.root / "tests/a/BUILD"
+        unfinished.parent.mkdir(parents=True)
+        unfinished.write_text("rattle_test(")
+        self.assertEqual(list(policy.test_problems(["apps/a"])), [])
 
     def test_names_the_line(self):
         source = self.root / "packages/low/src/a.rt"
@@ -69,6 +122,19 @@ class PolicyTest(unittest.TestCase):
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
 
+    def test_finds_programs_that_promise_nothing(self):
+        kept = "#[never_panics]\nfn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
+        for folder in ("examples/a", "templates/a", "apps/a/b"):
+            self.check(
+                policy.program_problems, folder + "/src/main.rt",
+                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, kept.replace("fn main", "#[doc = \"a\"]\npub fn main"), "#[never_panics] fn main() always io { ⊤ } {}"],
+                failing=["", kept.replace("#[never_panics]", ""), kept.replace("#[never_panics]", "#[partial]"), kept.replace("#[never_panics]", "#[never_panics] fn a() {}"), kept.replace("always io", "ensures io"), kept.replace("    always", "    // always"), "#[unconfined]\n" + kept,
+                         "#[cfg(a)]\nfn main() {}\n" + kept, "fn main() { always { ⊤ } }", "fn domain() -> u8 always { ⊤ } { 1 }", "type always = u8;\nfn main() -> always { 7 }", "fn main() -> a::always { 7 }", "fn main() -> &always { 7 }"],
+            )
+        self.check(policy.program_problems, "apps/a/src/main.rs", failing=["fn main() {}"])
+        self.check(policy.program_problems, "apps/a/src/other.rt", passing=["fn main() {}"], failing=["#[unconfined] fn a() {}"])
+        self.check(policy.program_problems, "tests/a/src/main.rt", passing=["fn main() {}"])
+
     def test_finds_public_functions_without_a_contract(self):
         self.check(
             policy.contract_problems, "packages/low/src/a.rt",
@@ -78,14 +144,14 @@ class PolicyTest(unittest.TestCase):
                 "fn a() {}", "pub(crate) fn a() {}", "// pub fn a() {}", "trait A {\n    fn a();\n}", "impl A for B {\n    fn a() {}\n}",
                 "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
                 "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
-                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
+                "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "/* /* /* */ */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
             ],
             failing=[
                 "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
                 "pub fn a() panics_only_if { x } {}", "pub fn a() {}\npub fn b() ensures { x } {}", "pub const unsafe fn a() {}", 'pub extern "Rattle" fn a() {}',
                 "#[inline] pub fn r#a() {}", "pub fn a(spec: &[u8]) -> usize {}", "pub fn a(r#always: u8) {}", "pub fn $name() {}", "pub async fn a() canceled { x } {}", "pub fn a() spec defaults { x } {}",
                 "pub trait A {\n    fn a()\n        ensures {\n            x -- }\n        };\n    fn b();\n}",
-                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
+                "pub trait A {\n    fn a() ensures { {- } -} x };\n    fn b();\n}", "// a file with a brace too few\nfn a() {", "pub/* b */fn a() {}", "pub fn a() /* /* /* b */ */ ensures { x } */ {}", "/* b\npub fn a() {}", "pub fn a() -> spec::B {}", "pub fn a<'spec>(b: &'spec str) -> &'spec str {}",
                 'const A: &[u8] = br#"{"b\\"}"#;\npub fn a() {}\nconst B: &str = "";', "#[c] pub trait A {\n    fn a();\n}", "pub trait A {} pub trait B { fn a(); }", '#[doc = "https://a"] pub fn a() {}',
                 "impl A for B {} // c\npub trait A {\n    fn a();\n}", "impl A for B { const C: char = '}'; }\npub trait A {\n    fn a();\n}", "impl A { pub fn a() {} }", "pub trait A {\n    fn a();\n    fn b() ensures { x };\n}",
                 "pub trait A: B {\n    ghost b: { x };\n    fn a() {\n    }\n}", "macro_rules! A {\n    () => {\n        pub fn a() {}\n    };\n}",
