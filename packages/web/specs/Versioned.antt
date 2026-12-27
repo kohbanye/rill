@@ -1,0 +1,186 @@
+-- @req REQ-WEB-026
+-- How a reply says which version of the resource it holds, and what a client that has this version gets for a GET or HEAD: a 304
+-- (RFC 9110 §13.1.2, §15.4.5).
+from RattleGenerated.Prelude use [], Bool, cond, eqb, Err, false, List, None, not, Ok, Option, Some, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌, ◌≡◌
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named
+from Rattle.rill_http.specs.Connection use is_framed, Reply
+from Rattle.rill_http.specs.Head use Field, RequestHead
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_spec.specs.Bytes use all, Bytes, lower
+from Rattle.rill_web.specs.Access use is_override
+from Rattle.rill_web.specs.Dispatch use bytes_exist, empty_reply, get, head
+from Rattle.rill_web.specs.Precondition use
+  absent, any_equal, any_tag, Condition, condition_of, EntityTag, if_match_check, if_match_name, if_none_match_name, is_etagc,
+  listed_tags, tag_of, tag_text, tagged, unmet_status, unreadable, weakly_equal
+from Rattle.rill_web.specs.Replies use no_store, status_reply
+from Rattle.rill_web.specs.Routes use same
+
+-- Who may keep a reply. `by_nobody` is `no-store`. With `by_client` the cache of one client may, and has to ask before each use, and
+-- no shared cache may (RFC 9111 §5.2.2.4, §5.2.2.7).
+pub data Storage : Type 0 where
+  by_nobody : Storage
+  by_client : Storage
+
+-- "private, no-cache"
+abbrev pub private_no_cache : Field
+private_no_cache = record { name = no_store.name; value = [ 112, 114, 105, 118, 97, 116, 101, 44, 32, 110, 111, 45, 99, 97, 99, 104, 101 ] }
+
+abbrev pub cache_control : Storage → Field
+cache_control by_nobody = no_store
+cache_control by_client = private_no_cache
+
+-- The version that a handler says its content is.
+pub record Version : Type 0 where
+  pub tag : EntityTag
+  pub storage : Storage
+
+abbrev pub etag : EntityTag → Field
+etag tag = record { name = [ 69, 84, 97, 103 ]; value = tag_text tag }
+
+abbrev pub etag_name : Bytes
+etag_name = [ 101, 116, 97, 103 ]
+
+abbrev pub is_among : Bytes → List Bytes → Bool
+is_among _ [] = false
+is_among name (first ∷ rest) = bytes_equal name first || is_among name rest
+
+abbrev pub without : List Bytes → List Field → List Field
+without _ [] = []
+without names (field ∷ rest) = cond (is_among (lower field.name) names) (without names rest) (field ∷ without names rest)
+
+-- "etag" and "cache-control"
+abbrev pub version_names : List Bytes
+version_names = [ etag_name, [ 99, 97, 99, 104, 101, 45, 99, 111, 110, 116, 114, 111, 108 ] ]
+
+-- The fields that the version doesn't decide.
+abbrev pub unversioned : List Field → List Field
+unversioned [] = []
+unversioned (field ∷ rest) =
+  cond (is_among (lower field.name) version_names || is_override (lower field.name)) (unversioned rest) (field ∷ unversioned rest)
+
+abbrev pub with_fields : Reply → List Field → Reply
+with_fields reply fields = record {
+  head = record { status = reply.head.status; reason = reply.head.reason; fields = fields };
+  body = reply.body
+}
+
+-- A 200 with its version, which takes the place of any that it had. Another status has no representation to tell the version of,
+-- and stays as it is.
+abbrev pub versioned : Version → Reply → Reply
+versioned version reply =
+  cond (eqb reply.head.status 200)
+    (with_fields reply (etag version.tag ∷ cache_control version.storage ∷ unversioned reply.head.fields))
+    reply
+
+abbrev pub versioned_reply : {T : Type 0} → (T → Reply) → Version × T → Reply
+versioned_reply reply_of (version, value) = versioned version (reply_of value)
+
+abbrev pub versioned_exists : {T : Type 0} → (T → Type 0) → Version × T → Type 0
+versioned_exists exists (version, value) = (all is_etagc version.tag.opaque ≡ true) × exists value
+
+-- "last-modified"
+abbrev pub modified_name : Bytes
+modified_name = [ 108, 97, 115, 116, 45, 109, 111, 100, 105, 102, 105, 101, 100 ]
+
+-- The version that a reply says it holds.
+abbrev pub tag_in : List Field → Option EntityTag
+tag_in fields = elim (values_named etag_name fields) [ [] ↦ None | value ∷ _ ↦ tag_of value ]
+
+-- Whether `If-None-Match` is false for a resource whose tag is `tag`. One that can't be read is not: the client then gets the
+-- content, and nothing is changed.
+abbrev pub names_version : Condition → EntityTag → Bool
+names_version absent _ = false
+names_version unreadable _ = false
+names_version any_tag _ = true
+names_version (listed_tags tags) tag = any_equal weakly_equal tag tags
+
+-- What a 304 leaves out of the 200's fields: those that describe the content (RFC 9110 §15.4.5). "content-type",
+-- "content-encoding", "content-language", "content-disposition", "content-digest". It keeps the others, also those that say who may read it.
+abbrev pub content_names : List Bytes
+content_names =
+  [ [ 99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101 ],
+    [ 99, 111, 110, 116, 101, 110, 116, 45, 101, 110, 99, 111, 100, 105, 110, 103 ],
+    [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 97, 110, 103, 117, 97, 103, 101 ],
+    [ 99, 111, 110, 116, 101, 110, 116, 45, 100, 105, 115, 112, 111, 115, 105, 116, 105, 111, 110 ],
+    [ 99, 111, 110, 116, 101, 110, 116, 45, 100, 105, 103, 101, 115, 116 ] ]
+
+-- "Not Modified"
+abbrev pub not_modified : Reply → Reply
+not_modified reply = empty_reply 304 [ 78, 111, 116, 32, 77, 111, 100, 105, 102, 105, 101, 100 ] (without content_names reply.head.fields)
+
+abbrev pub is_read_method : Bytes → Bool
+is_read_method method = bytes_equal method get || bytes_equal method head
+
+-- "if-unmodified-since"
+abbrev pub if_unmodified_since_name : Bytes
+if_unmodified_since_name = [ 105, 102, 45, 117, 110, 109, 111, 100, 105, 102, 105, 101, 100, 45, 115, 105, 110, 99, 101 ]
+
+abbrev pub is_there : List Bytes → Bool
+is_there [] = false
+is_there (_ ∷ _) = true
+
+-- What a request asks about the version. `is_read` says that its method is GET or HEAD, and `asks_date` that it has an
+-- `If-Unmodified-Since`.
+pub record Asked : Type 0 where
+  pub is_read : Bool
+  pub asks_date : Bool
+  pub if_match : Condition
+  pub if_none_match : Condition
+
+abbrev pub asked_in : RequestHead → Asked
+asked_in request = record {
+  is_read = is_read_method request.method;
+  asks_date = is_there (values_named if_unmodified_since_name request.fields);
+  if_match = condition_of (values_named if_match_name request.fields);
+  if_none_match = condition_of (values_named if_none_match_name request.fields)
+}
+
+-- What the client gets for a 200 whose version is `tag`. `If-Match` comes first (RFC 9110 §13.2.2).
+abbrev pub compared : Asked → EntityTag → Reply → Reply
+compared asked tag reply =
+  elim (if_match_check asked.if_match (tagged tag)) [
+    Err unmet ↦ status_reply (unmet_status unmet)
+  | Ok _ ↦ cond (names_version asked.if_none_match tag) (not_modified reply) reply
+  ]
+
+abbrev pub is_absent : Condition → Bool
+is_absent absent = true
+is_absent unreadable = false
+is_absent any_tag = false
+is_absent (listed_tags _) = false
+
+-- Whether RFC 9110 §13.2.2 has the reply's modification date decide first, which is not read here: without an `If-Match`, an
+-- `If-Unmodified-Since` counts if there is a date.
+abbrev pub waits_on_date : Asked → List Field → Bool
+waits_on_date asked fields = asked.asks_date && is_absent asked.if_match && is_there (values_named modified_name fields)
+
+abbrev pub is_compared : Asked → Reply → Bool
+is_compared asked reply = asked.is_read && eqb reply.head.status 200 && not (waits_on_date asked reply.head.fields)
+
+-- Only a 200 to a GET or HEAD that says its version is compared with what the request asks, and only if no date decides first.
+abbrev pub revalidated : Asked → Reply → Reply
+revalidated asked reply =
+  cond (is_compared asked reply)
+    (elim (tag_in reply.head.fields) [ None ↦ reply | Some tag ↦ compared asked tag reply ])
+    reply
+
+-- A service that answers as `inner` does, with its reply compared with this request. The journal is as `inner` leaves it, also if the
+-- client gets a 304 or a 412: this keeps no handler from changing something.
+abbrev pub revalidating : {Journal : Type 0} → Acts Journal → Acts Journal
+revalidating inner before request reply after =
+  (given : Reply) × inner before request given after × (is_framed given ≡ true) × bytes_exist given.body
+    × (reply ≡ revalidated (asked_in request.head) given)
+
+-- The fields that a 304 has to repeat of the 200 (RFC 9110 §15.4.5).
+abbrev pub repeated_names : List Bytes
+repeated_names =
+  [ [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 111, 99, 97, 116, 105, 111, 110 ],
+    [ 100, 97, 116, 101 ],
+    etag_name,
+    [ 118, 97, 114, 121 ],
+    [ 99, 97, 99, 104, 101, 45, 99, 111, 110, 116, 114, 111, 108 ],
+    [ 101, 120, 112, 105, 114, 101, 115 ] ]
+
+abbrev pub repeated : List Field → List Field
+repeated [] = []
+repeated (field ∷ rest) = cond (is_among (lower field.name) repeated_names) (field ∷ repeated rest) (repeated rest)

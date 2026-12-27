@@ -1,0 +1,310 @@
+//! Which version of a resource a reply holds, and the 304 for a client that has it.
+
+use core::marker::Model;
+use rill_http::{count_named, is_named, Consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, Step};
+
+use crate::header::values_named;
+use crate::middleware::first_named;
+use crate::precondition::{any_weakly, condition_of, tag_of, with_etagc, Condition, Current, EntityTag};
+use crate::reply::{no_store, Failure, IntoReply};
+use crate::router::{owned, with_bytes};
+
+/// Who may keep a reply.
+/// @req REQ-WEB-026
+#[derive(Clone, Copy, Drop)]
+pub enum Storage {
+    /// `Cache-Control: no-store`.
+    ByNobody,
+    /// `Cache-Control: private, no-cache`: one client's own cache, which asks the server before each use.
+    ByClient,
+}
+
+impl Model for Storage {
+    ghost Value = { specs.Storage };
+    ghost ByNobody = { specs.by_nobody };
+    ghost ByClient = { specs.by_client };
+}
+
+/// A handler's value, with the tag of the version that it is. Its reply is that of `value`, and if that is a 200, it gets an `ETag`
+/// and a `Cache-Control`, in place of any it had.
+///
+/// Give the same tag only if a client may use what it has instead of this reply. So change it whenever the content or its media type
+/// does, or anything else that matters to a client. If the reply depends on a request field, use different tags and send
+/// `Vary`. If it depends on who asks, put that into the tag.
+///
+/// The tag alone gives no 304. `Revalidated` does.
+/// @req REQ-WEB-026
+#[derive(Drop)]
+pub struct Versioned<T> {
+    tag: EntityTag,
+    storage: Storage,
+    value: T,
+}
+
+impl<T> Model for Versioned<T> {
+    ghost Value = { specs.Version × T };
+    ghost Versioned = { λ tag storage value. (record { tag = tag; storage = storage }, value) };
+}
+
+impl<T> Versioned<T> {
+    /// No cache may keep the reply. A client that keeps the tag by itself can still ask with it.
+    /// @req REQ-WEB-026
+    pub fn new(tag: EntityTag, value: T) -> Versioned<T>
+        ensures { result ≡ (record { tag = tag; storage = specs.by_nobody }, value) }
+    {
+        Versioned { tag, storage: Storage::ByNobody, value }
+    }
+
+    /// The client's own cache may keep the reply if it is a 200, and has to ask before each use. A browser then asks with the tag by itself.
+    /// A handler under a `Guard` can't reply with this, since its replies must not be stored.
+    /// @req REQ-WEB-026
+    pub fn stored_by_client(self) -> Versioned<T>
+        ensures { result ≡ (record { tag = self.0.tag; storage = specs.by_client }, self.1) }
+    {
+        let Versioned { tag, storage: _, value } = self;
+        Versioned { tag, storage: Storage::ByClient, value }
+    }
+}
+
+impl<T: IntoReply> IntoReply for Versioned<T> {
+    ghost reply_of = { λ given. specs.versioned_reply T-IntoReply.reply_of given };
+    ghost exists = { λ given. specs.versioned_exists T-IntoReply.exists given };
+    ghost ready = { T-IntoReply.ready };
+
+    fn into_reply(self) -> Reply {
+        let Versioned { tag, storage, value } = self;
+        versioned(&with_etagc(tag), storage, value.into_reply())
+    }
+}
+
+fn versioned(tag: &EntityTag, storage: Storage, reply: Reply) -> Reply
+    ensures { result ≡ specs.versioned (record { tag = tag.now; storage = storage }) reply }
+{
+    if reply.head.status != 200 {
+        return reply;
+    }
+    let Reply { head, body } = reply;
+    let ResponseHead { status, reason, fields: inner } = head;
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(b"ETag"), value: tag.text() });
+    fields.push(cache_control(storage));
+    push_unversioned(inner, &mut fields);
+    Reply { head: ResponseHead { status, reason, fields }, body }
+}
+
+fn cache_control(storage: Storage) -> Field
+    ensures { result ≡ specs.cache_control storage }
+{
+    match storage {
+        Storage::ByNobody => no_store(),
+        Storage::ByClient => Field { name: owned(b"Cache-Control"), value: owned(b"private, no-cache") },
+    }
+}
+
+fn push_unversioned(fields: Vec<Field>, out: &mut Vec<Field>)
+    ensures { out.new ≡ out.old ++ specs.unversioned fields }
+{
+    for field in fields {
+        if !is_versions(field.name.as_slice()) {
+            out.push(field);
+        }
+    }
+}
+
+fn is_versions(name: &[u8]) -> bool
+    ensures { result ≡ (specs.is_among (specs.lower name.now) specs.version_names || specs.is_override (specs.lower name.now)) }
+{
+    is_named(name, b"etag") || is_named(name, b"cache-control") || is_override(name)
+}
+
+fn is_override(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_override (specs.lower name.now) }
+{
+    if is_named(name, b"surrogate-control") || is_named(name, b"x-accel-expires") {
+        return true;
+    }
+    if name.len() < 14 {
+        return false;
+    }
+    is_named(&name[name.len() - 14..], b"-cache-control")
+}
+
+/// A service that answers as the inner one does, but gives a client that has the version already a 304 without the content. That is a
+/// client whose `If-None-Match` names the tag of a 200 to its GET or HEAD. An `If-Match` that does not hold gives a 412, and one
+/// that can't be read a 400. Every other reply stays as it is, also one that says no version.
+///
+/// The inner service does all its work first. This saves the transfer, and undoes nothing that a handler changed.
+///
+/// Put it inside `Cors`, as `Cors::new(policy, Revalidated(router))`: a script of another origin can then also read a 412 or
+/// 400 from here. If scripts write the two fields themselves, the policy has to allow the `headers` `If-None-Match` and `If-Match`,
+/// and to read the tag they need `ETag` among the `exposed`. Put it inside `Metered` and `Logged` too, so that they see the status that the client gets.
+/// @req REQ-WEB-026
+#[derive(Drop)]
+pub struct Revalidated<S>(pub S);
+
+impl<S> Model for Revalidated<S> {
+    ghost Value = { S };
+    ghost Revalidated = { λ inner. inner };
+}
+
+impl<J, S: Respond<J> + Drop> Respond<J> for Revalidated<S> {
+    ghost acts = { λ inner. specs.revalidating (S-Respond.acts inner) };
+
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply {
+        let reply = with_bytes(self.0.respond(journal, request));
+        revalidated(&asked_in(&request.head), reply)
+    }
+}
+
+/// What a request asks about the version of what it names.
+#[derive(Drop)]
+struct Asked {
+    is_read: bool,
+    asks_date: bool,
+    if_match: Condition,
+    if_none_match: Condition,
+}
+
+impl Model for Asked {
+    ghost Value = { specs.Asked };
+    ghost Asked = {
+        λ is_read asks_date if_match if_none_match.
+          record { is_read = is_read; asks_date = asks_date; if_match = if_match; if_none_match = if_none_match }
+    };
+}
+
+/// What `Revalidated` keeps while its inner handler waits for an answer: what the request asks about the version.
+#[derive(Drop)]
+pub struct RevalidatedWaiting<Waiting> {
+    asked: Asked,
+    inner: Waiting,
+}
+
+impl<Waiting> Model for RevalidatedWaiting<Waiting> {
+    ghost Value = { specs.Asked × Waiting };
+    ghost RevalidatedWaiting = { λ asked inner. (asked, inner) };
+}
+
+/// The same around a handler that asks: its questions stay as they are.
+/// @req REQ-WEB-026
+impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Revalidated<S> {
+    type Waiting = RevalidatedWaiting<S::Waiting>;
+
+    ghost moves = { λ inner. specs.revalidating_moves (S-Consult.moves inner) };
+    ghost waits = { λ inner. specs.revalidating_waits (S-Consult.waits inner) };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, RevalidatedWaiting<S::Waiting>> {
+        revalidated_step(asked_in(&request.head), self.0.begin(journal, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: RevalidatedWaiting<S::Waiting>, told: Told) -> Step<Question, RevalidatedWaiting<S::Waiting>> {
+        let RevalidatedWaiting { asked, inner } = waiting;
+        revalidated_step(asked, self.0.resume(journal, inner, told))
+    }
+}
+
+fn revalidated_step<Question, Waiting>(asked: Asked, step: Step<Question, Waiting>) -> Step<Question, RevalidatedWaiting<Waiting>>
+    ensures { result ≡ specs.revalidated_step asked step }
+    ensures exists { specs.is_held step }
+{
+    match step {
+        Step::Asks(question, inner) => Step::Asks(question, RevalidatedWaiting { asked, inner }),
+        Step::Replies(reply) => Step::Replies(revalidated(&asked, with_bytes(reply))),
+    }
+}
+
+fn asked_in(head: &RequestHead) -> Asked
+    ensures { result ≡ specs.asked_in head.now }
+{
+    let method = head.method.as_slice();
+    let fields = head.fields.as_slice();
+    Asked {
+        is_read: method == b"GET" || method == b"HEAD",
+        asks_date: is_there(fields, b"if-unmodified-since"),
+        if_match: condition_of(values_named(fields, b"if-match")),
+        if_none_match: condition_of(values_named(fields, b"if-none-match")),
+    }
+}
+
+fn is_there(fields: &[Field], name: &[u8]) -> bool
+    requires { specs.lower name.now ≡ name.now }
+    ensures { result ≡ specs.is_there (specs.values_named name.now fields.now) }
+{
+    count_named(fields, name) != 0
+}
+
+fn revalidated(asked: &Asked, reply: Reply) -> Reply
+    ensures { result ≡ specs.revalidated asked.now reply }
+{
+    if !is_compared(asked, &reply) {
+        return reply;
+    }
+    match tag_in(reply.head.fields.as_slice()) {
+        None => reply,
+        Some(tag) => compared(asked, tag, reply),
+    }
+}
+
+fn is_compared(asked: &Asked, reply: &Reply) -> bool
+    ensures { result ≡ specs.is_compared asked.now reply.now }
+{
+    asked.is_read && reply.head.status == 200 && !waits_on_date(asked, reply.head.fields.as_slice())
+}
+
+fn waits_on_date(asked: &Asked, fields: &[Field]) -> bool
+    ensures { result ≡ specs.waits_on_date asked.now fields.now }
+{
+    asked.asks_date && matches!(&asked.if_match, Condition::Absent) && is_there(fields, b"last-modified")
+}
+
+fn tag_in(fields: &[Field]) -> Option<EntityTag>
+    ensures { result ≡ specs.tag_in fields.now }
+{
+    match first_named(fields, b"etag") {
+        None => None,
+        Some(value) => tag_of(value.as_slice()),
+    }
+}
+
+fn compared(asked: &Asked, tag: EntityTag, reply: Reply) -> Reply
+    ensures { result ≡ specs.compared asked.now tag reply }
+{
+    let is_same = names_version(&asked.if_none_match, &tag);
+    match asked.if_match.if_match_check(&Current::Tagged(tag)) {
+        Err(unmet) => unmet.status().into_reply(),
+        Ok(()) => if is_same { not_modified(reply) } else { reply },
+    }
+}
+
+fn names_version(condition: &Condition, tag: &EntityTag) -> bool
+    ensures { result ≡ specs.names_version condition.now tag.now }
+{
+    match condition {
+        Condition::Absent => false,
+        Condition::Unreadable => false,
+        Condition::AnyTag => true,
+        Condition::ListedTags(tags) => any_weakly(tag, tags.as_slice()),
+    }
+}
+
+fn not_modified(reply: Reply) -> Reply
+    ensures { result ≡ specs.not_modified reply }
+{
+    let mut fields = Vec::new();
+    for field in reply.head.fields {
+        if !describes_content(field.name.as_slice()) {
+            fields.push(field);
+        }
+    }
+    Reply { head: ResponseHead { status: 304, reason: owned(b"Not Modified"), fields }, body: Vec::new() }
+}
+
+fn describes_content(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_among (specs.lower name.now) specs.content_names }
+{
+    is_named(name, b"content-type")
+        || is_named(name, b"content-encoding")
+        || is_named(name, b"content-language")
+        || is_named(name, b"content-disposition")
+        || is_named(name, b"content-digest")
+}
