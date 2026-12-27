@@ -1,0 +1,512 @@
+use crate::hex::{bytea, push_hex};
+use crate::login::is_text;
+use crate::once::{found, not_stored, Failure, Finished, Found};
+use crate::query::Answer;
+use crate::replies::Status;
+use crate::table::{prepared, Statement};
+use crate::transaction::{begin, commit, ending, has_begun, rollback, Ending, Isolation};
+use crate::wire::QueryFailure;
+#[cfg(test)]
+use crate::once::told;
+
+/// What a database told: its answer, or why there is none. If a question was not asked at all, that is `QueryFailure::Over`.
+type Told = Result<(Answer, Status), QueryFailure>;
+
+/// The question that comes next, with what is to be told the answer, or how it ended.
+#[derive(Drop)]
+pub enum Step<Rest, End> {
+    Asks(Statement, Rest),
+    Ends(End),
+}
+
+/// What makes two requests the same one for the server: whose they are, what they ask to be done, such as `POST /payments`, and the key that the
+/// client chose. So no client is told the answer of another that chose the same key.
+#[derive(Drop)]
+pub struct Key {
+    pub holder: String,
+    pub action: String,
+    pub chosen: String,
+}
+
+#[derive(Drop)]
+enum Place {
+    Beginning,
+    Trying,
+    Taking,
+    Looking,
+    Leaving(Outcome),
+}
+
+/// A request on its way to its key.
+#[derive(Drop)]
+pub struct Claiming {
+    key: String,
+    request: String,
+    place: Place,
+}
+
+/// What a request with a key comes to. The transaction is open only after `Acts`.
+#[derive(Drop)]
+pub enum Outcome {
+    /// It is the first with this key, and is to act now, in the transaction that is open.
+    Acts(Hold),
+    /// The answer that the first request with this key was finished with.
+    Repeats(String),
+    /// Another transaction is at work with this key, if only to look its answer up, so a request that comes later may be told more. A client gets a 409 for that.
+    StillRuns,
+    /// The key was used for a request that asked for something else. A client gets a 422 for that.
+    Differs,
+    Unclaimed(Failure),
+}
+
+/// The key, held by the open transaction. What is asked now is kept only if `finish` is followed to its end.
+#[derive(Drop)]
+pub struct Hold {
+    key: String,
+    request: String,
+    /// The number of the transaction, which the server never gives to another.
+    turn: String,
+}
+
+#[derive(Drop)]
+enum Trial {
+    Free,
+    Busy,
+    Untried(Failure),
+}
+
+#[derive(Drop)]
+enum Entry {
+    Entered(String),
+    Present,
+    NotEntered(Failure),
+}
+
+#[derive(Drop)]
+enum Closing {
+    Storing,
+    Committing,
+    Undoing(Failure),
+}
+
+/// A request that has acted, on its way to the end of its transaction.
+#[derive(Drop)]
+pub struct Finishing {
+    request: String,
+    answer: String,
+    closing: Closing,
+}
+
+impl Key {
+    fn spelled(&self) -> String
+        ensures { result ≡ specs.spelled_key self.now }
+    {
+        let mut out = String::from("\\xff");
+        let mut joined = String::new();
+        push_hex(&mut joined, self.holder.as_str());
+        joined.push_str(":");
+        push_hex(&mut joined, self.action.as_str());
+        joined.push_str(":");
+        push_hex(&mut joined, self.chosen.as_str());
+        push_hex(&mut out, joined.as_str());
+        out
+    }
+}
+
+fn one(argument: &str) -> Vec<Option<String>>
+    ensures { result ≡ Some argument.now ∷ [] }
+{
+    let mut arguments = Vec::new();
+    arguments.push(Some(String::from(argument)));
+    arguments
+}
+
+fn two(first: &str, second: &str) -> Vec<Option<String>>
+    ensures { result ≡ Some first.now ∷ Some second.now ∷ [] }
+{
+    let mut arguments = one(first);
+    arguments.push(Some(String::from(second)));
+    arguments
+}
+
+fn attempt(key: &str) -> Statement
+    ensures { result ≡ specs.attempt key.now }
+{
+    prepared("SELECT pg_catalog.pg_try_advisory_xact_lock(1919511660, pg_catalog.hashtext($1)) AS \"free\"", one(key))
+}
+
+fn unbegun(told: Told) -> Option<Failure>
+    ensures { result ≡ specs.unbegun told }
+{
+    match told {
+        Ok((answer, status)) => {
+            if has_begun(&answer, status) {
+                None
+            } else {
+                match answer {
+                    Answer::Rejected(details, _) => Some(Failure::RefusedBy(details)),
+                    _ => Some(Failure::Odd),
+                }
+            }
+        }
+        Err(reason) => Some(Failure::Unasked(reason)),
+    }
+}
+
+fn trial_of(value: &[u8]) -> Trial
+    ensures { result ≡ specs.trial_of value.now }
+{
+    if is_text(b"t", value) {
+        Trial::Free
+    } else if is_text(b"f", value) {
+        Trial::Busy
+    } else {
+        Trial::Untried(Failure::Odd)
+    }
+}
+
+fn trial_in(rows: Vec<Vec<Option<Vec<u8>>>>) -> Trial
+    ensures { result ≡ specs.trial_in rows }
+{
+    let mut rows = rows.into_iter();
+    let (Some(row), None) = (rows.next(), rows.next()) else {
+        return Trial::Untried(Failure::Odd);
+    };
+    let mut values = row.into_iter();
+    let (Some(Some(value)), None) = (values.next(), values.next()) else {
+        return Trial::Untried(Failure::Odd);
+    };
+    trial_of(value.as_slice())
+}
+
+fn tried(told: Told) -> Trial
+    ensures { result ≡ specs.tried told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => trial_in(table.rows),
+        Ok((Answer::Rejected(details, _), _)) => Trial::Untried(Failure::RefusedBy(details)),
+        Ok(_) => Trial::Untried(Failure::Odd),
+        Err(reason) => Trial::Untried(Failure::Unasked(reason)),
+    }
+}
+
+fn turn_read(value: Vec<u8>) -> Entry
+    ensures { result ≡ specs.turn_read (specs.text_read value) }
+{
+    match String::from_utf8(value) {
+        Ok(turn) => Entry::Entered(turn),
+        Err(_) => Entry::NotEntered(Failure::Odd),
+    }
+}
+
+fn turn_in(rows: Vec<Vec<Option<Vec<u8>>>>) -> Entry
+    ensures { result ≡ specs.turn_in rows }
+{
+    let mut rows = rows.into_iter();
+    let (Some(row), None) = (rows.next(), rows.next()) else {
+        return Entry::NotEntered(Failure::Odd);
+    };
+    let mut values = row.into_iter();
+    let (Some(Some(value)), None) = (values.next(), values.next()) else {
+        return Entry::NotEntered(Failure::Odd);
+    };
+    turn_read(value)
+}
+
+fn entered(told: Told) -> Entry
+    ensures { result ≡ specs.entered told }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Open)) => {
+            if is_text(b"INSERT 0 1", table.tag.as_slice()) {
+                turn_in(table.rows)
+            } else if is_text(b"INSERT 0 0", table.tag.as_slice()) {
+                Entry::Present
+            } else {
+                Entry::NotEntered(Failure::Odd)
+            }
+        }
+        Ok((Answer::Rejected(details, _), _)) => Entry::NotEntered(Failure::RefusedBy(details)),
+        Ok(_) => Entry::NotEntered(Failure::Odd),
+        Err(reason) => Entry::NotEntered(Failure::Unasked(reason)),
+    }
+}
+
+fn left_with(key: String, request: String, outcome: Outcome) -> Step<Claiming, Outcome>
+    ensures { result ≡ specs.left_with key request outcome }
+{
+    Step::Asks(rollback(), Claiming { key, request, place: Place::Leaving(outcome) })
+}
+
+fn outcome_of(found: Found) -> Outcome
+    ensures { result ≡ specs.outcome_of found }
+{
+    match found {
+        Found::Same(answer) => Outcome::Repeats(answer),
+        Found::Different => Outcome::Differs,
+        Found::NotFound(failure) => Outcome::Unclaimed(failure),
+    }
+}
+
+/// Begins a transaction in which a request is done if it is the first with its key. `request` has all that the request asks for, as the
+/// handler read it, such as its JSON written anew. It is kept as it is and compared byte for byte, so two requests that differ in it are
+/// never taken for one.
+///
+/// Ask each question while no other transaction is open, on one connection and with no limit on its rows: with a limit of one row, the server
+/// doesn't say that the insert is done, and every request ends with `Unclaimed(Odd)`. Give each answer to `Claiming::tell`, and go on until it ends.
+/// Whatever it ends with but `Acts`, it has asked to roll back, unless the `BEGIN` itself failed. Then it has asked nothing more, and a
+/// transaction that was open before is as it was.
+///
+/// The table `rill_once` is the one that `Transaction::claim` names, and what is said there of it holds here. Both can use one table: no key
+/// here is ever one of `claim`, which is text, since it begins with a byte that no text has. Nothing deletes old keys.
+///
+/// While another transaction holds the key, this doesn't wait for it, but ends with `StillRuns`. The other one has a connection of its own then: requests
+/// for which a server has only one connection come one after the other, and the later one waits for that. Two keys can get in each other's way so,
+/// if PostgreSQL hashes them to one number, or an advisory lock of the application's own, if it is made of two numbers and the first is 1919511660. Then
+/// the later request can be sent again.
+///
+/// At `RepeatableRead` and `Serializable` the server may refuse the insert with the code 40001, if the first request commits just while a later one
+/// begins. The later one ends with `Unclaimed(RefusedBy(_))` then, and is told the answer when it is sent again. At `ReadCommitted` it is told at once.
+///
+/// The server refuses a key that is too long for its index. The three parts together may have about 1,300 bytes.
+/// @req REQ-DB-007
+pub fn claim(key: &Key, request: String, isolation: Isolation) -> (Statement, Claiming)
+    ensures { result ≡ (specs.statement (specs.begin_text isolation) [], specs.claiming key.now request) }
+{
+    (begin(isolation), Claiming { key: key.spelled(), request, place: Place::Beginning })
+}
+
+impl Claiming {
+    /// @req REQ-DB-007
+    pub fn tell(self, told: Told) -> Step<Claiming, Outcome>
+        ensures { result ≡ specs.claiming_told self told }
+    {
+        let Claiming { key, request, place } = self;
+        match place {
+            Place::Beginning => match unbegun(told) {
+                None => Step::Asks(attempt(key.as_str()), Claiming { key, request, place: Place::Trying }),
+                Some(failure) => Step::Ends(Outcome::Unclaimed(failure)),
+            },
+            Place::Trying => match tried(told) {
+                Trial::Free => Step::Asks(
+                    prepared(
+                        "INSERT INTO \"rill_once\" (\"key\", \"request\") VALUES ($1, $2) ON CONFLICT (\"key\") DO NOTHING RETURNING pg_catalog.pg_current_xact_id()::pg_catalog.text AS \"turn\"",
+                        two(key.as_str(), bytea(request.as_str()).as_str()),
+                    ),
+                    Claiming { key, request, place: Place::Taking },
+                ),
+                Trial::Busy => left_with(key, request, Outcome::StillRuns),
+                Trial::Untried(failure) => left_with(key, request, Outcome::Unclaimed(failure)),
+            },
+            Place::Taking => match entered(told) {
+                Entry::Entered(turn) => Step::Ends(Outcome::Acts(Hold { key, request, turn })),
+                Entry::Present => Step::Asks(
+                    prepared(
+                        "SELECT pg_catalog.encode(\"request\", 'hex') AS \"request\", pg_catalog.encode(\"answer\", 'hex') AS \"answer\" FROM \"rill_once\" WHERE \"key\" OPERATOR(pg_catalog.=) $1",
+                        one(key.as_str()),
+                    ),
+                    Claiming { key, request, place: Place::Looking },
+                ),
+                Entry::NotEntered(failure) => left_with(key, request, Outcome::Unclaimed(failure)),
+            },
+            Place::Looking => {
+                let outcome = outcome_of(found(told, request.as_str()));
+                left_with(key, request, outcome)
+            }
+            Place::Leaving(outcome) => Step::Ends(outcome),
+        }
+    }
+}
+
+impl Hold {
+    /// Stores the answer with the key and commits, if the server shows that it has it. Every request that comes with this key later is told
+    /// this answer, so keep only one that holds for good: such as what was made, or that it can't be made. For a failure that may pass, such as
+    /// one that gives a 503, use `abandon`, and a later request acts anew.
+    ///
+    /// Only after `Ended(Committed)` is the answer the one to give. If the answer to the commit was lost, it ends with `Ended(Unknown(_))`: then
+    /// the request may be done or not, and one that comes later finds out. It ends with `StillRuns` until the server
+    /// is done with this one. Then it is told the answer if the commit was done, and else it acts.
+    ///
+    /// This is for the transaction in which the key was taken, on the same connection, so the handler must not commit or roll back by itself. If it did so before this, the answer is not
+    /// stored, even in another transaction that has taken the key again. After a commit of its own the key is there without an answer, and all later requests end with `Unclaimed(Odd)`.
+    /// From this question to the last one of `Finishing`, ask nothing else on this connection: `COMMIT` commits whatever transaction is open.
+    ///
+    /// The server tells the request and the answer again in one message, in hexadecimal digits, here and to every later request. So all connections
+    /// that serve these keys need the same `most` in their `Server`, and an answer that is too long for it is not committed.
+    /// @req REQ-DB-007
+    pub fn finish(self, answer: String) -> (Statement, Finishing)
+        ensures { result ≡ (specs.statement specs.keep_text (specs.keep_arguments self answer), specs.finishing self answer) }
+    {
+        let Hold { key, request, turn } = self;
+        let mut arguments = two(bytea(answer.as_str()).as_str(), key.as_str());
+        arguments.push(Some(turn));
+        let statement = prepared(
+            "UPDATE \"rill_once\" SET \"answer\" = $1 WHERE \"key\" OPERATOR(pg_catalog.=) $2 AND \"answer\" IS NULL AND pg_catalog.pg_current_xact_id() OPERATOR(pg_catalog.=) $3::pg_catalog.xid8 RETURNING pg_catalog.encode(\"request\", 'hex') AS \"request\", pg_catalog.encode(\"answer\", 'hex') AS \"answer\"",
+            arguments,
+        );
+        (statement, Finishing { request, answer, closing: Closing::Storing })
+    }
+
+    /// Undoes all that the request did, and frees its key.
+    /// @req REQ-DB-007
+    pub fn abandon(self) -> Statement
+        ensures { result ≡ specs.statement specs.rollback_text [] }
+    {
+        rollback()
+    }
+}
+
+impl Finishing {
+    /// @req REQ-DB-007
+    pub fn tell(self, told: Told) -> Step<Finishing, Finished>
+        ensures { result ≡ specs.finishing_told self told }
+    {
+        let Finishing { request, answer, closing } = self;
+        match closing {
+            Closing::Storing => match not_stored(told, request.as_str(), answer.as_str()) {
+                None => Step::Asks(commit(), Finishing { request, answer, closing: Closing::Committing }),
+                Some(failure) => Step::Asks(rollback(), Finishing { request, answer, closing: Closing::Undoing(failure) }),
+            },
+            Closing::Committing => Step::Ends(Finished::Ended(match told {
+                Ok((answer, status)) => ending(answer, status),
+                Err(reason) => Ending::Unknown(reason),
+            })),
+            Closing::Undoing(failure) => Step::Ends(Finished::NotStored(failure)),
+        }
+    }
+}
+
+#[cfg(test)]
+fn key() -> Key {
+    Key { holder: String::from("a"), action: String::from("b"), chosen: String::from("c") }
+}
+
+/// Where the answers lead, one after the other, and the first word of each question on the way.
+#[cfg(test)]
+fn led(tolds: Vec<Told>) -> (Vec<String>, Option<Outcome>)
+    panics_only_if { ⊤ }
+{
+    let (first, mut claiming) = claim(&key(), String::from("r"), Isolation::ReadCommitted);
+    let mut words = Vec::new();
+    words.push(first_word(&first));
+    for told in tolds {
+        match claiming.tell(told) {
+            Step::Asks(statement, next) => {
+                words.push(first_word(&statement));
+                claiming = next;
+            }
+            Step::Ends(outcome) => return (words, Some(outcome)),
+        }
+    }
+    (words, None)
+}
+
+#[cfg(test)]
+fn first_word(statement: &Statement) -> String {
+    match statement.text().split(' ').next() {
+        Some(word) => String::from(word),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+fn are(words: &[String], wanted: &[&str]) -> bool {
+    words.len() == wanted.len() && words.iter().zip(wanted.iter()).all(|(word, wanted)| word.as_str() == *wanted)
+}
+
+#[cfg(test)]
+fn begun() -> Told {
+    told(b"BEGIN", &[], Status::Open)
+}
+
+#[cfg(test)]
+fn trial(value: &str) -> Told {
+    told(b"SELECT 1", &[&[Some(value)]], Status::Open)
+}
+
+#[cfg(test)]
+fn entry() -> Told {
+    told(b"INSERT 0 1", &[&[Some("664")]], Status::Open)
+}
+
+#[cfg(test)]
+fn undone() -> Told {
+    told(b"ROLLBACK", &[], Status::Idle)
+}
+
+/// @req REQ-DB-007
+#[test]
+fn lets_the_first_request_act()
+    panics_only_if { ⊤ }
+{
+    let (words, outcome) = led(vec![begun(), trial("t"), entry()]);
+    assert!(are(words.as_slice(), &["BEGIN", "SELECT", "INSERT"]));
+    let Some(Outcome::Acts(hold)) = outcome else { panic!() };
+    let (stores, finishing) = hold.finish(String::from("one"));
+    assert!(first_word(&stores).as_str() == "UPDATE");
+    assert!(matches!(stores.arguments(), [Some(_), Some(_), Some(turn)] if turn.as_str() == "664"));
+    let Step::Asks(commits, finishing) = finishing.tell(told(b"UPDATE 1", &[&[Some("72"), Some("6f6e65")]], Status::Open)) else { panic!() };
+    assert!(commits.text() == "COMMIT");
+    assert!(matches!(finishing.tell(told(b"COMMIT", &[], Status::Idle)), Step::Ends(Finished::Ended(Ending::Committed))));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn gives_a_later_request_the_first_answer()
+    panics_only_if { ⊤ }
+{
+    let held = || told(b"INSERT 0 0", &[], Status::Open);
+    let (words, outcome) =
+        led(vec![begun(), trial("t"), held(), told(b"SELECT 1", &[&[Some("72"), Some("6f6e65")]], Status::Open), undone()]);
+    assert!(are(words.as_slice(), &["BEGIN", "SELECT", "INSERT", "SELECT", "ROLLBACK"]));
+    assert!(matches!(outcome, Some(Outcome::Repeats(answer)) if answer.as_str() == "one"));
+    let (_, outcome) = led(vec![begun(), trial("t"), held(), told(b"SELECT 1", &[&[Some("73"), Some("6f6e65")]], Status::Open), undone()]);
+    assert!(matches!(outcome, Some(Outcome::Differs)));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn does_not_wait_for_a_request_that_still_runs()
+    panics_only_if { ⊤ }
+{
+    let (words, outcome) = led(vec![begun(), trial("f"), undone()]);
+    assert!(are(words.as_slice(), &["BEGIN", "SELECT", "ROLLBACK"]));
+    assert!(matches!(outcome, Some(Outcome::StillRuns)));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn does_not_act_after_a_failure()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(led(vec![Err(QueryFailure::Over)]), (_, Some(Outcome::Unclaimed(Failure::Unasked(QueryFailure::Over))))));
+    assert!(matches!(led(vec![begun(), trial("x"), undone()]), (_, Some(Outcome::Unclaimed(Failure::Odd)))));
+    let refused = Ok((Answer::Rejected(Vec::new(), None), Status::Failed));
+    let (words, outcome) = led(vec![begun(), trial("t"), refused, undone()]);
+    assert!(are(words.as_slice(), &["BEGIN", "SELECT", "INSERT", "ROLLBACK"]));
+    assert!(matches!(outcome, Some(Outcome::Unclaimed(Failure::RefusedBy(_)))));
+    assert!(matches!(led(vec![begun(), trial("t"), Err(QueryFailure::Over), Err(QueryFailure::Over)]), (_, Some(Outcome::Unclaimed(_)))));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn does_not_commit_an_answer_that_was_not_stored()
+    panics_only_if { ⊤ }
+{
+    let (_, outcome) = led(vec![begun(), trial("t"), entry()]);
+    let Some(Outcome::Acts(hold)) = outcome else { panic!() };
+    let (_, finishing) = hold.finish(String::from("one"));
+    let Step::Asks(undoes, finishing) = finishing.tell(told(b"UPDATE 0", &[], Status::Open)) else { panic!() };
+    assert!(undoes.text() == "ROLLBACK");
+    assert!(matches!(finishing.tell(undone()), Step::Ends(Finished::NotStored(Failure::Odd))));
+}
+
+/// @req REQ-DB-007
+#[test]
+fn spells_the_parts_of_a_key_apart()
+    panics_only_if { ⊤ }
+{
+    assert!(key().spelled().as_str() == "\\xff36313a36323a3633");
+    let other = Key { holder: String::from("a:b"), action: String::new(), chosen: String::from("c") };
+    assert!(other.spelled().as_str() != key().spelled().as_str());
+}

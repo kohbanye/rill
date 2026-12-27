@@ -151,6 +151,22 @@ A PostgreSQL v3 protocol machine and driver, using only the extended query proto
 
 `Transaction::claim` takes an idempotency key in the transaction in which its request acts, and `Claim::finish` commits the answer with it. So what a request does in transactions is committed once, however often it comes, and one that comes again is told the first one's answer. If both come at once, the second waits. At `REPEATABLE READ` and `SERIALIZABLE` the server then refuses it, and it gets the answer when its whole transaction is tried again. What a rollback doesn't undo, such as the next number of a sequence, and what is done outside the database, such as sending a mail, is not covered. The key is a primary key in the table `rill_once`, which the application makes. Its columns are `bytea`, so neither the encoding nor a collation of the database changes them, and `finish` commits only when the server has shown the row that it stored. Lemmas say what follows for all requests with one key. They take the contracts of `claim` and `finish`, and assume that these transactions take turns, that the server tells what is in the table, and that no crash loses a commit, no key is deleted and nothing else writes to the table.
 
+A handler of `rill-server` does the same with `repeat::claim`, whose steps are questions. The key that is stored is made of whose the request is, what it asks to be done and the key that the client chose, so no client is told another's answer. The request is stored as the handler gives it and compared byte for byte, and not as a hash. While the first request still runs, a later one that asks on another connection of the database doesn't wait: an advisory lock tells it so. That one at most acts doesn't rest on this lock, but on the primary key. One `rill-server` has one connection for now, so its requests come one after the other: there a later one waits in line, and then finds what the first one left.
+
+| The first request | A later one with the same key |
+|---|---|
+| has committed its answer | is told that answer |
+| still runs, on another connection | ends with `StillRuns`, for a 409, and can be sent again |
+| is done, but a third with this key is just being told so, on another connection | may end with `StillRuns` too |
+| commits just as the later one begins | is told the answer at `READ COMMITTED`. At the other levels the server may refuse it with the code 40001; it ends with `Unclaimed`, for a 503, and is told the answer when it is sent again |
+| was given up with `abandon`, such as for a 503, or was rolled back | acts |
+| lost the connection at its `COMMIT` | ends with `StillRuns` until the server is done with the first one. Then it is told the answer if it was committed, and else acts |
+| asked for something else | ends with `Differs`, for a 422 |
+
+A handler leaves the end of the transaction to `finish` and `abandon`, and asks nothing else on the connection while it finishes. If it commits by a question of its own before that, the key stays without an answer, and later requests with it are refused. An answer is never stored by another transaction than the one that took the key. All connections that serve these keys need the same limit on the length of a message, since the server tells the request and the answer again in one.
+
+Nothing deletes old keys. A key that is deleted can be used anew, and then its request acts again.
+
 `Settings::from_environment` reads where the database is, who logs in and how many connections a pool may have, from variables such as `RILL_DB_ADDRESS` and `RILL_DB_PASSWORD`, and `Settings::pool` makes the pool. It follows the same rules as the settings of `rill-server`: its contract gives the result as a function of the environment, and a wrong value, a repeated name and an unknown one that starts with `RILL_DB_` are errors. An error holds the name of the variable and never its value. It also cuts an unknown name short after `RILL_DB_PASSWORD`, since the rest may be a password whose `=` was forgotten.
 
 ### rill-server
