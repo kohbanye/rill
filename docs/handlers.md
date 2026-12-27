@@ -29,7 +29,7 @@ tools/rill verify shop
 
 It ends with the path of the program that it verified, usually `bazel-bin/apps/shop/shop`. Run that.
 
-An application in a repository of its own, outside a checkout of Rill, is untried.
+To have the application in a repository of its own instead, use `tools/rill new shop --repository ../shop`. Then work in that folder, where the tool is `rill/tools/rill`. [development.md](development.md) says more.
 
 `tools/rill new` copies the template to `apps/shop` under the new name. The files are yours: Git shows them as new, and nothing ignores or commits them.
 

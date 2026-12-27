@@ -42,9 +42,18 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 
 `verify` names what it finds, and ends with status 0 only if all this holds and no file changed meanwhile. It is made to find mistakes, and not to withstand someone who sets out to deceive it. It can't tell whether the contract of `main` says what you want.
 
-While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays. What the tool doesn't do yet is to make an application in a repository of its own.
+While you work on the code, `tools/rill run NAME` builds the application in seconds without any proof, as the next section says, and runs it until Ctrl-C. It removes the program then, and only what Bazel built of the libraries stays.
 
 `tools/rill release NAME FOLDER` verifies an application for others to use, and leaves its executable in a new folder, with the evidence that `release.yml` collects for our examples (REQ-VER-010): the hashes, the log of the build, the axioms, and the commits of this checkout and of Rattle. It publishes nothing. It builds a fresh clone of the commit that is checked out, with the pinned Rattle and without your settings or anything built before, so it downloads the toolchain again and takes some minutes. `--jobs` limits how much runs at once. It refuses a checkout with changes that aren't committed. The log names folders of your machine: read it before you publish it. To try all this, use `--rehearsal`, which builds in this checkout, with your settings and what is built already, and marks the result as no release.
+
+### In a repository of its own
+
+`tools/rill new NAME --repository FOLDER` makes a Git repository in a new folder, with the application in `apps/`, and Rill as the submodule `rill`, at the commit that is checked out here. Commit its files yourself, after the first `verify`, which makes `MODULE.bazel.lock`. There, `rill/tools/rill` works on the `apps/` of that repository, with the same commands:
+
+- `verify` checks the application, and what it uses of Rill, by the same rules. `packages/` of that repository may hold libraries of its own, for which only the rule on layers doesn't hold, since `tools/ci/policy.json` lists those of Rill.
+- `release` clones that repository and its Rill, and records the commits of both.
+
+The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and add the line `common --override_module=rattle=` at the end of `user.bazelrc`, which takes back what is named before. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
 
 ## Building without proofs
 
