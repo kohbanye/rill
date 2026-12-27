@@ -56,6 +56,24 @@ impl Statement {
     }
 }
 
+/// That a column holds a value. `equals` makes one.
+/// @req REQ-DB-002, REQ-DB-003
+#[derive(Drop)]
+pub struct Condition {
+    column: String,
+    kind: Kind,
+    value: String,
+}
+
+/// For `select_where`, `update_where` and `delete_where`. A row that has NULL in this column never meets it, whatever the value.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn equals<K: Plain>(column: &str, value: K) -> Condition
+    ensures { (result.column ≡ column.now) × (result.kind ≡ K-Plain.kind) × (result.value ≡ K-Plain.written value) }
+    ensures canonical { specs.is_canonical K-Plain.kind (K-Plain.written value) ≡ true }
+{
+    Condition { column: String::from(column), kind: <K as Plain>::kind(), value: value.to_text() }
+}
+
 pub(crate) fn fixed(text: &'static str) -> Statement
     ensures { result ≡ specs.statement text.now [] }
 {
@@ -91,13 +109,34 @@ fn push_equation(out: &mut String, name: &str, number: usize)
     push_place(out, number);
 }
 
+fn push_comparison(out: &mut String, name: &str, number: usize)
+    ensures { out.new ≡ out.old ++ specs.comparison name.now number }
+{
+    push_quoted(out, name);
+    out.push_str(" OPERATOR(pg_catalog.=) ");
+    push_place(out, number);
+}
+
 fn push_condition(out: &mut String, name: &str, number: usize)
     ensures { out.new ≡ out.old ++ specs.condition name.now number }
 {
     out.push_str(" WHERE ");
-    push_quoted(out, name);
-    out.push_str(" OPERATOR(pg_catalog.=) ");
-    push_place(out, number);
+    push_comparison(out, name, number);
+}
+
+fn push_conditions(out: &mut String, arguments: &mut Vec<Option<String>>, first: usize, conditions: Vec<Condition>)
+    requires { first + length conditions ≤ 3201 }
+    ensures { (out.new ≡ out.old ++ specs.conditions true first conditions) × (arguments.new ≡ arguments.old ++ specs.values_of conditions) }
+{
+    let mut is_first = true;
+    let mut number = first;
+    for condition in conditions {
+        out.push_str(if is_first { " WHERE " } else { " AND " });
+        push_comparison(out, condition.column.as_str(), number);
+        arguments.push(Some(condition.value));
+        is_first = false;
+        number += 1;
+    }
 }
 
 fn push_separator(out: &mut String, is_first: bool)
@@ -154,6 +193,17 @@ fn select_text<T: Table>() -> String
     push_names(&mut text, T::columns().as_slice());
     text.push_str(" FROM ");
     push_quoted(&mut text, T::name());
+    text
+}
+
+fn set_text(table: &str, columns: &[Field]) -> String
+    requires { length columns.now ≤ 1600 }
+    ensures { result ≡ specs.set_text table.now columns.now }
+{
+    let mut text = String::from("UPDATE ");
+    push_quoted(&mut text, table);
+    text.push_str(" SET ");
+    push_equations(&mut text, columns);
     text
 }
 
@@ -231,12 +281,8 @@ pub fn update_by<T: Table, K: Plain>(column: &str, value: K, row: T) -> Statemen
     ensures fitting { specs.are_fitting T-Row.columns (T-Row.written row) ≡ true }
     ensures canonical { specs.is_canonical K-Plain.kind (K-Plain.written value) ≡ true }
 {
-    let name = T::name();
     let columns = T::columns();
-    let mut text = String::from("UPDATE ");
-    push_quoted(&mut text, name);
-    text.push_str(" SET ");
-    push_equations(&mut text, columns.as_slice());
+    let mut text = set_text(T::name(), columns.as_slice());
     push_condition(&mut text, column, columns.len() + 1);
     let mut arguments = row.to_values();
     arguments.push(Some(value.to_text()));
@@ -265,4 +311,50 @@ pub fn query<Q: Query>(arguments: Q::Arguments) -> Statement
     ensures fitting { specs.are_fitting Q-Arguments-Row.columns (Q-Arguments-Row.written arguments) ≡ true }
 {
     Statement { text: String::from(Q::text()), arguments: arguments.to_values() }
+}
+
+/// Gets the rows that meet all of these conditions. `typed` reads the answer.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn select_where<T: Table>(conditions: Vec<Condition>) -> Statement
+    requires { specs.are_conditions T-Row.columns conditions ≡ true }
+    ensures {
+        result
+            ≡ specs.statement (specs.select_text T-Table.name T-Row.columns ++ specs.conditions true 1 conditions) (specs.values_of conditions)
+    }
+{
+    let mut text = select_text::<T>();
+    let mut arguments = Vec::new();
+    push_conditions(&mut text, &mut arguments, 1, conditions);
+    Statement { text, arguments }
+}
+
+/// Puts this row in the place of every row that meets all of these conditions, also in tables that inherit from this one.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn update_where<T: Table>(conditions: Vec<Condition>, row: T) -> Statement
+    requires { specs.are_conditions T-Row.columns conditions ≡ true }
+    ensures {
+        result
+            ≡ specs.statement (specs.set_text T-Table.name T-Row.columns ++ specs.conditions true (length T-Row.columns + 1) conditions)
+                (T-Row.written row ++ specs.values_of conditions)
+    }
+    ensures fitting { specs.are_fitting T-Row.columns (T-Row.written row) ≡ true }
+{
+    let columns = T::columns();
+    let mut text = set_text(T::name(), columns.as_slice());
+    let mut arguments = row.to_values();
+    push_conditions(&mut text, &mut arguments, columns.len() + 1, conditions);
+    Statement { text, arguments }
+}
+
+/// Removes every row that meets all of these conditions, also in tables that inherit from this one.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn delete_where<T: Table>(conditions: Vec<Condition>) -> Statement
+    requires { specs.are_conditions T-Row.columns conditions ≡ true }
+    ensures { result ≡ specs.statement (specs.remove_text T-Table.name ++ specs.conditions true 1 conditions) (specs.values_of conditions) }
+{
+    let mut text = String::from("DELETE FROM ");
+    push_quoted(&mut text, T::name());
+    let mut arguments = Vec::new();
+    push_conditions(&mut text, &mut arguments, 1, conditions);
+    Statement { text, arguments }
 }
