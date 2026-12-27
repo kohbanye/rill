@@ -208,6 +208,18 @@ class Overlay(unittest.TestCase):
             self.assertEqual((sources / "lib.rt").read_bytes(), b"right\r\n")
 
 
+class Script(unittest.TestCase):
+    def test_names_the_crate_that_holds_the_source(self):
+        for source, script in (
+            ("packages/a/src/x.rt", "packages/a/rill_a.dev"),
+            ("packages/a/specs/b/X.antt", "packages/a/rill_a.dev"),
+            ("packages/a/lemmas/X.antt", "packages/a/rill_a.dev"),
+            ("examples/b/src/main.rt", "examples/b/b.dev"),
+            ("packages/a/tests/c/src/x.rt", "packages/a/tests/c/c.dev"),
+        ):
+            self.assertEqual(wrong_versions.script_of(source), script)
+
+
 class PartTest(unittest.TestCase):
     versions = [{"source": source, "is": str(number)} for number, source in enumerate(
         ["packages/a/src/x.rt"] * 5 + ["packages/b/src/x.rt"] * 3 + ["examples/c/src/x.rt"] * 2 + ["packages/a/src/y.rt"])]
