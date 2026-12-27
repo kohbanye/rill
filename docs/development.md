@@ -185,4 +185,6 @@ These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the s
 
 `python3 tests/load/measure.py --targets` measures these cases alone, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing.
 
+Measure from a local disk: put the programs, and PostgreSQL with its data, on one. Linux may drop parts of a running program from memory and read them again, and a server whose program is on a network file system then stands still until that answers.
+
 CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
