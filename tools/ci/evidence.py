@@ -71,6 +71,8 @@ def main():
         compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
     except ValueError as reason:
         sys.exit("::error::{}".format(reason))
+    if not said("git", "ls-files", "MODULE.bazel.lock"):
+        sys.exit("::error::the commit has no MODULE.bazel.lock, so nothing says which dependencies the build has to take")
     changes = said("git", "status", "--porcelain", "--untracked-files=no")
     if changes:
         sys.exit("::error::the build changed files of the commit, as Bazel does if MODULE.bazel.lock isn't up to date: {}".format(changes))

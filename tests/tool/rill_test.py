@@ -593,6 +593,15 @@ class ReleaseTest(ToolTest):
         self.assertRefused(self.rill("release", "shop", self.output), "a release needs Bazel 1, and this is bazel 2")
         self.assertNothingLeft()
 
+    def test_says_that_there_is_no_bazel(self):
+        tools = self.root.parent / "tools-only"
+        tools.mkdir()
+        for name in ("python3", "git"):
+            (tools / name).symlink_to(Path(shutil.which(name)).resolve())
+        shutil.copytree(self.compiler.parents[1], self.root / "third_party/rattle/rattle")
+        self.assertRefused(self.rill("release", "shop", self.output, path=str(tools)), "there is no `bazel`")
+        self.assertNothingLeft()
+
     def test_runs_no_hook_of_the_user(self):
         hook = self.root.parent / "hooks/post-checkout"
         hook.parent.mkdir()
