@@ -144,6 +144,8 @@ class Bench:
 
     def run(self, name, server, case, rate):
         result = self.generator.run(server, case.exchange, case.connections, rate, self.options.seconds, WARM_UP)
+        if not rate or result["unsent"]:
+            result.update(dict.fromkeys(("p50", "p99", "p999", "longest"), None))
         self.runs.append(dict(result, server=name, case=case.name, connections=case.connections, rate=rate))
         return result
 
@@ -185,7 +187,7 @@ def row(name, case, rate, runs):
         return text
     if any(run["unsent"] for run in runs):
         return text + " | does not keep up"
-    falls_behind = any(run["per_second"] < rate * KEEPS_UP for run in runs)
+    falls_behind = any(run["on_time"] < run["replies"] * KEEPS_UP for run in runs)
     return text + " | " + ", ".join("{} {} us".format(title, spread(runs, key)) for title, key in (("p50", "p50"), ("p99", "p99"), ("p99.9", "p999"))) + (
         " | falls behind" if falls_behind else ""
     )

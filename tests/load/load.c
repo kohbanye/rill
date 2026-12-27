@@ -182,7 +182,7 @@ int main(int count, char **arguments) {
 
     static struct epoll_event events[MOST_EVENTS];
     struct numbers latencies = {0}, lateness = {0};
-    uint64_t start = clock_now(), asked = 0, replies = 0, unsent = 0;
+    uint64_t start = clock_now(), asked = 0, replies = 0, on_time = 0, unsent = 0;
     uint64_t began = 0, ended = 0, busy = 0;
     bool was_held = false;
     while (true) {
@@ -224,8 +224,10 @@ int main(int count, char **arguments) {
             if (!(events[i].events & ~EPOLLOUT) || !has_reply(index))
                 continue;
             now = clock_now() - start;
-            if (connections[index].due >= begin)
+            if (connections[index].due >= begin) {
                 add(&latencies, now - connections[index].due);
+                on_time += now < end;
+            }
             replies += now >= begin && now < end;
             rest(index);
         }
@@ -233,10 +235,12 @@ int main(int count, char **arguments) {
     while (rate && asked * SECOND / rate < end)
         unsent += asked++ * SECOND / rate >= begin;
 
+    if (began == ended)
+        fail("the run was too short to measure");
     sort(latencies);
     sort(lateness);
-    printf("{\"per_second\": %.1f, \"replies\": %zu, \"unsent\": %lu, \"p50\": %.1f, \"p99\": %.1f, \"p999\": %.1f, \"longest\": %.1f, "
+    printf("{\"per_second\": %.1f, \"replies\": %zu, \"on_time\": %lu, \"unsent\": %lu, \"p50\": %.1f, \"p99\": %.1f, \"p999\": %.1f, \"longest\": %.1f, "
            "\"sent_late_p99\": %.1f, \"busy\": %.3f}\n",
-           replies * (double)SECOND / (end - begin), latencies.count, unsent, microseconds_at(latencies, 500), microseconds_at(latencies, 990),
+           replies * (double)SECOND / (end - begin), latencies.count, on_time, unsent, microseconds_at(latencies, 500), microseconds_at(latencies, 990),
            microseconds_at(latencies, 999), microseconds_at(latencies, 1000), microseconds_at(lateness, 990), (double)busy / (ended - began));
 }

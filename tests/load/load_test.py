@@ -120,6 +120,7 @@ class LoadTest(unittest.TestCase):
             b"", b"Content-Length: 6\r\nContent-Length: 7\r\n", b"Content-Length: 6junk\r\n", b"Content-Length: \r\n",
             b"Content-Length: 6\r\nTransfer-Encoding: chunked\r\n", b"Content-Length: 6\r\n 7\r\n",
             b"Content-Length: 6\r\nContent-Length : 9\r\n", b"Content-Length: 6\r\nTransfer-Encoding : chunked\r\n",
+            b"Content-Length: 6\r\nServer: a\nTransfer-Encoding: chunked\r\n",
         ):
             with self.subTest(fields=fields):
                 self.reply_with(b"HTTP/1.1 200 OK\r\n" + fields + b"\r\nGET /\n")

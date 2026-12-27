@@ -65,6 +65,11 @@ static bool has_head(struct bytes received, struct frame *frame) {
     if (!end)
         return false;
     *frame = (struct frame){.head_size = end + 4 - received.data};
+    for (const char *at = received.data; at < end; at++) {
+        bool ends_line = at[0] == '\r' && at[1] == '\n';
+        frame->is_malformed |= !ends_line && *at != '\t' && ((unsigned char)*at < ' ' || *at == 127);
+        at += ends_line;
+    }
     const char *line = received.data;
     while ((line = (const char *)memmem(line, end + 2 - line, "\r\n", 2) + 2) < end) {
         size_t name = strspn(line, NAME);
