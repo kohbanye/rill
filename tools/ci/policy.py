@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
+MODULE = "rill"
 
 TEXT = r'"[^"\\\n]*"'
 VALUE = r"(?:" + TEXT + r"|\w+)"
@@ -31,6 +32,8 @@ PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern)
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
 OWNER = re.compile(r"(?:^|(?<=[\]}]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b([^{;]*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\*?(?:\s+\w+\*?)?\s*:?\s*\Z")
+GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
+OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
 BRACKETS = {"{": "}", "[": "]"}
 COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
@@ -68,8 +71,7 @@ def files_under(directory, accept):
     if not base.is_dir():
         return
     for parent, subdirectories, names in os.walk(base):
-        if Path(parent) == ROOT:
-            subdirectories[:] = [d for d in subdirectories if d not in NOT_OURS]
+        subdirectories[:] = [d for d in subdirectories if Path(parent, d).relative_to(ROOT).as_posix() not in NOT_OURS]
         for name in names:
             path = Path(parent) / name
             if accept(path):
@@ -176,6 +178,46 @@ def source_problems(packages=None):
             for found in pattern.finditer(code):
                 if pattern is FOREIGN_CODE or is_library:
                     yield "{}:{}: {}".format(source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1, problem)
+
+
+def parameters_at(code, start):
+    """The parameters between the angle brackets that open here, and where the code goes on. An arrow closes none, nor does an operator
+    in other brackets."""
+    opened, begin, parameters = [], start + 1, []
+    for mark in re.compile(r"[-=]>|[<>(){}\[\],]").finditer(code, start):
+        if mark[0] in ("<", "(", "{", "["):
+            opened.append(mark[0])
+        elif mark[0] == ">" and opened[-1] == "<":
+            opened.pop()
+        elif mark[0] in (")", "}", "]"):
+            while opened and opened.pop() != {")": "(", "}": "{", "]": "["}[mark[0]]:
+                pass
+        if not opened or opened == ["<"] and mark[0] == ",":
+            parameters.append(code[begin : mark.start()].strip())
+            begin = mark.end()
+        if not opened:
+            return parameters, mark.end()
+    return parameters, len(code)
+
+
+def may_be_of_database(path):
+    """Whether a `Query` that is named with this path before it can be that of rill-db. Nothing here follows imports, so it can unless
+    the path names another module."""
+    names = re.findall(r"\w+", path)
+    return not names or names[-1] in ("rill_db", "self", "super", "crate")
+
+
+def query_problems(packages=None):
+    """A query with parameters has a text for each instance. This finds it where it is written out, not what a macro, a renamed import or
+    the path of another module hides."""
+    for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
+        code = code_of(source)
+        for found in GENERIC_IMPL.finditer(code):
+            parameters, end = parameters_at(code, found.end())
+            query = OF_QUERY.match(code, end)
+            if query and may_be_of_database(query[1]) and any(parameter and not parameter.startswith("'") for parameter in parameters):
+                yield "{}:{}: a `Query` with type or const parameters has more than one text; if it is another trait, name it with its module (REQ-DB-002)".format(
+                    source.relative_to(ROOT), code.count("\n", 0, found.start()) + 1)
 
 
 def packages_in(value):
@@ -360,6 +402,7 @@ def has_contract(code, place, wanted=("ensures", "always", "spec")):
 
 
 def type_named_in(header):
+    header = header.replace("->", "")
     while re.search(r"<[^<>]*>", header):
         header = re.sub(r"<[^<>]*>", "", header)
     return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
@@ -428,7 +471,7 @@ def program_problems(packages=None):
 
 def whole_label(label, build_file):
     """The label with its package and name, as it is meant in this build file."""
-    label = re.sub(r"^@@?(?:rill)?(?=//)", "", label)
+    label = re.sub(r"^@@?(?:{})?(?=//)".format(re.escape(MODULE)), "", label)
     if label.startswith("@"):
         return label
     if not label.startswith("//"):
@@ -512,7 +555,7 @@ def test_problems(packages=None):
 def main():
     problems = [
         problem
-        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, contract_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

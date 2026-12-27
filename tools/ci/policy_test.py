@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
 import json
 import os
 import re
@@ -122,6 +122,26 @@ class PolicyTest(unittest.TestCase):
                 failing=['unsafe extern "C" {', "extern {", 'extern "Rust" {', "extern crate a;", "{-1}\nextern {}"],
             )
 
+    def test_finds_queries_with_more_than_one_text(self):
+        named = "use rill_db::Query;\n"
+        self.check(
+            policy.query_problems, "apps/a/src/main.rt",
+            passing=[
+                "impl rill_db::Query for A {", named + "impl<'a> Query for A<'a> {", named + "impl<'a, 'b: 'a,> Query for A<'a, 'b> {", named + "impl<> Query for A {",
+                named + "impl<T> Extract for web::Query<T> {", named + "impl<T> Queryable for A<T> {", "// impl<T> rill_db::Query for A<T> {",
+                'f("impl<T> rill_db::Query for A<T> {")', "impl<T> search::Query for A<T> {",
+                "impl<T> Query<T> {", named + "impl<T> crate::search::Query for A<T> {",
+            ],
+            failing=[
+                named + "impl<T> Query for A<T> {", "impl<T: Drop> rill_db::Query for A<T> {", "impl <const N: usize> ::rill_db::Query\nfor A<N> {",
+                named + "impl<'a, T> Query for A<'a, T> {", named + "unsafe impl<T: B<C<u8>, D>> r#Query for A<T> {",
+                named + "impl<F: Fn(u8) -> u8> Query for A<F> {", named + "impl<const N: usize = { 1 }> Query for A<N> {",
+                "impl</* a */ T> rill_db :: Query for A<T> {", "impl<T> rill_db::Query<> for A<T> {", "impl<T> rill_db::Query::<> for A<T> {",
+                "impl<T: B<[u8; 1 << 10]>> rill_db::Query for A<T> {", "impl<T: B<[u8; 9 >> 1]>, U> rill_db::Query for A<T> {",
+                "impl<T> self::Query for A<T> {", "impl<T> super::Query for A<T> {", "impl<T> Query for A<T> {", named + "mod b { pub trait Query {} }\nimpl<T> Query for A<T> {",
+            ],
+        )
+
     def test_finds_programs_that_promise_nothing(self):
         kept = "#[never_panics]\nfn main() -> u8\n    ensures { result ≡ 1 }\n    always io { Own specs.Serves io.log }\n{\n    1\n}\n"
         for folder in ("examples/a", "templates/a", "apps/a/b"):
@@ -168,7 +188,7 @@ class PolicyTest(unittest.TestCase):
         with mock.patch.dict(POLICY, without_contract=listed):
             self.check(
                 policy.contract_problems, "packages/low/src/a.rt",
-                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
+                passing=["impl<B: C<D>> A<B> {\n    pub fn a() {}\n}", "impl<B, C: Fn(D<B>) -> B> A<B, C> {\n    pub fn a() {}\n}", "pub trait A<B>: C {\n    fn a();\n}"],
                 failing=["", "impl A {\n    pub fn a() ensures { x } {}\n}", "impl A {\n    pub fn a() {}\n    pub fn b() {}\n}",
                          "impl A {\n    pub fn a() {}\n}\nmod b {\n    impl A {\n        pub fn a() {}\n    }\n}"],
             )
