@@ -645,7 +645,8 @@ class ReleaseTest(ToolTest):
         self.assertEqual((self.programs / "kept").read_bytes(), (self.root / "apps/shop/src/main.rt").read_bytes())
 
     def test_releases_with_no_settings_from_elsewhere(self):
-        for line in ("import /etc/a", "  try-import %workspace%/../a", "try-\\\nimport %workspace%/user.bazelrc.more", '"import" /etc/a', "im\\port /etc/a"):
+        for line in ("import /etc/a", "  try-import %workspace%/../a", "try-\\\nimport %workspace%/user.bazelrc.more", '"import" /etc/a', "im\\port /etc/a",
+                     "try-import-if-bazel-version ==9.3.1 /etc/a", "import\t/etc/a", 'try-import "%workspace%/user\'.bazelrc"'):
             (self.root / ".bazelrc").write_text(line + "\n")
             self.commit(self.root)
             self.assertRefused(self.rill("release", "shop", self.output), "from .bazelrc alone")
