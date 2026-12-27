@@ -14,12 +14,16 @@ The exit statuses are those of `examples/configured`, and other programs may cho
 
 ## The machine
 
-What is proved holds on a machine that acts as Rattle's model says (E1 in [trust-model.md](trust-model.md)). Nothing checks this when the program starts:
+What is proved holds on a machine that acts as Rattle's model says (E1 in [trust-model.md](trust-model.md)). Nothing checks this when the program starts. These conditions are the ones that a server is most likely to miss:
 
-- **Processor:** x86-64-v3, so Intel's from Haswell on, or AMD's from Zen on.
-- **Kernel:** Linux as 6.18 intends. Other versions may differ in ways that the model doesn't cover. The program may well run there, but outside what is proved.
+- **Processor:** x86-64-v3 with AVX turned on by Linux, and covered by the model: Intel's from Haswell on, or from Gracemont on for small cores, and AMD's from Zen on. One that reports a feature or a CPUID leaf newer than the model is not covered.
+- **Virtual machine:** none with a memory key of its own (SEV, TDX), and none that is a copy of a running one.
+- **Kernel:** Linux as 6.18 intends, without FRED, precise sampling or processor tracing. Other versions may differ in ways that the model doesn't cover. The program may well run there, but outside what is proved.
+- **Tracing:** no debugger, other tracer or uprobe is attached, and `RDTSC` isn't turned off, since the server reads a clock.
 - **Descriptors 0, 1 and 2** are open at the start. If one is closed, a client's socket can take its number, and that client may get what the program writes to standard error. In a shell, `2>/dev/null` is safe and `2>&-` is not.
-- **Seccomp:** no filter refuses a call that the program needs.
+- **Seccomp:** no filter refuses a call that the program needs, some of which its source doesn't show.
+
+The whole list is under "The machine" in Rattle's `rattle/docs/THREAT_MODEL_DETAILS.md`, at the commit that `third_party/rattle` pins.
 
 ## Checking an executable
 
