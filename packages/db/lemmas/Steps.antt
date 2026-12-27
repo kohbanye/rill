@@ -1,0 +1,142 @@
+-- @req REQ-DB-001, REQ-HTTP-025
+-- What each step leaves of a connection that is being opened: its number, and one that stands or is over.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Result, Some, cond, drop, false, length, refl, take, true, ⊤, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from RattleIntegers.Integer use ℤ
+from Rattle.rill_db.specs.Inquiry use would_wait
+from Rattle.rill_db.specs.Lemmas.Opening use hearing_leads, speaking_leads, working_leads
+from Rattle.rill_db.specs.Login use Outcome, next
+from Rattle.rill_db.specs.Opening use
+  Has_worked, Headway, Opening, Opening_Follows, Opening_Leads, Opening_Listens, Opening_Looks, Opening_Sends, Opening_Stands, Opening_Works, after_reply, at_stage, cut_short,
+  is_premature, is_working, most_rounds, refused_with, work_for
+from Rattle.rill_db.specs.Replies use next_reply
+from Rattle.rill_db.specs.Wire use goes_on, read_fails, write_fails
+from Rattle.rill_db.types use
+  Continue, Failed, Finished, Lost, Malformed, NotLoggedIn, Open, Underway, Unexpected, login-Login as Login, login-LoginFailure as LoginFailure, login-Stage as Stage, login-Step as Step, opening-Work as Work, replies-Reply as Reply,
+  session-Server as Server, wire-Lost as Reason
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange, bytes_read, bytes_written, count_of
+from native.Bool use leb
+from native.List use get_or
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Keeps : (file : ℕ) → Headway → Type 0
+Keeps file (Underway opening) = opening.file ≡ file
+Keeps file (Open session) = session.file ≡ file
+Keeps file (Failed session _) = (session.file ≡ file) × (session.is_over ≡ true)
+
+keeps-as : {file : ℕ} {headway other : Headway} → headway ≡ other → Keeps file other → Keeps file headway
+keeps-as {file} is keeps = subst (Keeps file) (sym is) keeps
+
+reply-keeps : (opening : Opening) (left : Bytes) (outcome : Outcome) (onwards : Opening → Type 0) (headway : Headway)
+  → ((later : Opening) → later.file ≡ opening.file → onwards later → Keeps opening.file headway)
+  → after_reply opening left outcome onwards headway → Keeps opening.file headway
+reply-keeps opening left (Err failure, _) onwards headway next is = keeps-as is (refl, refl)
+reply-keeps opening left (Ok Finished, _) onwards headway next is = keeps-as is refl
+reply-keeps opening left (Ok (Continue stage), says) onwards headway next on = next (at_stage opening stage says left) refl on
+
+pub looks-keep : (replies : List Reply) (opening : Opening) (headway : Headway) → Opening_Looks replies opening headway → Keeps opening.file headway
+looks-keep [] opening headway looks = early (is_premature opening.unsent opening.unread) looks
+  where
+    found : (reply : Result (Option (Reply × ℕ)) ⊤)
+      → elim reply [
+          Err _ ↦ headway ≡ refused_with opening (Lost Malformed)
+        | Ok None ↦ headway ≡ Underway opening
+        | Ok (Some (reply, _)) ↦
+            (work : Work) × (work_for opening.attempt.login opening.attempt.stage reply ≡ Some work) × (headway ≡ Underway (record opening { work = Some work }))
+        ]
+      → Keeps opening.file headway
+    found (Err _) is = keeps-as is (refl, refl)
+    found (Ok None) is = keeps-as is refl
+    found (Ok (Some _)) (_, _, is) = keeps-as is refl
+    early : (test : Bool)
+      → cond test (headway ≡ refused_with opening (NotLoggedIn Unexpected))
+          (elim (next_reply opening.login_most opening.unread) [
+            Err _ ↦ headway ≡ refused_with opening (Lost Malformed)
+          | Ok None ↦ headway ≡ Underway opening
+          | Ok (Some (reply, _)) ↦
+              (work : Work) × (work_for opening.attempt.login opening.attempt.stage reply ≡ Some work) × (headway ≡ Underway (record opening { work = Some work }))
+          ])
+      → Keeps opening.file headway
+    early true is = keeps-as is (refl, refl)
+    early false on = found (next_reply opening.login_most opening.unread) on
+looks-keep (reply ∷ more) opening headway (_, size, _, _, on) =
+  reply-keeps opening (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply) (λ later. Opening_Looks more later headway) headway
+    (λ later same looks. subst (λ file. Keeps file headway) same (looks-keep more later headway looks)) on
+
+follows-keep : (opening : Opening) (goes moves : Bool) (fails : Reason → Bool) (moved : Type 0) (headway : Headway) → (moved → Keeps opening.file headway)
+  → cond goes (cond moves moved (headway ≡ Underway opening)) ((reason : Reason) × (fails reason ≡ true) × (headway ≡ cut_short opening reason))
+  → Keeps opening.file headway
+follows-keep opening true true fails moved headway onward on = onward on
+follows-keep opening true false fails moved headway onward is = keeps-as is refl
+follows-keep opening false _ fails moved headway onward (reason, _, is) = keeps-as is (refl, refl)
+
+pub listening_keeps : (opening : Opening) (before after : List Exchange) (headway : Headway) → Opening_Listens opening before after headway → Keeps opening.file headway
+listening_keeps opening before after headway (it, follows) =
+  follows-keep opening _ _ _ _ headway (λ (replies, looks). looks-keep replies _ headway looks) follows
+
+pub sending_keeps : (opening : Opening) (before after : List Exchange) (headway : Headway) → Opening_Sends opening before after headway → Keeps opening.file headway
+sending_keeps opening before after headway (it, follows) = follows-keep opening _ _ _ _ headway (λ is. keeps-as is refl) follows
+
+pub working_keeps : (opening : Opening) (headway : Headway) → Opening_Works opening headway → Keeps opening.file headway
+working_keeps opening headway (work, _, does) = go (leb work.missing most_rounds) does
+  where
+    go : (last : Bool)
+      → cond last
+          ((reply : Reply) × (size : ℕ) × (more : List Reply) × (next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size)))
+            × after_reply (record opening { is_connected = true; work = None }) (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+                (λ later. Opening_Looks more later headway) headway)
+          ((later : Work) × Has_worked opening.attempt.login most_rounds work later × (headway ≡ Underway (record opening { work = Some later })))
+      → Keeps opening.file headway
+    go true (reply, size, more, _, on) =
+      reply-keeps (record opening { is_connected = true; work = None }) (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+        (λ later. Opening_Looks more later headway) headway (λ later same looks. subst (λ file. Keeps file headway) same (looks-keep more later headway looks)) on
+    go false (_, _, is) = keeps-as is refl
+
+mod _ (server : Server) (user database : Bytes) (login : Login) (file : ℕ) where
+  abbrev pub Has_begun : Opening → Type 0
+  Has_begun opening = (input output : Bytes) × Opening_Stands server user database login file opening input output
+
+  -- If it is still being opened, it stands where some bytes took it.
+  abbrev pub Goes_on : Headway → Type 0
+  Goes_on (Underway opening) = Has_begun opening
+  Goes_on (Open _) = ⊤
+  Goes_on (Failed _ _) = ⊤
+
+  goes-as : {headway other : Headway} → headway ≡ other → Goes_on other → Goes_on headway
+  goes-as is goes = subst Goes_on (sym is) goes
+
+  led : (input output : Bytes) (headway : Headway) → Opening_Leads server user database login file input output headway → Goes_on headway
+  led input output (Underway _) stands = (input, output, stands)
+  led _ _ (Open _) _ = tt
+  led _ _ (Failed _ _) _ = tt
+
+  follows-goes : (opening : Opening) (goes moves : Bool) (fails : Reason → Bool) (moved : Type 0) (headway : Headway) → Has_begun opening → (moved → Goes_on headway)
+    → cond goes (cond moves moved (headway ≡ Underway opening)) ((reason : Reason) × (fails reason ≡ true) × (headway ≡ cut_short opening reason))
+    → Goes_on headway
+  follows-goes opening true true fails moved headway begun onward on = onward on
+  follows-goes opening true false fails moved headway begun onward is = goes-as is begun
+  follows-goes opening false _ fails moved headway begun onward (reason, _, is) = goes-as is tt
+
+  pub listening_goes : (opening : Opening) (before after : List Exchange) (headway : Headway) → Has_begun opening → is_working opening ≡ false
+    → Opening_Listens opening before after headway → Goes_on headway
+  listening_goes opening before after headway (input, output, stands) idle (it, follows) =
+    follows-goes opening _ _ _ _ headway (input, output, stands)
+      (λ (replies, looks). led (input ++ bytes_read it.call) output headway
+        (hearing_leads server user database login file opening input output (bytes_read it.call) replies headway stands idle looks)) follows
+
+  pub sending_goes : (opening : Opening) (before after : List Exchange) (headway : Headway) → Has_begun opening → Opening_Sends opening before after headway
+    → Goes_on headway
+  sending_goes opening before after headway (input, output, stands) (it, follows) =
+    follows-goes opening _ _ _ _ headway (input, output, stands)
+      (λ is. goes-as is
+        ( input, output ++ take (count_of it.call) opening.unsent,
+          subst (λ sent. Opening_Stands server user database login file
+              (record opening { is_connected = true; unsent = drop (length sent) opening.unsent }) input (output ++ take (count_of it.call) opening.unsent))
+            (ap (λ sent. take (count_of it.call) (get_or sent 0 [])) (sym it.sent))
+            (speaking_leads server user database login file opening input output (count_of it.call) stands) )) follows
+
+  pub working_goes : (opening : Opening) (headway : Headway) → Has_begun opening → Opening_Works opening headway → Goes_on headway
+  working_goes opening headway (input, output, stands) works =
+    led input output headway (working_leads server user database login file opening input output headway stands works)

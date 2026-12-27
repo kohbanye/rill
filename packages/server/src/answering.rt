@@ -6,6 +6,8 @@ ghost { from Rattle.rill_http.specs.Connection use Reply, Request, Resumes, cont
 ghost { from Rattle.rill_http.specs.Dialogue use replies };
 ghost { from Rattle.rill_spec.specs.Bytes use all, between };
 
+use rill_db::session::OpenFailure;
+
 use crate::link::{AskFailure, Question, Told};
 
 const MOST_BEFORE: usize = 65536 - 25;
@@ -43,7 +45,7 @@ impl<J, H: Consult<J, Question, Told>> Consult<J, Question, Told> for Alone<'_, 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
         Step::Replies(match self.0.begin(journal, request) {
             Step::Replies(reply) => reply,
-            Step::Asks(_, waiting) => conclude(self.0, journal, waiting, false),
+            Step::Asks(_, waiting) => conclude(self.0, journal, waiting, Absence::NotConfigured),
         })
     }
 
@@ -67,10 +69,30 @@ pub(crate) fn note_bytes(reply: &Reply)
     let _ = reply.body.as_slice();
 }
 
-/// Has the handler go on without the database until it replies: it is told that the client has left, or else that there is no
-/// database, now and for each question after this one.
+/// Why a handler has to do without the database.
+#[derive(Drop)]
+pub enum Absence {
+    NotConfigured,
+    /// The client has left.
+    Departed,
+    Unopened(OpenFailure),
+}
+
+impl Absence {
+    fn failure(&self) -> AskFailure
+        ensures { result ≡ specs.absence self.now }
+    {
+        match self {
+            Absence::NotConfigured => AskFailure::NoDatabase,
+            Absence::Departed => AskFailure::ClientLeft,
+            Absence::Unopened(reason) => AskFailure::NotOpened(reason.clone()),
+        }
+    }
+}
+
+/// Has the handler go on without the database until it replies: it is told why, now and for each question after this one.
 /// @req REQ-WEB-004, REQ-HTTP-025
-pub fn conclude<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, waiting: H::Waiting, has_left: bool) -> Reply
+pub fn conclude<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, waiting: H::Waiting, absence: Absence) -> Reply
     requires {
         (request : Request) × (before : List (types.link-Question × specs.Told)) × (question : types.link-Question)
           × H-Consult.waits handler.now waiting request before question
@@ -78,15 +100,14 @@ pub fn conclude<J, H: Consult<J, Question, Told>>(handler: &H, journal: &mut J, 
     ensures {
         (request : Request) (before : List (types.link-Question × specs.Told)) (question : types.link-Question)
           → H-Consult.waits handler.now waiting request before question
-          → specs.Concludes_alone (H-Consult.moves handler.now) (H-Consult.waits handler.now) (Err (specs.absence has_left)) request before question result
+          → specs.Concludes_alone (H-Consult.moves handler.now) (H-Consult.waits handler.now) (Err (specs.absence absence)) request before question result
               journal.old journal.new
     }
     ensures whole { specs.IsWhole result }
 {
     let mut waiting = waiting;
     'telling: loop {
-        let absence = if has_left { AskFailure::ClientLeft } else { AskFailure::NoDatabase };
-        match handler.resume(journal, waiting, Err(absence)) {
+        match handler.resume(journal, waiting, Err(absence.failure())) {
             Step::Replies(reply) => {
                 note_bytes(&reply);
                 return reply;

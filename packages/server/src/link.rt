@@ -1,11 +1,13 @@
+use rill_db::opening::{self, Opening};
 use rill_db::pool::is_ready;
-use rill_db::session::{self, socket_address, OpenFailure, Server, Session};
+use rill_db::session::{socket_address, OpenFailure, Server, Session};
 use rill_db::settings::Settings;
 
 use rill_db::query::Answer;
 use rill_db::{QueryFailure, Rounds, Statement, Status};
 
 ghost { from Rattle.rill_server.specs.Asides use HasOutside };
+ghost { from Rattle.rill_db.specs.Opening use Begins_with, Is_beginning };
 ghost { from Rattle.rill_db.specs.Pool use Departs, is_ready as is_usable };
 
 /// What a handler asks the database: `limit` rows at most, or all of them if it is 0.
@@ -22,10 +24,9 @@ pub enum AskFailure {
     /// The client left before the request had a connection to the database. Nothing was or will be asked for the request, and nobody
     /// gets its reply.
     ClientLeft,
+    /// The connection that the request waited for could not be opened. Nothing was or will be asked for the request: its next questions
+    /// fail in the same way.
     NotOpened(OpenFailure),
-    /// No connection could be opened for an earlier question of the same request. This one is not asked on a new one, which would
-    /// be outside of the transaction that the earlier one may have been meant to begin.
-    GivenUp,
     /// It would begin a transaction in another, or end one where there is none. It was not asked.
     OutOfPlace,
     Failed(QueryFailure),
@@ -33,7 +34,7 @@ pub enum AskFailure {
 
 pub type Told = Result<(Answer, Status), AskFailure>;
 
-/// The server's connection to the database. It is opened for the first question, and again for the first one of a request if
+/// The server's connection to the database. It is opened for the first request that asks something, and again for a later one if
 /// `clear` closed it after an earlier one. It has no `Drop`: `close` ends it.
 ///
 /// All questions share the connection, whoever's request they are for. So what one of them changes for the session, itself or
@@ -45,7 +46,8 @@ pub struct Link {
     password: Option<String>,
     rounds: Rounds,
     pub(crate) session: Option<Session>,
-    pub(crate) has_given_up: bool,
+    /// Why the last attempt to open it failed, until the server has waited once more.
+    pub(crate) failure: Option<OpenFailure>,
     ghost waits: { 0 < server.wait },
 }
 
@@ -56,10 +58,10 @@ impl Link {
         requires { 0 < server.wait }
         ensures {
             (result.server ≡ server) × (result.user ≡ user) × (result.database ≡ database) × (result.password ≡ password)
-              × (result.rounds ≡ rounds) × (result.session ≡ None) × (result.has_given_up ≡ false)
+              × (result.rounds ≡ rounds) × (result.session ≡ None) × (result.failure ≡ None)
         }
     {
-        Link { server, user, database, password, rounds, session: None, has_given_up: false }
+        Link { server, user, database, password, rounds, session: None, failure: None }
     }
 
     /// A link that has not connected yet, to the database that the environment names. It is one connection, however many the
@@ -70,7 +72,7 @@ impl Link {
         ensures {
             (result.server ≡ settings.server) × (result.user ≡ settings.user) × (result.database ≡ settings.database)
               × (result.password ≡ settings.password) × (result.rounds ≡ settings.rounds) × (result.session ≡ None)
-              × (result.has_given_up ≡ false)
+              × (result.failure ≡ None)
         }
     {
         let Settings { server, user, database, password, rounds, connections: _ } = settings;
@@ -91,23 +93,27 @@ impl Link {
         self.server.wait
     }
 
-    pub(crate) fn take_session(&mut self) -> Result<Session, OpenFailure>
-        always io {
-            specs.Own (λ calls. (self.old.session ≡ None) × specs.Connects self.old io.old calls
-              × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
-        }
-        ensures { specs.SameLink self.old self.new × (self.new.session ≡ None) × (self.new.has_given_up ≡ self.old.has_given_up) }
-        ensures io {
-            specs.Reaches self.old io.old io.new result
-              × (specs.HasLink self.old io.old → specs.OnlyAsides (specs.address_of self.old) io.old io.new × specs.HasSession (specs.address_of self.old) result io.new)
-        }
+    pub(crate) fn is_open(&self) -> bool
+        ensures { result ≡ specs.is_open self.now }
     {
-        match self.session.take() {
-            Some(session) => Ok(session),
-            None => session::open(
-                &self.server, self.user.as_slice(), self.database.as_slice(), self.password.clone(), self.rounds,
-            ),
+        self.session.is_some()
+    }
+
+    /// Forgets why it could not be opened, so that another attempt may be made.
+    /// @req REQ-HTTP-025
+    pub(crate) fn forget(&mut self)
+        ensures { self.new ≡ specs.forgotten self.old }
+    {
+        self.failure = None;
+    }
+
+    pub(crate) fn begin(&self) -> Result<Opening, OpenFailure>
+        always io {
+            specs.Own (Is_beginning self.now.server self.now.user self.now.database self.now.password self.now.rounds io.old) io.log
         }
+        ensures io { Begins_with self.now.server self.now.user self.now.database self.now.password self.now.rounds io.old io.new result }
+    {
+        opening::begin(&self.server, self.user.as_slice(), self.database.as_slice(), self.password.clone(), self.rounds)
     }
 
     fn put_back(&mut self, session: Session)
@@ -116,7 +122,7 @@ impl Link {
             specs.Own (λ calls. (is_usable session ≡ false) × Departs session io.old calls
               × (HasOutside (specs.address_of self.old) session.file io.old → specs.OnlyAsides (specs.address_of self.old) io.old calls)) io.log
         }
-        ensures { specs.SameLink self.old self.new × (self.new.has_given_up ≡ self.old.has_given_up) }
+        ensures { specs.SameLink self.old self.new × (self.new.failure ≡ self.old.failure) }
         ensures io {
             specs.IsPutBack session self.new io.old io.new
               × (HasOutside (specs.address_of self.old) session.file io.old → specs.OnlyAsides (specs.address_of self.old) io.old io.new × specs.HasLink self.new io.new)
@@ -135,7 +141,7 @@ impl Link {
     pub(crate) fn keep(&mut self, session: Session)
         requires { self.old.session ≡ None }
         always io { specs.Own (λ _. ⊥) io.log }
-        ensures { specs.SameLink self.old self.new × (self.new.session ≡ Some session) × (self.new.has_given_up ≡ self.old.has_given_up) }
+        ensures { specs.SameLink self.old self.new × (self.new.session ≡ Some session) × (self.new.failure ≡ self.old.failure) }
         ensures io { io.old ≡ io.new }
     {
         if let Some(other) = self.session.replace(session) {
@@ -153,7 +159,7 @@ impl Link {
         }
         ensures io { specs.Clears self.old self.new io.old io.new }
     {
-        self.has_given_up = false;
+        self.failure = None;
         if let Some(session) = self.session.take() {
             self.put_back(session);
         }
@@ -170,7 +176,7 @@ impl Link {
             specs.HasEnded self io.old io.new × (specs.HasLink self io.old → specs.OnlyAsides (specs.address_of self) io.old io.new)
         }
     {
-        let Link { server: _, user: _, database: _, password: _, rounds: _, session, has_given_up: _ } = self;
+        let Link { server: _, user: _, database: _, password: _, rounds: _, session, failure: _ } = self;
         if let Some(session) = session {
             session.close();
         }
