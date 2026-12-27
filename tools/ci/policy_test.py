@@ -56,7 +56,7 @@ class PolicyTest(unittest.TestCase):
         build_file.parent.mkdir(parents=True)
         build_file.write_text('rattle_binary(\n    name = "a",\n)')
         source = "apps/a/src/a.rt"
-        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}"])
+        self.check(policy.test_problems, source, passing=["fn a() {}", "// #[test]", "#[cfg_attr(any(unix, test), inline)] fn a() {}", "#[cfg_attr(all(unix, any(a, test)), inline, b)] fn a() {}"], failing=["#[test]\nfn a() {}", "#[ test ] fn a() {}", "#[test()] fn a() {}", "#[cfg_attr(test, test)] fn a() {}", "#[cfg_attr(test, test, should_panic)] fn a() {}"])
         for crate, count in ((":a", 0), ("a", 0), ("//apps/a:a", 0), ("//apps/a", 0), ("//packages/a", 1), ("//packages/low:a", 1), (":b", 1), (":lib", 0)):
             build_file.write_text('rattle_binary(name = "a")\nrattle_library(name = "lib")\nrattle_test(name = "a_test", crate = "{}")'.format(crate))
             texts = ["#[test]\nfn a() {}"]
@@ -68,6 +68,9 @@ class PolicyTest(unittest.TestCase):
             below.write_text('rattle_test(name = "a_test", crate = "{}")'.format(crate))
             for packages in (None, ["apps/a"]):
                 self.check(lambda: policy.test_problems(packages), source, **{"failing" if count else "passing": texts})
+        below.write_text('rattle_test(name = "a_test", crate = "//apps/a")')
+        below.with_name("BUILD.bazel").write_text("")
+        self.check(lambda: policy.test_problems(["apps/a"]), source, failing=texts)
         build_file.write_text('rattle_binary(name = "a")\nrattle_test(name = "a_test", crate = ":a")')
         self.check(policy.test_problems, source, passing=["// #[ignore]"], failing=["#[test]\n#[ignore]\nfn a() {}", '#[ignore = "slow"] fn a() {}'])
 

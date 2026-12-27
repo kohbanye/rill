@@ -54,7 +54,7 @@ COLLECTING_JOB = """
 BUILD_FILES = ("BUILD.bazel", "BUILD")
 SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
-TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\([^\]]*,\s*test\s*[,)][^\]]*)\s*\]")
+TEST = re.compile(r"#\s*\[\s*(?:test\s*(?:\(\s*\))?|cfg_attr\s*\((?:[^()\]]|\([^()]*\))*,\s*test\s*[,)][^\]]*)\s*\]")
 IGNORED = re.compile(r"#\s*\[\s*ignore\b")
 NEVER_PANICS = re.compile(r"#\s*\[\s*never_panics\s*\](?:\s*#\s*\[[^\]]*\])*\s*(?:pub\s+)?(?:async\s+)?\Z")
 UNCONFINED = re.compile(r"\bunconfined\b")
@@ -102,6 +102,10 @@ def is_package(folder):
     return any((folder / name).is_file() for name in BUILD_FILES)
 
 
+def is_ignored(build_file):
+    return build_file.name == "BUILD" and build_file.with_name("BUILD.bazel").is_file()
+
+
 def link_problems(packages=None):
     """The folders behind a link, into which no other check here looks, in our libraries and programs or in these packages."""
     links = set()
@@ -141,7 +145,7 @@ def rules_of(build_file):
 def rule_problems(packages=None):
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         package = str(build_file.parent.relative_to(ROOT))
-        if all((build_file.parent / name).is_file() for name in BUILD_FILES) and build_file.name == "BUILD":
+        if is_ignored(build_file):
             yield "{}: Bazel ignores it, since there is a BUILD.bazel beside it".format(build_file.relative_to(ROOT))
         for line_number, arguments in rules_of(build_file):
             location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
@@ -424,6 +428,8 @@ def program_problems(packages=None):
 def whole_label(label, build_file):
     """The label with its package and name, as it is meant in this build file."""
     label = re.sub(r"^@@?(?:rill)?(?=//)", "", label)
+    if label.startswith("@"):
+        return label
     if not label.startswith("//"):
         return "//{}:{}".format(build_file.parent.relative_to(ROOT).as_posix(), label.lstrip(":"))
     return label if ":" in label else "{}:{}".format(label, label.rsplit("/", 1)[-1])
@@ -438,7 +444,7 @@ def crates_of(build_file, tested):
 
 def test_problems(packages=None):
     """A build checks the proofs of a test but doesn't run it, and nothing says that its rule is missing or that it is left out."""
-    tested = set().union(*(crates_of(file, True) for file in chosen(lambda p: p.name in BUILD_FILES)))
+    tested = set().union(*(crates_of(file, True) for file in chosen(lambda p: p.name in BUILD_FILES and not is_ignored(p))))
     for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         is_tested = tested & crates_of(build_file, False)
         for source in sorted(files_of(build_file.parent.relative_to(ROOT), lambda p: p.suffix in SOURCES)):

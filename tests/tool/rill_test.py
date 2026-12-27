@@ -195,9 +195,10 @@ class VerifyTest(ToolTest):
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
         rules = application / "BUILD.bazel"
         text = rules.read_text()
-        rules.write_text(text + 'rattle_test(name = "codec_test", crate = "//packages/codec:rill_codec")\n')
-        self.fail("test", self.results(*passed[:1]) + "\n" + self.results("ok      rill_codec::b").replace("shop_test", "codec_test"), 0)
-        self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
+        for crate in ("//packages/codec:rill_codec", "@rattle//tests/runner/halves"):
+            rules.write_text(text + 'rattle_test(name = "other_test", crate = "{}")\n'.format(crate))
+            self.fail("test", self.results(*passed[:1]) + "\n" + self.results("ok      other::b").replace("shop_test", "other_test"), 0)
+            self.assertRefused(self.rill("verify", "shop"), "apps/shop/src/more.rt: b")
         rules.write_text(text)
         for lines in (passed[:1], ["ignored shop::b", *passed[:1]], []):
             self.fail("test", self.results(*lines), 0)
