@@ -16,7 +16,7 @@ from client import ROOT, Response, Server
 from postgres import Postgres
 
 LETTERS = ROOT / "bazel-bin/tests/letters_server/letters_server"
-LOCKED = "SELECT 1 FROM pg_stat_activity WHERE usename = 'letters' AND wait_event_type = 'Lock'"
+LOCKED = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'letters' AND wait_event_type = 'Lock'"
 PATIENCE = 60
 MISSING = Response(404, False, b"")
 UNKNOWN = Response(401, False, b"")
@@ -44,9 +44,10 @@ class LettersTest(unittest.TestCase):
         cls.password = password
 
     @contextlib.contextmanager
-    def serving(self):
+    def serving(self, connections=8):
         server = Server(
-            LETTERS, DB_PORT=self.database.port, DB_USER="letters", DB_DATABASE="postgres", DB_PASSWORD=self.password, DB_WAIT_SECONDS=60
+            LETTERS, DB_PORT=self.database.port, DB_USER="letters", DB_DATABASE="postgres", DB_PASSWORD=self.password, DB_WAIT_SECONDS=60,
+            DB_CONNECTIONS=connections,
         )
         try:
             yield server
@@ -58,9 +59,9 @@ class LettersTest(unittest.TestCase):
         self.assertEqual((response.status, response.closes), (200, False))
         self.assertEqual(json.loads(response.body), {"code": code, "reader": reader, "text": text})
 
-    def wait_for_lock(self):
+    def wait_for_locks(self, count):
         deadline = time.monotonic() + PATIENCE
-        while self.database.ask(LOCKED) != "1":
+        while self.database.ask(LOCKED) != str(count):
             self.assertLess(time.monotonic(), deadline)
 
     def test_gives_a_letter_to_its_reader_only(self):
@@ -84,17 +85,23 @@ class LettersTest(unittest.TestCase):
             self.assertEqual(connection.ask(get(b"a%00", b"Bearer a")), MISSING)
 
     def test_keeps_two_readers_apart_while_both_wait(self):
-        """A round of the server that answers the last request began after the second one had come, and so has read that too."""
-        with self.serving() as server, server.connect() as first, server.connect() as second, server.connect() as other:
-            with self.database.holding("LOCK TABLE letter"):
-                first.send(get(b"x1", b"Bearer a"))
-                self.wait_for_lock()
-                second.send(get(b"x1", b"Bearer b"))
-                for _ in range(3):
-                    self.assertEqual(other.ask(get(b"x1")), UNKNOWN)
-                self.assertEqual(select.select([first.socket, second.socket], [], [], 0)[0], [])
-            self.assert_letter(first.response(), "x1", "Aiko", "Hello")
-            self.assertEqual(second.response(), MISSING)
+        """With one connection the second waits in line, and with two both ask at once. A round of the server that answers the last request
+        began after the second one had come, and so has read that too."""
+        for connections in (1, 2):
+            with (
+                self.subTest(connections=connections), self.serving(connections) as server,
+                server.connect() as first, server.connect() as second, server.connect() as other,
+            ):
+                with self.database.holding("LOCK TABLE letter"):
+                    first.send(get(b"x1", b"Bearer a"))
+                    self.wait_for_locks(1)
+                    second.send(get(b"x1", b"Bearer b"))
+                    for _ in range(3):
+                        self.assertEqual(other.ask(get(b"x1")), UNKNOWN)
+                    self.wait_for_locks(connections)
+                    self.assertEqual(select.select([first.socket, second.socket], [], [], 0)[0], [])
+                self.assert_letter(first.response(), "x1", "Aiko", "Hello")
+                self.assertEqual(second.response(), MISSING)
 
 
 if __name__ == "__main__":

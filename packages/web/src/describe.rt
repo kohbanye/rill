@@ -1,8 +1,9 @@
-use rill_codec::{encode, merged_properties, Document, Json, Member, Property, ToJson};
-use rill_http::push_decimal;
+use rill_codec::{encode, merged_properties, Json, Member, Property};
 
-use crate::extract::to_lower;
-use crate::router::owned;
+ghost { from Rattle.rill_codec.specs.Schemas use deepest, deepest_property, HaveSchemas, IsNestedWithin, IsPropertyWithin, member_of };
+ghost { from Rattle.rill_codec.specs.Conversions use Each, is_text };
+ghost { from Rattle.rill_codec.specs.Json use depth, HasText, IsJson };
+ghost { from Rattle.rill_codec.types use Text };
 
 /// What OpenAPI is told of a route's handler: where its arguments are read from, and as what. It is for readers and tools, and
 /// nothing checks it against what the handler reads.
@@ -16,17 +17,21 @@ pub struct Description {
 }
 
 impl Description {
-    pub(crate) fn new() -> Description {
+    pub(crate) fn new() -> Description
+        ensures { result ≡ specs.nothing_told }
+    {
         Description { captures: Vec::new(), query: Vec::new(), head: Vec::new(), body: None }
     }
 
     /// The capture at this place in the pattern, from 0, is text that meets `schema`. The pattern has to have so many captures.
     /// A place that is told of more than once is as a repeated name in `query`.
     /// @req REQ-WEB-015
-    pub fn capture(&mut self, place: usize, schema: Json) {
-        let mut name = owned(b"capture");
-        push_decimal((place as u64).saturating_add(1), &mut name);
-        let Ok(name) = String::from_utf8(name) else { return };
+    pub fn capture(&mut self, place: usize, schema: Json)
+        ensures { self.new ≡ specs.with_capture place schema self.old }
+        ensures writable { IsNestedWithin specs.told_depth schema → specs.IsWritable self.old → specs.IsWritable self.new }
+    {
+        let mut name = String::from("capture");
+        name.push_str((place as u64).saturating_add(1).to_string().as_str());
         self.captures.push(Property { name, is_required: true, schema });
     }
 
@@ -34,7 +39,10 @@ impl Description {
     /// kinds if their schemas have the same `type`, other than an array or an object. If not, it can be anything,
     /// since one text may be read as several types.
     /// @req REQ-WEB-015
-    pub fn query(&mut self, property: Property) {
+    pub fn query(&mut self, property: Property)
+        ensures { self.new ≡ specs.with_query property self.old }
+        ensures writable { IsPropertyWithin specs.told_depth property → specs.IsWritable self.old → specs.IsWritable self.new }
+    {
         self.query.push(property);
     }
 
@@ -42,22 +50,27 @@ impl Description {
     /// `content-type`, `authorization` and `cookie` are left out: OpenAPI 3.2 §4.12 has the first three ignored as parameters, and doesn't
     /// say what the last one means there.
     /// @req REQ-WEB-015
-    pub fn header(&mut self, property: Property) {
+    pub fn header(&mut self, property: Property)
+        ensures { self.new ≡ specs.with_header property self.old }
+        ensures writable { IsPropertyWithin specs.told_depth property → specs.IsWritable self.old → specs.IsWritable self.new }
+    {
         let Property { name, is_required, schema } = property;
-        let mut lowered = Vec::new();
-        for byte in name.as_bytes() {
-            lowered.push(to_lower(*byte));
-        }
-        if matches!(lowered.as_slice(), b"accept" | b"content-type" | b"authorization" | b"cookie") {
+        let mut name = name;
+        name.make_ascii_lowercase();
+        // The contract of `as_str` tells the proof that the name is UTF-8.
+        let lowered = name.as_str().as_bytes();
+        if lowered == b"accept" || lowered == b"content-type" || lowered == b"authorization" || lowered == b"cookie" {
             return;
         }
-        let Ok(name) = String::from_utf8(lowered) else { return };
         self.head.push(Property { name, is_required, schema });
     }
 
     /// The body is of this media type and meets `schema`. If it isn't required, a request may have none.
     /// @req REQ-WEB-015
-    pub fn body(&mut self, media_type: &str, is_required: bool, schema: Json) {
+    pub fn body(&mut self, media_type: &str, is_required: bool, schema: Json)
+        ensures { self.new ≡ specs.with_body media_type.now is_required schema self.old }
+        ensures writable { IsNestedWithin specs.told_depth schema → specs.IsWritable self.old → specs.IsWritable self.new }
+    {
         let mut media = Vec::new();
         media.push(member("schema", schema));
         let mut content = Vec::new();
@@ -68,21 +81,15 @@ impl Description {
         self.body = Some(Json::Object(members));
     }
 
-    /// The text of the Operation Object. One that can't be written, since a schema is nested too deeply or has a number that is
-    /// none, is empty.
+    /// The text of the Operation Object.
     pub(crate) fn into_operation(self) -> Vec<u8>
-        ensures { specs.IsOperation result }
+        requires { specs.IsWritable self }
+        ensures { result ≡ specs.written_operation self }
+        ensures grammar { IsJson (specs.operation_of self) result }
     {
         let Description { captures, query, head, body } = self;
         let mut parameters = Vec::new();
-        for Property { name, is_required, schema } in merged_properties(captures) {
-            let mut both = Vec::new();
-            both.push(schema);
-            both.push(segment_schema());
-            let mut members = Vec::new();
-            members.push(member("allOf", Json::Array(both)));
-            parameters.push(parameter("path", name, is_required, Json::Object(members)));
-        }
+        push_captures(captures, &mut parameters);
         push_parameters("query", query, &mut parameters);
         push_parameters("header", head, &mut parameters);
         let mut members = Vec::new();
@@ -92,48 +99,91 @@ impl Description {
         if let Some(body) = body {
             members.push(member("requestBody", body));
         }
-        written(members)
+        encode(&Json::Object(members))
     }
 }
 
-fn written(members: Vec<Member>) -> Vec<u8>
-    ensures { specs.IsOperation result }
+fn push_captures(captures: Vec<Property>, out: &mut Vec<Json>)
+    ensures { out.new ≡ out.old ++ specs.captures_told captures }
+    ensures valid { HaveSchemas captures → Each HasText out.old → Each HasText out.new }
+    ensures shallow { deepest out.new ≤ max (deepest out.old) (deepest_property captures + 6) }
 {
-    match Document::new(Json::Object(members)) {
-        Some(document) => encode(&document.to_json()),
-        None => encode(&Json::Object(Vec::new())),
+    for Property { name, is_required, schema } in merged_properties(captures) {
+        out.push(parameter("path", Property { name, is_required, schema: in_segment(schema) }));
     }
+}
+
+fn push_parameters(place: &str, properties: Vec<Property>, out: &mut Vec<Json>)
+    ensures { out.new ≡ out.old ++ specs.parameters_told place.now properties }
+    ensures valid { HaveSchemas properties → Each HasText out.old → Each HasText out.new }
+    ensures shallow { deepest out.new ≤ max (deepest out.old) (deepest_property properties + 3) }
+{
+    for property in merged_properties(properties) {
+        out.push(parameter(place, property));
+    }
+}
+
+fn in_segment(schema: Json) -> Json
+    ensures { result ≡ specs.in_segment schema }
+    ensures valid { HasText schema → HasText result }
+    ensures shallow { depth result ≤ depth schema + 5 }
+{
+    let mut both = Vec::new();
+    both.push(schema);
+    both.push(segment_schema());
+    let mut members = Vec::new();
+    members.push(member("allOf", Json::Array(both)));
+    Json::Object(members)
 }
 
 /// What the router takes as a capture: not empty, `.` or `..`, and without `/` and `\\`. A value that isn't text meets it too.
-fn segment_schema() -> Json {
+fn segment_schema() -> Json
+    ensures { result ≡ specs.segment_schema }
+    ensures valid { HasText result }
+    ensures shallow { depth result ≤ 3 }
+{
     let mut dots = Vec::new();
-    dots.push(Json::Text(String::from(".")));
-    dots.push(Json::Text(String::from("..")));
+    dots.push(text("."));
+    dots.push(text(".."));
     let mut refused = Vec::new();
     refused.push(member("enum", Json::Array(dots)));
     let mut members = Vec::new();
     members.push(member("minLength", Json::Number(String::from("1"))));
-    members.push(member("pattern", Json::Text(String::from("^[^/\\\\]*$"))));
+    members.push(member("pattern", text("^[^/\\\\]*$")));
     members.push(member("not", Json::Object(refused)));
     Json::Object(members)
 }
 
-fn push_parameters(place: &str, properties: Vec<Property>, out: &mut Vec<Json>) {
-    for Property { name, is_required, schema } in merged_properties(properties) {
-        out.push(parameter(place, name, is_required, schema));
-    }
-}
-
-fn parameter(place: &str, name: String, is_required: bool, schema: Json) -> Json {
+fn parameter(place: &str, property: Property) -> Json
+    ensures { result ≡ specs.parameter place.now property }
+    ensures valid { is_text property.name → HasText property.schema → HasText result }
+    ensures shallow { depth result ≤ depth property.schema + 1 }
+{
+    let Property { name, is_required, schema } = property;
     let mut members = Vec::new();
     members.push(member("name", Json::Text(name)));
-    members.push(member("in", Json::Text(String::from(place))));
+    members.push(member("in", text(place)));
     members.push(member("required", Json::Boolean(is_required)));
     members.push(member("schema", schema));
     Json::Object(members)
 }
 
-fn member(name: &str, value: Json) -> Member {
-    Member { name: String::from(name), value }
+fn text(value: &str) -> Json
+    ensures { result ≡ Text value.now }
+    ensures valid { is_text value.now }
+{
+    let value = String::from(value);
+    // The contract of `as_str` tells the proof that the value is UTF-8.
+    let _ = value.as_str();
+    Json::Text(value)
+}
+
+fn member(name: &str, value: Json) -> Member
+    ensures { result ≡ member_of name.now value }
+    ensures valid { is_text name.now }
+{
+    let name = String::from(name);
+    // The contract of `as_str` tells the proof that the name is UTF-8.
+    let _ = name.as_str();
+    Member { name, value }
 }

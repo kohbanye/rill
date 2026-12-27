@@ -1,17 +1,21 @@
 -- @req REQ-WEB-004, REQ-APP-002
--- The server's one connection to the configured database, on which it asks what handlers want to know.
-from RattleGenerated.Prelude use Bool, Err, false, true, None, Ok, Option, Result, Some, cond, ⊤
+-- A connection to the configured database, on which the server asks what handlers want to know. It may have several.
+from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Result, Some, cond, false, not, true, ⊤, ◌&&◌
+from native.List use length, replicate
+from Rattle.rill_db.specs.Inquiry use is_empty
+from Rattle.rill_db.specs.Startup use Settings
+from std.List use [], List, ◌++◌, ◌∷◌
+from Rattle.std.specs.System.Io use Exchange, Reads
+from Rattle.std.specs.System.Linux use Appends, request
 from Rattle.rill_db.specs.Pool use Departs, is_ready
-from Rattle.rill_db.specs.Query use ask
-from Rattle.rill_db.specs.Session use Ends, socket_address
-from Rattle.rill_db.specs.Transaction use fits_in, settled
+from Rattle.rill_db.specs.Session use Ends, is_quiet, socket_address
 from Rattle.rill_db.types use
   query-Answer as Answer, replies-Status as Status, session-Session as Session, wire-QueryFailure as QueryFailure
 from Rattle.rill_server.specs.Asides use HasOutside
-from Rattle.rill_server.types use Failed, link-AskFailure as AskFailure, link-Link as Link, link-Question as Question
+from Rattle.rill_server.types use Failed, link-AskFailure as AskFailure, link-Link as Link
 from Rattle.rill_spec.specs.Bytes use Bytes
-from Rattle.std.specs.System.Io use Exchange
-from std.List use List
+from Rattle.rill_spec.specs.Descriptors use GivesNew
+from native.Bool use eqb
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
@@ -70,25 +74,95 @@ HasEnded link before after = elim link.session [ None ↦ before ≡ after | Som
 abbrev pub IsEnding : Link → (before calls : List Exchange) → Type 0
 IsEnding link before calls = elim link.session [ None ↦ before ≡ calls | Some session ↦ Departs session before calls ]
 
-abbrev pub address_in : Option Link → Option Bytes
-address_in None = None
-address_in (Some link) = Some (address_of link)
+-- Something came after the answer to the last question, such as a notice, or why the database is about to close the connection.
+abbrev pub has_unread : Link → Bool
+has_unread link = elim link.session [ None ↦ false | Some session ↦ not (is_empty session.unread) ]
+
+-- @req REQ-HTTP-025
+-- One look at a connection that no request has. Outside of a question the database has nothing to say that a request may miss, so a
+-- connection on which anything came, or that ended, is closed and can be opened again. If something had come already, it is closed at once.
+abbrev pub LooksAt : Link → (before after : List Exchange) → (left : Link) → Type 0
+LooksAt link before after left =
+  (session : Session) × (link.session ≡ Some session)
+    × cond (has_unread link)
+        ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) before after)
+        ((looked : List Exchange) × (reads : Reads session.file 1 before looked)
+          × cond (is_quiet reads.call.result) ((left ≡ link) × (looked ≡ after))
+              ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after))
+
+-- They lead to the same database, with the same login.
+abbrev pub AllLike : Link → List Link → Type 0
+AllLike _ [] = ⊤
+AllLike one (link ∷ rest) = SameLink one link × AllLike one rest
+
+-- @req REQ-HTTP-025, REQ-APP-002
+-- A request may get any of them, so they have to be alike.
+abbrev pub AreAlike : List Link → Type 0
+AreAlike [] = ⊤
+AreAlike (one ∷ rest) = AllLike one rest
+
+-- The program gets back as many links as it gave, each as before but for its connection.
+abbrev pub AreSameLinks : (old new : List Link) → Type 0
+AreSameLinks old new = (length new ≡ length old) × ((one : Link) → AllLike one old → AllLike one new)
 
 -- The server connects to no other database than the configured one.
-abbrev pub IsConfigured : Option Link → (database : Option Bytes) → Type 0
-IsConfigured link database = (address : Bytes) → address_in link ≡ Some address → database ≡ Some address
+abbrev pub AreConfigured : List Link → (database : Option Bytes) → Type 0
+AreConfigured [] _ = ⊤
+AreConfigured (link ∷ rest) database = (database ≡ Some (address_of link)) × AreConfigured rest database
 
-abbrev pub HasLinkIn : Option Link → List Exchange → Type 0
-HasLinkIn None _ = ⊤
-HasLinkIn (Some link) calls = HasLink link calls
+-- They don't have the same socket.
+abbrev pub IsApart : (one other : Option Session) → Type 0
+IsApart (Some one) (Some other) = eqb one.file other.file ≡ false
+IsApart (Some _) None = ⊤
+IsApart None _ = ⊤
+
+abbrev pub AllApart : Option Session → List Link → Type 0
+AllApart _ [] = ⊤
+AllApart one (link ∷ rest) = IsApart one link.session × AllApart one rest
 
 -- @req REQ-APP-002
--- It has not connected yet, so nothing that the program did before can have changed where its connection goes.
-abbrev pub IsUnopened : Option Link → Type 0
-IsUnopened None = ⊤
-IsUnopened (Some link) = (link.session ≡ None) × (link.failure ≡ None)
+-- Each has a socket of its own, if the kernel gave out no number that was still in use.
+abbrev pub HaveLinks : List Link → List Exchange → Type 0
+HaveLinks [] _ = ⊤
+HaveLinks (link ∷ rest) calls = HasLink link calls × (GivesNew calls → AllApart link.session rest) × HaveLinks rest calls
+
+-- @req REQ-DB-004, REQ-APP-002
+-- The program took leave on one after the other.
+abbrev pub HaveEnded : List Link → (before after : List Exchange) → Type 0
+HaveEnded [] before after = before ≡ after
+HaveEnded (link ∷ rest) before after = (between : List Exchange) × HasEnded link before between × HaveEnded rest between after
+
+-- The same, at any moment on the way.
+abbrev pub AreEnding : List Link → (before calls : List Exchange) → Type 0
+AreEnding links before calls =
+  (earlier later : List Link) × (link : Link) × (links ≡ earlier ++ link ∷ later)
+    × (between : List Exchange) × HaveEnded earlier before between × IsEnding link between calls
+
+-- @req REQ-APP-002
+-- They have not connected yet, so nothing that the program did before can have changed where their connections go.
+abbrev pub AllUnopened : List Link → Type 0
+AllUnopened [] = ⊤
+AllUnopened (link ∷ rest) = (link.session ≡ None) × (link.failure ≡ None) × AllUnopened rest
 
 -- As `Clears`, for a server that may have no database.
 abbrev pub ClearsIn : (old new : Option Link) (before after : List Exchange) → Type 0
 ClearsIn None new before after = (new ≡ None) × (after ≡ before)
 ClearsIn (Some old) new before after = (link : Link) × (new ≡ Some link) × Clears old link before after
+
+abbrev pub link_to : Settings → Link
+link_to settings =
+  record {
+    server = settings.server; user = settings.user; database = settings.database; password = settings.password; rounds = settings.rounds;
+    session = None; failure = None
+  }
+
+-- @req REQ-HTTP-025, REQ-NFR-007
+-- The links of a server that has these settings.
+abbrev pub links_of : Settings → List Link
+links_of settings = replicate settings.connections (link_to settings)
+
+-- The same as `LooksAt`, at any moment on the way.
+abbrev pub IsLooking : Link → (before calls : List Exchange) → Type 0
+IsLooking link before calls =
+  ((left : Link) × LooksAt link before calls left)
+    ⊎ ((session : Session) × (link.session ≡ Some session) × (has_unread link ≡ false) × Reads session.file 1 before calls)
