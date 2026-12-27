@@ -11,7 +11,7 @@ Rill is under development and not ready for production, and Rattle itself is a r
 - JSON in both directions, and forms and query strings as input, with derived conversions
 - a PostgreSQL client with queries, transactions and a connection pool. All handlers of a server share one connection for their questions, also for transactions. They can't use the pool yet
 
-[`examples/`](examples) has small servers. None of them uses access control, CORS, metrics, the log or the OpenAPI document yet.
+[`examples/`](examples) has small servers, and [`templates/service`](templates/service) one to start from. `examples/notice` uses access control, CORS, metrics and the OpenAPI document. None of these uses the log, until the server can write it to standard output.
 
 These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
@@ -22,7 +22,9 @@ These are missing: an async runtime with more than one core, streamed bodies, TL
 | [Requirements](docs/requirements.md) | What Rill must do, how each requirement is verified, and what it does not guarantee |
 | [Architecture](docs/architecture.md) | The theorem a Rill server carries, the layers, and the main design decisions |
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
+| [Rattle's known issues](docs/rattle-issues.md) | What each means for Rill, and which risks are still to be accepted |
 | [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
 | [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
+| [Writing a handler](docs/handlers.md) | From a template to a verified server with a handler of your own |
 | [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |

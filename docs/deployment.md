@@ -12,6 +12,19 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.
 
+## The machine
+
+What is proved holds on a machine that acts as Rattle's model says (E1 in [trust-model.md](trust-model.md)). Nothing checks this when the program starts. These conditions are the ones that a server is most likely to miss:
+
+- **Processor:** x86-64-v3 with AVX turned on by Linux, and covered by the model: Intel's from Haswell on, or from Gracemont on for small cores, and AMD's from Zen on. One that reports a feature or a CPUID leaf newer than the model is not covered.
+- **Virtual machine:** none with a memory key of its own (SEV, TDX), and none that is a copy of a running one.
+- **Kernel:** one that acts as the model says, which follows what Linux 6.18 intends, without FRED, precise sampling or processor tracing. No release is claimed to match it. Rattle says that other releases differ from 6.18, as in loading, signals and how threads end.
+- **Tracing:** no debugger, other tracer or uprobe is attached, and `RDTSC` isn't turned off, since the server reads a clock.
+- **Descriptors 0, 1 and 2** are open at the start. If one is closed, what the program opens next takes its number. If all three are, that can be a client's socket, and that client would get what the program writes to standard error. In a shell, `2>/dev/null` is safe and `2>&-` is not.
+- **Seccomp:** no filter refuses a call that the program needs, some of which its source doesn't show.
+
+The other conditions are in two documents of `third_party/rattle`: under "The machine" in `rattle/docs/THREAT_MODEL_DETAILS.md`, and in `x86-model/x86-user/docs/CLAIM.md`, which also says how the kernel has to be built and started.
+
 ## Checking an executable
 
 There has been no release yet. Each one will have the file `evidence.tar.gz`, with the executables of `examples/` in `bin/`, as samples. Before you run one of them, check that `release.yml` built it from that release's tag (REQ-VER-011). As a script, this stops at the first check that fails:
@@ -99,6 +112,7 @@ MemoryMax=1G
 WantedBy=multi-user.target
 ```
 
+- These settings leave descriptors 0, 1 and 2 as systemd has them by default, which systemd.exec(5) gives as `/dev/null`, the journal, and the same as 1. So all three are open.
 - `RestartPreventExitStatus=2` leaves a program with a wrong setting stopped, since starting it again would not help.
 - The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
 - Nothing limits the memory of all connections together, so set `MemoryMax`.
