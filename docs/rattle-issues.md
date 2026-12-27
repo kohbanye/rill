@@ -29,9 +29,9 @@ It also works only for a claim at the lowest levels, and for a program without `
 
 | ID | Issue | For Rill | Proposed answer | Decision |
 |---|---|---|---|---|
-| F1 | Some programs run other code than their source seems to say, with no error. Dozens of cases are listed (D, "Known bugs in the front end"). | The proof is about the code that runs, so a contract still holds of it. The cases with a `dyn`, function pointers, `async`, named impls, `.rs` files, raw pointers and writable statics need what Rill's code doesn't use. Those with derives, macros, coercions, comparisons and array patterns can arise. | Accept: what an endpoint may do is stated in contracts, which hold of the code that runs. Code without a contract, such as a test, has only its tests. | Open |
+| F1 | Some programs run other code than their source seems to say, with no error. Dozens of cases are listed (D, "Known bugs in the front end"). | The proof is about the code that runs, so a contract still holds of it. The cases with a `dyn`, function pointers, named impls, `.rs` files, raw pointers and writable statics need what Rill's code doesn't use. Those with derives, macros, coercions, comparisons and array patterns can arise, and in programs with `async fn` handlers those with `async` too: `rill-web` polls such a handler in a `PinBox`. | Accept: what an endpoint may do is stated in contracts, which hold of the code that runs. Code without a contract, such as a test, has only its tests. | Open |
 | F2 | Safe code can corrupt memory in a build without proofs (D, "Safe code can corrupt memory in an unproved build"). | `tools/build-unproved.sh` makes such builds, for development only. | Never deploy one. `policy.py` refuses `proved = False`, and `evidence.py` takes only verified executables. | Open |
-| F3 | Unsafe code can use freed memory where one wouldn't expect it (D, "Unsafe code can use freed memory"). | Rill's `unsafe` blocks only close descriptors, and its two `unsafe impl`s are of `Algebra`. None handles a raw pointer. | Doesn't apply while that is so. | Open |
+| F3 | Unsafe code can use freed memory where one wouldn't expect it (D, "Unsafe code can use freed memory"). | Rill's `unsafe` blocks only close descriptors, and its four `unsafe impl`s are of `Algebra`. None handles a raw pointer. | Doesn't apply while that is so. | Open |
 
 ## Contracts and libraries
 

@@ -1,0 +1,324 @@
+use crate::sides::{Side, compare, note_answer, note_question, sides};
+use rill_spec::Record;
+use std::cell::{HasKey, KeyedCell, Seen};
+use std::future::Future;
+use std::marker::{Model, PhantomData};
+use std::rc::Rc;
+use std::task::{Context, Poll};
+
+/// What a handler may do, for its input and after what it was told: which question it may ask, and which output it may give.
+/// By default it asks nothing, and nothing is said of its outputs.
+/// @req REQ-WEB-004, REQ-WEB-008
+pub trait Policy {
+    type Input: Drop;
+    type Question: Record + Drop;
+    type Told: Record + Drop;
+    type Output: Drop;
+
+    ghost asks: { Self-Input → List (Self-Question × Self-Told) → Self-Question → Type 0 } = { λ _ _ _. ⊥ };
+    ghost gives: { Self-Input → List (Self-Question × Self-Told) → Self-Output → Type 0 } = { λ _ _ _. ⊤ };
+}
+
+#[derive_where(Drop)]
+#[keyed_by(Policy)]
+enum Next<P: Policy> {
+    Thinks,
+    Asks(P::Question),
+    Sent,
+    Answered(P::Told),
+    Gives(P::Output),
+}
+
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+struct State<P: Policy> {
+    input: Seen<P::Input>,
+    heard: Side,
+    told: Side,
+    next: Next<P>,
+    ghost fits: {
+        specs.Fits P-Policy.asks P-Policy.gives input.1 (specs.said P-Question-Record.read P-Told-Record.read heard)
+          (specs.said P-Question-Record.read P-Told-Record.read told) next
+    },
+}
+
+/// The state, or nothing while a call works on it.
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+enum Slot<P: Policy> {
+    Here(State<P>),
+    Gone(Seen<State<P>>),
+}
+
+impl<P: Policy> HasKey for Slot<P> {
+    ghost Key = { (ℕ × ℕ) × P-Input };
+    ghost key = { specs.key_of };
+}
+
+/// Both ends hold one of these. A contract sees what the state was made with, whose key it keeps.
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+struct Place<P: Policy> {
+    slot: Rc<KeyedCell<Slot<P>>>,
+    first: Seen<State<P>>,
+    ghost same: { specs.key_of slot.first ≡ specs.key first.1 },
+}
+
+impl<P: Policy> Model for Place<P> {
+    ghost Value = { (ℕ × ℕ) × P-Input };
+    ghost Place = { λ slot first. specs.key first.1 };
+}
+
+impl<P: Policy> Place<P> {
+    fn take(&self) -> Option<State<P>>
+        ensures { (state : _) → result ≡ Some state → specs.key state ≡ self.now }
+    {
+        match self.slot.replace(Slot::Gone(self.first.clone())) {
+            Slot::Here(state) => Some(state),
+            Slot::Gone(_) => None,
+        }
+    }
+
+    fn put(&self, state: State<P>)
+        requires { specs.key state ≡ self.now }
+    {
+        self.slot.replace(Slot::Here(state));
+    }
+
+    fn share(&self) -> Place<P>
+        ensures { result ≡ self.now }
+    {
+        Place { slot: self.slot.clone(), first: self.first.clone() }
+    }
+}
+
+/// The handler's end. It asks only what the policy lets it ask, and gives only what the policy lets it give.
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+pub struct Talk<P: Policy> {
+    place: Place<P>,
+    heard: Side,
+    posed: Seen<Option<P::Question>>,
+    is_sent: bool,
+    ghost name: { heard.name ≡ place.0.0 },
+    ghost agreed: { is_sent ≡ true → (specs.said P-Question-Record.read P-Told-Record.read heard).1 ≡ posed.1 },
+}
+
+impl<P: Policy> Model for Talk<P> {
+    ghost Value = { (specs.Tree × Option P-Question) × P-Input };
+    ghost Talk = { λ place heard posed is_sent. ((specs.model_of heard, posed.1), place.1) };
+}
+
+/// What a handler is given: its input, and its end of a talk in which nothing was said yet.
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+pub struct Start<P: Policy> {
+    input: P::Input,
+    talk: Talk<P>,
+    ghost new: { talk ≡ ((specs.nil, None), input) },
+}
+
+impl<P: Policy> Model for Start<P> {
+    ghost Value = { P-Input };
+    ghost Start = { λ input talk. input };
+}
+
+impl<P: Policy> Start<P> {
+    pub fn begin(self) -> (P::Input, Talk<P>)
+        ensures { (result.0 ≡ self) × (specs.turns P-Question-Record.read P-Told-Record.read result.1.0.0 ≡ []) × (result.1.0.1 ≡ None) × (result.1.1 ≡ self) }
+    {
+        let Start { input, talk } = self;
+        (input, talk)
+    }
+}
+
+/// The server's end.
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+pub(crate) struct Line<P: Policy> {
+    place: Place<P>,
+    told: Side,
+    ghost name: { told.name ≡ place.0.1 },
+}
+
+impl<P: Policy> Model for Line<P> {
+    ghost Value = { specs.Tree × P-Input };
+    ghost Line = { λ place told. (specs.model_of told, place.1) };
+}
+
+/// Only `Talk::reply` makes one. It doesn't say for which call, and nothing looks at it: the client gets what was replied through the call's own
+/// `Talk`. A handler that ends with one from another call, and hasn't replied itself, is `Stuck`.
+#[derive_where(Drop)]
+pub struct Replied<P>(PhantomData<P>);
+
+pub(crate) fn talk<P: Policy>(input: P::Input) -> (Line<P>, Start<P>)
+    ensures { (specs.saying_in P-Question-Record.read P-Told-Record.read result.0.0 ≡ specs.silent) × (result.0.1 ≡ input) × (result.1 ≡ input) }
+{
+    let ((heard, own_heard), (told, own_told)) = (sides(), sides());
+    let state = State { input: Seen::of(&input), heard, told, next: Next::Thinks };
+    let first = Seen::of(&state);
+    let place = Place { slot: Rc::new(KeyedCell::new(Slot::Here(state))), first };
+    let posed = Seen::of(&None);
+    let line = Line { place: place.share(), told: own_told };
+    (line, Start { input, talk: Talk { place, heard: own_heard, posed, is_sent: false } })
+}
+
+impl<P: Policy> Talk<P> {
+    /// If the future is dropped after it was first polled and before the answer is there, the question stays open: it may still be asked,
+    /// nobody gets its answer, and nothing more can be asked or replied.
+    ///
+    /// The answer wakes no `Waker`, since that may panic: the handler is polled again as a whole. Something that polls this future only once it is
+    /// woken never gets the answer, and the handler is `Stuck`.
+    /// @req REQ-WEB-004, REQ-WEB-008, REQ-RT-008
+    pub async fn ask(&mut self, question: P::Question) -> P::Told
+        requires { (self.old.0.1 ≡ None) × P-Policy.asks self.old.1 (specs.turns P-Question-Record.read P-Told-Record.read self.old.0.0) question }
+        ensures {
+            (specs.turns P-Question-Record.read P-Told-Record.read self.new.0.0 ≡ specs.turns P-Question-Record.read P-Told-Record.read self.old.0.0 ++ [ (question, result) ])
+              × (self.new.0.1 ≡ None) × (self.new.1 ≡ self.old.1)
+        }
+        canceled {
+            (specs.turns P-Question-Record.read P-Told-Record.read self.new.0.0 ≡ specs.turns P-Question-Record.read P-Told-Record.read self.old.0.0)
+              × ((self.new.0.1 ≡ None) ⊎ (self.new.0.1 ≡ Some question)) × (self.new.1 ≡ self.old.1)
+        }
+    {
+        self.send(question);
+        Hearing { talk: self }.await
+    }
+
+    fn send(&mut self, question: P::Question)
+        requires { (self.old.0.1 ≡ None) × P-Policy.asks self.old.1 (specs.turns P-Question-Record.read P-Told-Record.read self.old.0.0) question }
+        ensures {
+            (specs.turns P-Question-Record.read P-Told-Record.read self.new.0.0 ≡ specs.turns P-Question-Record.read P-Told-Record.read self.old.0.0)
+              × (self.new.0.1 ≡ Some question) × (self.new.1 ≡ self.old.1)
+        }
+    {
+        let asked = Some(question);
+        self.posed = Seen::of(&asked);
+        self.is_sent = false;
+        if let (Some(question), Some(mut state)) = (asked, self.place.take()) {
+            if let Next::Thinks = state.next {
+                compare(&mut self.heard, &mut state.heard);
+                note_question::<P::Question, P::Told>(&mut self.heard, &mut state.heard, &question);
+                state.next = Next::Asks(question);
+                self.is_sent = true;
+            }
+            self.place.put(state);
+        }
+    }
+
+    fn hear(&mut self) -> Option<P::Told>
+        ensures { specs.Heard P-Question-Record.read P-Told-Record.read self.old self.new result }
+    {
+        if !self.is_sent {
+            return None;
+        }
+        let State { input, mut heard, told, next } = self.place.take()?;
+        let (next, answer) = match next {
+            Next::Answered(answer) => {
+                compare(&mut self.heard, &mut heard);
+                note_answer::<P::Question, P::Told>(&mut self.heard, &mut heard, &answer);
+                self.posed = Seen::of(&None);
+                self.is_sent = false;
+                (Next::Thinks, Some(answer))
+            }
+            next => (next, None),
+        };
+        self.place.put(State { input, heard, told, next });
+        answer
+    }
+
+    /// @req REQ-WEB-004, REQ-WEB-008
+    pub fn reply(self, output: P::Output) -> Replied<P>
+        requires { (self.0.1 ≡ None) × P-Policy.gives self.1 (specs.turns P-Question-Record.read P-Told-Record.read self.0.0) output }
+    {
+        let mut talk = self;
+        if let Some(mut state) = talk.place.take() {
+            if let Next::Thinks = state.next {
+                compare(&mut talk.heard, &mut state.heard);
+                state.next = Next::Gives(output);
+            }
+            talk.place.put(state);
+        }
+        Replied(PhantomData)
+    }
+}
+
+#[derive_where(Drop)]
+#[keyed_by(Policy, Record)]
+struct Hearing<'a, P: Policy> {
+    talk: &'a mut Talk<P>,
+}
+
+impl<P: Policy> Future for Hearing<'_, P> {
+    type Output = P::Told;
+
+    ghost reaches = {
+        λ start now result.
+            Lift ((now.talk.new ≡ start.talk.new)
+              × specs.Heard P-Question-Record.read P-Told-Record.read start.talk.old now.talk.old (specs.answer_in result))
+    };
+    ghost finished = { λ it. Lift (it.talk.new ≡ it.talk.old) };
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<P::Told> {
+        match self.talk.hear() {
+            Some(answer) => Poll::Ready(answer),
+            None => Poll::Pending,
+        }
+    }
+
+    fn finish(pin self) {
+        drop(self);
+    }
+}
+
+impl<P: Policy> Unpin for Hearing<'_, P> {}
+
+impl<P: Policy> Line<P> {
+    /// What the handler asks, if it asks. The policy lets it.
+    pub(crate) fn asked(self) -> Option<(P::Question, Line<P>)>
+        ensures {
+            (question : _) (line : _) → result ≡ Some (question, line)
+            → (specs.saying_in P-Question-Record.read P-Told-Record.read line.0 ≡ specs.asked question (specs.saying_in P-Question-Record.read P-Told-Record.read self.0)) × (line.1 ≡ self.1)
+              × P-Policy.asks self.1 (specs.turns P-Question-Record.read P-Told-Record.read self.0) question
+        }
+    {
+        let mut line = self;
+        let State { input, mut heard, mut told, next } = line.place.take()?;
+        let Next::Asks(question) = next else {
+            return None;
+        };
+        compare(&mut line.told, &mut told);
+        note_question::<P::Question, P::Told>(&mut line.told, &mut told, &question);
+        line.place.put(State { input, heard, told, next: Next::Sent });
+        Some((question, line))
+    }
+
+    pub(crate) fn tell(self, answer: P::Told) -> Option<Line<P>>
+        ensures {
+            (line : _) → result ≡ Some line
+            → (specs.saying_in P-Question-Record.read P-Told-Record.read line.0 ≡ specs.told answer (specs.saying_in P-Question-Record.read P-Told-Record.read self.0)) × (line.1 ≡ self.1)
+        }
+    {
+        let mut line = self;
+        let State { input, heard, mut told, next } = line.place.take()?;
+        let Next::Sent = next else {
+            return None;
+        };
+        note_answer::<P::Question, P::Told>(&mut line.told, &mut told, &answer);
+        line.place.put(State { input, heard, told, next: Next::Answered(answer) });
+        Some(line)
+    }
+
+    /// What the handler gave, if it gave a reply. The policy lets it.
+    pub(crate) fn close(self) -> Option<P::Output>
+        ensures { (output : _) → result ≡ Some output → P-Policy.gives self.1 (specs.turns P-Question-Record.read P-Told-Record.read self.0) output }
+    {
+        let mut line = self;
+        let State { input: _, heard: _, mut told, next } = line.place.take()?;
+        let Next::Gives(output) = next else {
+            return None;
+        };
+        compare(&mut line.told, &mut told);
+        Some(output)
+    }
+}
