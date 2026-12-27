@@ -16,16 +16,17 @@ NO_AXIOMS = "none: the rule of this program lists no axiom, and Rattle refuses a
 NO_RELEASE = "This was built to try a release. It is no release.\n"
 
 
-def said(*command):
-    return subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout.strip()
+def said(*command, at=ROOT):
+    return subprocess.run(command, cwd=at, stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout.strip()
 
 
 def sha256(file):
     return hashlib.sha256(file.read_bytes()).hexdigest()
 
 
-def collect(output, build_log, kind, verdicts, about):
-    """Fills a new folder with the verified executables, named like the keys of `verdicts`, and what is known about their build."""
+def collect(output, build_log, kind, verdicts, about, source=ROOT):
+    """Fills a new folder with the verified executables, named like the keys of `verdicts`, and what is known about their build,
+    which was in the checkout `source`."""
     for folder in (output, output / "bin", output / "verdicts"):
         folder.mkdir()
     for name, verdict in verdicts.items():
@@ -40,7 +41,7 @@ def collect(output, build_log, kind, verdicts, about):
         (output / "NOT-A-RELEASE.txt").write_text(NO_RELEASE)
 
     runner = "{} {}".format(os.environ.get("ImageOS", "unknown"), os.environ.get("ImageVersion", "unknown"))
-    facts = {"kind": kind, **about, "bazel_version": said("bazel", "--version"), "runner_image": runner}
+    facts = {"kind": kind, **about, "bazel_version": said("bazel", "--version", at=source), "runner_image": runner}
     (output / "build-info.txt").write_text("".join("{}={}\n".format(*fact) for fact in facts.items()))
     files = sorted("./{}".format(file.relative_to(output)) for file in output.rglob("*") if file.is_file())
     (output / "SHA256SUMS").write_text("".join("{}  {}\n".format(sha256(output / file), file) for file in files))
@@ -51,6 +52,8 @@ def rattle(home, root=ROOT):
     """The commit and compiler of this Rattle, which have to be the ones that this checkout pins."""
     lines = (root / "tools/ci/rattle-toolchain.env").read_text().splitlines()
     pinned = dict(line.split("=", 1) for line in lines if "=" in line)
+    if not (home / "build/rattle").is_file():
+        raise ValueError("Rattle has no compiler in {}: see Setup in docs/development.md".format(home / "build"))
     commit, compiler = said("git", "-C", home, "rev-parse", "HEAD"), sha256(home / "build/rattle")
     if commit != pinned["RATTLE_COMMIT"] or said("git", "-C", home, "status", "--porcelain"):
         raise ValueError("Rattle is at {}, or changed, and not the pinned {}".format(commit, pinned["RATTLE_COMMIT"]))

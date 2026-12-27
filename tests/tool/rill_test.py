@@ -23,6 +23,14 @@ from pathlib import Path
 here = Path(__file__).parent
 with open(here / "calls", "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\\n")
+root = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--output_user_root=")]
+if root and "info output_base" in " ".join(sys.argv):
+    external = Path(root[0], "base/external")
+    external.mkdir(parents=True, exist_ok=True)
+    for name, folder in {"rattle+": "third_party/rattle", **json.loads((here / "overrides").read_text())}.items():
+        if not (external / name).exists():
+            (external / name).symlink_to(Path(folder).resolve())
+    sys.exit(print(external.parent))
 for part, says, status in json.loads((here / "answers").read_text()):
     if part in " ".join(sys.argv[1:]):
         report = [argument.split("=", 1)[1] for argument in sys.argv[1:] if argument.startswith("--build_event_json_file=")]
@@ -58,7 +66,29 @@ class ToolTest(unittest.TestCase):
         shutil.copytree(ROOT / "templates/service", self.root / "templates/service")
         (self.programs / "bazel").write_text(BAZEL)
         (self.programs / "bazel").chmod(0o755)
-        self.answers = {}
+        (self.programs / "overrides").write_text("{}")
+        self.compiler = self.root.parent / "base/external/rattle+/build/rattle"
+        self.compiler.parent.mkdir(parents=True)
+        self.compiler.write_text("a compiler")
+        rattle = self.compiler.parents[1]
+        (rattle / ".gitignore").write_text("build")
+        self.pin(self.commit(rattle))
+        self.answers = {"rattle": ("query @rattle//bazel:all", ("", 0)), "base": ("info output_base", (str(rattle.parents[1]), 0))}
+        self.answer()
+
+    def git(self, folder, *arguments):
+        done = subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
+        return done.stdout.strip()
+
+    def commit(self, folder):
+        self.git(folder, "init", "--quiet")
+        self.git(folder, "add", "--all")
+        self.git(folder, "commit", "--quiet", "--message", "a")
+        return self.git(folder, "rev-parse", "HEAD")
+
+    def pin(self, commit, compiler="a compiler"):
+        lines = ("# pinned", "RATTLE_COMMIT=" + commit, "RATTLE_SHA256=" + hashlib.sha256(compiler.encode()).hexdigest())
+        (self.root / "tools/ci/rattle-toolchain.env").write_text("\n".join(lines))
 
     def answer(self, **changes):
         """What Bazel says of the application `shop`, or of the one made last."""
@@ -397,33 +427,13 @@ class VerifyTest(ToolTest):
 
 
 class ReleaseTest(ToolTest):
-    def git(self, folder, *arguments):
-        done = subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
-        return done.stdout.strip()
-
-    def commit(self, folder):
-        self.git(folder, "init", "--quiet")
-        self.git(folder, "add", "--all")
-        self.git(folder, "commit", "--quiet", "--message", "a")
-        return self.git(folder, "rev-parse", "HEAD")
-
     def setUp(self):
         super().setUp()
         self.make()
-        self.base, self.output = self.root.parent / "base", self.root.parent / "shop-1"
-        self.compiler = self.base / "external/rattle+/build/rattle"
-        self.compiler.parent.mkdir(parents=True)
-        self.compiler.write_text("a compiler")
-        rattle = self.compiler.parents[1]
-        (rattle / ".gitignore").write_text("build")
-        self.pin(self.commit(rattle))
+        self.output = self.root.parent / "shop-1"
         (self.root / ".gitignore").write_text("/out")
         self.head = self.commit(self.root)
-        self.answer(rattle=("query @rattle//bazel:all", ("", 0)), base=("info output_base", (str(self.base), 0)), version=("--version", ("bazel 1", 0)), shutdown=("shutdown", ("", 0)))
-
-    def pin(self, commit, compiler="a compiler"):
-        lines = ("# pinned", "RATTLE_COMMIT=" + commit, "RATTLE_SHA256=" + hashlib.sha256(compiler.encode()).hexdigest())
-        (self.root / "tools/ci/rattle-toolchain.env").write_text("\n".join(lines))
+        self.answer(version=("--version", ("bazel 1", 0)), shutdown=("shutdown", ("", 0)))
 
     def assertNothingLeft(self):
         self.assertFalse(self.output.exists())
@@ -512,14 +522,27 @@ class ReleaseTest(ToolTest):
 
     def test_takes_only_the_pinned_rattle(self):
         rattle = self.compiler.parents[1]
-        self.compiler.write_text("another")
-        self.assertRefused(self.rill("release", "shop", self.output), "compiler has the hash")
-        self.compiler.write_text("a compiler")
-        (rattle / "changed").touch()
-        self.assertRefused(self.rill("release", "shop", self.output), "not the pinned")
-        self.commit(rattle)
-        self.assertRefused(self.rill("release", "shop", self.output), "not the pinned")
+        for spoil, reason in ((lambda: self.compiler.write_text("another"), "compiler has the hash"), (self.compiler.unlink, "has no compiler"),
+                              ((rattle / "changed").touch, "not the pinned"), (lambda: self.commit(rattle), "not the pinned")):
+            spoil()
+            for command in (["release", "shop", self.output], ["verify", "shop"]):
+                self.assertRefused(self.rill(*command), reason)
+            self.compiler.write_text("a compiler")
+        self.assertFalse([call for call in self.calls() if " --build " in call])
         self.assertNothingLeft()
+
+    def test_releases_nothing_that_is_built_from_elsewhere(self):
+        for name in ("lib+", "rattle+"):
+            (self.programs / "overrides").write_text(json.dumps({name: str(self.compiler.parents[1])}))
+            self.assertRefused(self.rill("release", "shop", self.output), "from folders that aren't in the commit: {}\n".format(self.compiler.parents[1]))
+            self.assertNothingLeft()
+
+    def test_takes_a_build_file_of_either_name(self):
+        rules = self.root / "apps/shop/BUILD.bazel"
+        rules.rename(rules.with_name("BUILD"))
+        self.commit(self.root)
+        done = self.rill("release", "shop", self.output)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
     def test_leaves_nothing_of_what_is_not_verified(self):
         self.fail("shop_build")
