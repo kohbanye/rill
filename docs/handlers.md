@@ -76,7 +76,11 @@ order_of value = elim (fields_of [ price_name, quantity_name ] value) [ None ↦
 | `u32` | `short_natural_of` | `natural_written` |
 | `u64` | `natural_of` | `natural_written` |
 | `String` | `text_of` | `Text` |
-| `Option` of one | `option_of`, with `(Some None)` for `None` if the field may be left out | `option_written` |
+| `Option<String>` | `option_of text_of` | `option_written (λ text. Text text)` |
+
+The third argument of `field_of` is what a field that is left out gives: `None` refuses the order, and `(Some None)` reads it as `None`. So an `Option<String>` that may be left out is read by `field_of (option_of text_of) (Some None) note`.
+
+Add the names that you use to the imports at the top of the file: `Text` comes from `Rattle.rill_codec.types`, all the others from `Rattle.rill_codec.specs`. `packages/codec/tests/derived/specs/Lib.antt` has a type with such fields, read and written.
 
 A type that is written and has a `String` says in its `_exists` that this is text: `is_text` of the field, or `Held is_text` of an `Option<String>`. A new type gets its lines in `specs/Impls.antt`, named after the trait and the type.
 
