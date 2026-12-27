@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `examples/notice` as its clients see it. Build //examples/notice first.
 
-@req REQ-WEB-010, REQ-WEB-013, REQ-WEB-015, REQ-NFR-004, REQ-NFR-007
+@req REQ-WEB-010, REQ-WEB-013, REQ-WEB-015, REQ-WEB-024, REQ-NFR-004, REQ-NFR-007
 """
 
 import contextlib
@@ -120,7 +120,7 @@ class NoticeTest(unittest.TestCase):
                 (b'{"text": 1}', editor, 422),
                 (b"{}", editor, 422),
                 (content("new"), dict(editor, **{"Content-Type": "text/plain"}), 415),
-                (content("new"), dict(editor, **{"Content-Range": "bytes 0-13/14"}), 400),
+                (content("new"), dict(editor, **{"Content-Range": "bytes 0-14/30"}), 400),
                 (content("x" * MOST_CONTENT), editor, 413),
             ):
                 with self.subTest(status=status, body=body[:20]):
