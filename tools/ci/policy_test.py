@@ -237,7 +237,10 @@ class ReleaseTest(WorkflowTest):
 
 
 class ChecksTest(WorkflowTest):
-    """What the workflow of pull requests has to run."""
+    """What the workflow of pull requests has to run.
+
+    @req REQ-PROC-005, REQ-VER-009
+    """
 
     name = ".github/workflows/ci.yml"
     must_run = policy.POLICY["must_run"]
@@ -247,8 +250,11 @@ class ChecksTest(WorkflowTest):
             for command in commands:
                 step = "        run: {}\n".format(command)
                 self.assertEqual(self.problems_after(step, step), [])
+                named = re.search(r"      - (name: .*\n){}".format(re.escape(step)), self.text)
+                for first in ("if: false", "continue-on-error: true"):
+                    self.assertNotEqual(self.problems_after(named[0], "      - {}\n        {}{}".format(first, named[1], step)), [], first)
                 for new in (
-                    "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
+                    step + "\n        if: false\n", "", "        run: true\n", "        run: {} || true\n".format(command), "        if: false\n" + step, step + "        if: false\n",
                     step + "        continue-on-error: true\n", step + "        shell: echo {0}\n", step + "        env:\n          PATH: a\n", "        # " + step.strip() + "\n",
                 ):
                     self.assertNotEqual(self.problems_after(step, new), [], new)
@@ -277,8 +283,8 @@ class ChecksTest(WorkflowTest):
             self.assertEqual(ran.returncode == 0, passes, results)
 
     def test_tries_each_part_of_the_wrong_versions(self):
-        [*parts] = re.findall(r"wrong_versions\.py --part (\d+)/(\d+)", json.dumps(self.must_run))
-        self.assertEqual(parts, [(str(number), str(len(parts))) for number in range(1, len(parts) + 1)])
+        tried = [command for commands in self.must_run[self.name].values() for command in commands if "wrong_versions.py" in command]
+        self.assertEqual(tried, ["python3 -I tools/ci/wrong_versions.py --part {}/3".format(number) for number in (1, 2, 3)])
 
     def test_misses_the_workflow_itself(self):
         self.assertEqual(len(list(policy.job_problems())), 1)

@@ -175,7 +175,7 @@ def main(arguments):
     parser.add_argument("--record", action="store_true")
     parser.add_argument("--part", default="1/1")
     parser.add_argument("words", nargs="*")
-    given = parser.parse_args(arguments)
+    given = parser.parse_intermixed_args(arguments)
     records, words = given.record, given.words
     versions = json.loads(VERSIONS.read_text(encoding="utf-8"))
     names = [version["is"] for version in versions]

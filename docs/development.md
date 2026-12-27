@@ -109,7 +109,7 @@ GitHub's runners cannot bootstrap Rattle, so CI uses a compiler built once on a 
 2. Upload `build/rattle` as the asset `rattle` of a release named `rattle-<first 12 digits of the commit>`.
 3. Put its SHA-256 in `tools/ci/rattle-toolchain.env`, in a reviewed pull request.
 
-`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Until a hash is pinned, the `verify` job skips verification with a notice. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
+`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Without a pinned hash it installs none, and CI fails, since nothing can be built. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
 
 ### Caches
 

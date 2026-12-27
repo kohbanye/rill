@@ -229,14 +229,10 @@ def check_problems(name, text, entries):
         of_job = [(path[2:], value) for path, value in entries if path[:2] == ("jobs", job)]
         if {path[0] for path, _ in of_job if path} - {"name", "runs-on", "needs", "timeout-minutes", "steps"}:
             yield "{}: the job {} has a key that could leave it out or hide that it fails".format(name, job)
-        steps = []
-        for path, value in of_job:
-            if path[:1] == ("steps",) and len(path) == 2 and (path[1] == "name" or path[1] == "uses" and (not steps or "uses" in steps[-1] or "run" in steps[-1])):
-                steps.append({})
-            if path[:1] == ("steps",) and len(path) > 1 and steps:
-                steps[-1][path[1]] = value
+        steps = re.search(r"^  {}:\n(?:(?!  \S).*\n)*".format(re.escape(job)), text, re.M)
         for command in commands:
-            if not any(step.keys() == {"name", "run"} and step["run"] == command for step in steps):
+            step = r"^      - name: .*\n        run: {}\n(?=\n*(?:      - |  \S|\Z))".format(re.escape(command))
+            if not steps or not re.search(step, steps[0], re.M):
                 yield "{}: the job {} doesn't have a step of only a name and `run: {}`".format(name, job, command)
 
 
