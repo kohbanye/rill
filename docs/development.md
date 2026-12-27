@@ -36,9 +36,9 @@ Machine-specific Bazel options, such as `--output_user_root` or `--jobs`, go in 
 
 `tools/rill` makes and verifies applications in `apps/` (REQ-DX-003). `tools/rill new NAME` copies `templates/service`. `tools/rill verify NAME`, or without a name for all in `apps/`,
 
-1. looks for what `policy.py` refuses in our own programs, in the application and in all of this checkout that Bazel builds it from, such as `proved = False`, an axiom or `unconfined`
-2. runs `bazel build` and `bazel test`
-3. checks that the build left a verified executable, and no list of axioms beside it
+1. looks for what `policy.py` refuses in our own code, such as `proved = False`, an axiom or `unconfined`, in the packages of the application and those of this checkout that it is built from
+2. builds everything in its folder with all checks, whatever `user.bazelrc` leaves out, and runs each of its tests
+3. checks that this built the program `NAME`, which is the one that the proofs are of, and that it lists no axioms
 
 It names what it finds, and ends with status 0 only if all this holds. It can't tell whether the contract of `main` says what you want. What it doesn't do yet is to run an application without proofs, release one, or make one in a repository of its own.
 

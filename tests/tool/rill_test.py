@@ -19,9 +19,11 @@ from pathlib import Path
 here = Path(__file__).parent
 with open(here / "calls", "a") as calls:
     calls.write(" ".join(sys.argv[1:]) + "\\n")
-answer = json.loads((here / "answers").read_text()).get(sys.argv[1], {})
-print(answer.get("says", ""))
-sys.exit(answer.get("status", 0))
+for part, says, status in json.loads((here / "answers").read_text()):
+    if part in " ".join(sys.argv[1:]):
+        print(says)
+        sys.exit(status)
+sys.exit("nothing to say to " + " ".join(sys.argv[1:]))
 """
 
 
@@ -38,11 +40,29 @@ class ToolTest(unittest.TestCase):
         shutil.copytree(ROOT / "templates/service", self.root / "templates/service")
         (self.programs / "bazel").write_text(BAZEL)
         (self.programs / "bazel").chmod(0o755)
-        self.answer(query={"says": "apps/shop"}, info={"says": str(self.root / "out")}, test={"status": 4})
+        self.answers = {}
 
-    def answer(self, **answers):
-        self.answers = {**getattr(self, "answers", {}), **answers}
-        (self.programs / "answers").write_text(json.dumps(self.answers))
+    def answer(self, **changes):
+        """What Bazel says of the application `shop`, or of the one made last."""
+        self.answers.update(changes)
+        (self.programs / "answers").write_text(json.dumps([[part, *answer] for part, answer in self.answers.values()]))
+
+    def says(self, name, packages="", tests=""):
+        out = "out/apps/{0}/{0}".format(name)
+        self.answer(**{
+            name + "_programs": ('kind("^_binary rule$", //apps/{}/...)'.format(name), ("//apps/{0}:{0}".format(name), 0)),
+            name + "_packages": ("deps(//apps/{}/...)".format(name), ("apps/{}\n{}".format(name, packages), 0)),
+            name + "_tests": ("tests(//apps/{}/...)".format(name), (tests, 0)),
+            name + "_outputs": ("cquery --output=files //apps/{0}:{0}".format(name), (out, 0)),
+            "root": ("info execution_root", (str(self.root), 0)),
+            "build": ("build --build", ("", 0)),
+            "test": ("test --build", ("", 0)),
+        })
+        return self.root / out
+
+    def fail(self, key, says=None, status=1):
+        part, (before, _) = self.answers[key]
+        self.answer(**{key: (part, (before if says is None else says, status))})
 
     def calls(self):
         file = self.programs / "calls"
@@ -62,9 +82,10 @@ class ToolTest(unittest.TestCase):
     def make(self, name="shop"):
         made = self.rill("new", name)
         self.assertEqual(made.returncode, 0, made.stderr)
-        verdict = self.root / "out/apps" / name / (name + ".verdict")
-        verdict.parent.mkdir(parents=True)
-        verdict.write_text("a program")
+        executable = self.says(name)
+        executable.parent.mkdir(parents=True)
+        executable.write_text("a program")
+        executable.with_name(name + ".verdict").write_text("a program")
         return self.root / "apps" / name
 
     def change(self, file, old, new):
@@ -97,6 +118,13 @@ class NewTest(ToolTest):
         (self.root / "apps/other").symlink_to("nowhere")
         self.assertRefused(self.rill("new", "other"), "exists already")
 
+    def test_makes_nothing_of_a_template_that_is_not_whole(self):
+        (self.root / "templates/service/proofs/Lib.antt").unlink()
+        self.assertRefused(self.rill("new", "shop"), "lacks proofs/Lib.antt")
+        shutil.rmtree(self.root / "templates")
+        self.assertRefused(self.rill("new", "shop"), "lacks BUILD.bazel")
+        self.assertFalse((self.root / "apps").exists())
+
     def test_leaves_no_half_of_an_application(self):
         (self.root / "apps").mkdir()
         (self.root / "templates/service/src/main.rt").write_bytes(b"\xff")
@@ -110,8 +138,20 @@ class VerifyTest(ToolTest):
         done = self.rill("verify", "shop")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("shop is verified", done.stdout)
-        self.assertEqual([call.split()[0] for call in self.calls()], ["query", "build", "test", "info"])
-        self.assertIn("build --run_validations --output_groups=default //apps/shop/...", self.calls())
+        [build] = [call.split() for call in self.calls() if call.startswith("build")]
+        self.assertEqual(build, ["build", "--build", "--run_validations", "--output_groups=default", "//apps/shop:shop", "//apps/shop/..."])
+        self.assertFalse([call for call in self.calls() if call.startswith("test")])
+
+    def test_runs_each_test_whatever_the_settings_of_bazel_leave_out(self):
+        self.make()
+        self.says("shop", tests="//apps/shop:shop_test\n//apps/shop/more:more_test")
+        self.assertEqual(self.rill("verify", "shop").returncode, 0)
+        [test] = [call for call in self.calls() if call.startswith("test")]
+        self.assertIn("--test_tag_filters= ", test)
+        self.assertTrue(test.endswith(" //apps/shop:shop_test //apps/shop/more:more_test"))
+        for status in (1, 3, 4):
+            self.fail("test", status=status)
+            self.assertRefused(self.rill("verify", "shop"), "a test failed")
 
     def test_refuses_what_a_build_would_not_show(self):
         for file, old, new, reason in (
@@ -123,6 +163,7 @@ class VerifyTest(ToolTest):
             ("BUILD.bazel", "rattle_binary(", "genrule(", "can be checked"),
             ("src/main.rt", "fn main()", "#[unconfined]\nfn main()", "unconfined"),
             ("src/main.rt", "    always io", "    requires io", "`always` clause"),
+            ("src/main.rt", "fn main()", "fn main() -> always { 7 }\nfn other()", "`always` clause"),
             ("src/main.rt", "fn main()", 'extern "C" { fn exit(); }\nfn main()', "foreign code"),
         ):
             with self.subTest(new):
@@ -135,35 +176,66 @@ class VerifyTest(ToolTest):
                 shutil.rmtree(application)
                 shutil.rmtree(self.root / "out")
 
-    def test_looks_at_what_the_application_is_built_from(self):
+    def test_refuses_sources_behind_a_link(self):
+        application = self.make()
+        (application / "src").rename(application / "elsewhere")
+        (application / "src").symlink_to("elsewhere")
+        self.assertRefused(self.rill("verify", "shop"), "apps/shop/src: is a link to a folder")
+        application.rename(self.root / "shop")
+        application.symlink_to(self.root / "shop")
+        self.assertRefused(self.rill("verify", "shop"), "there is no apps/shop/BUILD.bazel")
+
+    def test_looks_at_what_the_application_is_built_from_and_at_nothing_else(self):
         self.make()
-        library = self.root / "mine/BUILD.bazel"
-        library.parent.mkdir()
-        library.write_text('rattle_library(name = "mine", proved = False)')
-        self.assertEqual(self.rill("verify", "shop").returncode, 0)
-        self.answer(query={"says": "apps/shop\nmine"})
-        self.assertRefused(self.rill("verify", "shop"), "mine/BUILD.bazel:1: skips proofs")
+        for path, text, reason in (
+            ("mine/BUILD.bazel", 'rattle_library(name = "mine", proved = False)', "mine/BUILD.bazel:1: skips proofs"),
+            ("packages/low/src/lib.rt", "pub fn a() ensures { ⊤ } {}", "packages/low/src/lib.rt: needs #![never_panics]"),
+            ("packages/low/src/a.rt", "pub fn a() {}", "no clause says what the public function a does"),
+        ):
+            with self.subTest(path):
+                file, package = self.root / path, "/".join(path.split("/")[: 1 if path.startswith("mine") else 2])
+                file.parent.mkdir(parents=True, exist_ok=True)
+                (self.root / package / "BUILD.bazel").write_text("")
+                file.write_text(text, encoding="utf-8")
+                self.says("shop")
+                self.assertEqual(self.rill("verify", "shop").returncode, 0)
+                self.says("shop", packages=package)
+                self.assertRefused(self.rill("verify", "shop"), reason)
+                file.unlink()
+                (self.root / package / "BUILD.bazel").write_text("")
+                below = self.root / package / "tests/below/BUILD.bazel"
+                below.parent.mkdir(parents=True, exist_ok=True)
+                below.write_text('rattle_library(name = "below", proved = False)')
+                self.assertEqual(self.rill("verify", "shop").returncode, 0)
 
     def test_takes_the_verdict_of_bazel(self):
         self.make()
-        for command, reason in (("query", "`bazel query"), ("build", "the build refused it"), ("test", "a test failed"), ("info", "`bazel info")):
-            before = self.answers[command] if command in self.answers else {}
-            self.answer(**{command: {**before, "status": 1}})
-            self.assertRefused(self.rill("verify", "shop"), reason)
-            self.answer(**{command: before})
-        self.answer(test={"status": 0})
+        for key, reason in (("shop_programs", "`bazel query"), ("shop_packages", "`bazel query"), ("shop_tests", "`bazel query"),
+                            ("build", "the build refused it"), ("shop_outputs", "`bazel cquery"), ("root", "`bazel info")):
+            with self.subTest(key):
+                before = self.answers[key]
+                self.fail(key)
+                self.assertRefused(self.rill("verify", "shop"), reason)
+                self.answer(**{key: before})
         self.assertEqual(self.rill("verify", "shop").returncode, 0)
 
-    def test_wants_a_verified_executable_without_axioms(self):
+    def test_takes_no_program_but_the_one_that_was_built(self):
         self.make()
-        verdict = self.root / "out/apps/shop/shop.verdict"
-        axioms = verdict.with_name("shop.verdict.axioms")
-        axioms.write_text("Prim.Axiom.lem")
-        self.assertRefused(self.rill("verify", "shop"), "assume the axioms")
-        axioms.unlink()
-        for spoil in (lambda: verdict.write_text(""), verdict.unlink):
+        for key, says, reason in (
+            ("shop_programs", "//apps/shop:other", "no rattle_binary with the name shop"),
+            ("shop_programs", "", "no rattle_binary with the name shop"),
+            ("shop_outputs", "out/apps/shop/shop\nout/apps/shop/shop.verdict.axioms", "shop.verdict.axioms and not"),
+            ("shop_outputs", "", "nothing and not"),
+        ):
+            with self.subTest(says):
+                before = self.answers[key]
+                self.fail(key, says, 0)
+                self.assertRefused(self.rill("verify", "shop"), reason)
+                self.answer(**{key: before})
+        executable = self.root / "out/apps/shop/shop"
+        for spoil in (lambda: executable.write_text("another"), executable.unlink):
             spoil()
-            self.assertRefused(self.rill("verify", "shop"), "no verified executable")
+            self.assertRefused(self.rill("verify", "shop"), "is not the program that the proofs are of")
 
     def test_verifies_all_and_fails_for_one(self):
         self.make()

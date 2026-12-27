@@ -55,6 +55,7 @@ SOURCES = {".rt", ".rs"}
 PROGRAMS = ("examples", "templates", "apps")
 UNCONFINED = re.compile(r"\bunconfined\b")
 MAIN = re.compile(r"\bfn\s+main\b")
+PLAIN_MAIN = re.compile(r"\s*\(\s*\)\s*(?:->\s*\w+\s+)?(?=\w|\{)")
 
 
 def files_under(directory, accept):
@@ -76,8 +77,33 @@ def text_of(source):
     return WHOLE_LINE_COMMENT.sub("", source.read_text(encoding="utf-8"))
 
 
+def files_of(package, accept):
+    """The files of one Bazel package, without those of the packages in folders below it."""
+    for path in files_under(package, accept):
+        between = path.relative_to(ROOT / package).parents
+        if not any((ROOT / package / folder / name).is_file() for folder in between if folder != Path(".") for name in BUILD_FILES):
+            yield path
+
+
+def chosen(accept, folders=(".",), packages=None):
+    """The files below these folders, or, if packages are given, those of these packages alone, which lie below the folders."""
+    if packages is None:
+        found = (path for folder in folders for path in files_under(folder, accept))
+    else:
+        found = (path for package in packages for path in files_of(package, accept))
+    return sorted({path for path in found if any((ROOT / folder) in path.parents for folder in folders)})
+
+
 def build_files(directory):
     return sorted(files_under(directory, lambda p: p.name in BUILD_FILES))
+
+
+def link_problems(folders, requirement, packages=None):
+    for folder in folders if packages is None else [package for package in packages if any((ROOT / it) in (ROOT / package / "x").parents for it in folders)]:
+        for parent, subfolders, _ in os.walk(ROOT / folder):
+            for path in (Path(parent, name) for name in subfolders):
+                if path.is_symlink():
+                    yield "{}: is a link to a folder, which is not checked ({})".format(path.relative_to(ROOT), requirement)
 
 
 def rules_of(build_file):
@@ -98,8 +124,8 @@ def rules_of(build_file):
         yield statement.lineno, arguments if is_checked else None
 
 
-def rule_problems(folders=(".",)):
-    for build_file in sorted({found for folder in folders for found in build_files(folder)}):
+def rule_problems(packages=None):
+    for build_file in chosen(lambda p: p.name in BUILD_FILES, packages=packages):
         package = str(build_file.parent.relative_to(ROOT))
         for line_number, arguments in rules_of(build_file):
             location = "{}:{}".format(build_file.relative_to(ROOT), line_number)
@@ -121,8 +147,8 @@ def rule_problems(folders=(".",)):
                 yield "{}: links foreign code (REQ-VER-012)".format(location)
 
 
-def source_problems(folders=(".",)):
-    for source in sorted({found for folder in folders for found in files_under(folder, lambda p: p.suffix in SOURCES)}):
+def source_problems(packages=None):
+    for source in chosen(lambda p: p.suffix in SOURCES, packages=packages):
         is_library = source.relative_to(ROOT).parts[0] == "packages"
         code = text_of(source)
         for pattern, problem in ((STUB, "stub in a library (REQ-VER-007)"), (FOREIGN_CODE, "foreign code (REQ-VER-012)")):
@@ -263,12 +289,9 @@ def job_problems():
             yield "{}: is missing".format(name)
 
 
-def library_problems():
-    for folder, subfolders, _ in os.walk(ROOT / "packages"):
-        for path in (Path(folder, name) for name in subfolders):
-            if path.is_symlink():
-                yield "{}: is a link to a folder, which is not checked (REQ-VER-006)".format(path.relative_to(ROOT))
-    for library_root in sorted(files_under("packages", lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"))):
+def library_problems(packages=None):
+    yield from link_problems(["packages"], "REQ-VER-006", packages)
+    for library_root in chosen(lambda p: p.parent.name == "src" and p.name in ("lib.rt", "lib.rs"), ["packages"], packages):
         if not PANIC_FREE_DEFAULT.match(text_of(library_root)):
             yield "{}: needs #![never_panics] or #![total] on a line of its own, after only // comments and attributes such as #![name(\"text\")] (REQ-VER-006)".format(library_root.relative_to(ROOT))
 
@@ -322,9 +345,12 @@ def public_functions(code):
         yield name, place
 
 
-def contract_problems():
+def contract_problems(packages=None):
     excepted = set(POLICY["without_contract"])
-    for source in sorted(files_under("packages", lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",))):
+    sources = chosen(lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",), ["packages"], packages)
+    if packages is not None:
+        excepted = {entry for entry in excepted if ROOT / entry.split(", ")[0] in sources}
+    for source in sources:
         code = code_of(source)
         path = source.relative_to(ROOT)
         if code.count("{") != code.count("}"):
@@ -343,17 +369,24 @@ def contract_problems():
         yield "tools/ci/policy.json: `without_contract` lists {}, which has a contract or doesn't exist (REQ-VER-001)".format(name)
 
 
-def program_problems(folders=PROGRAMS):
+def says_always(code, place):
+    """Whether a `main` has an `always` clause. It may return nothing or a type of one name, so that no type passes for a clause."""
+    header = PLAIN_MAIN.match(code, place)
+    return bool(header) and has_contract(code, header.end(), ("always",))
+
+
+def program_problems(packages=None):
     """A program may be proved and still promise nothing: its `main` has to say what holds at any time."""
-    for source in sorted({found for folder in folders for found in files_under(folder, lambda p: p.suffix in SOURCES)}):
+    yield from link_problems(PROGRAMS, "REQ-APP-003", packages)
+    for source in chosen(lambda p: p.suffix in SOURCES, PROGRAMS, packages):
         path, code = source.relative_to(ROOT), code_of(source)
         for found in UNCONFINED.finditer(code):
             yield "{}:{}: `unconfined` lets a function do any input and output, whatever is proved (REQ-APP-002)".format(path, code.count("\n", 0, found.start()) + 1)
         if source.parent.name != "src" or source.stem != "main":
             continue
         mains = [found for found in MAIN.finditer(code) if code.count("{", 0, found.start()) == code.count("}", 0, found.start())]
-        if source.suffix != ".rt" or len(mains) != 1 or not has_contract(code, mains[0].end(), ("always",)):
-            yield "{}: needs one `main` with an `always` clause, which says what the program may have done at any time (REQ-APP-003)".format(path)
+        if source.suffix != ".rt" or len(mains) != 1 or not says_always(code, mains[0].end()):
+            yield "{}: needs one `fn main()`, which returns nothing or a type of one name, with an `always` clause on what the program may have done at any time (REQ-APP-003)".format(path)
 
 
 def main():

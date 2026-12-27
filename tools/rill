@@ -7,6 +7,7 @@ An application is a folder of your own files. Git shows it like any other new fo
 """
 
 import argparse
+import filecmp
 import re
 import shutil
 import subprocess
@@ -31,7 +32,11 @@ TAKEN = set(
     " abbrev absurd access at auto data elim from goal grind hiding infix infixl infixr instance lemmas module open pattern postulate prelude proofs"
     " record refl renaming rewrite rw sym then types variable with".split()
 )
-NO_TESTS = 4
+MADE_OF = ("BUILD.bazel", "src/main.rt", "specs/Lib.antt", "specs/Impls.antt", "proofs/Lib.antt")
+# These win over what .bazelrc and user.bazelrc say, which could leave out proofs or tests.
+WHOLE_BUILD = ("--build", "--run_validations", "--output_groups=default")
+ALL_TESTS = ("--test_tag_filters=", "--test_size_filters=", "--test_timeout_filters=", "--test_lang_filters=", "--test_filter=", "--flaky_test_attempts=1",
+             "--runs_per_test=1", "--build_tests_only=false")
 
 
 class Refused(Exception):
@@ -70,6 +75,9 @@ def new(name):
     if target.is_symlink() or target.exists():
         raise Refused("apps/{} exists already".format(name))
     texts = {path.relative_to(TEMPLATE): path.read_text(encoding="utf-8") for path in sorted(TEMPLATE.rglob("*")) if path.is_file()}
+    missing = [path for path in MADE_OF if Path(path) not in texts]
+    if missing:
+        raise Refused("this checkout lacks {} of templates/service".format(", ".join(missing)))
     target.mkdir(parents=True)
     try:
         for path, text in texts.items():
@@ -89,30 +97,35 @@ def applications():
 
 def problems_of(name):
     """What policy.py wouldn't accept in the application, or in anything of this checkout that it is built from."""
-    parts = told("query", 'filter("^//", deps(//apps/{}/...))'.format(name), "--output=package").split()
-    folders = sorted({"apps/" + name, *parts})
-    return [problem for find in (policy.rule_problems, policy.source_problems, policy.program_problems) for problem in find(folders)]
+    packages = told("query", 'filter("^//", deps(//apps/{}/...))'.format(name), "--output=package").split()
+    checks = (policy.rule_problems, policy.source_problems, policy.library_problems, policy.contract_problems, policy.program_problems)
+    return [problem for find in checks for problem in find(packages)]
 
 
 def verify_one(name):
-    if not (APPS / checked_name(name) / "BUILD.bazel").is_file():
+    if (APPS / checked_name(name)).is_symlink() or not (APPS / name / "BUILD.bazel").is_file():
         raise Refused("there is no apps/{0}/BUILD.bazel: `tools/rill new {0}` makes one".format(name))
+    program, everything = "//apps/{0}:{0}".format(name), "//apps/{}/...".format(name)
+    if told("query", 'kind("^_binary rule$", {})'.format(everything)).split().count(program) != 1:
+        raise Refused("apps/{0}/BUILD.bazel has no rattle_binary with the name {0}".format(name))
     problems = problems_of(name)
     if problems:
         raise Refused("a build of it would not show what a verified application has to:\n" + "\n".join("  " + problem for problem in problems))
-    targets = "//apps/{}/...".format(name)
-    if bazel("build", "--run_validations", "--output_groups=default", targets).returncode:
+
+    if bazel("build", *WHOLE_BUILD, program, everything).returncode:
         raise Refused("the build refused it, with the reason above")
-    tested = bazel("test", targets).returncode
-    if tested == NO_TESTS:
-        print("{} has no tests, so that is no error here.".format(name))
-    elif tested:
+    tests = told("query", "tests({})".format(everything)).split()
+    if tests and bazel("test", *WHOLE_BUILD, *ALL_TESTS, *tests).returncode:
         raise Refused("a test failed")
-    verdict = Path(told("info", "bazel-bin").strip()) / "apps" / name / (name + ".verdict")
-    if not verdict.is_file() or not verdict.stat().st_size:
-        raise Refused("the build gave no verified executable apps/{0}/{0}".format(name))
-    if verdict.with_name(verdict.name + ".axioms").exists():
-        raise Refused("its proofs assume the axioms in {}.axioms".format(verdict))
+
+    outputs = told("cquery", "--output=files", program).split()
+    if [Path(output).name for output in outputs] != [name]:
+        raise Refused("the build gave {} and not the executable {} alone".format(", ".join(outputs) or "nothing", name))
+    executable = Path(told("info", "execution_root").strip(), outputs[0])
+    verdict = executable.with_name(name + ".verdict")
+    if not (executable.is_file() and verdict.is_file() and filecmp.cmp(executable, verdict, shallow=False)):
+        raise Refused("{} is not the program that the proofs are of".format(executable))
+    return executable
 
 
 def verify(name):
@@ -122,12 +135,14 @@ def verify(name):
     failed = []
     for each in names:
         try:
-            verify_one(each)
+            executable = verify_one(each)
         except Refused as reason:
             failed.append(each)
             print("{} is NOT verified: {}".format(each, reason), file=sys.stderr)
         else:
-            print("{0} is verified: bazel-bin/apps/{0}/{0} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each))
+            linked = Path("bazel-bin/apps", each, each)
+            shown = linked if (ROOT / linked).resolve() == executable.resolve() else executable
+            print("{0} is verified: {1} does what the contract of `main` in apps/{0}/src/main.rt says.".format(each, shown))
             print("Whether that is what you want is yours to read. docs/trust-model.md says what a proof rests on.")
     if len(names) > 1:
         print("{} of {} applications are verified".format(len(names) - len(failed), len(names)))

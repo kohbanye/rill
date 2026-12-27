@@ -74,9 +74,9 @@ class PolicyTest(unittest.TestCase):
         for folder in ("examples/a", "templates/a", "apps/a/b"):
             self.check(
                 policy.program_problems, folder + "/src/main.rt",
-                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, "#[never_panics]\npub " + kept],
+                passing=[kept, "// unconfined\n" + kept, "mod a { fn main() {} }\n" + kept, "#[never_panics]\npub " + kept, "fn main() always io { ⊤ } {}"],
                 failing=["", kept.replace("always io", "ensures io"), kept.replace("    always", "    // always"), "#[unconfined]\n" + kept,
-                         "#[cfg(a)]\nfn main() {}\n" + kept, "fn main() { always { ⊤ } }", "fn domain() -> u8 always { ⊤ } { 1 }"],
+                         "#[cfg(a)]\nfn main() {}\n" + kept, "fn main() { always { ⊤ } }", "fn domain() -> u8 always { ⊤ } { 1 }", "type always = u8;\nfn main() -> always { 7 }", "fn main() -> a::always { 7 }", "fn main() -> &always { 7 }"],
             )
         self.check(policy.program_problems, "apps/a/src/main.rs", failing=["fn main() {}"])
         self.check(policy.program_problems, "apps/a/src/other.rt", passing=["fn main() {}"], failing=["#[unconfined] fn a() {}"])

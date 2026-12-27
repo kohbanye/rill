@@ -4,13 +4,15 @@
 @req REQ-DX-003, REQ-DX-002
 """
 
+import random
 import shutil
+import string
 import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-NAME = "rilltrial"
+NAME = "trial" + "".join(random.choice(string.ascii_lowercase) for _ in range(12))
 APPLICATION = ROOT / "apps" / NAME
 
 
