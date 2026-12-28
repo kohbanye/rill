@@ -39,7 +39,7 @@ Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names a
 
 If the mistake isn't public yet, whoever found it, judge it in private: write nothing of it in an issue, a pull request, a commit or a release until those who reported it and Rattle's authors agree. Ask the authors first how they want to be told. Otherwise write the answers in the pull request, or in an issue if there is none yet. For each fix, ask:
 
-1. Can the mistake affect Rill or an application? Look for what it needs, such as a feature of the language, in `packages/`, `examples/` and `templates/`. If it isn't there, ask whether an application could have it: applications are built and checked with the same compiler, may use all of the language that `tools/rill verify` lets through, and we don't see their code.
+1. Can the mistake affect Rill or an application? Look for what it needs, such as a feature of the language, in `packages/`, `examples/` and `templates/`. If it isn't there, ask whether an application could have it: applications are built and checked with the same compiler, may use all of the language that `tools/rill verify` lets through, and we don't see their code. Look in Rattle's own library, compiler and build rules, too: Rill's programs contain or come from these, and they may use what `policy.py` forbids in Rill, such as code without a proof.
 2. If so, is a statement of Rill or of an application false, or only its proof in doubt? Try to write a program that shows the mistake with the pinned compiler.
 3. Can a client of a server make use of it?
 
