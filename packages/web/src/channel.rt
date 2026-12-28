@@ -1,0 +1,110 @@
+//! A channel between two tasks, which holds a bounded number of items.
+
+use crate::between::Between;
+use rill_spec::{Mark, Record};
+use std::collections::VecDeque;
+
+/// Closed by either end, or once either task is over. What is in it can still be received then.
+///
+/// A wish that a task gave up may still be granted: if the future of `ask` was polled and then dropped, its item may be sent all the
+/// same, or one may be received, which is lost then. In tokio, dropping `send` or `recv` leaves the channel as it was.
+/// @req REQ-RT-007, REQ-RT-009, REQ-RT-012
+#[derive_where(Drop)]
+pub struct Channel<I: Drop> {
+    items: VecDeque<I>,
+    room: usize,
+    is_closed: bool,
+}
+
+impl<I: Drop> Channel<I> {
+    pub fn new(room: usize) -> Channel<I>
+        requires { 0 < room }
+        ensures { (result.items ≡ []) × (result.room ≡ room) × (result.is_closed ≡ false) }
+    {
+        Channel { items: VecDeque::new(), room, is_closed: false }
+    }
+}
+
+#[derive_where(Drop)]
+pub enum Wish<I: Drop> {
+    Send(I),
+    Receive,
+    Close,
+}
+
+#[derive_where(Drop)]
+pub enum Word<I: Drop> {
+    Done,
+    Back(I),
+    Item(I),
+    Closed,
+}
+
+impl<I: Record + Drop> Record for Wish<I> {
+    ghost read = { specs.wish_in I-Record.read };
+    ghost holds = { specs.wish_holds I-Record.holds };
+
+    fn record(&self) -> Mark {
+        match self {
+            Wish::Send(item) => Mark::pair(true.record(), item.record()),
+            Wish::Receive => Mark::pair(false.record(), true.record()),
+            Wish::Close => Mark::pair(false.record(), false.record()),
+        }
+    }
+}
+
+impl<I: Record + Drop> Record for Word<I> {
+    ghost read = { specs.word_in I-Record.read };
+    ghost holds = { specs.word_holds I-Record.holds };
+
+    fn record(&self) -> Mark {
+        match self {
+            Word::Item(item) => Mark::pair(true.record(), Mark::pair(true.record(), item.record())),
+            Word::Back(item) => Mark::pair(true.record(), Mark::pair(false.record(), item.record())),
+            Word::Done => Mark::pair(false.record(), true.record()),
+            Word::Closed => Mark::pair(false.record(), false.record()),
+        }
+    }
+}
+
+impl<I: Record + Drop> Between for Channel<I> {
+    type Wish = Wish<I>;
+    type Word = Word<I>;
+
+    ghost steps = { specs.channel_steps };
+    ghost blocks = { specs.channel_blocks };
+    ghost leaves = { specs.closes };
+    ghost knows = { λ channel. channel.is_closed ≡ true };
+
+    fn grant(&mut self, wish: Wish<I>) -> Result<Word<I>, Wish<I>> {
+        match wish {
+            Wish::Send(item) => {
+                if self.is_closed {
+                    Ok(Word::Back(item))
+                } else if self.items.len() < self.room {
+                    self.items.push_back(item);
+                    Ok(Word::Done)
+                } else {
+                    Err(Wish::Send(item))
+                }
+            }
+            Wish::Receive => {
+                if let Some(item) = self.items.pop_front() {
+                    Ok(Word::Item(item))
+                } else if self.is_closed {
+                    Ok(Word::Closed)
+                } else {
+                    Err(Wish::Receive)
+                }
+            }
+            Wish::Close => {
+                self.is_closed = true;
+                Ok(Word::Done)
+            }
+        }
+    }
+
+    fn leave(&mut self) {
+        self.is_closed = true;
+    }
+}
