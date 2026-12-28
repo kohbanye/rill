@@ -34,9 +34,9 @@ KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in
 REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
 HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
 GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
-OF_A_PROOF = re.compile(r"(?:^prove|(?<!-clause)-(?:init|preserved|smaller|settled|bounded))(?:-\d+)?$")
+OF_A_CONTRACT = re.compile(r"^(?:returns|invariant_of|cast|overflow_\w+)(?:-|$)|-(?:requires(?:-clause-\w+)?|always|allowed)(?:-\d+)?$")
 EXCERPT = re.compile(r"^(?:\|.*| *\^+|\S+\.\w+, .*column \d+)\n", re.M)
-VALUES = re.compile(r"the goal fails, .*?`\s+(?:-- )?= \S", re.S)
+VALUES = re.compile(r"the goal fails, .*?`\s+(?:-- )?=\s+\S", re.S)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
@@ -126,10 +126,10 @@ def refusal_in(status, output, folder):
 
 
 def breaks_a_contract(refusal):
-    """Whether a goal is open that isn't about a `prove!`, or a loop's invariant or measure. Those are parts of a hand-written proof, and an error in such a
-    proof can also mean that it has to be written anew."""
+    """Whether a goal is open that is about a contract, or about what a call or an operation needs. Others, such as those of a `prove!` or of a loop's
+    invariant or measure, are parts of a hand-written proof, which may just have to be written anew."""
     errors = filter(OPEN_GOALS.match, ERROR.split(refusal)[1:])
-    return any(not OF_A_PROOF.search(goal) for error in errors for goal in GOAL.findall(error))
+    return any(OF_A_CONTRACT.search(goal) for error in errors for goal in GOAL.findall(error))
 
 
 def is_from_the_code(refusal):
@@ -140,7 +140,7 @@ def is_from_the_code(refusal):
 
 def prints_values(refusal):
     """Whether an error says with which values the goal fails."""
-    return any(VALUES.search(EXCERPT.sub("", error)) for error in ERROR.split(refusal)[1:])
+    return any(VALUES.search(EXCERPT.sub("", part)) for error in ERROR.split(refusal)[1:] for part in GOAL.split(error))
 
 
 def label_flaw(version, refusal):

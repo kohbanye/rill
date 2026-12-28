@@ -200,6 +200,7 @@ class PolicyTest(unittest.TestCase):
         named = "packages/low/proofs/A.antt, refused"
         self.assertEqual(count("pub mod A\n"), 0)
         self.assertEqual(count("pub mod A\n", lemma=named), 0)
+        self.assertEqual(count("-- @" + "req REQ-IO-001\nrefused : 1 < 2\n", lemma="packages/low/proofs/Lib.antt, refused"), 0)
         self.assertEqual(count("-- pub mod A\n", lemma=named), 1)
         self.assertEqual(count("pub mod A\n", lemma=named + "s"), 1)
         self.assertEqual(count("pub mod A\n", lemma=named, requirement="REQ-IO-002"), 1)
@@ -208,15 +209,15 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(count("pub mod A\n", lemma=named), 1)
 
     def test_finds_a_wrong_version_whose_lemma_is_not_in_the_specification(self):
-        lemma = self.root / "tests/low/lemmas/A.antt"
-        entry = self.root / "tests/low/specs/Lib.antt"
+        lemma = self.root / "tests/low/inner/lemmas/A.antt"
+        entry = self.root / "tests/low/inner/specs/Lib.antt"
         versions = self.root / "tools/ci/wrong_versions.json"
         for path in (lemma, entry, versions):
             path.parent.mkdir(parents=True)
-        (self.root / "tests/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
+        (self.root / "tests/low/inner/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
         lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
         entry.with_name("Lemmas.antt").write_text("pub mod A\n", encoding="utf-8")
-        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "tests/low/lemmas/A.antt, refused"}]), encoding="utf-8")
+        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "tests/low/inner/lemmas/A.antt, refused"}]), encoding="utf-8")
         for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
             entry.write_text(mods, encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)
