@@ -689,18 +689,19 @@ unheard config ready = elim config.stops [ None ↦ ready | Some stops ↦ witho
 
 -- @req REQ-IO-006, REQ-RT-013
 -- What the server read where the signals come. It goes on until it finds none, so that two that came together both count. The second one has the same effect as if the
--- server's time were up, and it looks for no more. uvicorn does that only for a second SIGINT, and a process manager may send SIGTERM twice, which then cuts requests that had time left.
+-- server's time were up, and it looks for no more. A server that can't read there any more wouldn't learn that it is to stop, so it ends, as when epoll fails. uvicorn does that only for a second SIGINT, and a process manager may send SIGTERM twice, which then cuts requests that had time left.
 abbrev pub after_signal : Config → Server → Exchange → Stage
 after_signal config server call =
   let read = record server {
     now = None; ready = cond (is_interrupted call || not (is_empty (bytes_read call))) server.ready (unheard config server.ready)
   } in
-  cond (is_stop_signal call)
+  cond (is_zero call || fails call) (stopping server)
+  (cond (is_stop_signal call)
     (elim server.leaving [
       None ↦ hearing read
     | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true }); ready = unheard config server.ready })
     ])
-    (serving read)
+    (serving read))
 
 -- Its time runs from this reading.
 abbrev pub after_hearing : Config → Server → Exchange → Stage
@@ -716,11 +717,15 @@ after_hearing config server call =
 abbrev pub shut : Server → Server
 shut server = record server { ready = without server.ready server.listener; rests = false }
 
+-- A server that is told to stop closes epoll once nobody is there any more. That ends its service.
+abbrev pub takes_leave : Server → Exchange → Bool
+takes_leave server call = is_deserted server.peers && (is_leaving server && on "close" server.poller call)
+
 -- Where a call takes a server that is serving, after it and others made `made` calls.
 abbrev pub serve_next : Config → (made : ℕ) → Server → Exchange → Option Stage
 serve_next config made server call =
   cond (reads_signal config call) (Some (after_signal config server call))
-  (cond (is_leaving server && on "close" server.poller call) (cond (is_deserted server.peers) (Some left) None)
+  (cond (takes_leave server call) (Some left)
   (cond (reads_clock call) (Some (after_clock server call))
     (cond (waits server.poller call) (Some (after_wait server call))
       (cond (not (is_leaving server) && accepts server.listener call) (Some (after_accept made server call))
@@ -788,7 +793,7 @@ abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
   IsFirst service.config server call × (reads_clock call ≡ true → (server.now ≡ None) × HasMore service server) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
     × (waits server.poller call ≡ true → MayWait service server call)
-    × (on "close" server.poller call ≡ true → is_over server ≡ false → IsIdle service.tasks)
+    × (takes_leave server call ≡ true → is_over server ≡ false → IsIdle service.tasks)
     × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → HasTime server.leaving × service.tasks.may_arm_at (about call) adds sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
       → reads_signal service.config call || reads_clock call || waits server.poller call || accepts server.listener call || arms_any server.poller (about call) call ≡ false
