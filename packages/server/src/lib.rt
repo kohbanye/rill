@@ -336,6 +336,20 @@ impl Connection {
         self.is_still || self.is_over
     }
 
+    /// The client has all its replies and has begun no other request.
+    fn is_idle(&self) -> bool
+        ensures { result ≡ specs.is_idle self.now }
+    {
+        !(self.is_parting || self.is_muted || self.writes || begins(self.buffer.as_slice()))
+    }
+
+    /// The server doesn't wait for this client any longer.
+    fn is_overdue(&self, is_leaving: bool) -> bool
+        ensures { result ≡ specs.is_overdue is_leaving self.now }
+    {
+        self.is_late() || is_leaving && self.is_idle()
+    }
+
     fn read_time(&mut self, now: u128)
         ensures { self.new ≡ specs.time_read now self.old }
     {
@@ -441,14 +455,14 @@ fn write_out(file: u32, connection: &mut Connection) -> bool
     ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.Relates config callers served (specs.in_farewell server.time peer) connection.old
-          → specs.MayWrite (specs.own_service config callers served) server.time peer connection.old.out
+          → specs.TurnsTo config server file peer → specs.Relates config callers served (specs.in_farewell server.time peer) connection.old
+          → specs.MayWrite (specs.own_service config callers served) server.leaving server.time peer connection.old.out
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.Relates config callers served (specs.in_farewell server.time peer) connection.old
-          → specs.MayWrite (specs.own_service config callers served) server.time peer connection.old.out
+          → specs.TurnsTo config server file peer → specs.Relates config callers served (specs.in_farewell server.time peer) connection.old
+          → specs.MayWrite (specs.own_service config callers served) server.leaving server.time peer connection.old.out
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.HasWritten config callers served later connection.new)
@@ -492,16 +506,18 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
     ensures unchanged { result ≡ false → connection.new ≡ record connection.old { is_spent = connection.new.is_spent } }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → specs.is_ready server file ≡ false
           → specs.Relates config callers served peer connection.old
           → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
+          → (specs.is_empty connection.old.out ≡ true → connection.old.waits ≡ None → specs.is_leaving server ≡ true → specs.begins connection.old.buffer ≡ true)
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → specs.is_ready server file ≡ false
           → specs.Relates config callers served peer connection.old
           → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
+          → (specs.is_empty connection.old.out ≡ true → connection.old.waits ≡ None → specs.is_leaving server ≡ true → specs.begins connection.old.buffer ≡ true)
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.Relates config callers served later connection.new)
@@ -547,12 +563,12 @@ fn send(file: u32, connection: &mut Connection) -> bool
     ensures unmuted { connection.old.is_muted ≡ false → connection.new.is_muted ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.MaySay config callers served server file peer connection.old
+          → specs.TurnsTo config server file peer → specs.MaySay config callers served server file peer connection.old
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.MaySay config callers served server file peer connection.old
+          → specs.TurnsTo config server file peer → specs.MaySay config callers served server file peer connection.old
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.HasSent config callers served later connection.new)
@@ -562,32 +578,37 @@ fn send(file: u32, connection: &mut Connection) -> bool
     connection.out.len() == 0 || write_out(file, connection)
 }
 
-/// Has epoll watch for what the server waits for next, unless the connection ends here. Returns whether it goes on.
-fn settle(poller: u32, file: u32, connection: &mut Connection) -> bool
+/// Has epoll watch for what the server waits for next, unless the connection ends here. Returns whether it goes on. A server that is told
+/// to stop goes on only with a client that it owes something, or that has begun a request.
+/// @req REQ-RT-013
+fn settle(is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) -> bool
     requires { specs.is_empty connection.old.out ≡ true → connection.old.is_behind ≡ false }
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → result ≡ true → specs.IsSaid config connection.new }
     requires unwatched { connection.old.is_muted ≡ true → connection.old.is_unwatched ≡ true }
+    ensures stays { result ≡ true → connection.old.is_parting ≡ false → is_leaving && specs.is_idle connection.new ≡ false }
     ensures watches { result ≡ true → connection.new ≡ specs.watched connection.old }
     ensures unchanged { result ≡ false → connection.new ≡ record connection.old { is_spent = connection.new.is_spent } }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → specs.is_ready server file ≡ false
           → specs.Relates config callers served peer connection.old
           → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
+          → specs.is_leaving server ≡ is_leaving
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → specs.is_ready server file ≡ false
           → specs.Relates config callers served peer connection.old
           → (specs.is_empty connection.old.out ≡ false → peer.has_written ≡ true)
+          → specs.is_leaving server ≡ is_leaving
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.Relates config callers served later connection.new)
                 (λ later. specs.MayEnd config callers served server.leaving later connection.new)
     }
 {
-    if connection.out.len() == 0 && connection.is_ending {
+    if connection.out.len() == 0 && (connection.is_ending || is_leaving && connection.waits.is_none() && !begins(connection.buffer.as_slice())) {
         return false;
     }
     watch(poller, file, connection)
@@ -595,37 +616,40 @@ fn settle(poller: u32, file: u32, connection: &mut Connection) -> bool
 
 /// Writes as much of `out` as the client takes, and has epoll watch for what the server waits for next. Returns whether
 /// the connection goes on.
-fn flush(poller: u32, file: u32, connection: &mut Connection) -> bool
+fn flush(is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) -> bool
     requires { connection.old.is_behind ≡ false }
     requires unwatched { connection.old.is_muted ≡ true → connection.old.is_unwatched ≡ true }
+    ensures stays { result ≡ true → connection.old.is_parting ≡ false → is_leaving && specs.is_idle connection.new ≡ false }
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → result ≡ true → specs.IsSaid config connection.new }
     ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
     ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
     ensures quiet { connection.old.out ≡ [] → connection.new.has_tried ≡ connection.old.has_tried }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer
+          → server.poller ≡ poller → specs.TurnsTo config server file peer
           → specs.MaySay config callers served server file peer connection.old
+          → specs.is_leaving server ≡ is_leaving
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer
+          → server.poller ≡ poller → specs.TurnsTo config server file peer
           → specs.MaySay config callers served server file peer connection.old
+          → specs.is_leaving server ≡ is_leaving
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.Relates config callers served later connection.new)
                 (λ later. specs.MayEnd config callers served server.leaving later connection.new)
     }
 {
-    send(file, connection) && settle(poller, file, connection)
+    send(file, connection) && settle(is_leaving, poller, file, connection)
 }
 
 /// Answers what it can of the requests in `buffer`, and leaves the rest for when `out` is written. A request that asks the database is put
 /// in `asking`.
 /// @req REQ-HTTP-025, REQ-HTTP-026, REQ-WEB-008
 fn answer<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
 )
     requires valid { specs.is_config config.now ≡ true }
     requires nothing_out { connection.old.out ≡ [] }
@@ -635,13 +659,13 @@ fn answer<J, H: Consult<J, Question, Told>>(
         connection.old.continued ≡ true → continues_first config.now.limits config.now.body_limits connection.old.buffer ≡ true
     }
     ensures {
-        specs.HasAnswered config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) moment.now journal.old journal.new connection.old connection.new asking.new
+        specs.HasAnswered config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) moment.now is_leaving journal.old journal.new connection.old connection.new asking.new
     }
 {
     let mut waits_for_body = false;
     let mut out = Vec::new();
     let stop = converse(
-        &config.limits, &config.body_limits, handler, journal, moment, connection.buffer.as_slice(), connection.continued,
+        &config.limits, &config.body_limits, handler, journal, moment, is_leaving, connection.buffer.as_slice(), connection.continued,
         &mut connection.decoder, &mut waits_for_body, &mut out, asking,
     );
     connection.out = Outgoing::of(out);
@@ -687,7 +711,7 @@ fn answer<J, H: Consult<J, Question, Told>>(
 /// Goes on with the requests that waited until `out` was written, once it is.
 /// @req REQ-HTTP-026, REQ-WEB-008
 fn catch_up<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
 )
     requires valid { specs.is_config config.now ≡ true }
     requires usable { specs.IsUsable config.now connection.old }
@@ -704,7 +728,7 @@ fn catch_up<J, H: Consult<J, Question, Told>>(
         (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served) (free : specs.Idle)
             (calls : List Exchange) (server : specs.Server) (file : ℕ) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) calls (specs.serving server)
-          → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length calls → specs.HasSent config.now callers served peer connection.old
+          → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length calls → specs.HasSent config.now callers served peer connection.old
           → (turns : List Turn) × (start : ℕ)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new)
                 (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) calls (specs.serving server)
@@ -714,14 +738,14 @@ fn catch_up<J, H: Consult<J, Question, Told>>(
 {
     let is_sent = connection.out.len() == 0;
     if connection.is_behind && is_sent {
-        answer(config, handler, journal, moment, connection, asking);
+        answer(config, handler, journal, moment, is_leaving, connection, asking);
     }
 }
 
 /// Reads what the client sent, and answers the requests that it completes. Returns whether the connection goes on.
 /// @req REQ-WEB-008
 fn take_input<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires sound { specs.IsSound config.now connection.old }
@@ -739,14 +763,14 @@ fn take_input<J, H: Consult<J, Question, Told>>(
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served)
             (free : specs.Idle) (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.time ≡ moment.now → specs.TurnsTo server file peer → specs.Relates config.now callers served peer connection.old
+          → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → specs.Relates config.now callers served peer connection.old
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
         (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served) (free : specs.Idle)
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
+          → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
           → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
@@ -771,26 +795,26 @@ fn take_input<J, H: Consult<J, Question, Told>>(
     connection.still_since = None;
     connection.is_still = false;
     connection.buffer.extend_from_slice(chunk.split_at(count).0);
-    answer(config, handler, journal, moment, connection, asking);
+    answer(config, handler, journal, moment, is_leaving, connection, asking);
     true
 }
 
 /// Ends the conversation with a client whose time is up: answers the request that it was sending, if it had begun one.
 /// Returns whether the connection goes on, to send the rest of that answer.
 /// @req REQ-HTTP-022, REQ-HTTP-024
-fn give_up(moment: &Moment, poller: u32, file: u32, connection: &mut Connection) -> bool
+fn give_up(moment: &Moment, is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) -> bool
     requires { (connection.old.is_still || connection.old.is_over ≡ true) × (connection.old.has_tried ≡ true) × (connection.old.is_muted ≡ false) }
     ensures sound { (config : specs.Config) → specs.IsSaid config connection.old → result ≡ true → specs.IsSound config connection.new }
     ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.IsSaid config connection.old → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer
+          → specs.IsSaid config connection.old → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config server file peer
           → specs.is_ready server file ≡ false → specs.Relates config callers served peer connection.old
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.IsSaid config connection.old → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer
+          → specs.IsSaid config connection.old → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config server file peer
           → specs.is_ready server file ≡ false → specs.Relates config callers served peer connection.old
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
@@ -812,34 +836,35 @@ fn give_up(moment: &Moment, poller: u32, file: u32, connection: &mut Connection)
     connection.still_since = None;
     connection.is_over = false;
     connection.is_still = false;
-    flush(poller, file, connection)
+    flush(is_leaving, poller, file, connection)
 }
 
 /// Turns to a connection: reads from it or writes to it once, and gives up if its client's time is up even so. Returns
 /// whether the connection goes on.
 /// @req REQ-HTTP-011, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-WEB-008
 fn attend<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, poller: u32, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, poller: u32, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires sound { specs.IsSound config.now connection.old }
     requires { (connection.old.has_tried ≡ false) × (connection.old.is_muted ≡ false) }
+    requires stays { is_leaving && specs.is_idle connection.old ≡ false }
     requires nobody { asking.old ≡ None }
     ensures sound { result ≡ true → specs.IsSound config.now connection.new }
     ensures awaited { specs.IsAwaitedIn (H-Consult.waits handler.now) asking.new }
-    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures in_time { result ≡ true → specs.is_overdue is_leaving connection.new ≡ false }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served)
             (free : specs.Idle) (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
         (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served) (free : specs.Idle)
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
           → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
@@ -848,19 +873,19 @@ fn attend<J, H: Consult<J, Question, Told>>(
             × (length io.old ≤ length io.new)
     }
 {
-    if !connection.writes && !take_input(config, handler, journal, moment, file, connection, asking) {
+    if !connection.writes && !take_input(config, handler, journal, moment, is_leaving, file, connection, asking) {
         return false;
     }
     if !send(file, connection) {
         return false;
     }
     if asking.is_none() {
-        catch_up(config, handler, journal, moment, connection, asking);
+        catch_up(config, handler, journal, moment, is_leaving, connection, asking);
     }
-    if !settle(poller, file, connection) {
+    if !settle(is_leaving, poller, file, connection) {
         return false;
     }
-    !connection.is_late() || give_up(moment, poller, file, connection)
+    !connection.is_late() || give_up(moment, is_leaving, poller, file, connection)
 }
 
 /// Ends the server's side of a connection and awaits the end of the client's, so that the client can still read the last response. Returns
@@ -871,13 +896,13 @@ fn part(poller: u32, file: u32, connection: &mut Connection) -> bool
     ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → (connection.old.is_spent ≡ true → specs.is_ready server file ≡ false)
           → specs.MayEnd config callers served server.leaving peer connection.old
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → server.poller ≡ poller → specs.TurnsTo server file peer → specs.is_ready server file ≡ false
+          → server.poller ≡ poller → specs.TurnsTo config server file peer → (connection.old.is_spent ≡ true → specs.is_ready server file ≡ false)
           → specs.MayEnd config callers served server.leaving peer connection.old
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
@@ -906,12 +931,12 @@ fn discard(file: u32, connection: &mut Connection) -> bool
     ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.Lingers peer connection.old
+          → specs.TurnsTo config server file peer → specs.Lingers peer connection.old
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
-          → specs.TurnsTo server file peer → specs.Lingers peer connection.old
+          → specs.TurnsTo config server file peer → specs.Lingers peer connection.old
           → (after : specs.Server)
             × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
             × specs.Left server after file peer result (λ later. specs.Lingers later connection.new) specs.IsFinished
@@ -928,28 +953,29 @@ fn discard(file: u32, connection: &mut Connection) -> bool
 
 /// Turns to a connection, whichever side of it is still open. Returns whether it goes on.
 fn turn<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, poller: u32, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, poller: u32, file: u32, connection: &mut Connection, asking: &mut Option<Asking<H::Waiting>>,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires sound { specs.IsSound config.now connection.old }
     requires { (connection.old.has_tried ≡ false) × (connection.old.is_muted ≡ false) }
+    requires stays { is_leaving && specs.is_idle connection.old ≡ false }
     requires nobody { asking.old ≡ None }
     ensures parts { connection.old.is_parting ≡ true → connection.new.is_parting ≡ true }
     ensures sound { result ≡ true → specs.IsSound config.now connection.new }
     ensures awaited { specs.IsAwaitedIn (H-Consult.waits handler.now) asking.new }
-    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures in_time { result ≡ true → specs.is_overdue is_leaving connection.new ≡ false }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served)
             (free : specs.Idle) (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length io.old → specs.Stays config.now callers served peer connection.old
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Stays config.now callers served peer connection.old
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
         (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served) (free : specs.Idle)
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.TurnsTo server file peer → peer.accepted_at ≤ length io.old → specs.Stays config.now callers served peer connection.old
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Stays config.now callers served peer connection.old
           → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
@@ -961,7 +987,7 @@ fn turn<J, H: Consult<J, Question, Told>>(
     if connection.is_parting {
         return discard(file, connection);
     }
-    attend(config, handler, journal, moment, poller, file, connection, asking) || part(poller, file, connection)
+    attend(config, handler, journal, moment, is_leaving, poller, file, connection, asking) || part(poller, file, connection)
 }
 
 /// Tells epoll not to watch the listener. If that fails, epoll may wake the server again at once, and it still rests.
@@ -988,7 +1014,7 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
           → specs.is_config config ≡ true → specs.AreNumbered (length io.old) callers → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
-          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
+          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
           → specs.Goes config callers served server io.old calls) io.log
     }
     ensures sound { (config : specs.Config) → specs.is_config config ≡ true → specs.AllSound config places.old → specs.AllSound config places.new }
@@ -996,7 +1022,7 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
     ensures io {
         (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
           → specs.is_config config ≡ true → specs.AreNumbered (length io.old) callers → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
-          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
+          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
           → (result ≡ true
               → (after : specs.Server)
                 × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
@@ -1005,7 +1031,7 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
                 × (specs.TriedAreTurned server → specs.TriedAreTurned after) × specs.HasOneMore (length io.old) server after)
             × (result ≡ false
               → specs.Proceeds config callers served (specs.serving server) io.old io.new
-                  (specs.closing (specs.all_files listener poller places.new)))
+                  (specs.closing (specs.files_left false listener poller places.new)))
     }
 {
     let mut address = [0; 128];
@@ -1036,16 +1062,18 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
     true
 }
 
-/// Turns to the connection at `file`, if there is one that the server has not turned to since it woke.
+/// Turns to the connection at `file`, if there is one that the server has not turned to since it woke. A server that is told to stop ends it
+/// instead if its client has all its replies and has begun no other request.
+/// @req REQ-RT-013
 fn turn_to<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, line: &mut Vec<InLine<H::Waiting>>, poller: u32, places: &mut Vec<Option<Connection>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, line: &mut Vec<InLine<H::Waiting>>, poller: u32, places: &mut Vec<Option<Connection>>,
     file: u32,
 )
     requires valid { specs.is_config config.now ≡ true }
     requires { file < length places.old }
     requires sound { specs.AllSound config.now places.old }
     ensures others { (other : ℕ) → eqb other file ≡ false → get_or places.new other None ≡ get_or places.old other None }
-    ensures in_time { specs.InTime (get_or places.new file None) }
+    ensures in_time { specs.InTime is_leaving (get_or places.new file None) }
     ensures awaited { specs.AllAwaited (H-Consult.waits handler.now) line.old → specs.AllAwaited (H-Consult.waits handler.now) line.new }
     ensures sound { specs.AllSound config.now places.new }
     ensures few { length places.new ≡ length places.old }
@@ -1055,7 +1083,7 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.IsAwake config (specs.serving server) → specs.TriedAreTurned server
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
@@ -1064,7 +1092,7 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.IsAwake config (specs.serving server) → specs.TriedAreTurned server
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
@@ -1076,7 +1104,12 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
     let index = file as usize;
     let Some(mut connection) = places[index].take() else { return };
     let mut asking = None;
-    if connection.has_tried || connection.is_muted || turn(config, handler, journal, moment, poller, file, &mut connection, &mut asking) {
+    let goes_on = if is_leaving && connection.is_idle() {
+        part(poller, file, &mut connection)
+    } else {
+        connection.has_tried || connection.is_muted || turn(config, handler, journal, moment, is_leaving, poller, file, &mut connection, &mut asking)
+    };
+    if goes_on {
         places[index] = Some(connection);
     } else {
         unsafe { linux::close(file) };
@@ -1086,15 +1119,15 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
     }
 }
 
-/// Turns to the connections whose client's time is up, though epoll did not report them.
-/// @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
+/// Turns to the connections that the server doesn't wait for any longer, though epoll did not report them.
+/// @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-RT-013
 fn attend_late<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, line: &mut Vec<InLine<H::Waiting>>, poller: u32, places: &mut Vec<Option<Connection>>,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, line: &mut Vec<InLine<H::Waiting>>, poller: u32, places: &mut Vec<Option<Connection>>,
 )
     requires valid { specs.is_config config.now ≡ true }
     requires many { length places.old ≤ 2 ^ 20 }
     requires sound { specs.AllSound config.now places.old }
-    ensures in_time { specs.AllInTime places.new }
+    ensures in_time { specs.AllInTime is_leaving places.new }
     ensures awaited { specs.AllAwaited (H-Consult.waits handler.now) line.old → specs.AllAwaited (H-Consult.waits handler.now) line.new }
     ensures sound { specs.AllSound config.now places.new }
     ensures few { length places.new ≡ length places.old }
@@ -1104,7 +1137,7 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.IsAwake config (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
@@ -1113,7 +1146,7 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → server.poller ≡ poller → server.time ≡ moment.now → specs.IsAwake config (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
+          → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
@@ -1123,12 +1156,12 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
 {
     let mut file: u32 = 0;
     while (file as usize) < places.len() {
-        let is_late = match &places[file as usize] {
-            Some(connection) => connection.is_late(),
+        let is_overdue = match &places[file as usize] {
+            Some(connection) => connection.is_overdue(is_leaving),
             None => false,
         };
-        if is_late {
-            turn_to(config, handler, journal, moment, line, poller, places, file);
+        if is_overdue {
+            turn_to(config, handler, journal, moment, is_leaving, line, poller, places, file);
         }
         file += 1;
     }
@@ -1197,11 +1230,11 @@ fn wake(config: &Config, places: &mut Vec<Option<Connection>>, now: u128)
     }
 }
 
-/// Turns to each connection in the first `count` events. Returns whether the listener is among them.
+/// Turns to each connection in the first `count` events. Returns whether the listener is among them, if the server `accepts` clients.
 /// @req REQ-HTTP-025
 fn attend_ready<J, H: Consult<J, Question, Told>>(
-    config: &Config, handler: &H, journal: &mut J, moment: &Moment, line: &mut Vec<InLine<H::Waiting>>, poller: u32, listener: u32,
-    places: &mut Vec<Option<Connection>>, events: &[u8], count: usize,
+    config: &Config, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, line: &mut Vec<InLine<H::Waiting>>, poller: u32, listener: u32,
+    accepts: bool, places: &mut Vec<Option<Connection>>, events: &[u8], count: usize,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires { count * 12 ≤ length events.now }
@@ -1215,8 +1248,9 @@ fn attend_ready<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → specs.IsServer config.now server listener poller → server.time ≡ moment.now → specs.TriedAreTurned server
-          → ((file : ℕ) → specs.is_ready server file ≡ specs.holds_file (specs.files_before events.now count) file)
+          → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.TriedAreTurned server
+          → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
+          → specs.SeesNew accepts listener (specs.files_before events.now count) server
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
     ensures io {
@@ -1225,23 +1259,24 @@ fn attend_ready<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
-          → specs.IsServer config.now server listener poller → server.time ≡ moment.now → specs.TriedAreTurned server
-          → ((file : ℕ) → specs.is_ready server file ≡ specs.holds_file (specs.files_before events.now count) file)
+          → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.TriedAreTurned server
+          → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
+          → specs.SeesNew accepts listener (specs.files_before events.now count) server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
             × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) (lined ++ more) line.new × specs.HasKeptPlaces server after
-            × specs.TriedAreTurned after × specs.TurnedToClients after × (specs.is_ready after listener ≡ result)
+            × specs.TriedAreTurned after × specs.TurnedToClients after × specs.HasNew listener result after
     }
 {
     let mut has_new = false;
     let mut index = 0;
     while index < count {
         let file = file_of(events, index);
-        if file == listener {
+        if accepts && file == listener {
             has_new = true;
         } else if (file as usize) < places.len() {
-            turn_to(config, handler, journal, moment, line, poller, places, file);
+            turn_to(config, handler, journal, moment, is_leaving, line, poller, places, file);
         } else {
             prove! { length places.old ≤ file };
         }
@@ -1317,7 +1352,7 @@ fn serve<J, H: Consult<J, Question, Told>>(
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen [] [] (journal.old, free) io.old (specs.waking (specs.new_server config.now listener poller))
           → specs.IsAtDesk (H-Consult.waits handler.now) (λ _ _. ⊤) seen [] free desk.old → specs.IsStaffedFor origin desk.old
           → (all_seen : specs.Sight) × (callers : specs.Waiting_ones) × (served : List specs.Served) × (free_now : specs.Idle)
-            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin all_seen callers served (journal.new, free_now) io.new (specs.closing (specs.all_files listener poller places.new))
+            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin all_seen callers served (journal.new, free_now) io.new (specs.closing (specs.files_left false listener poller places.new))
             × specs.IsLeftWith callers free_now.0 desk.new
     }
 {
@@ -1343,7 +1378,7 @@ fn serve<J, H: Consult<J, Question, Told>>(
         desk.wake(woke, &events, count);
         let moment = read_moment();
         is_resting = resume(poller, listener, is_resting);
-        let has_new = attend_ready(config, handler, journal, &moment, &mut desk.line, poller, listener, places, &events, count);
+        let has_new = attend_ready(config, handler, journal, &moment, false, &mut desk.line, poller, listener, true, places, &events, count);
         dismiss(config, handler, journal, desk, places.as_slice());
         if has_new {
             if !accept_one(poller, listener, places, &mut is_resting) {
@@ -1351,23 +1386,24 @@ fn serve<J, H: Consult<J, Question, Told>>(
             }
             dismiss(config, handler, journal, desk, places.as_slice());
         }
-        attend_late(config, handler, journal, &moment, &mut desk.line, poller, places);
+        attend_late(config, handler, journal, &moment, false, &mut desk.line, poller, places);
         dismiss(config, handler, journal, desk, places.as_slice());
-        tend(config, handler, journal, &moment, desk, poller, places);
+        tend(config, handler, journal, &moment, false, desk, poller, places);
     }
 }
 
-fn close_all(poller: u32, listener: u32, places: &[Option<Connection>])
+/// Closes all that the server still has. A server that is told to stop has closed its listener.
+fn close_all(is_leaving: bool, poller: u32, listener: u32, places: &[Option<Connection>])
     requires many { length places.now ≤ 2 ^ 20 }
     always io {
         specs.Own (λ calls. (config : specs.Config) (served : List specs.Served)
           → (stage : specs.Stage)
-            × specs.Proceeds config [] served (specs.closing (specs.all_files listener poller places.now)) io.old calls stage)
+            × specs.Proceeds config [] served (specs.closing (specs.files_left false listener poller places.now)) io.old calls stage)
           io.log
     }
     ensures io {
         (config : specs.Config) (served : List specs.Served)
-          → specs.Proceeds config [] served (specs.closing (specs.all_files listener poller places.now)) io.old io.new
+          → specs.Proceeds config [] served (specs.closing (specs.files_left false listener poller places.now)) io.old io.new
               specs.done
     }
 {
@@ -1379,7 +1415,9 @@ fn close_all(poller: u32, listener: u32, places: &[Option<Connection>])
         file += 1;
     }
     unsafe { linux::close(poller) };
-    unsafe { linux::close(listener) };
+    if !is_leaving {
+        unsafe { linux::close(listener) };
+    }
 }
 
 fn loopback(port: u16) -> [u8; 16]
@@ -1528,7 +1566,7 @@ fn listen_and_serve<J, H: Consult<J, Question, Told>>(config: &Config, handler: 
         serve(config, handler, journal, &mut desk, listener, poller, &mut places);
     }
     desk.let_go(links);
-    close_all(poller, listener, places.as_slice());
+    close_all(false, poller, listener, places.as_slice());
     1
 }
 
