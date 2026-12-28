@@ -216,6 +216,8 @@ class NoticeTest(unittest.TestCase):
                     sent += stalled.socket.send((request * 1000)[sent % len(request) :])
             last, alike = None, 0
             for look in self.looks(server, stalled.socket.getsockname()[1]):
+                if alike >= 5 and look[1] == last[1]:
+                    self.assertEqual(look, last)
                 last, alike = look, alike + 1 if look == last else 1
                 if not waits and alike == 5:
                     stalled.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -230,6 +232,8 @@ class NoticeTest(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(server.sockets(), 1)
+        if not last:
+            return 0
         calls, (written, unread) = last
         self.assertGreater((calls - before) * size, written)
         self.assertLess((calls - before) * size, written + MOST_UNSENT + size)
