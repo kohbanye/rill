@@ -118,6 +118,11 @@ class WrongVersions(unittest.TestCase):
         for reason in (None, "", " "):
             self.assertEqual(self.count(excepted=["REQ-DB-001"], reason=reason), 1)
 
+    def test_leaves_out_what_does_not_count(self):
+        weak, strong = {"requirement": "REQ-DB-001", "uncounted": True}, {"requirement": "REQ-DB-001"}
+        self.assertEqual(self.count(tried=trace.evidenced([weak])), 1)
+        self.assertEqual(self.count(tried=trace.evidenced([weak, strong])), 0)
+
     def test_refuses_a_reason_that_is_not_needed(self):
         self.assertEqual(self.count(tried=["REQ-DB-001"], excepted=["REQ-DB-001"]), 1)
         self.assertEqual(self.count(stated=[], excepted=["REQ-DB-001"]), 1)

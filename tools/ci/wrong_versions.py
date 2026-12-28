@@ -31,6 +31,14 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
+REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
+HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
+GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
+OF_A_PROOF = re.compile(r"^prove(?:-|$)|(?<!-clause)-(?:init|preserved|smaller|settled|bounded|finite)(?:-\d+)?$")
+OF_A_CONTRACT = re.compile(
+    r"^(?:returns|canceled|invariant_of|cast|in_bounds|overflow_\w+)(?:-|$)|-(?:(?:requires|canceled)(?:-clause-\w+)?|always|allowed)(?:-\d+)?$")
+EXCERPT = re.compile(r"^(?:\|.*| *\^+|\S+\.\w+, .*column \d+)\n", re.M)
+VALUES = re.compile(r"the (?:goal|part) fails, .*?`\s+(?:-- )?=\s+\S", re.S)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
@@ -119,9 +127,45 @@ def refusal_in(status, output, folder):
     return "\n".join(sorted(reason_in(error, folder) for error in errors))
 
 
+def breaks_a_contract(refusal):
+    """Whether a goal is open that is about a contract, or about what a call or an operation needs. Others, such as those of a `prove!` or of a loop's
+    invariant or measure, are parts of a hand-written proof, which may just have to be written anew."""
+    errors = filter(OPEN_GOALS.match, ERROR.split(refusal)[1:])
+    return any(OF_A_CONTRACT.search(goal) and not OF_A_PROOF.search(goal) for error in errors for goal in GOAL.findall(error))
+
+
+def is_from_the_code(refusal):
+    """Whether the compiler refuses something in a Rattle source, such as a type that lacks a trait."""
+    errors = [error for error in ERROR.split(refusal)[1:] if not OPEN_GOALS.match(error)]
+    return any(place and place.group(1).endswith(".rt") for place in map(REFUSED_AT.search, errors))
+
+
+def prints_values(refusal):
+    """Whether an error says with which values the goal fails."""
+    return any(VALUES.search(EXCERPT.sub("", part)) for error in ERROR.split(refusal)[1:] for part in GOAL.split(error))
+
+
+def label_flaw(version, refusal):
+    """Why the version doesn't say what its refusal shows, or None if it does. `policy.py` looks for the lemma."""
+    case, uncounted, lemma = (version.get("case") or "").strip(), version.get("uncounted", False), "lemma" in version
+    if type(uncounted) is not bool:
+        return "has an `uncounted` that is neither true nor false"
+    if breaks_a_contract(refusal):
+        return "needs no `case` without a lemma: a goal of a contract is open" if bool(case) != lemma or case and uncounted else None
+    if bool(case) == uncounted:
+        return "leaves no goal of a contract open: it needs either a `case` or `uncounted`"
+    if lemma and not case:
+        return "names a lemma without a `case`"
+    if case and not lemma and not prints_values(refusal) and not is_from_the_code(refusal):
+        return "has a `case` that neither a lemma, nor values with which a goal fails, nor an error in the code shows"
+    return None
+
+
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
+    if HAND_WRITTEN.search(version["source"]):
+        return "changes a proof, not what is proved"
     count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
     return None if count == 1 else "has its right text in the source {} times".format(count)
 
@@ -200,7 +244,7 @@ def main(arguments):
             status, output, refusal = trial(version["source"], wrong)
             if records and refusal is not None:
                 refusals[version["is"]] = refusal
-            problem = judge(status, output, refusal, refusals.get(version["is"]))
+            problem = judge(status, output, refusal, refusals.get(version["is"])) or label_flaw(version, refusal)
         failed = failed or problem is not None
         print("{}: {}: {}".format(version["source"], version["is"], problem or "refused"), flush=True)
     if records:

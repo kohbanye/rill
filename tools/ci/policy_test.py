@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-008, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-008, REQ-VER-009, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
 import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -183,10 +184,68 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/tests/a/src/lib.rt", "packages/a.rs"):
             self.check(policy.contract_problems, path, passing=["pub fn a() {}"])
 
+    def test_finds_a_wrong_version_without_its_lemma(self):
+        lemma = self.root / "packages/low/proofs/A.antt"
+        lemma.parent.mkdir(parents=True)
+        build_file = self.root / "packages/low/BUILD"
+        build_file.write_text('rattle_library(name = "low")\n', encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\nrefused = omega\n", encoding="utf-8")
+        versions = self.root / "tools/ci/wrong_versions.json"
+        versions.parent.mkdir(parents=True)
+
+        def count(mods, **version):
+            lemma.with_name("Lib.antt").write_text(mods, encoding="utf-8")
+            versions.write_text(json.dumps([dict({"requirement": "REQ-IO-001"}, **version)]), encoding="utf-8")
+            return len(list(policy.lemma_problems()))
+
+        named = "packages/low/proofs/A.antt, refused"
+        self.assertEqual(count("pub mod A\n"), 0)
+        self.assertEqual(count("pub mod A\n", lemma=named), 0)
+        self.assertEqual(count("-- @" + "req REQ-IO-001\nrefused : 1 < 2\nrefused = omega\n", lemma="packages/low/proofs/Lib.antt, refused"), 0)
+        self.assertEqual(count("-- pub mod A\n", lemma=named), 1)
+        self.assertEqual(count("pub mod A\n", lemma=named + "s"), 1)
+        self.assertEqual(count("pub mod A\n", lemma=named, requirement="REQ-IO-002"), 1)
+        for rules in ("", 'rattle_test(name = "low_test", crate = ":low")\n'):
+            build_file.write_text(rules, encoding="utf-8")
+            self.assertEqual(count("pub mod A\n", lemma=named), 1)
+
+    def test_finds_a_wrong_version_whose_lemma_is_not_in_the_specification(self):
+        lemma = self.root / "tests/low/inner/lemmas/A.antt"
+        entry = self.root / "tests/low/inner/specs/Lib.antt"
+        versions = self.root / "tools/ci/wrong_versions.json"
+        for path in (lemma, entry, versions):
+            path.parent.mkdir(parents=True)
+        (self.root / "tests/low/inner/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\nrefused = omega\n", encoding="utf-8")
+        entry.with_name("Lemmas.antt").write_text("pub mod A\n", encoding="utf-8")
+        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "tests/low/inner/lemmas/A.antt, refused"}]), encoding="utf-8")
+        for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
+            entry.write_text(mods, encoding="utf-8")
+            self.assertEqual(len(list(policy.lemma_problems())), count)
+        entry.write_text("pub mod Lemmas\n", encoding="utf-8")
+        (self.root / ".bazelignore").write_text("tests/low\n", encoding="utf-8")
+        self.assertEqual(len(list(policy.lemma_problems())), 1)
+        (self.root / ".bazelignore").write_text("tests/lower\n", encoding="utf-8")
+        for declared, count in (("pub refused {𝓁}", 0), ("  refused", 1), ("  pub refused", 1)):
+            lemma.write_text("-- @" + "req REQ-IO-001\n" + declared + " : 1 < 2\n" + ("" if count else "refused = omega\n"), encoding="utf-8")
+            self.assertEqual(len(list(policy.lemma_problems())), count)
+        nested = "mod _ (a : ℕ) where\n  mod _ where\n    -- @" + "req REQ-IO-001\n    pub refused : Holds (record it { a = a })\n      → 1 < 2\n    refused _ = omega\n"
+        lemma.write_text(nested, encoding="utf-8")
+        self.assertEqual(list(policy.lemma_problems()), [])
+        lemma.write_text("mutual\n  -- @" + "req REQ-IO-002 (here), REQ-IO-001\n  pub refused : 1 < 2\n  refused = omega\n", encoding="utf-8")
+        self.assertEqual(list(policy.lemma_problems()), [])
+        for left_out in ("left_out_allowed", "unproved_allowed"):
+            with mock.patch.dict(policy.POLICY, {left_out: ["tests/low/inner"]}):
+                self.assertEqual(len(list(policy.lemma_problems())), 1)
+
+    def test_runs_as_in_ci(self):
+        run = subprocess.run([sys.executable, "-I", policy.__file__], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(run.returncode, 0, run.stdout.decode())
+
     def test_finds_preconditions_without_a_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"
         lemma.parent.mkdir(parents=True)
-        (self.root / "packages/low/BUILD").write_text("", encoding="utf-8")
+        (self.root / "packages/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
         lemma.with_name("Lib.antt").write_text("pub mod A\npub mod B\n-- pub mod D\n", encoding="utf-8")
         lemma.write_text("-- @req REQ-VER-008\npub met : 1 < 2\nmet = omega\n\nlong\n  : 1 < 2\n\n{-out\nout : 1 < 2\n-}\n", encoding="utf-8")
         lemma.with_name("D.antt").write_text(lemma.read_text(encoding="utf-8"), encoding="utf-8")

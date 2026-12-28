@@ -129,15 +129,20 @@ def find_citations(report):
     return citations
 
 
+def evidenced(versions):
+    """The requirements with a wrong version that counts as evidence."""
+    return {version["requirement"] for version in versions if not version.get("uncounted")}
+
+
 def wrong_version_problems(stated, tried, excepted):
-    """What keeps each v1 proof requirement that is stated from having either a wrong version or a reason to have none."""
+    """What keeps each of the stated requirements from having either a wrong version that counts or a reason to have none."""
     for requirement_id in stated:
         if requirement_id not in tried and not (excepted.get(requirement_id) or "").strip():
-            yield "{}: {} has no wrong version, and `without_wrong_version` in {} gives no reason (REQ-VER-009)".format(
+            yield "{}: {} has no wrong version that counts, and `without_wrong_version` in {} gives no reason (REQ-VER-009)".format(
                 WRONG_VERSIONS.relative_to(ROOT), requirement_id, POLICY.relative_to(ROOT))
     for requirement_id in excepted:
         if requirement_id in tried or requirement_id not in stated:
-            yield "{}: `without_wrong_version` lists {}, which has a wrong version or needs none (REQ-VER-009)".format(
+            yield "{}: `without_wrong_version` lists {}, which has a wrong version that counts or needs none (REQ-VER-009)".format(
                 POLICY.relative_to(ROOT), requirement_id)
 
 
@@ -170,9 +175,13 @@ def main():
     proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
     partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
-    tried = {version["requirement"] for version in json.loads(WRONG_VERSIONS.read_text(encoding="utf-8"))}
+    versions = json.loads(WRONG_VERSIONS.read_text(encoding="utf-8"))
+    uncounted = [version for version in versions if version.get("uncounted")]
+    tried = evidenced(versions)
     excepted = json.loads(POLICY.read_text(encoding="utf-8"))["without_wrong_version"]
-    for problem in wrong_version_problems([rid for rid in proof_requirements if rid in specified], tried, excepted):
+    weakly_tried = {version["requirement"] for version in uncounted}
+    stated = [rid for rid in requirements if rid in weakly_tried or rid in proof_requirements and rid in specified]
+    for problem in wrong_version_problems(stated, tried, excepted):
         report.error(problem)
 
     report.lines += [
@@ -185,6 +194,8 @@ def main():
         "| v1 proof requirements | {} |".format(len(proof_requirements)),
         "| ... cited by a specification | {} |".format(len(proof_requirements) - len(unspecified)),
         "| ... stated only in part | {} |".format(len(partial)),
+        "| Wrong versions that count as evidence | {} |".format(len(versions) - len(uncounted)),
+        "| ... that don't | {} |".format(len(uncounted)),
     ]
     if unspecified:
         report.lines += ["", "<details><summary>v1 proof requirements without a specification</summary>", ""]
@@ -193,6 +204,12 @@ def main():
     if partial:
         report.lines += ["", "<details><summary>v1 proof requirements stated only in part, and what is missing</summary>", ""]
         report.lines += ["- {}: {}".format(rid, gaps[rid]) for rid in partial]
+        report.lines += ["", "</details>"]
+    if uncounted:
+        report.lines += ["", "<details><summary>Wrong versions that don't count as evidence</summary>", ""]
+        report.lines += [
+            "- {}: {}{}".format(v["requirement"], v["is"], "" if v["requirement"] in tried else " (it has no other)") for v in uncounted
+        ]
         report.lines += ["", "</details>"]
     if arguments.strict and unspecified:
         report.error("{} v1 proof requirements have no specification".format(len(unspecified)))

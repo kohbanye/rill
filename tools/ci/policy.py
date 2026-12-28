@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 import ast
+import functools
+import importlib.util
 import json
 import os
 import re
@@ -498,22 +500,57 @@ def clauses_of(code, place):
         place = end
 
 
+def lemma_problems():
+    """A wrong version may name a lemma that says why the specification refuses it. It says so only if a build proves it."""
+    here = "tools/ci/wrong_versions.json"
+    for version in json.loads((ROOT / here).read_text(encoding="utf-8")):
+        if "lemma" in version and not is_stated(version["lemma"], version["requirement"]):
+            yield "{}: there is no lemma {} in a file that cites {} (REQ-VER-009)".format(here, version["lemma"], version["requirement"])
+
+
+@functools.lru_cache(maxsize=None)
+def trace_script():
+    """`trace.py` beside this file. Python runs this one with `-I`, which leaves its folder out of the search, and has a `trace` of its own."""
+    spec = importlib.util.spec_from_file_location("rill_trace", Path(__file__).with_name("trace.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def in_figures(text):
     """A text in quotes as something in which no pattern for code finds anything."""
     return "$<{}>".format(text.encode().hex())
 
 
-def is_stated(lemma):
+def is_left_to_bazel(folder):
+    """Whether `bazel build //...` looks into this folder of the repository."""
+    ignored = ROOT / ".bazelignore"
+    lines = ignored.read_text(encoding="utf-8").split() if ignored.is_file() else []
+    return not any((folder + "/").startswith(line.rstrip("/") + "/") for line in lines)
+
+
+def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
-    module = re.fullmatch(r"(packages/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
-    if not module or not (ROOT / path).is_file() or not is_package(ROOT / module[1]):
+    module = re.fullmatch(r"((?:packages|examples|tests)(?:/\w+)+)/(proofs|lemmas)/(\w+)\.antt", path)
+    if not module or not (ROOT / path).is_file() or not is_left_to_bazel(module[1]):
+        return False
+    if any(module[1] in POLICY[left_out] for left_out in ("left_out_allowed", "unproved_allowed")):
+        return False
+    build_files = [ROOT / module[1] / name for name in BUILD_FILES if (ROOT / module[1] / name).is_file()]
+    if not any(crates_of(build_file, tested=False) for build_file in build_files if not is_ignored(build_file)):
+        return False
+    root = ROOT / module[1] / "specs/Lib.antt"
+    if module[2] == "lemmas" and not (root.is_file() and re.search(r"^pub mod Lemmas$", code_of(root), re.M)):
         return False
     parent = ROOT / module[1] / {"proofs": "proofs/Lib.antt", "lemmas": "specs/Lemmas.antt"}[module[2]]
-    if not parent.is_file() or not re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M):
+    if ROOT / path != parent and not (parent.is_file() and re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M)):
         return False
-    cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*REQ-VER-008\b", (ROOT / path).read_text(encoding="utf-8"))
-    return bool(cites and re.search(r"^(?:pub )?{}\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
+    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    if not any(requirement in trace_script().cited_in(line)[0] for line in lines if line.lstrip().startswith("--")):
+        return False
+    declared = r"^(?:pub )?{0}(?: \{{\w+\}})?\s*:\s|^( +)pub {0}\s*:\s[^\n]*\n(?:\1 [^\n]*\n)*\1{0}\s".format(re.escape(name))
+    return bool(re.search(declared, code_of(ROOT / path), re.M))
 
 
 def says_always(code, place):
@@ -623,7 +660,7 @@ def test_problems(packages=None):
 def main():
     problems = [
         problem
-        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, precondition_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, precondition_problems, lemma_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 
