@@ -23,6 +23,7 @@ CONFIGURED = ROOT / "bazel-bin/examples/configured/configured"
 NOTES = ROOT / "bazel-bin/examples/notes/notes"
 HELLO = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 LIST = b"GET /notes HTTP/1.1\r\nHost: a\r\n\r\n"
+ADD = b'POST /notes HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{"text": "new"}'
 LAST_HELLO = Response(200, True, b"Hello, world!\n")
 MORE_HELLO = Response(200, False, b"Hello, world!\n")
 BLOCKED = "SELECT count(DISTINCT pid) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted"
@@ -218,7 +219,7 @@ class WithDatabase(StopTest):
             "INSERT INTO note VALUES ('kept')",
         )
 
-    def asking(self, count, connections, **settings):
+    def asking(self, count, connections, requests=LIST, **settings):
         """A server with so many requests, of which as many wait for the database as it has connections, and the others in line."""
         server = self.started(
             NOTES, DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres", DB_PASSWORD=self.password, DB_WAIT_SECONDS=PATIENCE,
@@ -226,8 +227,8 @@ class WithDatabase(StopTest):
         )
         clients = [self.connected(server) for _ in range(count)]
         for one in clients:
-            one.send(LIST)
-        wait_until(lambda: self.database.ask(BLOCKED) == str(connections), "the requests")
+            one.send(requests)
+        wait_until(lambda: self.database.ask(BLOCKED) == str(min(count, connections)), "the requests")
         for one in clients:
             port = one.socket.getsockname()[1]
             wait_until(lambda: server.held(port) == (0, 0), "a request")
@@ -245,6 +246,17 @@ class WithDatabase(StopTest):
             one.socket.close()
         self.assert_ends(server)
 
+    def test_does_nothing_for_what_follows_the_last_reply(self):
+        with self.database.holding("LOCK TABLE note"):
+            server, (one,) = self.asking(1, connections=2, requests=LIST + ADD)
+            self.tell(server)
+        response = one.response()
+        self.assertEqual((response.status, response.closes, json.loads(response.body)), (200, True, [{"text": "kept"}]))
+        self.assertIsNone(one.response())
+        one.socket.close()
+        self.assert_ends(server)
+        self.assertEqual(self.database.ask("SELECT text FROM note"), "kept")
+
     def test_ends_at_once_with_a_second_signal(self):
         with self.database.holding("LOCK TABLE note"):
             server, clients = self.asking(2, connections=1)
@@ -260,8 +272,10 @@ class WithDatabase(StopTest):
     def test_gives_the_database_up_once_its_time_is_up(self):
         with self.database.holding("LOCK TABLE note"):
             server, clients = self.asking(2, connections=1, STOP_SECONDS=1)
+            told = time.monotonic()
             server.process.send_signal(signal.SIGTERM)
             self.assert_ends(server)
+            self.assertLess(time.monotonic() - told, 10)
             for one in clients:
                 self.assert_no_reply(one)
 

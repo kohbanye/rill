@@ -124,15 +124,16 @@ WantedBy=multi-user.target
 
 ## Stopping
 
-When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. It answers each request of which it has read a byte, with `Connection: close`, and ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
+When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
 
 - Whatever runs the server has to give it longer than `RILL_STOP_SECONDS` before it kills it: `TimeoutStopSec` of systemd, or `terminationGracePeriodSeconds` of Kubernetes, which is 30 by default.
-- A second SIGTERM or SIGINT ends it at once, as if the time were up. uvicorn does that only for a second SIGINT, so take care that nothing sends SIGTERM twice.
+- A second SIGTERM or SIGINT ends it at once, as if the time were up. Two of the same kind that come before the server has read the first count as one, since Linux doesn't queue them (signal(7)). uvicorn does that only for a second SIGINT, so take care that nothing sends SIGTERM twice.
 - SIGTERM lets requests finish, as with uvicorn. nginx uses SIGQUIT for that, and stops at once on SIGTERM.
 - Go's `Shutdown`, uvicorn and nginx have no limit until one is set. Rill has one from the start.
 - A client that has sent a part of a request may send the rest, as with Go. uvicorn closes that connection.
 - A handler that computes for long can delay the end beyond the limit, since the server has one thread and doesn't interrupt it.
 - The status is 0, where uvicorn ends by the signal that it got.
+- Replies made before the signal are still sent, without `Connection: close`. A client that sent several requests at once can send those without a reply again to another server (RFC 9112 §9.6).
 - A request that has reached the machine, but that the server has not read, gets no answer: its connection is closed. A client or proxy has to be ready for that, as when any idle connection is closed.
 - Status 0 doesn't say that every request was answered, nor that a client got its last reply. That the server comes to an end at all is not proved; see [trust-model.md](trust-model.md).
 - A signal that comes before the program has asked for the signals ends it as it ends any program. It has served nobody then.
