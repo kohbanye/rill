@@ -25,9 +25,9 @@ from Rattle.rill_db.types use
   session-Session as Session, table-Statement as Statement, wire-Lost as Reason, wire-QueryFailure as QueryFailure
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves
 from Rattle.rill_http.specs.Interleaving use Finished, Talk, told_with
-from Rattle.rill_server.specs.Accounts use Done, IsAwake, IsStopping, Place, poller_of, rules_of
-from Rattle.rill_server.specs.Conversations use Config, on, reads_clock, reads_wall_clock
-from Rattle.rill_server.specs.Loop use
+from Rattle.rill_server.specs.Accounts use Done, IsAwake, IsStopping, MayAbandon, Place, poller_of, rules_of
+from Rattle.rill_server.specs.Conversations use Config, Stops, on, reads_clock, reads_wall_clock
+from Rattle.rill_server.specs.Loop use and_done, waking, is_leaving, takes_leave, reads_signal, minding, hearing, shutting, left,
   Peer, Server, Stage, about, accepts, after_peer, arms, arms_any, asking, bound, closing, created, dating, ignores, listening, mutes, next,
   opening, parts, pausing, peer_at, peer_next, polling, reads, resuming, reusing, serve_next, serving, sharing, turning_away, waits, waking, watches,
   writes_some
@@ -40,7 +40,7 @@ from Rattle.rill_server.specs.Consulting use
   is_told, joins_line, leaves_entrance, leaves_line, leaves_link, leaves_spare, leaves_turned, lets_go, looks_at, none_asked, opens, replies_told,
   replies_unasked, rests as at_rest, spare_at, spares_of, starts_to_enter, tells, tells_entrance, touches, turned_by, works_on_entrance
 from Rattle.rill_server.specs.Lemmas.Linking use settled-file
-from Rattle.rill_server.specs.Lemmas.Separate use both, branch, earlier-new, leaves-strays, name_of, taken, watch_name, with_stays
+from Rattle.rill_server.specs.Lemmas.Separate use both, branch, earlier-new, leave-named, leaves-strays, signal-named, name_of, taken, watch_name, with_stays
 from Rattle.rill_server.specs.Lemmas.Sockets use
   Differs, Distinct, Each, HeldAt, IsAmong, Works, begins-works, distinct-in, distinct-out, draws-works, each-in, each-out, each-with,
   ends-works, keeps-works, misses-works, rests, shutting-works, works, works-apart, works-then
@@ -606,12 +606,16 @@ plain-arms poller file call it =
 
 plain-serving : (config : Config) (made : ℕ) (server : Server) (call : Exchange) (later : Stage) → serve_next config made server call ≡ Some later → IsPlain call
 plain-serving config made server call later is =
-    elim (branch (reads_clock call) _ _ later is) [
+    elim (branch (reads_signal config call) _ _ later is) [
+    | inl (it, _) ↦ plain_named "read" call (signal-named config call it) refl
+    | inr (_, is) ↦ elim (branch (takes_leave server call) _ _ later is) [
+    | inl (it, _) ↦ plain_named "close" call (leave-named server call it) refl
+    | inr (_, is) ↦ elim (branch (reads_clock call) _ _ later is) [
     | inl (it, _) ↦ plain_named "clock_gettime" call (name_of "clock_gettime" call _ it) refl
     | inr (_, is) ↦ elim (branch (waits server.poller call) _ _ later is) [
       | inl (it, _) ↦ plain_named "epoll_wait" call (watch_name "epoll_wait" call _ _ it) refl
-      | inr (_, is) ↦ elim (branch (accepts server.listener call) _ _ later is) [
-        | inl (it, _) ↦ plain_named "accept4" call (watch_name "accept4" call _ _ it) refl
+      | inr (_, is) ↦ elim (branch (not (is_leaving server) && accepts server.listener call) _ _ later is) [
+        | inl (it, _) ↦ plain_named "accept4" call (watch_name "accept4" call _ _ (both (not (is_leaving server)) _ it).1) refl
         | inr (_, is) ↦ elim (branch (arms_any server.poller (about call) call) _ _ later is) [
           | inl (it, _) ↦ plain-arms server.poller (about call) call it
           | inr (_, is) ↦ by_peer (peer_at server (about call)) is
@@ -619,16 +623,18 @@ plain-serving config made server call later is =
         ]
       ]
     ]
+    ]
+    ]
   where
     by_later : (peer : Peer) (turned : Option (Option Peer)) → peer_next config server.time server.poller (about call) peer call ≡ turned
-        → (elim turned as (λ _. Option Stage) [ None ↦ None | Some left ↦ Some (after_peer server (about call) left call) ]) ≡ Some later → IsPlain call
+        → (elim turned as (λ _. Option Stage) [ None ↦ None | Some later_peer ↦ Some (after_peer server (about call) later_peer call) ]) ≡ Some later → IsPlain call
     by_later _ None _ is = absurd (cc is)
-    by_later peer (Some left) turns _ = plain-peer config server.time server.poller (about call) peer call left turns
+    by_later peer (Some later_peer) turns _ = plain-peer config server.time server.poller (about call) peer call later_peer turns
 
     by_peer : (there : Option Peer)
         → (elim there as (λ _. Option Stage) [
             None ↦ None
-          | Some peer ↦ elim (peer_next config server.time server.poller (about call) peer call) [ None ↦ None | Some left ↦ Some (after_peer server (about call) left call) ]
+          | Some peer ↦ elim (peer_next config server.time server.poller (about call) peer call) [ None ↦ None | Some later_peer ↦ Some (after_peer server (about call) later_peer call) ]
           ]) ≡ Some later
         → IsPlain call
     by_peer None is = absurd (cc is)
@@ -637,6 +643,20 @@ plain-serving config made server call later is =
 -- The server connects nothing, and makes no kind of call but those of `is_plain`.
 pub plain-next : (config : Config) (made : ℕ) (stage : Stage) (call : Exchange) (later : Stage) → next config made stage call ≡ Some later → IsPlain call
 plain-next _ _ asking _ _ is = absurd (cc is)
+plain-next config _ (minding server) call later is = by config.stops is
+  where
+    by : (stops : Option Stops)
+      → elim stops [
+          None ↦ None
+        | Some stops ↦ cond (watches "epoll_ctl_add" 1 server.poller stops.signals false call) (Some (and_done (waking server) [ server.poller, server.listener ] call)) None
+        ] ≡ Some later
+      → IsPlain call
+    by None never = absurd (cc never)
+    by (Some stops) is =
+        plain_named "epoll_ctl_add" call (watch_name "epoll_ctl_add" call _ _ (taken (watches "epoll_ctl_add" 1 server.poller stops.signals false call) _ later is).0) refl
+plain-next _ _ (hearing _) call later is = plain_named "clock_gettime" call (name_of "clock_gettime" call _ (taken (reads_clock call) _ later is).0) refl
+plain-next _ _ (shutting server) call later is = plain_named "close" call (name_of "close" call _ (taken (on "close" server.listener call) _ later is).0) refl
+plain-next _ _ left _ _ is = absurd (cc is)
 plain-next _ _ (opening _) call later is = plain_named "socket" call (watch_name "socket" call _ _ (taken (makes "socket" [ 2, 526337, 0 ] [] call) _ later is).0) refl
 plain-next _ _ (created _ listener) call later is =
     plain_named "setsockopt_reuseaddr" call (watch_name "setsockopt_reuseaddr" call _ _ (taken (makes "setsockopt_reuseaddr" [ listener, 1, 2, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call) _ later is).0) refl
@@ -729,41 +749,41 @@ mod _ (address : Bytes) where
   goes-free : (turned : Turned) (cleared : Option Link) (before after : List Exchange) → LetsGo turned cleared before after → TurnedFits address turned
       → Cleared (turned_spot turned) before after cleared
   goes-free in_line cleared before after (is, same) _ = subst (Cleared None before after) (sym is) (subst (Works address None before None) same rests)
-  goes-free (is_told link answer) cleared before after clears fits = clears-goes link cleared answer before after clears fits
+  goes-free (is_told _ _) _ _ _ never _ = absurd never
   goes-free (asks_on _ one) cleared before after (new, is, clears) (at, _) =
       let (work, fits) = clears-works address (given_up one) new before after clears at in
       subst (Cleared (Some one.inquiry.session.file) before after) (sym is)
         (works-then address (cuts-goes address one TimedOut before at).0 work, fits)
 
-  pub looks-works : (link left : Link) (before after : List Exchange) → LooksAt link before after left → LinkFits address link
-      → Works address (link_spot link) before (link_spot left) after × LinkFits address left
-  looks-works link left before after (session, there, looks) at =
-      subst (λ (it : Option Session). Works address (session_spot it) before (link_spot left) after × LinkFits address left) (sym there)
+  pub looks-works : (link gone : Link) (before after : List Exchange) → LooksAt link before after gone → LinkFits address link
+      → Works address (link_spot link) before (link_spot gone) after × LinkFits address gone
+  looks-works link gone before after (session, there, looks) at =
+      subst (λ (it : Option Session). Works address (session_spot it) before (link_spot gone) after × LinkFits address gone) (sym there)
         (by (has_unread link) looks)
     where
       Goal : Type 0
-      Goal = Works address (Some session.file) before (link_spot left) after × LinkFits address left
+      Goal = Works address (Some session.file) before (link_spot gone) after × LinkFits address gone
 
-      shuts : {middle : List Exchange} → left ≡ record link { session = None } → Works address (Some session.file) before (Some session.file) middle
+      shuts : {middle : List Exchange} → gone ≡ record link { session = None } → Works address (Some session.file) before (Some session.file) middle
           → Appends (request "close" [ session.file ] []) middle after → Goal
       shuts is so_far closes =
-          subst (λ left. Works address (Some session.file) before (link_spot left) after × LinkFits address left) (sym is)
+          subst (λ gone. Works address (Some session.file) before (link_spot gone) after × LinkFits address gone) (sym is)
             (works-then address so_far (shutting-works address closes), at)
 
       quiet : {looked : List Exchange} (is_so : Bool) → Works address (Some session.file) before (Some session.file) looked
-          → cond is_so ((left ≡ link) × (looked ≡ after)) ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after)
+          → cond is_so ((gone ≡ link) × (looked ≡ after)) ((gone ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after)
           → Goal
       quiet true so_far (is, same) =
-          subst (λ left. Works address (Some session.file) before (link_spot left) after × LinkFits address left) (sym is)
+          subst (λ gone. Works address (Some session.file) before (link_spot gone) after × LinkFits address gone) (sym is)
             (subst (λ (it : Option Session). Works address (Some session.file) before (session_spot it) after) (sym there)
               (subst (Works address (Some session.file) before (Some session.file)) same so_far), at)
       quiet false so_far (is, closes) = shuts is so_far closes
 
       by : (unread : Bool)
-          → cond unread ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) before after)
+          → cond unread ((gone ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) before after)
               ((looked : List Exchange) × (reads : Reads session.file 1 before looked)
-                × cond (is_quiet reads.call.result) ((left ≡ link) × (looked ≡ after))
-                    ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after))
+                × cond (is_quiet reads.call.result) ((gone ≡ link) × (looked ≡ after))
+                    ((gone ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after))
           → Goal
       by true (is, closes) = shuts is rests closes
       by false (_, reads, rest) = quiet (is_quiet reads.call.result) (keeps-works address (by_read session.file reads)) rest
@@ -792,18 +812,21 @@ mod _ (address : Bytes) where
         distinct [] _ = tt
         distinct (link ∷ rest) (is, _, others) = (subst (λ spot. Each (Differs spot) (spare_spots (spares_of (length before) rest))) (sym (none link is)) (no_other rest others), distinct rest others)
 
-    serves : (stage : Stage) → IsAwake stage → stage ≡ asking → ⊥
-    serves stage awake is = subst IsAwake is awake
+    serves : (stage : Stage) → IsAwake config stage → stage ≡ asking → ⊥
+    serves stage awake is = subst (IsAwake config) is awake
 
-    stops : (stage : Stage) → IsStopping stage → stage ≡ asking → ⊥
-    stops stage stopping is = subst IsStopping is stopping
+    stops : (stage : Stage) → IsStopping config stage → stage ≡ asking → ⊥
+    stops stage stopping is = subst (IsStopping config) is stopping
+
+    abandons : {callers : List (Caller Place)} (stage : Stage) → MayAbandon config callers stage → stage ≡ asking → ⊥
+    abandons {callers} stage parting is = elim (subst (MayAbandon config callers) is parting) [ inl never ↦ never | inr never ↦ never ]
 
     -- In every state between two steps, each request and each free connection has a socket of its own.
     pub runs-apart : {callers : List (Caller Place)} {finished : List (Finished Done Question Told)} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
         → Consults moves_as waits_for links (rules_of config links) first before start callers finished last free trials calls stage → (stage ≡ asking → ⊥)
         → Holds_links address callers free calls
     runs-apart (none_asked unopened) _ = begun-holds links unopened fits
-    runs-apart (calls_own callers _ _ free trials calls stage later call runs _ (is, _, _, _) leaves_all) _ =
+    runs-apart (calls_own callers _ _ free trials calls stage later call runs _ (is, _, _, _, _) leaves_all) _ =
         forgets address (waits (poller_of stage) call) callers free (
         let holds = runs-apart runs (λ asks. absurd (cc (subst (λ stage. next config (length calls) stage call ≡ Some later) asks is))) in
         let plain = plain-next config (length calls) stage call later is in
@@ -834,9 +857,9 @@ mod _ (address : Bytes) where
     runs-apart (cuts_entrance callers _ _ free others _ calls after stage opened_at entrance reason entry runs _ awake _ cuts _) _ =
         enters-spare address callers free others (opens opened_at entrance) (length after) opened_at entry
           (λ (at, begun). cuts-enters address entrance calls after entry begun at reason cuts) (runs-apart runs (serves stage awake))
-    runs-apart (looks_at callers _ _ free others _ calls after stage since is_settled link left runs _ awake _ looks _) _ =
-        turns-spare address callers free others (at_rest since is_settled link) (at_rest (length after) is_settled left)
-          (looks-works link left calls after looks) (runs-apart runs (serves stage awake))
+    runs-apart (looks_at callers _ _ free others _ calls after stage since is_settled link gone runs _ awake _ looks _) _ =
+        turns-spare address callers free others (at_rest since is_settled link) (at_rest (length after) is_settled gone)
+          (looks-works link gone calls after looks) (runs-apart runs (serves stage awake))
     runs-apart (is_refused earlier later _ _ free _ _ stage talk _ runs _ awake _ _ _) _ =
         turns-on address earlier later talk talk in_line _ free (λ _. (rests, tt)) (runs-apart runs (serves stage awake))
     runs-apart (leaves_line earlier later _ _ free others _ calls stage talk since is_settled link standing runs _ awake _ _ _ _ poses) _ =
@@ -865,7 +888,7 @@ mod _ (address : Bytes) where
         leaves address earlier later caller free (length after) cleared (goes-free caller.turned cleared calls after lets) (runs-apart runs (stops stage stopping))
     runs-apart (leaves_entrance callers _ _ free others _ calls after stage opened_at entrance cleared runs stopping clears _) _ =
         turns-spare address callers free others (opens opened_at entrance) (at_rest (length after) false cleared)
-          (λ (at, begun). let (work, fits) = clears-works address (turned_away entrance) cleared calls after clears at in (work, fits)) (runs-apart runs (stops stage stopping))
+          (λ (at, begun). let (work, fits) = clears-works address (turned_away entrance) cleared calls after clears at in (work, fits)) (runs-apart runs (abandons stage stopping))
     runs-apart (is_midway _ _ _ _ _ _ _ _ _ _ _ _) never = absurd (never refl)
     runs-apart (is_letting_go _ _ _ _ _ _ _ _ _ _ _ _ _ _) never = absurd (never refl)
     runs-apart (is_leaving_entrance _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) never = absurd (never refl)

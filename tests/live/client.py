@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import unittest
 from collections import namedtuple
 from datetime import datetime
 from pathlib import Path
@@ -210,6 +211,20 @@ class Connection:
                 raise BadResponse("more than {} responses, first {}".format(most, found[:5]))
             if response.status != 100:
                 method = next(methods, b"GET")
+
+
+class CleansUp(unittest.TestCase):
+    """Cleans up after an interrupted test too, which unittest itself doesn't."""
+
+    def run(self, result=None):
+        try:
+            return super().run(result)
+        finally:
+            self.doCleanups()
+
+    def doCleanups(self):
+        with uninterrupted():
+            return super().doCleanups()
 
 
 class Server:

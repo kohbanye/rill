@@ -7,8 +7,8 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 | Address | 127.0.0.1 only. Others reach it through a proxy in the same network namespace: on the same machine, or for a container, in one that shares its network. Publishing a container's port is not enough. |
 | Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
 | Database | `RILL_DB_CONNECTIONS` says how many connections the server may have, 8 if it is left out. With more than one, PostgreSQL may refuse transactions that get in each other's way, and `examples/notes` then answers 503. See [handlers.md](handlers.md#8-several-connections-to-the-database) for how often, and for when one connection is better. |
-| Exit status | 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. |
-| Signals | None is handled. SIGTERM ends the process at once, and requests that are being answered are lost. As process 1 of a container the program ignores SIGTERM, so start it there through an init, as `docker run --init` does. |
+| Exit status | 0 if it was told to stop, and did. 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. 3 if it could not ask for the signals because the program had started a thread. No Rill example starts one. |
+| Signals | SIGTERM and SIGINT stop it in order; see [below](#stopping). |
 | Log | It writes none. `Logged` in `rill-web` keeps lines of JSON in memory, and nothing writes them out yet. |
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.
@@ -106,7 +106,8 @@ Environment=RILL_PORT=8080
 DynamicUser=yes
 Restart=always
 RestartSec=1
-RestartPreventExitStatus=2
+RestartPreventExitStatus=2 3
+TimeoutStopSec=30
 LimitNOFILE=4096
 MemoryMax=1G
 
@@ -115,10 +116,29 @@ WantedBy=multi-user.target
 ```
 
 - These settings leave descriptors 0, 1 and 2 as systemd has them by default, which systemd.exec(5) gives as `/dev/null`, the journal, and the same as 1. So all three are open.
-- `RestartPreventExitStatus=2` leaves a program with a wrong setting stopped, since starting it again would not help.
+- `RestartPreventExitStatus` leaves a program with a wrong setting stopped, and one that could not ask for the signals, since starting it again would not help.
+- `TimeoutStopSec` has to be longer than `RILL_STOP_SECONDS`, which are 20 by default. Otherwise systemd kills the program while it still answers.
 - The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
 - A connection that Rill closes keeps its place until the client has ended its side, and for `RILL_LINGER_SECONDS` if the client never does. A server that takes many short connections from such clients needs more places: 200 of them a second fill 1000 places in 5 seconds. `Config::places` sets the number, or set `RILL_LINGER_SECONDS` to less. Closing in stages also costs time: on one core at full load, a server that answers one request per connection serves about a tenth fewer connections than one that closes at once. Clients that keep their connections don't pay for it.
 - Nothing limits the memory of all connections together, so set `MemoryMax`.
+
+## Stopping
+
+When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. An application that `rill new` made has 20 as well, as `STOP_SECONDS` in its `src/main.rt`, until it reads its settings from the environment. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
+
+- Whatever runs the server has to give it longer than `RILL_STOP_SECONDS` before it kills it: `TimeoutStopSec` of systemd, or `terminationGracePeriodSeconds` of Kubernetes, which is 30 by default.
+- A second SIGTERM or SIGINT ends it at once, as if the time were up. Two of the same kind that come before the server has read the first count as one, since Linux doesn't queue them (signal(7)). uvicorn does that only for a second SIGINT, so take care that nothing sends SIGTERM twice.
+- SIGTERM lets requests finish, as with uvicorn. nginx uses SIGQUIT for that, and stops at once on SIGTERM.
+- Go's `Shutdown`, uvicorn and nginx have no limit until one is set. Rill has one from the start.
+- A client that has sent a part of a request may send the rest, as with Go. uvicorn closes that connection.
+- A handler that computes for long can delay the end beyond the limit, since the server has one thread and doesn't interrupt it.
+- The status is 0, where uvicorn ends by the signal that it got.
+- Replies made before the signal are still sent, without `Connection: close`. What a client sent after the request whose reply says `Connection: close` was not acted on, so it can send that again to another server (RFC 9112 §9.6). A request that got no reply for another reason, such as that the time was up, may have been carried out or not. Only one that is safe to repeat should be sent again (RFC 9110 §9.2.2).
+- A request that has reached the machine, but that the server has not read, gets no answer: its connection is closed. A client or proxy has to be ready for that, as when any idle connection is closed.
+- Status 0 doesn't say that every request was answered, nor that a client got its last reply. That the server comes to an end at all is not proved; see [trust-model.md](trust-model.md).
+- A signal that comes before the program has asked for the signals ends it as it ends any program. It has served nobody then.
+
+This is so for programs that call `serve_with` or `serve_until_stopped`, such as `examples/configured`, `examples/notes` and a new application. One that calls `run`, `run_with` or `run_asking` handles no signal: SIGTERM ends it at once, and requests that are being answered are lost.
 
 ## On several cores
 
@@ -134,7 +154,7 @@ Environment=RILL_REUSE_PORT=1
 
 Then `systemctl enable --now configured@1 configured@2` runs two processes.
 
-- The program has to read its settings from the environment, as `examples/configured` does with `Settings::from_environment`, or set `reuse_port` in its `Config`. `rill_server::run`, which a new application calls, takes neither: the first process then serves alone, and systemd starts the others again and again.
+- The program has to read its settings from the environment, as `examples/configured` does with `Settings::from_environment`, or set `reuse_port` in its `Config`. A new application serves with `Config::defaults()`, which leaves it out: the first process then serves alone, and systemd starts the others again and again.
 - All processes on the port have to run as the same user, or Linux refuses the port to the later ones (`SO_REUSEPORT` in socket(7)). `User` names it here, so that it doesn't depend on the name that `DynamicUser` alone derives from that of the unit. That name is the same for all units of one template, so services that have to be kept apart need different users.
 - While the option is on, any program of that user can listen on the port too and take a part of the clients. So the user has to be the service's own.
 - systemd starts each process again if it ends. The processes know nothing of each other, and there is no parent process, as nginx and gunicorn have.
