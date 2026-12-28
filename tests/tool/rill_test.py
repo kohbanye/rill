@@ -1271,6 +1271,15 @@ class RunTest(ToolTest):
                 shutil.rmtree(self.root / "apps")
                 shutil.rmtree(self.root / "out")
 
+    def test_ends_a_program_that_reads_no_signal_soon_after_a_second_one(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
+        process, number, folder = self.start()
+        process.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=15), 130)
+        self.assertGone(number, folder)
+
     def test_waits_no_longer_than_before_for_what_a_program_leaves_behind(self):
         self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                      'if os.fork():\n    time.sleep(0.5)\n    os._exit(0)\nprint(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
