@@ -6,6 +6,8 @@ set -euo pipefail
 output=$(realpath "$1")
 shift
 cd "$(dirname "$0")/../.."
+of_a_hook=$(git rev-parse --local-env-vars)
+unset $of_a_hook
 servers=(tests/live/echo_server examples/notes)
 TIMED_OUT=124
 

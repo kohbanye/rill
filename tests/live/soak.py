@@ -157,13 +157,15 @@ class Notes:
         self.asked = self.added = self.added_then = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
         self.is_lost, self.was_added, self.was_refused, self.loss, self.leaves_at = False, False, False, None, None
-        self.held = contextlib.ExitStack()
+        self.held, self.asking = contextlib.ExitStack(), contextlib.ExitStack()
 
     @contextlib.contextmanager
     def serving(self):
-        self.database = Postgres()
-        self.database_port = int(self.database.port)
-        try:
+        with contextlib.ExitStack() as ends:
+            self.database = Postgres()
+            for end in (self.database.remove, self.asking.close, self.held.close):
+                ends.callback(end)
+            self.database_port = int(self.database.port)
             password = secrets.token_hex(16)
             self.database.ask(
                 "CREATE ROLE notes LOGIN PASSWORD '{}'".format(password), "CREATE TABLE note (text text NOT NULL)",
@@ -173,20 +175,18 @@ class Notes:
                 ROOT / "bazel-bin/examples/notes/notes", DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres",
                 DB_PASSWORD=password, DB_CONNECTIONS=self.connections, **SETTINGS,
             )
-            try:
-                with ThreadPoolExecutor(1) as self.other:
-                    yield server
-            finally:
-                server.stop()
-        finally:
-            self.held.close()
-            self.database.remove()
+            ends.callback(server.stop)
+            with ThreadPoolExecutor(1) as self.other:
+                yield server
 
     def last_logged(self):
         return "\nThe database logged at last:\n" + self.database.last_logged(20000)
 
     def lose_database(self, is_restart):
-        """Has the database leave the server in a second or so."""
+        """Has the database leave the server in a second or so. No client is there now, so none waits while the session that ended the
+        others the last time is closed."""
+        self.asking.close()
+        self.owner = self.asking.enter_context(self.database.session())
         self.is_restart, self.leaves_at = is_restart, time.monotonic() + 1
 
     def is_losing(self):
@@ -221,9 +221,9 @@ class Notes:
         else:
             surely = (len(adding) + 1) // 2
             self.interrupted += surely
-            end_sessions(adding[:surely])
+            end_sessions(self.owner, adding[:surely])
             self.held.close()
-            end_sessions(adding[surely:] + others)
+            end_sessions(self.owner, adding[surely:] + others)
         return time.monotonic()
 
     def sessions(self):
@@ -231,7 +231,7 @@ class Notes:
         deadline = time.monotonic() + PATIENCE
         while True:
             found = {True: [], False: []}
-            for line in self.database.ask(SESSIONS).split():
+            for line in self.owner.ask(SESSIONS).split():
                 session, is_adding = line.split("|")
                 found[is_adding == "t"].append(int(session))
             if found[True]:
@@ -343,13 +343,12 @@ class Notes:
         self.kept, self.unsure = set(), set()
 
 
-def end_sessions(sessions):
+def end_sessions(owner, sessions):
     """Returns once they have ended."""
-    for session in sessions:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(session, signal.SIGTERM)
+    these = "FROM pg_stat_activity WHERE usename = 'notes' AND pid = ANY ('{{{}}}')".format(",".join(map(str, sessions)))
+    owner.ask("SELECT pg_terminate_backend(pid) " + these)
     deadline = time.monotonic() + PATIENCE
-    while any(Path("/proc", str(session)).exists() for session in sessions):
+    while owner.ask("SELECT count(*) " + these) != "0":
         if time.monotonic() > deadline:
             raise Failure("a session of the database doesn't end")
         time.sleep(0.001)

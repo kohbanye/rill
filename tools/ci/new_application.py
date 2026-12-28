@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "trial"
 WORKFLOW = ".github/workflows/verify.yml"
-AUTHOR = ("-c", "user.name=Trial", "-c", "user.email=trial@example.invalid")
+SETTINGS = ("-c", "core.hooksPath=/dev/null", "-c", "user.name=Trial", "-c", "user.email=trial@example.invalid")
 FAILED = "failure()"
 # Each condition in the workflow, and whether it holds where no cache is restored.
 CONDITIONS = {
@@ -46,6 +46,10 @@ jobs:
 KEY = re.compile(r"(?:        )?([\w-]+):(?: (.*))?\n((?:          .*\n|\n)*)")
 # How a value starts that YAML reads as something else than the text that is there.
 MARKS = tuple("|>&*!%@`'\"[]{}#?,- ")
+
+# As a hook of Git has them, they would have each command here change the repository of the hook.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
+    os.environ.pop(name, None)
 
 Step = namedtuple("Step", "name condition environment command")
 
@@ -122,11 +126,15 @@ def run(steps, folder):
     return not has_failed
 
 
-def main(folder):
-    made, clone = Path(folder, "made"), Path(folder, "clone")
+def make(made):
     subprocess.run([ROOT / "tools/rill", "new", NAME, "--repository", made], check=True)
     subprocess.run(["git", "-C", made, "add", "--all"], check=True)
-    subprocess.run(["git", "-C", made, *AUTHOR, "commit", "--quiet", "--message=A new application"], check=True)
+    subprocess.run(["git", "-C", made, *SETTINGS, "commit", "--quiet", "--message=A new application"], check=True)
+
+
+def main(folder):
+    made, clone = Path(folder, "made"), Path(folder, "clone")
+    make(made)
     subprocess.run(["git", "clone", "--quiet", made, clone], check=True)
     subprocess.run(["git", "-C", clone, "submodule", "--quiet", "update", "--init", "--recursive"], check=True)
     steps, left_out = steps_of((clone / WORKFLOW).read_text(encoding="utf-8"))

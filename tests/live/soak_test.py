@@ -8,14 +8,18 @@ import contextlib
 import io
 import json
 import random
+import re
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
 from unittest import mock
 
 import client
+import postgres
 import soak
 
 UNAVAILABLE = soak.Response(503, False, b"")
@@ -26,7 +30,7 @@ class Database:
     """The table alone."""
 
     def __init__(self):
-        self.rows, self.holding = [], mock.MagicMock()
+        self.rows, self.holding, self.session = [], mock.MagicMock(), mock.MagicMock()
 
     def ask(self, statement):
         rows = self.rows
@@ -204,6 +208,47 @@ class NotesTest(unittest.TestCase):
             self.notes.all_have_asked()
             self.notes.other.submit.assert_called_once()
 
+    def test_half_of_the_waiting_notes_are_interrupted_before_they_can_be_added(self):
+        done, there = [], {1: "t", 2: "f", 3: "t", 4: "t"}
+
+        def ask(statement):
+            if "terminate" in statement:
+                ended = [int(number) for number in re.search("{(.*)}", statement)[1].split(",")]
+                done.append(ended)
+                for session in ended:
+                    del there[session]
+                return ""
+            if "count" in statement:
+                return "0"
+            return "\n".join("{}|{}".format(*session) for session in there.items())
+
+        self.notes.owner = mock.Mock(ask=ask)
+        self.notes.held.callback(done.append, "unlocked")
+        self.notes.is_restart = False
+        self.notes.leave()
+        self.assertEqual(done, [[1, 3], "unlocked", [4, 2]])
+        self.assertEqual(self.notes.interrupted, 2)
+
+    def test_the_session_that_ends_the_others_is_closed_only_between_rounds(self):
+        close = self.notes.database.session.return_value.__exit__
+        self.lose()
+        self.loss.set_result(self.now)
+        self.turn([], ADDED)
+        self.assertFalse(self.notes.is_losing())
+        close.assert_not_called()
+        self.notes.lose_database(is_restart=False)
+        close.assert_called_once()
+
+    def test_all_is_cleaned_up_even_if_the_lock_is_not_released(self):
+        with mock.patch.object(soak, "Postgres") as started, mock.patch.object(soak, "Server") as server:
+            started.return_value.port = 1
+            with self.assertRaisesRegex(RuntimeError, "hangs"), self.notes.serving():
+                self.notes.lose_database(is_restart=False)
+                self.notes.held.callback(mock.Mock(side_effect=RuntimeError("hangs")))
+            server.return_value.stop.assert_called_once()
+            started.return_value.session.return_value.__exit__.assert_called_once()
+            started.return_value.remove.assert_called_once()
+
     def test_a_run_with_fewer_losses_than_were_due_fails(self):
         self.lose()
         with self.assertRaisesRegex(soak.Failure, "lost 1 times instead of 2"):
@@ -243,6 +288,20 @@ class TurnTest(unittest.TestCase):
             connection.response.return_value = soak.Response(100, False, b"")
             with self.assertRaisesRegex(soak.Failure, "status=100"):
                 soak.turn([connection], soak.Echo(random.Random(1)), soak.Times(), soak.Dates())
+
+
+class SessionTest(unittest.TestCase):
+    def test_a_psql_that_does_not_end_is_killed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            psql = Path(folder, "psql")
+            answer = "while read -r line; do [ \"$line\" != '\\echo done' ] || echo done; done"
+            psql.write_text("#!/bin/bash\necho $$\n{}\nexec sleep 60\n".format(answer))
+            psql.chmod(0o755)
+            database = mock.Mock(programs=Path(folder), environment={}, login={}, psql=lambda: ["psql"])
+            with mock.patch.object(postgres, "PATIENCE", 0.5), self.assertRaises(subprocess.TimeoutExpired):
+                with postgres.Postgres.session(database) as session:
+                    number = int(session.ask("SELECT 1"))
+            self.assertFalse(Path("/proc", str(number)).exists())
 
 
 class MainTest(unittest.TestCase):
