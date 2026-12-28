@@ -1,8 +1,10 @@
 """A process of a server, by default `tests/live/echo_server`, and a client that sends it any bytes and reads its responses
 strictly."""
 
+import calendar
 import contextlib
 import errno
+import functools
 import os
 import re
 import select
@@ -21,6 +23,7 @@ SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
 CANNOT_LISTEN = 1
 PATIENCE = 60
 LONGEST_CONNECTION = 180
+MOST_WRONG_SECONDS = 3
 MOST_UNREAD = 1 << 24
 GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
 STATUS_LINE = re.compile(rb"HTTP/1\.1 (\d{3}) [\t \x21-\x7e]*")
@@ -55,11 +58,26 @@ class Reset(BadResponse):
     """The server may leave input unread after a response that closes, and only then may a reset follow."""
 
 
+DATED = re.compile(rb"\r\ndate:[\t ]*([^\r]*?)[\t ]*\r", re.I)
+
+
 def is_date(value):
     try:
         return datetime.strptime(value, DATE).strftime(DATE) == value
     except ValueError:
         return False
+
+
+@functools.lru_cache(maxsize=16)
+def seconds_of(date):
+    return calendar.timegm(time.strptime(date, DATE))
+
+
+def check_date(date, since, until):
+    """Refuses the Date of a reply that was made between the two times, unless it says so, give or take `MOST_WRONG_SECONDS`."""
+    if not since - MOST_WRONG_SECONDS <= seconds_of(date) <= until + MOST_WRONG_SECONDS:
+        came = time.strftime(DATE, time.gmtime(until))
+        raise BadResponse("dated {}, but it was made in the last {:.1f} s before {}".format(date, until - since, came))
 
 
 def first_response(written, method):
@@ -105,6 +123,7 @@ class Connection:
         self.received = bytearray()
         self.deadline = time.monotonic() + LONGEST_CONNECTION
         self.was_reset = False
+        self.opened, self.date = time.time(), None
 
     def __enter__(self):
         return self
@@ -120,6 +139,10 @@ class Connection:
         while True:
             found = first_response(self.received, method)
             if found:
+                dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n") + 2)
+                if dated:
+                    self.date = dated[1].decode()
+                    check_date(self.date, self.opened, time.time())
                 del self.received[: found[1]]
                 return found[0]
             if len(self.received) > MOST_UNREAD or time.monotonic() > self.deadline:

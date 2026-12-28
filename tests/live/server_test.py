@@ -47,6 +47,10 @@ def refused(status):
 GREETING = greeting(b"/")
 
 
+def dated_now():
+    return time.strftime("Date: {}\r\n".format(DATE), time.gmtime()).encode()
+
+
 class ServerTest(unittest.TestCase):
     settings = {}
 
@@ -435,7 +439,7 @@ class StrictClient(unittest.TestCase):
         self.assertEqual(first_response(whole + b"HTTP", b"GET"), (Response(200, False, b"ab"), len(whole)))
 
     def test_refuses_an_answer_before_its_request(self):
-        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED + b"\r\n"
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + dated_now() + b"\r\n"
         for is_read in (False, True):
             with self.subTest(is_read=is_read), socket.create_server(("127.0.0.1", 0)) as listener:
                 listener.settimeout(5)
@@ -460,7 +464,7 @@ class StrictClient(unittest.TestCase):
                 connection.sendall(answer)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
-        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED
+        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + dated_now()
         for pieces in ([b"a"], [b"a"] * 2, [b"a"] * 4):
             for answer, is_accepted in ((b"", False), (ok + b"\r\n", False), (ok + b"Connection: close\r\n\r\n", True)):
                 with self.subTest(pieces=len(pieces), answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
