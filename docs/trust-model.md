@@ -11,6 +11,8 @@ What you have to trust to believe a Rill theorem, what Rill assumes, and what it
 | **Trusted from Rattle** | AnTT's kernel, elaborator and cache; Rattle's front end; the semantics of MIR and the program logic; the standard library's contracts; the `rattle` executable; Bazel and its rules. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md). |
 | **Assumed about the environment** | The premises below. |
 
+Each verdict also says that the executable has no undefined behaviour, for any input (REQ-APP-001). No contract of Rill states it, since Rattle proves it of every program that it verifies. It is about the behaviour that Rattle's MIR leaves undefined. That no access leaves its allocation, and that nothing is used after it was freed or freed twice, comes from the contracts of Rattle's `core`, `alloc` and `std`, which `unsafe` code has to meet too. If a program runs out of stack or memory, it aborts; see [below](#not-claimed). A build without proofs has none of these guarantees.
+
 ## Premises
 
 None of these is an axiom. E7, and E4 for idempotency keys, are written in Rill's theorems as hypotheses. The others say how a theorem's words relate to the world. Nothing checks at run time that any of them holds.
