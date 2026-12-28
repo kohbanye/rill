@@ -18,6 +18,10 @@ from client import uninterrupted
 
 PATIENCE = 60
 INSTALLED = Path("/usr/lib/postgresql")
+# What shows that the database itself stood still. The errors of statements are left out, since a busy test can cause millions.
+LOGGED = (
+    "log_line_prefix=%m [%p] ", "log_min_messages=log", "log_checkpoints=on", "log_lock_waits=on", "log_min_duration_statement=1000",
+)
 SOCKET_FOLDER = re.compile(r"/[\w./ -]{1,88}", re.ASCII)
 
 
@@ -87,6 +91,7 @@ class Postgres:
                 [
                     self.programs / "postgres", "-D", self.folder / "data", "-p", str(self.port), "-c", "listen_addresses=127.0.0.1",
                     "-c", 'unix_socket_directories="{}"'.format(self.folder), "-c", "fsync=off",
+                    *(word for setting in LOGGED for word in ("-c", setting)),
                 ],
                 env=self.environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
@@ -97,8 +102,11 @@ class Postgres:
                 return
             except RuntimeError as error:
                 if self.process.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("{}\n{}".format(error, (self.folder / "log").read_text(errors="replace")[-2000:]))
+                    raise RuntimeError("{}\n{}".format(error, self.last_logged(2000)))
             time.sleep(0.05)
+
+    def last_logged(self, characters):
+        return (self.folder / "log").read_text(errors="replace")[-characters:]
 
     def stop(self):
         """Ends all sessions and the server, as an operator would who doesn't wait for them."""

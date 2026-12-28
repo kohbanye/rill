@@ -172,6 +172,9 @@ class Notes:
             try:
                 with ThreadPoolExecutor(1) as self.other:
                     yield server
+            except (Failure, BadResponse, OSError):
+                print("The database logged at last:\n" + self.database.last_logged(20000), file=sys.stderr, flush=True)
+                raise
             finally:
                 server.stop()
         finally:
@@ -513,14 +516,6 @@ def check_stalled(connection, began, opened_at):
         raise Failure("a stalled request was refused more than {} s late".format(SECONDS_TO_REFUSE))
 
 
-def renew(connections, server):
-    """After a turn that took long, since the server closes the connections of clients that got their replies early and then sent nothing.
-    Of what stood still, such as the disk of the database, `LATE` and `MOST_LATE_ROUNDS` say how often it may."""
-    for number, connection in enumerate(connections):
-        connection.socket.close()
-        connections[number] = server.connect()
-
-
 def round_of(server, load, source, times, dates):
     """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
     unread = Unread(server, load.unread)
@@ -533,10 +528,7 @@ def round_of(server, load, source, times, dates):
         for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1])):
             connection.send(start)
         while time.monotonic() < began + ROUND_SECONDS or load.is_losing():
-            slowest = turn(connections, load, times, dates)
-            longest = max(longest, slowest)
-            if slowest > STALL_SECONDS / 2:
-                renew(connections, server)
+            longest = max(longest, turn(connections, load, times, dates))
             for answered in select.select(list(waiting), [], [], 0)[0]:
                 check_stalled(waiting.pop(answered), began, opened_at)
             if time.monotonic() >= next_visit:
