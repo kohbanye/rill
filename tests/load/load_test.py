@@ -62,6 +62,7 @@ class VersionsTest(unittest.TestCase):
         texts.update({"tools/ci/install-rattle.sh": '#!/bin/sh\n[ "$FAIL" != install ]\n', "tools/ci/configure-bazel.sh": "#!/bin/sh\n"})
         texts["bin/bazel"] = """#!/bin/bash
 [ "$FAIL" != time ] || exit 124
+[ "$FAIL" != time-once ] || [ -e "$BUILDS.tried" ] || { touch "$BUILDS.tried"; exit 124; }
 [ "$FAIL" != build ] || exit 1
 echo "$(git rev-parse HEAD)" >> "$BUILDS"
 for server in tests/live/echo_server examples/notes; do
@@ -123,6 +124,11 @@ done
                     if not is_left_out:
                         self.assertNotEqual(status, 0, said)
                     self.assertEqual([path.name for path in (self.root / "built").iterdir() if path.name not in ("order", "new")], [])
+
+    def test_a_baseline_that_takes_too_long_may_be_the_commit_before(self):
+        status, said, built = self.build("baseline", "HEAD^", "HEAD", baseline=self.commits[1], fail="time-once")
+        self.assertEqual((status, built), (0, self.commits[1:]), said)
+        self.assertEqual((self.root / "built/order").read_text().split(), self.commits[1:])
 
     def test_the_baseline_is_a_commit_of_the_branch_in_full(self):
         self.git("tag", "v1", self.commits[0])

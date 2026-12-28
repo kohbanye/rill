@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/load/build-versions.sh OUTPUT VERSION...: packs the verified servers of each version for unpack-versions.sh. A version is a
 # commit, or `baseline` for the one that tests/load/baseline names. What built/COMMIT has whole isn't built again. A baseline whose
-# proofs take over 30 minutes is left out.
+# proofs take over 30 minutes is left out. It is for a runner of GitHub, and leaves its checkouts there.
 set -euo pipefail
 output=$(realpath "$1")
 shift
@@ -49,6 +49,7 @@ for version; do
     status=$?
     set -e
     if [ "$limit" = 30m ] && [ $status = $TIMED_OUT ]; then
+      git worktree remove --force "versions/$commit"
       echo "::warning::The baseline $commit is left out, since its proofs take over $limit"
       continue
     fi
