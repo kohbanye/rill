@@ -4,6 +4,7 @@
 set -euo pipefail
 file=$(realpath "$1")
 cd "$(dirname "$0")/../.."
+unset $(git rev-parse --local-env-vars)
 tar -xzf "$file"
 number=0
 while read -r commit; do

@@ -6,6 +6,7 @@ set -euo pipefail
 output=$(realpath "$1")
 shift
 cd "$(dirname "$0")/../.."
+unset $(git rev-parse --local-env-vars)
 servers=(tests/live/echo_server examples/notes)
 TIMED_OUT=124
 

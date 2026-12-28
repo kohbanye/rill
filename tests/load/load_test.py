@@ -30,6 +30,10 @@ from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
 
 from client import Server
 
+# As a hook of Git has them, they would have each command here change the repository of the hook.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
+    os.environ.pop(name, None)
+
 EVERYWHERE = "0-4095"
 PERIOD = 0.5
 STOPPED = 0.1
@@ -92,7 +96,7 @@ done
         (self.root / "tests/load/baseline").write_text((baseline or self.commits[0]) + "\n")
         self.builds.write_text("")
         subprocess.run("rm -rf versions && git worktree prune", shell=True, cwd=self.root, check=True)
-        environment = dict(os.environ, PATH="{}:{}".format(self.root / "bin", os.environ["PATH"]), FAIL=fail, BUILDS=str(self.builds))
+        environment = dict(os.environ, PATH="{}:{}".format(self.root / "bin", os.environ["PATH"]), FAIL=fail, BUILDS=str(self.builds), GIT_DIR="/none")
         done = subprocess.run(["tests/load/build-versions.sh", "servers.tar.gz", *versions], cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         return done.returncode, done.stdout, self.builds.read_text().split()
 
@@ -100,7 +104,7 @@ done
         status, said, built = self.build("baseline", "HEAD^", "HEAD")
         self.assertEqual((status, built), (0, self.commits), said)
         self.assertEqual(self.build("baseline", "HEAD^", "HEAD")[2], [])
-        subprocess.run("rm -rf versions built && git worktree prune && tests/load/unpack-versions.sh servers.tar.gz", shell=True, cwd=self.root, check=True, capture_output=True)
+        subprocess.run("rm -rf versions built && git worktree prune && GIT_DIR=/none tests/load/unpack-versions.sh servers.tar.gz", shell=True, cwd=self.root, check=True, capture_output=True)
         for number, commit in enumerate(self.commits, 1):
             folder = self.root / "versions" / str(number)
             self.assertEqual(self.git("-C", str(folder), "rev-parse", "HEAD"), commit)
