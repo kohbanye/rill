@@ -91,6 +91,7 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
+| `speed.yml` | `main`; by hand | Compares the speed of the servers with that of earlier commits, and only reports it; see [below](#throughput-and-latency) |
 | `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.py`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 Only a run on `main` writes the Bazel cache. GitHub's server sometimes fails to deliver it, so each job that restores it and gets nothing tries once more. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
@@ -189,7 +190,7 @@ To read the results:
 - `reference.c` answers as the echo server does, but trusts its client and proves nothing. What it does is about the most that the generator can measure. A server that comes close to it may be faster than the figure.
 - `busy` is the share of the time that the server's thread was on a processor. Well below 100% at the most, the server waited for something else, such as the generator or the database.
 - The script measures the reference before and after. If that changed by more than 5%, it fails: the machine was not steady, so measure again.
-- With two checkouts, their runs take turns. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
+- With two or three checkouts, their runs take turns, and the last one is compared with each other one. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
 
 These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the server and another one of it for the generator:
 
@@ -205,4 +206,16 @@ Measure from a local disk: put the programs, and PostgreSQL with its data, on on
 
 CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
 
-GitHub's runners can't check the targets, but they may be able to show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). Before CI does that here, it has to be known how much two measurements of the same program differ there. `.github/workflows/noise.yml`, which somebody starts by hand on `main`, compares the commit with itself on 20 runners, in the cases that have targets, and shows the differences in its summary (`tests/load/noise.py`). It says nothing of whether Rill is fast enough, and no pull request waits for it.
+GitHub's runners can't check the targets, but they can show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). `.github/workflows/speed.yml` does it here for each push to `main`, on 5 runners, in the cases that have targets. It compares the new commit with the one before it, and with the one that `tests/load/baseline` names, since small losses add up. Its summary (`tests/load/speed.py`) shows the median of the changes. It warns if a server answers over 5% fewer requests in a second, but doesn't fail, and no pull request waits for it.
+
+All servers are verified builds. The workflow keeps those of each push in GitHub's cache, which drops what isn't used for a week. A baseline that is no longer there is built again, unless its proofs take over 30 minutes; then the comparison goes on without it and says so.
+
+Started by hand, the workflow compares a commit with itself on 20 runners, which shows how large differences without a cause are. On [2026-12-28](https://github.com/kohbanye/rill/actions/runs/52262913321), with 6 models of processor among the runners:
+
+| Case | Requests in a second | Largest change on a runner | 99th percentile: largest change on a runner |
+|---|---|---|---|
+| Echo server, short reply, 128 connections | 90,135 to 170,886 | 3.4% | 92% |
+| Echo server, 64 KiB there and back, 16 connections | 15,178 to 22,203 | 3.1% | 399% |
+| `examples/notes`, 10 rows of the database, 16 connections | 16,616 to 39,766 | 4.0% | 63% |
+
+So the figures of two runners can't be compared, and the 99th percentile there says little of a change. It is shown, but only the machine named above judges it. One day sets no limit either, so nothing fails by these figures yet.
