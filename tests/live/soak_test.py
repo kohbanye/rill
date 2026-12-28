@@ -149,22 +149,23 @@ class NotesTest(unittest.TestCase):
         self.assertIn(text, self.notes.kept)
         self.assertFalse(self.notes.is_losing())
 
-    def test_the_time_to_read_the_table_is_not_the_servers(self):
-        self.lose()
-        self.loss.set_result(self.now)
-        ask = self.notes.database.ask
+    def test_only_the_time_to_read_the_table_after_the_turn_is_not_the_servers(self):
+        for refused_turns, is_in_time in ((1, True), (3, False)):
+            self.setUp()
+            self.lose()
+            self.loss.set_result(self.now)
+            ask = self.notes.database.ask
 
-        def ask_slowly(statement):
-            self.now += 5
-            return ask(statement)
+            def ask_slowly(statement):
+                self.now += 4
+                return ask(statement)
 
-        with mock.patch.object(self.notes.database, "ask", ask_slowly):
-            self.turn([], None, passed=4)
-            self.turn([], None, passed=4)
-            self.assertTrue(self.notes.is_losing())
-            self.notes.empty()
-            self.turn([], ADDED, passed=1)
-        self.assertFalse(self.notes.is_losing())
+            with self.subTest(refused_turns), mock.patch.object(self.notes.database, "ask", ask_slowly):
+                with contextlib.nullcontext() if is_in_time else self.assertRaisesRegex(soak.Failure, "within 10 s"):
+                    for _ in range(refused_turns):
+                        self.turn([], None)
+                    self.turn([], ADDED)
+                    self.assertFalse(self.notes.is_losing())
 
     def test_the_time_to_read_the_table_after_a_late_turn_does_not_excuse_it(self):
         self.lose()

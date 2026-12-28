@@ -157,7 +157,7 @@ class Notes:
         self.asked = self.added = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
         self.is_lost, self.was_added, self.was_refused, self.loss, self.leaves_at = False, False, False, None, None
-        self.held, self.asking = contextlib.ExitStack(), 0
+        self.held = contextlib.ExitStack()
 
     @contextlib.contextmanager
     def serving(self):
@@ -206,7 +206,6 @@ class Notes:
     def all_have_asked(self):
         if self.is_lost and not self.loss:
             self.losses += 1
-            self.asking = 0
             self.loss = self.other.submit(self.leave)
 
     def leave(self):
@@ -290,7 +289,7 @@ class Notes:
         return response == Response(503, False, b"") and self.connections > 1 and len(self.sent) > 1
 
     def end_turn(self):
-        turn_ended, lists = time.monotonic() - self.asking, sorted(self.lists, key=len)
+        turn_ended, lists = time.monotonic(), sorted(self.lists, key=len)
         if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
             raise Failure("two lists of a turn each have a note that the other doesn't")
         if any(listed & self.unadded for listed in lists):
@@ -324,10 +323,8 @@ class Notes:
 
     def table(self, notes):
         """Nothing that was answered with 204 may be missing in it, and nothing else may be there but what was refused while the database
-        was lost. The time that this takes, since the last loss, is not the server's."""
-        began = time.monotonic()
+        was lost."""
         texts = json.loads(self.database.ask("WITH found AS ({}) SELECT coalesce(json_agg(text), '[]') FROM found".format(notes)))
-        self.asking += time.monotonic() - began
         if len(set(texts)) != len(texts) or not self.kept <= set(texts) <= self.kept | self.unsure:
             raise Failure("{} notes in the table, and {} were added".format(len(texts), len(self.kept)))
         return set(texts)
