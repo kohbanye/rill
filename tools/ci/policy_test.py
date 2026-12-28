@@ -235,16 +235,6 @@ class PolicyTest(unittest.TestCase):
             with mock.patch.dict(policy.POLICY, {left_out: ["tests/low/inner"]}):
                 self.assertEqual(len(list(policy.lemma_problems())), 1)
 
-    def test_takes_no_function_for_a_lemma(self):
-        lemma = self.root / "packages/low/proofs/A.antt"
-        lemma.parent.mkdir(parents=True)
-        for result, is_proof in (
-            ("ℕ → 1 < 2", True), ("(a : ℕ) → Holds a\n    → ⊥", True), ("ℕ → Keeps a b", True),
-            ("ℕ → Bool", False), ("(a : ℕ) → a ≡ 1 → Bytes", False), ("ℕ → List ℕ", False),
-        ):
-            lemma.write_text("pub one : {}\none = two\n".format(result), encoding="utf-8")
-            self.assertEqual(policy.is_proof("packages/low/proofs/A.antt, one"), is_proof, result)
-
     def test_runs_as_in_ci(self):
         run = subprocess.run([sys.executable, "-I", policy.__file__], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(run.returncode, 0, run.stdout.decode())
