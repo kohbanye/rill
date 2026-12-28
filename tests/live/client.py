@@ -139,7 +139,7 @@ class Connection:
         while True:
             found = first_response(self.received, method)
             if found:
-                dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n"))
+                dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n") + 2)
                 if dated:
                     self.date = dated[1].decode()
                     check_date(self.date, self.opened, time.time())

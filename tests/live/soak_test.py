@@ -4,6 +4,8 @@
 @req REQ-REL-003, REQ-HTTP-020
 """
 
+import contextlib
+import io
 import json
 import random
 import socket
@@ -84,10 +86,10 @@ class NotesTest(unittest.TestCase):
         self.assertFalse(self.notes.is_losing())
         self.assertFalse(self.notes.is_right(UNAVAILABLE, None))
 
-    def test_only_a_turn_that_began_after_the_loss_shows_recovery(self):
+    def test_only_a_turn_with_a_right_list_and_a_new_note_shows_recovery(self):
         self.lose()
-        self.loss.set_result(self.now + 0.005)
-        for replies, is_losing in ((([], ADDED), True), ((None, [], ADDED), True), (([],), True), (([], ADDED), False)):
+        self.loss.set_result(self.now)
+        for replies, is_losing in (((None, [], ADDED), True), (([],), True), (([], ADDED), False)):
             listed = list(self.notes.database.rows)
             self.turn(*(listed if reply == [] else reply for reply in replies))
             self.assertEqual(self.notes.is_losing(), is_losing, replies)
@@ -133,19 +135,33 @@ class NotesTest(unittest.TestCase):
         self.assertFalse(self.is_right_list([]))
         self.assertTrue(self.is_right_list([text]))
 
+    def test_a_loss_that_ends_as_a_turn_begins_is_over_only_in_the_next(self):
+        text = self.lose(stored=[0])
+        ends_now = iter([False])
+        with mock.patch.object(self.loss, "done", lambda: next(ends_now, True)):
+            self.loss.set_result(self.now)
+            self.turn([], ADDED)
+            self.assertTrue(self.notes.is_losing())
+            self.assertFalse(self.is_right_list([]))
+            self.notes.lists = []
+            self.turn(list(self.notes.kept), ADDED)
+        self.assertIn(text, self.notes.kept)
+        self.assertFalse(self.notes.is_losing())
+
     def test_the_time_to_read_the_table_is_not_the_servers(self):
         self.lose()
         self.loss.set_result(self.now)
-        self.now += 0.01
-        self.notes.begin_turn()
-        settle = self.notes.settle
+        ask = self.notes.database.ask
 
-        def settle_slowly():
+        def ask_slowly(statement):
             self.now += 5
-            settle()
+            return ask(statement)
 
-        self.notes.settle = settle_slowly
-        self.turn([], ADDED, passed=soak.SECONDS_TO_RECOVER - 1)
+        with mock.patch.object(self.notes.database, "ask", ask_slowly):
+            self.turn([], None, passed=4)
+            self.turn([], None, passed=4)
+            self.assertTrue(self.notes.is_losing())
+            self.turn([], ADDED, passed=1)
         self.assertFalse(self.notes.is_losing())
 
     def test_a_note_that_was_refused_and_is_not_in_the_table_may_not_be_listed(self):
@@ -176,6 +192,20 @@ class NotesTest(unittest.TestCase):
         self.lose()
         with self.assertRaisesRegex(soak.Failure, "lost 1 times instead of 2"):
             self.notes.end(losses=2)
+
+
+class MainTest(unittest.TestCase):
+    def test_a_failure_shows_what_the_database_logged(self):
+        said, server = io.StringIO(), mock.Mock()
+        with mock.patch.multiple(soak, soak=mock.Mock(side_effect=soak.Failure("made up")), Server=mock.Mock(return_value=server)):
+            with mock.patch.object(soak, "Postgres") as postgres, mock.patch.object(soak.sys, "argv", ["soak.py", "--notes"]):
+                database = postgres.return_value
+                database.port = 1
+                database.last_logged.side_effect = lambda _: self.assertFalse(database.remove.called) or "it stood still"
+                with contextlib.redirect_stdout(said):
+                    self.assertEqual(soak.main(), 1)
+        self.assertRegex(said.getvalue(), r"(?s)made up.*it stood still")
+        database.remove.assert_called_once()
 
 
 def dated(seconds):
@@ -211,8 +241,15 @@ class DateTest(unittest.TestCase):
         with ours, theirs, mock.patch.object(client.socket, "create_connection", return_value=ours):
             with mock.patch.object(ours.__class__, "setsockopt", create=True):
                 connection = client.Connection(0)
-            theirs.sendall("HTTP/1.1 204 No Content\r\nDate:\t {} \t\r\n\r\n".format(dated(time.time())).encode())
-            self.assertEqual(connection.response(), ADDED)
+            for after in ("", "Connection: keep-alive\r\n"):
+                reply = "HTTP/1.1 204 No Content\r\nDate:\t {{}} \t\r\n{}\r\n".format(after)
+                now = dated(time.time())
+                theirs.sendall(reply.format(now).encode())
+                self.assertEqual((connection.response(), connection.date), (ADDED, now))
+                theirs.sendall(reply.format(dated(time.time() - 60)).encode())
+                with self.assertRaises(client.BadResponse):
+                    connection.response()
+                connection.received.clear()
 
 
 if __name__ == "__main__":

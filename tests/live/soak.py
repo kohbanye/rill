@@ -113,6 +113,9 @@ class Echo:
     def end_turn(self):
         pass
 
+    def last_logged(self):
+        return ""
+
     def lose_database(self, is_restart):
         pass
 
@@ -172,14 +175,14 @@ class Notes:
             try:
                 with ThreadPoolExecutor(1) as self.other:
                     yield server
-            except (Failure, BadResponse, OSError):
-                print("The database logged at last:\n" + self.database.last_logged(20000), file=sys.stderr, flush=True)
-                raise
             finally:
                 server.stop()
         finally:
             self.held.close()
             self.database.remove()
+
+    def last_logged(self):
+        return "\nThe database logged at last:\n" + self.database.last_logged(20000)
 
     def lose_database(self, is_restart):
         """Has the database leave the server in a second or so."""
@@ -189,9 +192,9 @@ class Notes:
         return self.leaves_at is not None
 
     def begin_turn(self):
-        if self.unsure and self.loss and self.loss.done():
+        self.is_after_loss = self.loss is not None and self.loss.done()
+        if self.is_after_loss and self.unsure:
             self.settle()
-        self.turn_began = time.monotonic()
 
     def prepare_loss(self):
         """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again."""
@@ -202,6 +205,7 @@ class Notes:
     def all_have_asked(self):
         if self.is_lost and not self.loss:
             self.losses += 1
+            self.settling = 0
             self.loss = self.other.submit(self.leave)
 
     def leave(self):
@@ -237,9 +241,9 @@ class Notes:
         """Ends the time in which any request may be refused with the first turn that began after the loss, in which a note was added
         and no list was refused."""
         came_back = self.loss.result()
-        if turn_ended > came_back + SECONDS_TO_RECOVER:
+        if turn_ended - self.settling > came_back + SECONDS_TO_RECOVER:
             raise Failure("not all is served again within {} s after the database came back".format(SECONDS_TO_RECOVER))
-        if self.turn_began > came_back and self.lists and self.was_added and not self.was_refused:
+        if self.is_after_loss and self.lists and self.was_added and not self.was_refused:
             self.is_lost, self.loss, self.leaves_at = False, None, None
 
     def requests(self):
@@ -326,8 +330,11 @@ class Notes:
         return set(texts)
 
     def settle(self):
-        """Once the sessions have ended, the table says which of the refused notes were added. All later lists must have those."""
+        """Once the sessions have ended, the table says which of the refused notes were added. All later lists must have those. The time
+        that this takes is not the server's."""
+        began = time.monotonic()
         self.kept, self.unsure = self.table("SELECT text FROM note"), set()
+        self.settling += time.monotonic() - began
 
     def empty(self):
         self.table("DELETE FROM note RETURNING text")
@@ -621,7 +628,7 @@ def main():
                 raise Failure("the server ended")
         except (Failure, OSError, BadResponse) as error:
             state = "" if server.is_running() else ", and the server has ended"
-            print("seed {}, after {} requests: {!r}{}".format(arguments.seed, load.asked, error, state))
+            print("seed {}, after {} requests: {!r}{}{}".format(arguments.seed, load.asked, error, state, load.last_logged()))
             return 1
     print("seed {}: {}, {}, {}".format(arguments.seed, load, times, dates))
     return 0
