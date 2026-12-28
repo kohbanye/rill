@@ -17,11 +17,12 @@ A change of a specification is compatible if whoever relied on the old statement
 
 | Changed | Compatible if |
 |---|---|
-| The contract of a function that applications call | whoever met the old `requires` meets the new one, and then the new `ensures` and `always` say at least what the old ones said: `old_requires → new_requires × (new_ensures → old_ensures)` |
+| The contract of a function that applications call | whoever met the old `requires` meets the new one, and then the new `ensures` says at least what the old one said: `old_requires → new_requires × (new_ensures → old_ensures)` |
+| What else a contract promises, such as `always`, `canceled`, `total_if` and `panics_only_if`, or a crate for all its functions, such as `#![total]` | for whoever met the old `requires`, it still holds wherever it held before. So a function ends and does not panic in each case in which it did before, and what held at each moment, or of a future that is dropped, still does |
 | A lemma | the same holds of its premises and its conclusion |
-| A clause of a trait's method that applications both call and implement | the new clause is equivalent to the old one. A stronger `requires` or a weaker `ensures` breaks those who call the method, and a weaker `requires` or a stronger `ensures` those who implement it |
+| A clause of a trait's method that applications both call and implement | the new clause is equivalent to the old one. A stronger `requires` or a weaker `ensures` breaks those who call the method, and a weaker `requires` or a stronger `ensures` those who implement it. The clauses of the second row count here as well |
 | A definition | the changes of all statements of Rill that use it are compatible. If applications are meant to use it in statements of their own, they can do so in either direction, so the new one has to be equivalent to the old one |
-| Something new | nothing that exists changes by it, as with a new function, lemma or definition. A new constructor, a new field or a new member of a trait changes what exists. Such a member is compatible only if it has a default with which each implementation of before still holds |
+| Something new | nothing that exists changes by it, as with a new function, lemma or definition. A new constructor, a new field or a new member of a trait changes what exists. Such a member is compatible only if it has a default with which each implementation of before still holds, and with which generic functions still promise what they did |
 
 Any other change is breaking, such as removing or renaming a definition. Then the first number of the specifications goes up, and so does that of the API, since the proofs of applications cite contracts. The API can also break while the specifications don't, for instance when only a function's name changes.
 
@@ -31,7 +32,7 @@ Compatible is said of statements, not of proofs. A proof that unfolds a definiti
 
 ## The lemma
 
-A compatible change of a statement keeps the old one, as it was in the last release, in `lemmas/` of its package, together with a lemma of the form above. The file is named after the release, such as `Since_1_0.antt`. Such a lemma is about definitions, and a function could stop using them. So for a function's contract, a crate in `tests/` has a caller with the old contract that does nothing but call the function. Something that is only added needs neither.
+A compatible change of a statement keeps the old one, as it was in the last release, in `lemmas/` of its package, together with a lemma of the form above, for each clause that changed. The file is named after the release, such as `Since_1_0.antt`. Such a lemma is about definitions, and a function could stop using them. So for a function's contract, a crate in `tests/` has a caller with the whole old contract, also with what no lemma can say, such as that the function ends. The caller does nothing but call the function. Something that is only added needs neither.
 
 [`tests/pauses`](../tests/pauses) is a made example. The function there first promised a pause of 60 seconds at most, after fewer than 10 failures. Now it promises 30 at most, after any number. `lemmas/Since_1_0.antt` has the first contract, and proves that today's keeps it. [`tests/pauses_caller`](../tests/pauses_caller) is the caller. The build fails if the definitions promise less than the first contract, and also if the contract of `pause` does.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests what `tools/rill` does with files and with the answers of Bazel, for which a small script stands in here.
 
-@req REQ-DX-003, REQ-DX-005, REQ-VER-010
+@req REQ-DX-003, REQ-DX-005, REQ-NFR-009, REQ-VER-010
 """
 
 import contextlib
@@ -676,6 +676,20 @@ class ReleaseTest(ToolTest):
         self.commit(self.root)
         self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
         self.assertNothingLeft()
+
+    def test_names_only_a_version_of_two_numbers(self):
+        for version, is_one in (("0.0", True), ("1.10", True), ("", False), ("1", False), ("1.2.3", False), ("v1.2", False), ("01.2", False), ("1.2\n", False), (1.10, False), (None, False)):
+            with self.subTest(version):
+                (self.root / "specification-version.json").write_text(json.dumps({"specifications": version}))
+                self.commit(self.root)
+                done = self.rill("release", "shop", self.output, "--rehearsal")
+                if is_one:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("rill_specifications=" + version, (self.output / "build-info.txt").read_text().splitlines())
+                    shutil.rmtree(self.output)
+                else:
+                    self.assertRefused(done, "needs `specifications` as a text of two numbers")
+                    self.assertNothingLeft()
 
     def test_refuses_a_program_that_was_replaced_after_its_build(self):
         (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + "\n\nhere, collect_it = Path(__file__).parents[2], collect\n\n\ndef collect(output, log, kind, verdicts, *more):\n    next(iter(verdicts.values())).write_text(\"another\")\n    collect_it(output, log, kind, verdicts, *more)\n")

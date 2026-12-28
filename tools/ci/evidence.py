@@ -7,6 +7,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -74,7 +75,10 @@ def rattle(home, root=ROOT):
 
 def specifications(root=ROOT):
     """The version of Rill's specifications in this checkout of Rill."""
-    return {"rill_specifications": json.loads((root / "specification-version.json").read_text(encoding="utf-8"))["specifications"]}
+    version = json.loads((root / "specification-version.json").read_text(encoding="utf-8")).get("specifications")
+    if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
+        raise ValueError("specification-version.json needs `specifications` as a text of two numbers, such as \"1.2\", and has {!r}".format(version))
+    return {"rill_specifications": version}
 
 
 def main():
@@ -84,6 +88,7 @@ def main():
     try:
         # Before any query, which could put another one there than the build had.
         compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
+        version = specifications()
     except ValueError as reason:
         sys.exit("::error::{}".format(reason))
     if not said("git", "ls-files", "MODULE.bazel.lock"):
@@ -100,7 +105,7 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **specifications(), **compiler}
+    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **version, **compiler}
     collect(output, build_log, kind, verdicts, about)
 
 
