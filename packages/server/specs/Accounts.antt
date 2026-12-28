@@ -3,28 +3,34 @@ from Rattle.rill_server.specs.Consulting use
   Caller, Consults, NoneInLine, Rules, Spare, Trials, asks_on, count_in_line, count_opening, has_closed, has_open, has_ready, in_line,
   is_asking, is_hopeful, opens, rests
 from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
-from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, clock_answer, longest_wait, reads_clock
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, clock_answer, is_empty, longest_wait, reads_clock, stopping_on
 from Rattle.rill_server.specs.Tending use
   IsCutShort, IsGivenUp, Tended, is_entrance_tended, is_silent, is_tended, just_posed, may_arm, may_listen, may_send, silence_left,
   tended_since
 from Rattle.rill_server.specs.Underway use Entrance, turned_away
 from native.Bool use eqb, ltb
+from RattleGuarantees.Calls use is_named
 from Rattle.rill_db.specs.Inquiry use is_sending
 from Rattle.rill_db.specs.Opening use is_speaking, is_working
-from Rattle.rill_http.specs.Connection use Answered, PlacedReplies, Request, continue_response, dated_reply
+from Rattle.rill_http.specs.Connection use Answered, Converses, PlacedReplies, Request, continue_response, dated_reply
 from Rattle.rill_http.specs.Date use Time
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
 from Rattle.rill_http.specs.Interleaving use Finished
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
-from Rattle.rill_server.specs.Asides use AsidesOf
+from Rattle.rill_server.specs.Asides use AsidesOf, stop_signals, watching_signals
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.specs.Loop use Peer, Permits, Stage, asking, closing, is_late, next, peer_at, serving, waits
+from Rattle.rill_server.specs.Loop use
+  Comes_to, HasHeard, HasTime, Peer, Permits, Stage, about, asking, closing, is_descriptor, is_late, is_leaving, is_over, is_stage_leaving, next, parts, peer_at, serving, takes_leave, times_of, waits, writes_some
+from Rattle.rill_server.specs.Conversations use on
 from Rattle.rill_server.types use link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_spec.specs.Descriptors use GivesNew
 from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.std.specs.System.Signals use IsSubscribing, Subscribes
+from RattleIntegers.Integer use pos
 from native.List use drop, length
-from std.List use [], List, ◌∷◌
+from std.List use [], List, ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
 
@@ -32,14 +38,16 @@ from std.Path use ◌≡◌
 pub record Served : Type 0 where
   pub accepted_at : ℕ
   pub turn : Turn
+  -- The server closes the connection after it, since it was told to stop.
+  pub is_last : Bool
 
 -- @req REQ-WEB-008
 -- The only reply that a request may get is the one that the application served it with, as it was dated then.
 abbrev pub from_served : List Served → (accepted_at : ℕ) → PlacedReplies
-from_served [] _ _ _ _ = ⊥
-from_served (served ∷ later) accepted_at start request reply =
-  (served ≡ record { accepted_at = accepted_at; turn = record { start = start; request = request; reply = reply } })
-    ⊎ from_served later accepted_at start request reply
+from_served [] _ _ _ _ _ = ⊥
+from_served (served ∷ later) accepted_at start request reply is_last =
+  (served ≡ record { accepted_at = accepted_at; turn = record { start = start; request = request; reply = reply }; is_last = is_last })
+    ⊎ from_served later accepted_at start request reply is_last
 
 -- Every request served so far on the connection accepted at call `accepted_at` starts before byte `start` of its input.
 abbrev pub ServedBelow : List Served → (accepted_at start : ℕ) → Type 0
@@ -100,6 +108,7 @@ Waiting_ones = List (Caller Place)
 pub record Done : Type 0 where
   pub place : Place
   pub time : Time
+  pub is_last : Bool
 
 abbrev pub Finished_ones : Type 0
 Finished_ones = List (Finished Done Question Told)
@@ -111,7 +120,8 @@ served_of [] = []
 served_of (one ∷ rest) =
   record {
     accepted_at = one.place.place.accepted_at;
-    turn = record { start = one.place.place.start; request = one.request; reply = dated_reply one.place.time one.reply }
+    turn = record { start = one.place.place.start; request = one.request; reply = dated_reply one.place.time one.reply };
+    is_last = one.place.is_last
   }
     ∷ served_of rest
 
@@ -337,10 +347,11 @@ links_among (opens _ entrance ∷ rest) = turned_away entrance ∷ links_among r
 abbrev pub service_from : Config → Tasks → Finished_ones → Service
 service_from config tasks finished = record { config = config; replies = λ accepted_at _ _. from_served (served_of finished) accepted_at; asks = false; tasks = tasks }
 
--- The application may take long, so the server reads the clock after it and before it waits.
-abbrev pub IsAwake : Stage → Type 0
-IsAwake (serving server) = server.now ≡ None
-IsAwake _ = ⊥
+-- The application may take long, so the server reads the clock after it and before it waits. It does nothing more once the server's time is up, and a signal
+-- that a wait has reported is read before it goes on.
+abbrev pub IsAwake : Config → Stage → Type 0
+IsAwake config (serving server) = (server.now ≡ None) × HasHeard config server × HasTime server.leaving
+IsAwake _ _ = ⊥
 
 abbrev pub time_at : Stage → Time
 time_at (serving server) = server.time
@@ -350,12 +361,52 @@ abbrev pub IsServing : Stage → Type 0
 IsServing (serving _) = ⊤
 IsServing _ = ⊥
 
-abbrev pub IsStopping : Stage → Type 0
-IsStopping (closing (_ ∷ _)) = ⊤
-IsStopping _ = ⊥
+-- The server lets go of the requests that wait: it can't go on, or its time is up.
+abbrev pub IsStopping : Config → Stage → Type 0
+IsStopping config (serving server) = (server.now ≡ None) × HasHeard config server × (is_over server ≡ true)
+IsStopping _ (closing (_ ∷ _)) = ⊤
+IsStopping _ _ = ⊥
+
+-- @req REQ-RT-013
+-- A server that is told to stop may also let go of a connection that is not open yet, as soon as no request waits. It couldn't leave otherwise.
+abbrev pub MayAbandon : Config → Waiting_ones → Stage → Type 0
+MayAbandon config callers stage =
+  IsStopping config stage
+    ⊎ elim stage as (λ _. Type 0) [
+        serving server ↦ (callers ≡ []) × (is_leaving server ≡ true) × (server.now ≡ None) × HasHeard config server
+      | _ ↦ ⊥
+      ]
+
+-- With this call the server begins to close all that it still has, or closes epoll once it has left in order. No request waits then.
+abbrev pub Ends_with : Stage → Exchange → Type 0
+Ends_with (serving server) call = takes_leave server call ≡ true
+Ends_with (closing (_ ∷ _)) _ = ⊤
+Ends_with _ _ = ⊥
+
+-- `written` has all that there is to say for what the client sent, or all replies up to a request that has none, and perhaps a `100 Continue` for
+-- that one. The server may not have turned to what comes after the replies yet, since it had too much to send. Then it is enough to write the replies,
+-- with all that it tried to write before. How much it had to send is not asked. So a server may also leave out a refusal or a `100 Continue` that it
+-- has made after a reply and not tried to write yet. This one writes them too.
+abbrev pub Has_all_made : Config → List Served → Peer → (written : Bytes) → Type 0
+Has_all_made config served peer written =
+  ((closes : Bool) × Converses config.limits config.body_limits (from_served served peer.accepted_at) (times_of peer) peer.input written closes)
+    ⊎ ((start : ℕ) × (((request : Request) × Begins config.limits config.body_limits peer.input start request)
+        ⊎ ((more : Bytes) × (is_empty (peer.unsent ++ more) ≡ false) × (written ≡ peer.output ++ peer.unsent ++ more))) × (replied : Bytes) × ServedBelow served peer.accepted_at start
+      × Answered config.limits config.body_limits (from_served served peer.accepted_at) peer.input start replied
+      × ((written ≡ replied) ⊎ (written ≡ replied ++ continue_response)))
+
+-- @req REQ-RT-013
+-- Once the server's time is up, what it writes to a client is all that it has made, and it closes the connection only once it has tried that, or has
+-- nothing left. A connection on which it has shut down writing before says nothing more. The client may get no reply to its open request then, as from a server that is gone.
+abbrev pub SaysAll : Config → List Served → Stage → Exchange → Type 0
+SaysAll config served (serving server) call =
+  is_over server ≡ true → (peer : Peer) → peer_at server (about call) ≡ Some peer → peer.farewell ≡ None → peer.has_written ≡ false → peer.is_parting ≡ false
+    → ((bytes : Bytes) → writes_some call ≡ true → call.request.sent ≡ [ bytes ] → Has_all_made config served peer (peer.output ++ bytes))
+      × (parts (about call) call || is_named "close" call.request.name && not peer.is_spent ≡ true → Has_all_made config served peer peer.output)
+SaysAll _ _ _ _ = ⊤
 
 -- @req REQ-HTTP-006, REQ-WEB-008, REQ-HTTP-026
--- The request is the next of a connection that has none waiting, so no request is given to the application twice.
+-- The request is the next of a connection that has none waiting, so no request is given to the application twice. On a connection on which a reply was the last one, there is no next request.
 abbrev pub IsNextOn : Config → Waiting_ones → Finished_ones → Stage → Place → Request → Type 0
 IsNextOn config callers finished (serving server) place request =
   (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
@@ -370,10 +421,10 @@ rules_of config links = record {
     (next config (length calls) stage call ≡ Some later)
       × ((seen : Views) × AreTrue (poller_of stage) calls seen × Permits (service_from config (tasks_of calls seen callers free trials) finished) stage call
         × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended links calls seen stage callers free trials))
-      × (links ≡ [] → callers ≡ []) × (IsStopping stage → (callers ≡ []) × AllRest free);
+      × (links ≡ [] → callers ≡ []) × (Ends_with stage call → (callers ≡ []) × AllRest free) × SaysAll config (served_of finished) stage call;
   MayBegin = λ callers finished stage place request. IsNextOn config callers finished stage place request × (links ≡ [] → callers ≡ []);
-  MayAct = IsAwake;
-  done_at = λ stage place. record { place = place; time = time_at stage };
+  MayAct = IsAwake config;
+  done_at = λ stage place. record { place = place; time = time_at stage; is_last = is_stage_leaving stage };
   MayListen = λ calls stage asked_at open_one. GivesNew calls → may_listen (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MaySend = λ calls stage asked_at open_one. GivesNew calls → may_send (tended (poller_of stage) calls asked_at open_one) ≡ true;
   MayGiveUp = λ calls stage asked_at open_one reason. GivesNew calls → IsGivenUp (is_sending open_one.inquiry) (tended (poller_of stage) calls asked_at open_one) reason;
@@ -390,7 +441,8 @@ rules_of config links = record {
   has_waited = λ stage call. waits (poller_of stage) call;
   MayPose = MayPose;
   HasLeft = HasLeft;
-  IsStopping = IsStopping;
+  IsStopping = IsStopping config;
+  MayAbandon = MayAbandon config;
   Confined = AsidesOf config.database;
   midway = asking;
 }
@@ -413,7 +465,56 @@ abbrev pub Accounted : {Kept : Type 0} → Config → Dealings Kept → (start :
 Accounted config acts start before calls first last stage =
   (callers : Waiting_ones) × (finished : Finished_ones) × Runs config acts start before first callers finished last calls stage
 
+-- @req REQ-IO-006, REQ-RT-013
+-- The server takes over signals that the program has blocked and has at `handed`: it closes that descriptor, and then makes `asked` for one of its own. A blocked
+-- signal stays pending until it is read, so one that comes in between is not lost (signalfd(2)). The number of its own descriptor is the call's result, while
+-- nothing would show that a number which the program hands over is the one at which the signals are.
+abbrev pub TakesOver : (handed : ℕ) → (before after : List Exchange) → (asked : Exchange) → Type 0
+TakesOver handed before after asked =
+  (closed : List Exchange) × Appends (request "close" [ handed ] []) before closed × (it : Appends watching_signals closed after) × (it.call ≡ asked)
+
+-- It closes its own descriptor whichever way it ended, and what that call gives changes nothing.
+abbrev pub GivesUp : (signals : ℕ) → (before after : List Exchange) → Type 0
+GivesUp signals before after = Appends (request "close" [ signals ] []) before after
+
+-- What a server that may be told to stop says of itself, and what it gives back.
+abbrev pub Serves_until_stopped : {Kept : Type 0} → Config → (handed time : ℕ) → Dealings Kept → (start : Stage) → (before calls : List Exchange)
+  → (first last : Kept) → (status : ℕ) → Type 0
+Serves_until_stopped config handed time acts start before calls first last status =
+  ((signals : ℕ) × (taken : List Exchange) × (asked : Exchange) × TakesOver handed before taken asked × (asked.result ≡ pos signals)
+    × (stage : Stage) × (served : List Exchange) × Accounted (stopping_on signals time config) acts start taken served first last stage × Comes_to status stage
+    × GivesUp signals served calls)
+    ⊎ ((asked : Exchange) × TakesOver handed before calls asked × ((signals : ℕ) → asked.result ≡ pos signals → is_descriptor signals ≡ false) × (last ≡ first) × (status ≡ 1))
+
+-- What it has done until then.
+abbrev pub IsServing_until_stopped : {Kept : Type 0} → Config → (handed time : ℕ) → Dealings Kept → (start : Stage) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsServing_until_stopped {Kept} config handed time acts start before calls first =
+  Appends (request "close" [ handed ] []) before calls
+    ⊎ (((asked : Exchange) × TakesOver handed before calls asked)
+    ⊎ ((signals : ℕ) × (taken : List Exchange) × (asked : Exchange) × TakesOver handed before taken asked × (asked.result ≡ pos signals)
+      × (last : Kept) × (stage : Stage) × (served : List Exchange) × Accounted (stopping_on signals time config) acts start taken served first last stage
+      × ((calls ≡ served) ⊎ ((status : ℕ) × Comes_to status stage × GivesUp signals served calls))))
+
+-- Without a call the standard library refuses to subscribe, since the program has started a thread before. Nothing here shows whether it had, so that has a
+-- status of its own, which differs from the 2 of a wrong setting too. After 1 there is always a call that failed.
+abbrev pub unsubscribed : (error : ℕ) → ℕ
+unsubscribed error = cond (eqb error 0) 3 1
+
+-- What a program says of itself that these signals may stop. Before anything else, it has the kernel keep both for a descriptor of its own, which its
+-- server takes over.
+abbrev pub Runs_until_stopped : {Kept : Type 0} → Config → (time : ℕ) → Dealings Kept → (start : Stage) → (before calls : List Exchange) → (first last : Kept)
+  → (status : ℕ) → Type 0
+Runs_until_stopped config time acts start before calls first last status =
+  ((handed : ℕ) × (asked : List Exchange) × Subscribes stop_signals before asked (Ok handed) × Serves_until_stopped config handed time acts start asked calls first last status)
+    ⊎ ((error : ℕ) × Subscribes stop_signals before calls (Err error) × (last ≡ first) × (status ≡ unsubscribed error))
+
+-- What it has done until then.
+abbrev pub IsRunning_until_stopped : {Kept : Type 0} → Config → (time : ℕ) → Dealings Kept → (start : Stage) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsRunning_until_stopped config time acts start before calls first =
+  IsSubscribing stop_signals before calls
+    ⊎ ((handed : ℕ) × (asked : List Exchange) × Subscribes stop_signals before asked (Ok handed) × IsServing_until_stopped config handed time acts start asked calls first)
+
 -- The turns taken on the connection that was accepted at call `accepted_at`.
-abbrev pub served_on : (accepted_at : ℕ) → List Turn → List Served
-served_on _ [] = []
-served_on accepted_at (turn ∷ later) = record { accepted_at = accepted_at; turn = turn } ∷ served_on accepted_at later
+abbrev pub served_on : (are_last : Bool) → (accepted_at : ℕ) → List Turn → List Served
+served_on _ _ [] = []
+served_on are_last accepted_at (turn ∷ later) = record { accepted_at = accepted_at; turn = turn; is_last = are_last } ∷ served_on are_last accepted_at later

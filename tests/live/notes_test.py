@@ -381,9 +381,9 @@ class NotesTest(unittest.TestCase):
             self.assertCountEqual(self.kept(), adding)
 
     def test_refuses_to_start_with_more_connections_than_places(self):
-        with self.assertRaisesRegex(RuntimeError, "status 2"), self.serving(DB_CONNECTIONS=995):
+        with self.assertRaisesRegex(RuntimeError, "status 2"), self.serving(DB_CONNECTIONS=994):
             pass
-        with self.serving(DB_CONNECTIONS=994) as server, server.connect() as connection:
+        with self.serving(DB_CONNECTIONS=993) as server, server.connect() as connection:
             self.assert_lists(connection, [])
 
     def test_finishes_a_request_whose_client_has_left(self):

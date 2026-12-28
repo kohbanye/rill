@@ -23,7 +23,7 @@ import time
 import unittest
 from pathlib import Path
 
-from client import PATIENCE, ROOT, Server, is_date, uninterrupted
+from client import PATIENCE, ROOT, CleansUp, Server, is_date, uninterrupted
 
 CONFIGURED = ROOT / "bazel-bin/examples/configured/configured"
 GUIDE = ROOT / "docs/deployment.md"
@@ -82,20 +82,6 @@ def answers_hello(port):
     except (OSError, http.client.HTTPException):
         return False
     return (status, body) == (200, HELLO)
-
-
-class CleansUp(unittest.TestCase):
-    """Cleans up after an interrupted test too, which unittest itself doesn't."""
-
-    def run(self, result=None):
-        try:
-            return super().run(result)
-        finally:
-            self.doCleanups()
-
-    def doCleanups(self):
-        with uninterrupted():
-            return super().doCleanups()
 
 
 @unittest.skipUnless(shutil.which("nginx") or AS_ROOT in sys.argv, "there is no nginx")
@@ -263,6 +249,18 @@ class UnderSystemd(CleansUp):
         self.assertEqual(sudo("readlink", process / "fd/2"), sudo("readlink", process / "fd/1"))
         self.assertRegex(sudo("cat", process / "limits"), r"Max open files +4096 +4096 ")
         self.assertEqual(self.state("MemoryMax"), str(1 << 30))
+
+    def test_stops_in_order(self):
+        """systemd may forget how a unit ended as soon as it has stopped (systemd.unit(5)), so the unit writes it down itself.
+        @req REQ-RT-013, REQ-IO-006"""
+        extra, ended = SYSTEM / (self.name + ".service.d"), Path("/run", self.name + ".ended")
+        self.addCleanup(sudo, "rm", "-rf", extra, ended)
+        sudo("mkdir", "-p", extra)
+        sudo("tee", extra / "ended.conf", input="[Service]\nExecStopPost=+/bin/sh -c 'echo $$EXIT_CODE $$EXIT_STATUS > {}'\n".format(ended))
+        self.start(self.port)
+        wait_until(lambda: answers_hello(self.port), "an answer")
+        sudo("systemctl", "stop", self.name)
+        self.assertEqual(sudo("cat", ended), "exited 0\n")
 
     def test_shares_a_port_between_processes(self):
         """@req REQ-RT-002"""

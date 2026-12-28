@@ -65,6 +65,8 @@ TAKEN = set(
     " record refl renaming rewrite rw sym then types variable with".split()
 )
 GRACE = 5
+DEFAULT_STOP_SECONDS = 20
+LONGEST_TIME = 2**31 - 1
 SYSTEM = {Path("/usr"), Path("/etc")}
 JDK_OF_THE_SYSTEM = "local_jdk"
 RATTLE = "third_party/rattle"
@@ -463,21 +465,40 @@ def copied(source, whole, *targets):
         whole.append(True)
 
 
-def finished(command, stopped, log=None):
-    """The status of a command, once it has ended or a signal has come to stop it. Then nothing that it has started goes on,
-    but for what has made a session of its own, as the server of Bazel does. What it says also goes to the log, if there is one."""
+def time_to_stop():
+    """How long an application may take to stop, and then some. One that doesn't read its settings takes the default."""
+    told = os.environ.get("RILL_STOP_SECONDS", "")
+    seconds = int(told) if re.fullmatch("[0-9]{1,19}", told) else 0
+    return GRACE + (max(seconds, DEFAULT_STOP_SECONDS) if seconds <= LONGEST_TIME else DEFAULT_STOP_SECONDS)
+
+
+def has_ended(process):
+    """Whether it has, without a wait for it, so no other session can get its number."""
+    return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+
+
+def finished(command, stopped, log=None, grace=GRACE):
+    """The status of a command, once it has ended or a signal has come to stop it, and one that comes after that is passed on too.
+    Then nothing that it has started goes on, but for what has made a session of its own, as the server of Bazel does. What it
+    says also goes to the log, if there is one."""
     piped, whole = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if log else {}, []
     process = subprocess.Popen(command, start_new_session=True, **piped)
     if log:
         copier = threading.Thread(target=copied, args=(process.stdout, whole, sys.stderr.buffer, log), daemon=True)
         copier.start()
-    # Nothing waits for the process before the end, so no other session can get its number.
-    while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) and not stopped:
+    while not has_ended(process) and not stopped:
         time.sleep(PAUSE)
-    until = time.monotonic() + GRACE
+    until = time.monotonic() + grace
     tell(process.pid, signal.SIGTERM)
+    passed_on, is_over = 1, False
     # Twice, since one that ends during the first look may have started another that this look misses.
     while any(tell(process.pid, signal.SIGKILL if time.monotonic() > until else 0) for _ in range(2)):
+        if not is_over and has_ended(process):
+            until, is_over = min(until, time.monotonic() + GRACE), True
+        if len(stopped) > passed_on:
+            # Two equal signals count as one until the first is read.
+            tell(process.pid, signal.SIGINT)
+            passed_on, until = len(stopped), min(until, time.monotonic() + GRACE)
         time.sleep(PAUSE)
     if log:
         copier.join(GRACE)
@@ -507,7 +528,7 @@ def run(name, arguments):
             print("NOTHING IS PROVED about this program, not even that it is safe with memory, so don't deploy it."
                   " `{} verify {}` builds another one, with proofs, and says where it is.".format(TOOL, name), file=sys.stderr)
             try:
-                status = finished([program, *arguments], stopped)
+                status = finished([program, *arguments], stopped, grace=time_to_stop())
             except PermissionError:
                 raise Refused("{} may not run programs: set TMPDIR to a folder that may".format(place)) from None
     if stopped:

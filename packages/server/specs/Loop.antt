@@ -1,5 +1,11 @@
 -- @req REQ-APP-002, REQ-HTTP-019, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025, REQ-HTTP-026, REQ-IO-001, REQ-IO-002, REQ-IO-004
 -- A server that serves many connections in one loop: where it stands, which calls it may make there, and where each takes it.
+--
+-- A server that signals may stop (`config.stops`) accepts nobody once it is told to. A connection then has an open request if the server has read some
+-- byte of one that it has not answered. It is the first such one: one that waits for the database, or one of which the server has only a part, whose
+-- client has its usual time to send the rest. It is answered with `Connection: close`, by which the client knows that nothing it sent after it was
+-- acted on (RFC 9112 §9.6). A connection without one is closed once its replies are sent. The server ends once all connections are closed and no work
+-- is under way, or its time is up. For a server without signals, `leaving` is always `None`, and none of this applies.
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
@@ -13,7 +19,7 @@ from Rattle.rill_server.specs.Conversations use
   reads_wall_clock, timeout_answer, times_with, wall_time, waits_for_same
 from Rattle.rill_http.specs.Awaiting use awaits
 from Rattle.rill_spec.specs.Bytes use Bytes
-from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, bytes_read
 from RattleIntegers.Integer use negsuc, pos
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, replicate, set, take
@@ -69,6 +75,15 @@ fresh accepted_at time =
     is_over = false; farewell = None; readings = [ record { time = time; seen = 0 } ]; unsent = []; is_parting = false
   }
 
+-- @req REQ-RT-013
+-- The server was told to stop.
+pub record Leaving : Type 0 where
+  -- The reading of the clock from which on its time is up.
+  pub until : ℕ
+  -- Its time is up, or it was told once more. It waits and reads no longer, writes once more to each client for which it has something, and closes
+  -- all connections.
+  pub is_over : Bool
+
 pub record Server : Type 0 where
   pub listener : ℕ
   pub poller : ℕ
@@ -82,6 +97,7 @@ pub record Server : Type 0 where
   pub ready : List ℕ
   -- The server could not accept a client that may still be there, and epoll was told not to watch the listener.
   pub rests : Bool
+  pub leaving : Option Leaving
 
 pub data Stage : Type 0 where
   opening : Bytes → Stage
@@ -107,6 +123,14 @@ pub data Stage : Type 0 where
   -- The server is in the middle of turning to the database for the application. No call follows from here: it is where the log
   -- stands until that step is over.
   asking : Stage
+  -- epoll is yet to watch the signals.
+  minding : Server → Stage
+  -- A signal came. The server reads the clock next, from where its time runs.
+  hearing : Server → Stage
+  -- It closes the listener. A client that the kernel has taken for it but the server has not accepted is turned away by that.
+  shutting : Server → Stage
+  -- The server was told to stop, and has closed the clients' connections and epoll.
+  left : Stage
   -- These are yet to be closed, in this order.
   closing : List ℕ → Stage
 
@@ -119,9 +143,15 @@ open_from _ [] = []
 open_from from (None ∷ rest) = open_from (suc from) rest
 open_from from (Some _ ∷ rest) = from ∷ open_from (suc from) rest
 
+abbrev pub is_leaving : Server → Bool
+is_leaving server = elim server.leaving [ None ↦ false | Some _ ↦ true ]
+
+abbrev pub is_over : Server → Bool
+is_over server = elim server.leaving [ None ↦ false | Some leaving ↦ leaving.is_over ]
+
 -- A server that can't go on closes all that it has open.
 abbrev pub stopping : Server → Stage
-stopping server = closing (open_from 0 server.peers ++ [ server.poller, server.listener ])
+stopping server = closing (open_from 0 server.peers ++ server.poller ∷ cond (is_leaving server) [] [ server.listener ])
 
 -- ---- Time
 
@@ -184,6 +214,35 @@ woken config now (Some peer) =
 abbrev pub all_woken : Config → (now : ℕ) → List (Option Peer) → List (Option Peer)
 all_woken _ _ [] = []
 all_woken config now (peer ∷ rest) = woken config now peer ∷ all_woken config now rest
+
+-- ---- Signals
+
+abbrev pub signal_size : ℕ
+signal_size = 128
+
+abbrev pub reads_signal : Config → Exchange → Bool
+reads_signal config call =
+  elim config.stops [ None ↦ false | Some stops ↦ is_named "read" call.request.name && same call.request.arguments [ stops.signals, signal_size ] ]
+
+-- SIGINT or SIGTERM.
+abbrev pub is_stop_signal : Exchange → Bool
+is_stop_signal call = elim (bytes_read call) [ number ∷ _ ↦ eqb number 2 || eqb number 15 | [] ↦ false ]
+
+abbrev pub is_interrupted : Exchange → Bool
+is_interrupted call = elim call.result [ pos _ ↦ false | negsuc errno ↦ eqb errno 3 ]
+
+abbrev pub left_until : (until now : ℕ) → ℕ
+left_until until now = (until - now + 999999) / 1000000
+
+-- @req REQ-RT-013
+-- No wait is longer than what is left of the server's time.
+abbrev pub left_of : Option Leaving → (now : ℕ) → ℕ
+left_of None _ = longest_wait
+left_of (Some leaving) now = left_until leaving.until now
+
+abbrev pub leaving_at : (now : ℕ) → Option Leaving → Option Leaving
+leaving_at _ None = None
+leaving_at now (Some leaving) = Some (record leaving { is_over = leaving.is_over || leb leaving.until now })
 
 -- ---- One connection
 
@@ -352,30 +411,46 @@ Owes_first service peer pending =
 abbrev pub is_begun : Config → Peer → Bool
 is_begun config peer = begins (drop (awaits config.limits config.body_limits peer.input).start peer.input)
 
+-- @req REQ-HTTP-022, REQ-RT-013
+-- A server that is told to stop waits for more only from a client that has begun a request, and only while it has time.
+abbrev pub GoesOnFor : Service → Option Leaving → Peer → Type 0
+GoesOnFor _ None _ = ⊤
+GoesOnFor service (Some leaving) peer = (leaving.is_over ≡ false) × (is_begun service.config peer ≡ true)
+
+abbrev pub IsTimeUp : Option Leaving → Type 0
+IsTimeUp None = ⊥
+IsTimeUp (Some leaving) = leaving.is_over ≡ true
+
+abbrev pub HasTime : Option Leaving → Type 0
+HasTime None = ⊤
+HasTime (Some leaving) = leaving.is_over ≡ false
+
 -- @req REQ-HTTP-011, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server reads only once it has answered what it read before, so that no client waits for an answer that the server
 -- could give. It reads once before it waits again, so that a client that keeps sending does not keep it from the others; and
 -- not after it has written, since it writes once as well and could not try to send the answers to what it read.
-abbrev pub MayRead : Service → Peer → Type 0
-MayRead service peer = (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × Answered_all service peer
+-- Once it is told to stop, it reads only for an open request.
+abbrev pub MayRead : Service → Option Leaving → Peer → Type 0
+MayRead service leaving peer = GoesOnFor service leaving peer × (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × Answered_all service peer
 
 -- @req REQ-HTTP-021
 -- After it has shut down writing, the server throws away what comes, with one read before it waits again.
-abbrev pub MayDiscard : Peer → Type 0
-MayDiscard peer = (peer.is_spent ≡ false) × (peer.has_read ≡ false)
+abbrev pub MayDiscard : Option Leaving → Peer → Type 0
+MayDiscard leaving peer = HasTime leaving × (peer.is_spent ≡ false) × (peer.has_read ≡ false)
 
 -- @req REQ-HTTP-024
--- The server gives a client a 408 if its time is up while it sends a request, every one before which is answered.
-abbrev pub MayGiveUp : Service → Peer → Type 0
-MayGiveUp service peer =
-  (is_out peer ≡ true) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
+-- The server gives a client a 408 if its time is up while it sends a request, every one before which is answered. That the server's own time is up
+-- is no reason for one.
+abbrev pub MayGiveUp : Service → Option Leaving → Peer → Type 0
+MayGiveUp service leaving peer =
+  HasTime leaving × (is_out peer ≡ true) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
 
 -- The server writes once before it waits again, but for the start of a 408.
-abbrev pub MayWrite : Service → Time → Peer → (bytes : Bytes) → Type 0
-MayWrite service time peer bytes =
+abbrev pub MayWrite : Service → Option Leaving → Time → Peer → (bytes : Bytes) → Type 0
+MayWrite service leaving time peer bytes =
   (peer.is_spent ≡ false)
     × (((peer.has_written ≡ false) × (peer.farewell ≡ Some bytes))
-      ⊎ (MayGiveUp service peer × (bytes ≡ timeout_answer time))
+      ⊎ (MayGiveUp service leaving peer × (bytes ≡ timeout_answer time))
       ⊎ ((peer.has_written ≡ false) × (is_out peer ≡ false) × (peer.farewell ≡ None) × ((more : Bytes) × (bytes ≡ peer.unsent ++ more))
         × (Owes service peer bytes ⊎ Owes_first service peer bytes)))
 
@@ -388,9 +463,9 @@ Pending service peer =
 -- @req REQ-HTTP-026
 -- epoll watches for what the server waits for. So once it has written what it had, it can't wait again before it has more to
 -- write, or has answered all that it has read.
-abbrev pub Matches : Service → Peer → (writes : Bool) → Type 0
-Matches service peer true = Pending service peer
-Matches service peer false = (peer.farewell ≡ None) × Answered_all service peer
+abbrev pub Matches : Service → Option Leaving → Peer → (writes : Bool) → Type 0
+Matches service leaving peer true = HasTime leaving × Pending service peer
+Matches service leaving peer false = GoesOnFor service leaving peer × (peer.farewell ≡ None) × Answered_all service peer
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
 -- The conversation is over: the client ended its input, or a call on the connection failed; the server has said that it
@@ -403,10 +478,24 @@ IsDone service peer =
     ⊎ (peer.farewell ≡ Some [])
     ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
 
+-- @req REQ-HTTP-009, REQ-RT-013
+-- A server that is told to stop is also done with a client that has all its replies and no open request. It doesn't look whether a request has come since it
+-- last read.
+abbrev pub IsDismissed : Service → Option Leaving → Peer → Type 0
+IsDismissed _ None _ = ⊥
+IsDismissed service (Some leaving) peer =
+  (peer.farewell ≡ None) × (is_begun service.config peer ≡ false) × Answered_all service peer
+
+-- @req REQ-HTTP-021, REQ-RT-013
+-- Once the server's time is up, it closes the connection at once, if it has tried to write since it last waited, or has no 408 to write. The account says that
+-- this leaves out nothing that was made for the client.
+abbrev pub MayDrop : Option Leaving → Peer → Type 0
+MayDrop leaving peer = IsTimeUp leaving × ((peer.has_written ≡ true) ⊎ (peer.farewell ≡ None))
+
 -- @req REQ-HTTP-021
--- The server shuts down writing. If the client has ended its side, or a call failed, it closes the connection instead.
-abbrev pub MayPart : Service → Peer → Type 0
-MayPart service peer = (peer.is_spent ≡ false) × IsDone service peer
+-- The server shuts down writing. If the client has ended its side, a call failed, or the server's time is up, it closes the connection instead.
+abbrev pub MayPart : Service → Option Leaving → Peer → Type 0
+MayPart service leaving peer = (peer.is_spent ≡ false) × HasTime leaving × (IsDone service peer ⊎ IsDismissed service leaving peer)
 
 -- @req REQ-HTTP-025
 -- The client has all the responses to the requests before the one that waits for the database, and at most a `100 Continue` for that.
@@ -419,32 +508,32 @@ HasSentBefore service peer =
 
 -- @req REQ-HTTP-021
 -- What a call needs on a connection on which the server has shut down writing (RFC 9112 §9.6). It is closed once the client has ended its side, a call
--- on it has failed, or the time for that is over and the server has read once more since.
-abbrev pub PartingPermits : (poller file : ℕ) → Peer → Exchange → Type 0
-PartingPermits poller file peer call =
+-- on it has failed, or the time for that is over and the server has read once more since; and at once if the server's own time is up.
+abbrev pub PartingPermits : Option Leaving → (poller file : ℕ) → Peer → Exchange → Type 0
+PartingPermits leaving poller file peer call =
   (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
-    × (reads call ≡ true → MayDiscard peer)
+    × (reads call ≡ true → MayDiscard leaving peer)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ false)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → peer.is_spent ≡ false)
     × (mutes poller file call ≡ false)
-    × (is_named "close" call.request.name ≡ true → (peer.is_spent ≡ true) ⊎ ((peer.is_over ≡ true) × (peer.has_read ≡ true)))
+    × (is_named "close" call.request.name ≡ true → (peer.is_spent ≡ true) ⊎ ((peer.is_over ≡ true) × (peer.has_read ≡ true)) ⊎ IsTimeUp leaving)
 
 -- What a call needs before that. The server waits for room to write only once it has tried to write. It closes a connection without more only if the
--- client has ended its side, or a call on it has failed.
-abbrev pub TalkingPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
-TalkingPermits service time poller file peer call =
+-- client has ended its side, a call on it has failed, or the server's time is up.
+abbrev pub TalkingPermits : Service → Option Leaving → Time → (poller file : ℕ) → Peer → Exchange → Type 0
+TalkingPermits service leaving time poller file peer call =
   (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
-    × (reads call ≡ true → MayRead service peer)
-    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service time peer bytes)
-    × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
-    × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
-    × (mutes poller file call ≡ true → (peer.is_spent ≡ false) × HasSentBefore service peer)
-    × (parts file call ≡ true → MayPart service peer)
-    × (is_named "close" call.request.name ≡ true → peer.is_spent ≡ true)
+    × (reads call ≡ true → MayRead service leaving peer)
+    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service leaving time peer bytes)
+    × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service leaving peer true)
+    × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service leaving peer false)
+    × (mutes poller file call ≡ true → HasTime leaving × (peer.is_spent ≡ false) × HasSentBefore service peer)
+    × (parts file call ≡ true → MayPart service leaving peer)
+    × (is_named "close" call.request.name ≡ true → (peer.is_spent ≡ true) ⊎ MayDrop leaving peer)
 
 -- What a call on the connection needs, besides `peer_next`.
-abbrev pub PeerPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
-PeerPermits service time poller file peer call = cond peer.is_parting (PartingPermits poller file peer call) (TalkingPermits service time poller file peer call)
+abbrev pub PeerPermits : Service → Option Leaving → Time → (poller file : ℕ) → Peer → Exchange → Type 0
+PeerPermits service leaving time poller file peer call = cond peer.is_parting (PartingPermits leaving poller file peer call) (TalkingPermits service leaving time poller file peer call)
 
 -- ---- All connections
 
@@ -540,10 +629,24 @@ resting server rests = record server { rests = rests }
 abbrev pub arising : Server → Stage
 arising server = cond server.rests (resuming server) (serving server)
 
+-- A server that is told to stop looks for another signal after every wait, whatever that reported: with many connections ready, epoll may leave the signals out
+-- for several waits. Once the server's time is up, another signal has nothing more to tell.
+abbrev pub listening_on : Config → Server → Server
+listening_on config server =
+  elim config.stops [
+    None ↦ server
+  | Some stops ↦
+      let others = without server.ready stops.signals in
+      cond (is_leaving server) (record server { ready = cond (is_over server) others (stops.signals ∷ others) }) server
+  ]
+
+abbrev pub all_awake : Config → Server → (now : ℕ) → Server
+all_awake config server now = listening_on config (record server { peers = all_woken config now server.peers; leaving = leaving_at now server.leaving })
+
 abbrev pub after_waking : Config → Server → Exchange → Stage
 after_waking config server call =
   elim (clock_answer call) [
-    Ok now ↦ dating (record server { peers = all_woken config now server.peers })
+    Ok now ↦ dating (all_awake config server now)
   | Err _ ↦ stopping server
   ]
 
@@ -576,12 +679,56 @@ after_peer server file peer call =
       (without server.ready file)
   })
 
+abbrev pub is_deserted : List (Option Peer) → Bool
+is_deserted [] = true
+is_deserted (None ∷ rest) = is_deserted rest
+is_deserted (Some _ ∷ _) = false
+
+abbrev pub unheard : Config → (ready : List ℕ) → List ℕ
+unheard config ready = elim config.stops [ None ↦ ready | Some stops ↦ without ready stops.signals ]
+
+-- @req REQ-IO-006, REQ-RT-013
+-- What the server read where the signals come. It goes on until it finds none, so that two that came together both count. The second one has the same effect as if the
+-- server's time were up, and it looks for no more. A server that can't read there any more wouldn't learn that it is to stop, so it ends, as when epoll fails.
+abbrev pub after_signal : Config → Server → Exchange → Stage
+after_signal config server call =
+  let read = record server {
+    now = None; ready = cond (is_interrupted call || not (is_empty (bytes_read call))) server.ready (unheard config server.ready)
+  } in
+  cond (is_zero call || fails call) (stopping server)
+  (cond (is_stop_signal call)
+    (elim server.leaving [
+      None ↦ hearing read
+    | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true }); ready = unheard config server.ready })
+    ])
+    (serving read))
+
+-- Its time runs from this reading.
+abbrev pub after_hearing : Config → Server → Exchange → Stage
+after_hearing config server call =
+  elim (clock_answer call) [
+    Ok now ↦ elim config.stops [
+        None ↦ stopping server
+      | Some stops ↦ shutting (record server { leaving = Some (record { until = now + stops.time * 10 ^ 9; is_over = false }) })
+      ]
+  | Err _ ↦ stopping server
+  ]
+
+abbrev pub shut : Server → Server
+shut server = record server { rests = false }
+
+-- A server that is told to stop closes epoll once nobody is there any more. That ends its service.
+abbrev pub takes_leave : Server → Exchange → Bool
+takes_leave server call = is_deserted server.peers && (is_leaving server && on "close" server.poller call)
+
 -- Where a call takes a server that is serving, after it and others made `made` calls.
 abbrev pub serve_next : Config → (made : ℕ) → Server → Exchange → Option Stage
 serve_next config made server call =
-  cond (reads_clock call) (Some (after_clock server call))
+  cond (reads_signal config call) (Some (after_signal config server call))
+  (cond (takes_leave server call) (Some left)
+  (cond (reads_clock call) (Some (after_clock server call))
     (cond (waits server.poller call) (Some (after_wait server call))
-      (cond (accepts server.listener call) (Some (after_accept made server call))
+      (cond (not (is_leaving server) && accepts server.listener call) (Some (after_accept made server call))
         (cond (arms_any server.poller (about call) call)
           (Some (serving (record server { now = None })))
         (elim (peer_at server (about call)) [
@@ -590,11 +737,26 @@ serve_next config made server call =
             None ↦ None
           | Some later ↦ Some (after_peer server (about call) later call)
           ]
-        ]))))
+        ]))))))
+
+-- @req REQ-RT-013
+-- The work that a server which is told to stop lets finish while it has time, though the client that asked for it may have gone. Whatever else a server
+-- can have under way belongs in these two, and in what `Ends_with` of the account asks for. The server doesn't read from a client whose request waits, so it may not notice that such a one has gone. It
+-- makes no difference here: the server stays until the request is done or its own time is up.
+abbrev pub IsUnderway : Tasks → Type 0
+IsUnderway tasks = (connection start : ℕ) × (tasks.waits_at connection ≡ Some start)
+
+abbrev pub IsIdle : Tasks → Type 0
+IsIdle tasks = (connection : ℕ) → tasks.waits_at connection ≡ None
 
 -- The connection is left as it is until the application has the answer that it waits for: the client has all else that is there for it.
 abbrev pub IsLeft : Service → Peer → Type 0
 IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
+
+-- @req REQ-RT-013
+-- There is something to wait for. A server that is told to stop has nothing more once its time is up, or once nobody is there and no work is under way.
+abbrev pub HasMore : Service → Server → Type 0
+HasMore service server = HasTime server.leaving × (is_leaving server ≡ true → (is_deserted server.peers ≡ false) ⊎ IsUnderway service.tasks)
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
@@ -603,26 +765,39 @@ IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 -- for the database is left alone meanwhile.
 abbrev pub MayWait : Service → Server → Exchange → Type 0
 MayWait service server call =
-  (now : ℕ) × (server.now ≡ Some now)
-    × (call.request.arguments ≡ [ server.poller, 64, nap server.rests (min (service.tasks.question_left now) (wait_for service.config now server.peers)) ])
-    × ((file : ℕ) → is_ready server file ≡ true → (eqb file server.listener ≡ false)
+  (now : ℕ) × (server.now ≡ Some now) × HasMore service server
+    × (call.request.arguments
+      ≡ [ server.poller, 64, nap server.rests (min (left_of server.leaving now) (min (service.tasks.question_left now) (wait_for service.config now server.peers))) ])
+    × ((file : ℕ) → is_ready server file ≡ true → (is_leaving server || not (eqb file server.listener) ≡ true)
       × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
       → (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
         × (IsLeft service peer
-          ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches service peer peer.writes))))
+          ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches service server.leaving peer peer.writes))))
+
+-- The server has read all signals that there were after the last wait.
+abbrev pub HasHeard : Config → Server → Type 0
+HasHeard config server = elim config.stops [ None ↦ ⊤ | Some stops ↦ is_ready server stops.signals ≡ false ]
+
+-- @req REQ-IO-006, REQ-RT-013
+-- The server reads a signal as soon as a wait has reported it, before it accepts anyone or turns to a client. It reads there only then, and after each wait once it is told to
+-- stop. Its reads there don't wait (`opens_signals`).
+abbrev pub IsFirst : Config → Server → Exchange → Type 0
+IsFirst config server call =
+  elim config.stops [ None ↦ ⊤ | Some stops ↦ is_ready server stops.signals ≡ reads_signal config call ]
 
 -- @req REQ-HTTP-025
--- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
+-- What a call needs, besides `next`. The server reads the clock only to wait then. It neither reads it twice in a row nor accepts twice before it waits
 -- again, so with the bounds for each connection it has to wait time and again, and to turn to all that are ready.
 abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
-  (reads_clock call ≡ true → server.now ≡ None) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+  IsFirst service.config server call × (reads_clock call ≡ true → (server.now ≡ None) × HasMore service server) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
     × (waits server.poller call ≡ true → MayWait service server call)
-    × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → service.tasks.may_arm_at (about call) adds sends ≡ true)
+    × (takes_leave server call ≡ true → is_over server ≡ false → IsIdle service.tasks)
+    × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → HasTime server.leaving × service.tasks.may_arm_at (about call) adds sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
-      → reads_clock call || waits server.poller call || accepts server.listener call || arms_any server.poller (about call) call ≡ false
-      → PeerPermits service server.time server.poller (about call) peer call)
+      → reads_signal service.config call || reads_clock call || waits server.poller call || accepts server.listener call || arms_any server.poller (about call) call ≡ false
+      → PeerPermits service server.leaving server.time server.poller (about call) peer call)
 Permits _ _ _ = ⊤
 
 -- A new descriptor, unless the call failed.
@@ -635,7 +810,12 @@ and_done given failed call = cond (is_zero call) given (closing failed)
 
 abbrev pub new_server : Config → (listener poller : ℕ) → Server
 new_server config listener poller =
-  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; time = None; ready = []; rests = false }
+  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; time = None; ready = []; rests = false; leaving = None }
+
+-- epoll watches the listener. If signals may stop the server, it is to watch them too before it waits.
+abbrev pub watching_first : Config → (listener poller : ℕ) → Stage
+watching_first config listener poller =
+  elim config.stops [ None ↦ waking (new_server config listener poller) | Some _ ↦ minding (new_server config listener poller) ]
 
 -- @req REQ-RT-002
 abbrev pub after_reuse : Config → (address : Bytes) → (listener : ℕ) → Stage
@@ -660,7 +840,7 @@ next _ _ (listening listener) call =
 next config _ (polling listener poller) call =
   cond (watches "epoll_ctl_add" 1 poller listener false call)
     (Some (and_done
-      (waking (new_server config listener poller))
+      (watching_first config listener poller)
       [ poller, listener ] call))
     None
 next config _ (waking server) call = cond (reads_clock call) (Some (after_waking config server call)) None
@@ -672,20 +852,49 @@ next _ _ (pausing server) call =
   cond (ignores server.poller server.listener call) (Some (serving (resting server true))) None
 next _ _ (turning_away server connection) call = cond (on "close" connection call) (Some (serving server)) None
 next _ _ asking _ = None
+next config _ (minding server) call =
+  elim config.stops [
+    None ↦ None
+  | Some stops ↦ cond (watches "epoll_ctl_add" 1 server.poller stops.signals false call)
+      (Some (and_done (waking server) [ server.poller, server.listener ] call)) None
+  ]
+next config _ (hearing server) call = cond (reads_clock call) (Some (after_hearing config server call)) None
+next _ _ (shutting server) call = cond (on "close" server.listener call) (Some (serving (shut server))) None
+next _ _ left _ = None
 next _ _ (closing []) _ = None
 next _ _ (closing (file ∷ rest)) call = cond (on "close" file call) (Some (closing rest)) None
 
 -- The server may turn to the application and its database while it serves, and before it closes what it has open.
-abbrev pub MayTurn : Stage → Type 0
-MayTurn (serving server) = server.now ≡ None
-MayTurn (closing (_ ∷ _)) = ⊤
-MayTurn _ = ⊥
+abbrev pub MayTurn : Config → Stage → Type 0
+MayTurn config (serving server) = (server.now ≡ None) × HasHeard config server
+MayTurn _ (closing (_ ∷ _)) = ⊤
+MayTurn _ _ = ⊥
+
+-- @req REQ-RT-013
+-- Once the server's time is up, it only closes connections to the database, and writes nothing there: the end of a message that was sent in part could still
+-- have a question carried out.
+abbrev pub IsInTime : Stage → Exchange → Type 0
+IsInTime (serving server) call = is_over server ≡ true → is_named "close" call.request.name ≡ true
+IsInTime _ _ = ⊤
 
 -- As far as a server that has a database claims tasks, they are for sockets of that database.
 abbrev pub AreTasks : Service → Tasks → (calls : List Exchange) → Type 0
 AreTasks service tasks calls =
   (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
+
+abbrev pub is_stage_leaving : Stage → Bool
+is_stage_leaving (serving server) = is_leaving server
+is_stage_leaving _ = false
+
+-- @req REQ-HTTP-009, REQ-RT-013
+-- What a client may be told now: only a server that is told to stop says of its own accord that a reply is the last one. This does not say that every
+-- reply which is made then is the last one. `Accounted` does.
+abbrev pub as_of : Service → Stage → Service
+as_of service stage = record service {
+  replies = λ connection input readings start request reply is_last.
+    (is_last ≡ true → is_stage_leaving stage ≡ true) × service.replies connection input readings start request reply is_last
+}
 
 -- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
 -- `Permits` allow, or are calls of the application in between, which the server knows nothing of. This does not say what the server has to
@@ -695,15 +904,21 @@ pub data Steps (service : Service) (start : Stage) (before : List Exchange) : Li
   stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
     → (tasks : Tasks) → (tasks ≡ no_tasks) ⊎ AreTasks service tasks calls
-    → Permits (record service { tasks = tasks }) stage call → Steps service start before (calls ++ [ call ]) later
+    → Permits (as_of (record service { tasks = tasks }) stage) stage call → Steps service start before (calls ++ [ call ]) later
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
-    → Steps service start before calls stage → MayTurn stage → service.asks ≡ true → service.config.database ≡ Some address
+    → Steps service start before calls stage → MayTurn service.config stage → IsInTime stage call → service.asks ≡ true → service.config.database ≡ Some address
     → IsAside address calls call
     → Steps service start before (calls ++ [ call ]) stage
   interrupted : (calls : List Exchange) (stage : Stage) (address : Bytes) → Steps service start before calls stage
-    → MayTurn stage → service.asks ≡ true → service.config.database ≡ Some address
+    → MayTurn service.config stage → service.asks ≡ true → service.config.database ≡ Some address
     → Steps service start before calls asking
 
 -- A server that, since `before`, has made its own listener at `address` and served its connections.
 abbrev pub Starts : Service → (address : Bytes) → (before calls : List Exchange) → Type 0
 Starts service address before calls = (stage : Stage) × Steps service (opening address) before calls stage
+
+-- @req REQ-RT-013
+-- What a server gives back: 0 if it was told to stop and has left in this order, and 1 if it could not go on. 0 doesn't say that all requests were answered,
+-- since its time may have been up.
+abbrev pub Comes_to : (status : ℕ) → Stage → Type 0
+Comes_to status stage = ((status ≡ 0) × (stage ≡ left)) ⊎ ((status ≡ 1) × (stage ≡ done))

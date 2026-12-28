@@ -1260,10 +1260,44 @@ class RunTest(ToolTest):
     def test_ends_a_program_that_does_not_want_to(self):
         self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                      'print(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
+        for seconds, least, most in (("1", 25, 29), ("00000000000030", 35, 45)):
+            with self.subTest(seconds), mock.patch.dict(os.environ, RILL_STOP_SECONDS=seconds):
+                process, number, folder = self.start()
+                started = time.monotonic()
+                process.send_signal(signal.SIGINT)
+                self.assertEqual(process.wait(timeout=60), 130)
+                self.assertTrue(least <= time.monotonic() - started < most)
+                self.assertGone(number, folder)
+                shutil.rmtree(self.root / "apps")
+                shutil.rmtree(self.root / "out")
+
+    def test_ends_a_program_that_reads_no_signal_soon_after_a_second_one(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGINT, signal.SIGTERM])\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
         process, number, folder = self.start()
         process.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=15), 130)
+        self.assertGone(number, folder)
+
+    def test_waits_no_longer_than_before_for_what_a_program_leaves_behind(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                     'if os.fork():\n    time.sleep(0.5)\n    os._exit(0)\nprint(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
+        process, number, folder = self.start(there=False)
+        started = time.monotonic()
+        self.assertEqual(process.wait(timeout=60), 0)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertGone(number, folder)
+
+    def test_passes_a_second_signal_on(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsent = {signal.SIGINT, signal.SIGTERM}\nsignal.pthread_sigmask(signal.SIG_BLOCK, sent)\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\nuntil = time.monotonic() + 20\nwhile signal.sigpending() != sent:\n    if time.monotonic() > until:\n        sys.exit(1)\n    time.sleep(0.01)\n'
+                     'print("both", flush=True)\n')
+        process, number, folder = self.start()
         process.send_signal(signal.SIGINT)
-        self.assertEqual(process.wait(timeout=30), 130)
+        process.send_signal(signal.SIGTERM)
+        self.assertEqual(process.wait(timeout=10), 130)
+        self.assertEqual(process.stdout.read(), "both\n")
         self.assertGone(number, folder)
 
     def test_ends_a_build_and_what_it_started(self):
