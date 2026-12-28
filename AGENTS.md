@@ -6,6 +6,7 @@ Rill is written in Rattle, whose contracts and proofs are in AnTT. Neither is Ru
 |---|---|
 | Rattle code, contracts or proofs (`.rt`, `specs/`, `proofs/`) | `.claude/skills/rattle/SKILL.md` |
 | AnTT definitions or proofs (`.antt`) | `.claude/skills/antt/SKILL.md` |
+| A web handler of an application | `.claude/skills/rill-handler/SKILL.md` |
 | Anything else | `docs/architecture.md`, `docs/development.md` |
 
 - Rattle is the pinned submodule `third_party/rattle`; its Bazel module is the `rattle/` folder. The skills above link into it.

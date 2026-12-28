@@ -1,0 +1,215 @@
+//! Content for the refusals that have none.
+
+use core::marker::Model;
+use rill_http::{is_named, push_decimal, Consult, Field, Reply, Request, Respond, ResponseHead, Step};
+
+use crate::logging::append;
+use crate::router::owned;
+use crate::versioned::describes_content;
+
+/// What a refusal says: content, with its media type.
+/// @req REQ-WEB-028
+#[derive(Drop)]
+pub struct Content {
+    media_type: Vec<u8>,
+    body: Vec<u8>,
+    ghost valid: { specs.is_media_type media_type ≡ true },
+}
+
+impl Model for Content {
+    ghost Value = { specs.Content };
+    ghost Content = { λ media_type body. record { media_type = media_type; body = body } };
+}
+
+impl Content {
+    /// `media_type` with any parameters, such as `text/html; charset=utf-8`. The build refuses text that is none.
+    /// @req REQ-WEB-028
+    pub fn new(media_type: &[u8], body: Vec<u8>) -> Content
+        requires { specs.is_media_type media_type.now ≡ true }
+        ensures { result ≡ record { media_type = media_type.now; body = body } }
+    {
+        Content { media_type: owned(media_type), body }
+    }
+}
+
+/// What the refusals of an application say, chosen by their status alone. The contract allows nothing else to matter: neither the
+/// request, nor why the application refused it, nor what `self` holds. With `None` a refusal stays without content.
+///
+/// A `type` that names a problem, or a page for a browser, needs an implementation of this. `Problems` is the one that Rill has.
+/// @req REQ-WEB-028, REQ-WEB-014
+pub trait Explains: Drop {
+    ghost content_of: { ℕ → Option specs.Content };
+
+    fn content(&self, status: u16) -> Option<Content>
+        ensures { result ≡ Self-Explains.content_of status };
+}
+
+/// Problem details of RFC 9457 for each failure, such as `{"title":"Not Found","status":404}`, as `application/problem+json`.
+/// @req REQ-WEB-028
+#[derive(Clone, Copy, Drop)]
+pub struct Problems;
+
+impl Explains for Problems {
+    ghost content_of = { specs.problem_of };
+
+    fn content(&self, status: u16) -> Option<Content> {
+        Some(Content::new(b"application/problem+json", problem_text(status)))
+    }
+}
+
+fn problem_text(status: u16) -> Vec<u8>
+    ensures { result ≡ specs.problem_text status }
+{
+    let mut text = owned(b"{");
+    let phrase = phrase_of(status);
+    if !phrase.is_empty() {
+        append(b"\"title\":\"", &mut text);
+        append(phrase, &mut text);
+        append(b"\",", &mut text);
+    }
+    append(b"\"status\":", &mut text);
+    push_decimal(status as u64, &mut text);
+    text.push(b'}');
+    text
+}
+
+fn phrase_of(status: u16) -> &'static [u8]
+    ensures { result.now ≡ specs.phrase_in specs.phrases status }
+{
+    match status {
+        400 => b"Bad Request",
+        401 => b"Unauthorized",
+        402 => b"Payment Required",
+        403 => b"Forbidden",
+        404 => b"Not Found",
+        405 => b"Method Not Allowed",
+        406 => b"Not Acceptable",
+        407 => b"Proxy Authentication Required",
+        408 => b"Request Timeout",
+        409 => b"Conflict",
+        410 => b"Gone",
+        411 => b"Length Required",
+        412 => b"Precondition Failed",
+        413 => b"Content Too Large",
+        414 => b"URI Too Long",
+        415 => b"Unsupported Media Type",
+        416 => b"Range Not Satisfiable",
+        417 => b"Expectation Failed",
+        421 => b"Misdirected Request",
+        422 => b"Unprocessable Content",
+        428 => b"Precondition Required",
+        429 => b"Too Many Requests",
+        431 => b"Request Header Fields Too Large",
+        500 => b"Internal Server Error",
+        501 => b"Not Implemented",
+        502 => b"Bad Gateway",
+        503 => b"Service Unavailable",
+        504 => b"Gateway Timeout",
+        505 => b"HTTP Version Not Supported",
+        511 => b"Network Authentication Required",
+        _ => b"",
+    }
+}
+
+/// A service that answers as the second one does, but gives content to each refusal that has none, as the first one says:
+/// `Explained(Problems, router)`. A refusal is a reply with a status from 400 to 599. One that has content, or a field that describes
+/// some, such as a `Content-Type`, stays as it is, and so does every other reply. The other fields stay too, such as `Allow`,
+/// `WWW-Authenticate` and `Cache-Control`.
+///
+/// Put it outside `Revalidated` and `Limited`, whose own refusals then say something too, and inside `Cors`, so that scripts can read
+/// it: `Cors::new(policy, Explained(Problems, Limited { inner: Revalidated(router), max }))`.
+///
+/// HEAD gets the head that a GET with the same reply would. A handler that leaves out the content of a refusal for HEAD has to send that
+/// content's `Content-Type`, or its reply is taken for one without content.
+/// @req REQ-WEB-028
+#[derive(Drop)]
+pub struct Explained<E, S>(pub E, pub S);
+
+impl<E, S> Model for Explained<E, S> {
+    ghost Value = { E × S };
+    ghost Explained = { λ explains inner. (explains, inner) };
+}
+
+impl<J, E: Explains, S: Respond<J> + Drop> Respond<J> for Explained<E, S> {
+    ghost acts = { λ service. specs.explaining E-Explains.content_of (S-Respond.acts service.1) };
+
+    fn respond(&self, journal: &mut J, request: &Request) -> Reply {
+        explained(&self.0, self.1.respond(journal, request))
+    }
+}
+
+/// The same around a handler that asks: its questions stay as they are.
+/// @req REQ-WEB-028
+impl<J, Question, Told, E: Explains, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Explained<E, S> {
+    type Waiting = S::Waiting;
+
+    ghost moves = { λ service. specs.explaining_moves E-Explains.content_of (S-Consult.moves service.1) };
+    ghost waits = { λ service. S-Consult.waits service.1 };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, S::Waiting> {
+        explained_step(&self.0, self.1.begin(journal, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
+        explained_step(&self.0, self.1.resume(journal, waiting, told))
+    }
+}
+
+fn explained_step<Question, Waiting, E: Explains>(explains: &E, step: Step<Question, Waiting>) -> Step<Question, Waiting>
+    ensures { result ≡ specs.explained_step E-Explains.content_of step }
+    ensures sendable { specs.sends_what_exists E-Explains.content_of step }
+{
+    match step {
+        Step::Asks(question, waiting) => Step::Asks(question, waiting),
+        Step::Replies(reply) => Step::Replies(explained(explains, reply)),
+    }
+}
+
+fn explained<E: Explains>(explains: &E, reply: Reply) -> Reply
+    ensures { result ≡ specs.explained E-Explains.content_of reply }
+    ensures sendable { specs.is_sendable E-Explains.content_of reply }
+{
+    if !is_unexplained(&reply) {
+        return reply;
+    }
+    match explains.content(reply.head.status) {
+        None => reply,
+        Some(content) => filled(content, reply),
+    }
+}
+
+fn is_unexplained(reply: &Reply) -> bool
+    ensures { result ≡ specs.is_unexplained reply.now }
+{
+    400 <= reply.head.status && reply.head.status <= 599 && reply.body.is_empty() && !describes_any(reply.head.fields.as_slice())
+}
+
+fn describes_any(fields: &[Field]) -> bool
+    ensures { result ≡ specs.describes_any specs.filled_names fields.now }
+{
+    for field in fields {
+        if is_filled_name(field.name.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_filled_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_among (specs.lower name.now) specs.filled_names }
+{
+    is_named(name, b"content-location") || is_named(name, b"repr-digest") || describes_content(name)
+}
+
+fn filled(content: Content, reply: Reply) -> Reply
+    requires { specs.is_unexplained reply ≡ true }
+    ensures { result ≡ specs.filled content reply }
+    ensures sendable { specs.content_exists content }
+{
+    let Reply { head, body: _ } = reply;
+    let ResponseHead { status, reason, fields: kept } = head;
+    let Content { media_type, body } = content;
+    let mut fields = kept;
+    fields.push(Field { name: owned(b"Content-Type"), value: media_type });
+    Reply { head: ResponseHead { status, reason, fields }, body }
+}

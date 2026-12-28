@@ -22,6 +22,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import measure
+import noise
 from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
 
 from client import Server
@@ -195,6 +196,26 @@ class LoadTest(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()) as said:
             measure.parsed(["--targets", ".", "."])
         self.assertIn("--targets takes one checkout", said.getvalue())
+
+    def test_two_checkouts_may_be_compared_in_the_cases_with_a_target(self):
+        options = measure.parsed(["--with-target", ".", "."])
+        self.assertEqual({(case.name, case.connections) for case in options.echoes + options.notes}, set(measure.TARGETS))
+
+    def test_the_noise_is_the_change_between_two_runs_of_the_same(self):
+        def measured(first, second):
+            runs = [dict(server="reference", case="echo, GET", connections=128, rate=0, per_second=1, p99=None)]
+            for rate, factor in ((0, 1), (50, 7), (80, 2)):
+                for server, value in (("a#1", first), ("a#2", second)):
+                    runs += [dict(server=server, case="echo, GET", connections=128, rate=rate, per_second=value * by, p99=rate and value * factor * by) for by in (1, 0.1, 9)]
+            return dict(runs=runs)
+
+        measurements = [measured(1000, 1100), measured(2000, 1600), measured(1000, 1000)]
+        for key, values in (("per_second", "1,000 to 2,000"), ("p99", "2,000 to 4,000")):
+            *_, line = noise.table(measurements, key, "")
+            self.assertEqual(line, "| echo, GET, 128 connections | 3 | 0 | {} | -10.0% to +5.0% | -20.0% |".format(values))
+        measurements[1]["runs"][-1]["p99"] = None
+        self.assertEqual(list(noise.table(measurements, "p99", ""))[-1], "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +2.5% to +7.5% | +10.0% |")
+        self.assertEqual(list(noise.table(measurements[1:2], "p99", ""))[-1], "| echo, GET, 128 connections | 1 | 1 | | | |")
 
     def test_the_echo_server_answers_every_request(self):
         measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])

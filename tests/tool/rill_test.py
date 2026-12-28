@@ -799,6 +799,52 @@ class RepositoryTest(ToolTest):
         self.assertEqual(compare().returncode, 1)
         self.assertIn("MODULE.bazel.lock is not in the commit", compare().stdout)
 
+    def test_the_workflow_stops_at_once_on_a_runner_that_is_too_small(self):
+        for memory, disk, anyway, status in (
+            (12000000000, 25000000000, "", 0), (11999999999, 25000000000, "", 1), (12000000000, 24999999999, "", 1),
+            (8000000000, 9000000000, "false", 1), (8000000000, 9000000000, "true", 0),
+        ):
+            for name, printed in (("free", "       total used\\nMem: {} 5\\nSwap: 99000000000 0\\n".format(memory)), ("df", "Avail\\n {}\\n".format(disk))):
+                (self.programs / name).write_text('#!/bin/sh\nprintf "{}"\n'.format(printed))
+                (self.programs / name).chmod(0o755)
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), VERIFY_ANYWAY=anyway)
+            done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=environment, capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, "::error::" in done.stdout, "::warning::" in done.stdout), (status, status == 1, anyway == "true"), done.stderr)
+        works = {name: (self.programs / name).read_text() for name in ("free", "df")}
+        self.assertIn("Mem: 8000000000", works["free"])
+        works["free"] = works["free"].replace("8000000000", "16000000000")
+        works["df"] = works["df"].replace("9000000000", "30000000000")
+        for name, useless in (("free", "exit 1\n"), ("free", "echo nothing\n"), ("free", works["free"] + "exit 1\n"), ("df", works["df"] + "exit 1\n")):
+            for each, script in dict(works, **{name: useless if useless.startswith("#!") else "#!/bin/sh\n" + useless}).items():
+                (self.programs / each).write_text(script)
+            for anyway, status in (("", 1), ("true", 0)):
+                done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
+                self.assertEqual((done.returncode, "::error::This can't tell" in done.stdout), (status, status == 1), done.stderr)
+
+    def test_the_workflows_try_twice_to_restore_the_cache(self):
+        for workflow, tool, jobs in ((".github/workflows/ci.yml", "tools/ci/", 4), ("templates/repository/.github/workflows/verify.yml", "rill/tools/ci/", 1)):
+            steps = (ROOT / workflow).read_text(encoding="utf-8").split("\n      - ")
+            firsts = [at for at, step in enumerate(steps) if "uses: actions/cache/restore@" in step and "id: again" not in step]
+            self.assertEqual(len(firsts), jobs)
+            for at in firsts:
+                first, empty, again, last = (step.strip("\n") for step in steps[at:at + 4])
+                nothing = "        if: steps.{}outputs.cache-matched-key == ''\n"
+                self.assertEqual(empty.split("\n", 1)[1], nothing.format("restore.") + "        run: {}empty-cache.sh".format(tool))
+                title, rest = first.split("\n        id: restore\n")
+                self.assertEqual(again, title + ", second try\n        id: again\n" + nothing.format("restore.") + rest)
+                self.assertEqual(last.split("\n", 1)[1], "        if: steps.again.outcome == 'success' && steps.again.outputs.cache-matched-key == ''\n        run: {}empty-cache.sh".format(tool))
+
+    def test_empties_a_cache_that_is_half_written(self):
+        bazel = self.root.parent / "bazel"
+        empty = [ROOT / "tools/ci/empty-cache.sh", bazel]
+        self.assertEqual(subprocess.run(empty).returncode, 0)
+        for folder in ("disk/ac", "repos/content", "root"):
+            (bazel / folder).mkdir(parents=True)
+        (bazel / "repos/content/file").touch()
+        (bazel / "repos/content").chmod(0o555)
+        self.assertEqual(subprocess.run(empty).returncode, 0)
+        self.assertEqual(sorted(str(path.relative_to(bazel)) for path in bazel.rglob("*")), ["disk", "repos", "root"])
+
     def test_the_workflow_says_that_a_disk_may_be_full(self):
         for room, is_little in ((2999999999, True), (3000000000, False)):
             (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /\\n"\n'.format(room, room))
