@@ -1,6 +1,6 @@
 # Rattle's known issues
 
-REQ-REL-001 asks that every known issue in Rattle's threat model is resolved, or has a risk that was accepted. This page groups those issues, says what each means for Rill, and proposes an answer. It holds for the pinned commit `3237c1496bb7`, and has to be read again whenever that moves.
+REQ-REL-001 asks that every known issue in Rattle's threat model is resolved, or has a risk that was accepted. This page groups those issues, says what each means for Rill, and proposes an answer. It holds for the pinned commit `3237c1496bb7`, and has to be read again whenever that moves; see [updating-rattle.md](updating-rattle.md).
 
 **No risk on this page has been accepted yet.** That is the maintainer's decision, and it belongs in the last column.
 
