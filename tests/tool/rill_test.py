@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+SPECIFICATIONS = json.loads((ROOT / "specification-version.json").read_text(encoding="utf-8"))["specifications"]
 # As a hook of Git has them, they would have each command here change the repository of the hook.
 for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
     os.environ.pop(name, None)
@@ -88,7 +89,7 @@ class ToolTest(unittest.TestCase):
         self.tool = self.root / "tools/rill"
         self.programs = Path(folder.name, "programs")
         self.programs.mkdir()
-        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
+        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py", "specification-version.json"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
         shutil.copytree(ROOT / "templates", self.root / "templates")
@@ -503,7 +504,7 @@ class ReleaseTest(ToolTest):
                 self.assertEqual((self.output / "bin/shop").read_text(), "a program" if arguments else "a program of a clone")
                 self.assertTrue((self.output / "verdicts/shop.axioms").read_text().startswith("none"))
                 facts = (self.output / "build-info.txt").read_text().splitlines()
-                for fact in ("kind=" + kind, "rill_commit=" + self.head, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
+                for fact in ("kind=" + kind, "rill_commit=" + self.head, "rill_specifications=" + SPECIFICATIONS, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
                     self.assertIn(fact, facts)
                 subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=self.output, check=True)
                 self.assertEqual(len((self.output / "SHA256SUMS").read_text().splitlines()), len(files) - 1)
@@ -1050,6 +1051,7 @@ class RepositoryTest(ToolTest):
         facts = (self.output / "build-info.txt").read_text().splitlines()
         self.assertIn("application_commit=" + commit, facts)
         self.assertIn("rill_commit=" + self.git(self.of_rill, "rev-parse", "HEAD"), facts)
+        self.assertIn("rill_specifications=" + SPECIFICATIONS, facts)
         self.assertEqual((self.programs / "settings").read_text(), "[]None")
 
     def test_names_the_rill_that_it_built(self):

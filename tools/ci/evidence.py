@@ -72,6 +72,11 @@ def rattle(home, root=ROOT):
     return {"rattle_commit": commit, "rattle_compiler_sha256": compiler}
 
 
+def specifications(root=ROOT):
+    """The version of Rill's specifications in this checkout of Rill."""
+    return {"rill_specifications": json.loads((root / "specification-version.json").read_text(encoding="utf-8"))["specifications"]}
+
+
 def main():
     if len(sys.argv) != 4 or sys.argv[3] not in ("release", "rehearsal"):
         sys.exit(__doc__.split(",")[0])
@@ -95,9 +100,8 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    versions = json.loads((ROOT / "specification-version.json").read_text(encoding="utf-8"))
-    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), "rill_specifications": versions["specifications"]}
-    collect(output, build_log, kind, verdicts, {**about, **compiler})
+    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **specifications(), **compiler}
+    collect(output, build_log, kind, verdicts, about)
 
 
 if __name__ == "__main__":
