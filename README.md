@@ -28,6 +28,7 @@ One process uses one core, and several can [serve one port](docs/deployment.md#o
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
 | [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
 | [Writing a handler](docs/handlers.md) | From a template to a verified server with a handler of your own |
+| [Versions](docs/versions.md) | The two version numbers, and what a compatible change of a specification is |
 | [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |
 
 ## License

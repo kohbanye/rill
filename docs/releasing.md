@@ -32,6 +32,8 @@ Before the tag:
 - [ ] `soak.py` has run for 8 hours on that commit, past midnight UTC, once for each server, with the servers, PostgreSQL and its data on a local disk; see [development.md](development.md).
 - [ ] CI has tried the nginx and systemd settings of [deployment.md](deployment.md) with `examples/configured` on that commit: a request over TLS is answered, and the program starts again after `kill -9` (REQ-HTTP-015, REQ-NFR-003). The versions of nginx and systemd are those of the runner.
 - [ ] Two rehearsals of the commit gave the same executables, or the difference is explained.
+- [ ] `specification-version.json` has the version that [versions.md](versions.md) asks for, which is `1.0` for v1.0.0. From then on its text no longer says that nothing is released.
+- [ ] Each compatible change of a statement since the last release has its lemma, and the release notes name the definitions that changed.
 - [ ] The requirements with the methods "Review" and "Operations" are met.
 
 After the tag, before the draft is published:
