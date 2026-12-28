@@ -36,7 +36,7 @@ HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
 GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
 OF_A_PROOF = re.compile(r"^prove(?:-|$)|(?<!-clause)-(?:init|preserved|smaller|settled|bounded|finite)(?:-\d+)?$")
 OF_A_CONTRACT = re.compile(
-    r"^(?:returns|canceled|invariant_of|cast|overflow_\w+)(?:-|$)|-(?:(?:requires|canceled)(?:-clause-\w+)?|always|allowed)(?:-\d+)?$")
+    r"^(?:returns|canceled|invariant_of|cast|in_bounds|overflow_\w+)(?:-|$)|-(?:(?:requires|canceled)(?:-clause-\w+)?|always|allowed)(?:-\d+)?$")
 EXCERPT = re.compile(r"^(?:\|.*| *\^+|\S+\.\w+, .*column \d+)\n", re.M)
 VALUES = re.compile(r"the (?:goal|part) fails, .*?`\s+(?:-- )?=\s+\S", re.S)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
@@ -149,7 +149,7 @@ def label_flaw(version, refusal):
     """Why the version doesn't say what its refusal shows, or None if it does. `policy.py` looks for the lemma."""
     case, uncounted, lemma = (version.get("case") or "").strip(), version.get("uncounted", False), "lemma" in version
     if breaks_a_contract(refusal):
-        return "needs no label: a goal of a contract is open" if case or uncounted or lemma else None
+        return "needs no `case`: a goal of a contract is open" if case or lemma else None
     if uncounted not in (True, False) or bool(case) == uncounted:
         return "leaves no goal of a contract open: it needs either a `case` or `uncounted`"
     if lemma and not case:

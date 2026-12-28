@@ -217,13 +217,14 @@ class Label(unittest.TestCase):
             self.assertIsNone(self.flaw(refusal, uncounted=True))
             self.assertIsNone(self.flaw(refusal, case="A case.", lemma=self.lemma))
 
-    def test_is_refused_if_one_is(self):
+    def test_needs_no_case_if_one_is(self):
         of_contracts = [self.goal.format(name) for name in ("returns-clause-bounded", "ask-in-Err-requires", "call-requires-clause-method", "listen-always",
-                                                                  "canceled", "await-told-canceled", "canceled-clause-dropped")]
+                                                                  "canceled", "in_bounds-value-2", "await-told-canceled", "canceled-clause-dropped")]
         both = self.of_contract + "    goal loop-pair-preserved, line one + 1 : ⊥\n"
         for refusal in (self.of_contract, *of_contracts, both, self.in_proof + "\n" + self.of_contract, self.in_source + "\n" + self.of_contract):
             self.assertIsNone(self.flaw(refusal))
-            for label in ({"uncounted": True}, {"case": "A case."}, {"lemma": self.lemma}):
+            self.assertIsNone(self.flaw(refusal, uncounted=True))
+            for label in ({"case": "A case."}, {"lemma": self.lemma}):
                 self.assertIsNotNone(self.flaw(refusal, **label))
 
     def test_holds_a_case_that_can_be_seen(self):

@@ -515,7 +515,7 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
     module = re.fullmatch(r"((?:packages|examples|tests)(?:/\w+)+)/(proofs|lemmas)/(\w+)\.antt", path)
-    if not module or module[1] in POLICY["left_out_allowed"] or not (ROOT / path).is_file():
+    if not module or any(module[1] in POLICY[left_out] for left_out in ("left_out_allowed", "unproved_allowed")) or not (ROOT / path).is_file():
         return False
     build_files = [ROOT / module[1] / name for name in BUILD_FILES if (ROOT / module[1] / name).is_file()]
     if not any(crates_of(build_file, tested=False) for build_file in build_files if not is_ignored(build_file)):
