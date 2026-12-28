@@ -1,0 +1,393 @@
+-- @req REQ-HTTP-020, REQ-WEB-008
+-- What the account says of a client that is still there: each of its requests lies in what the server has read from it, and each reply has
+-- the date of a reading of the clock that is not older than the last one before the server had the whole request.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from RattleIntegers.Integer use pos
+from Rattle.rill_http.specs.Connection use Replies, Reply, Request, dated_reply, is_framed
+from Rattle.rill_http.specs.Date use Time, is_among
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, replies
+from Rattle.rill_http.specs.Interleaving use Finished, told_with
+from Rattle.rill_http.specs.Lemmas.Extends use answered-within
+from Rattle.rill_http.specs.Lemmas.Turns use begins-spans, spans-extends
+from Rattle.rill_http.specs.Turns use Spans, Turn
+from Rattle.rill_server.specs.Accounts use Done, Finished_ones, IsAwake, IsNextOn, Place, Served, Waiting_ones, from_served, rules_of, served_of, time_at
+from Rattle.rill_server.specs.Asides use AsidesOf
+from Rattle.rill_server.specs.Consulting use
+  Caller, Consults, Spare, Trials, asks_more, calls_own, cuts_entrance, gives_up, has_nobody_to_answer, has_nobody_to_ask, hears, hears_entrance, is_leaving_entrance,
+  is_letting_go, is_midway, is_refused, joins_line, leaves_entrance, leaves_line, lets_go, looks_at, none_asked, replies_told, replies_unasked, starts_to_enter, tells,
+  tells_entrance, works_on_entrance
+from Rattle.rill_server.specs.Conversations use Config, Reading, dated_by, times_with
+from Rattle.rill_server.specs.Holding use server_in
+from Rattle.rill_server.specs.Lemmas.Answering use asides_of-grow
+from Rattle.rill_server.specs.Lemmas.Dated use HeldIn, IsTimed, Keeps, LeadsTimed, either-way, goes, more-read
+from Rattle.rill_server.specs.Lemmas.Sockets use Each, each-in, each-out, each-with
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.specs.Loop use
+  Peer, Server, Stage, after_read, asking, bound, closing, created, dated_peer, dating, fresh, having_seen, listening, next, opening, pausing, peer_at, polling, resuming,
+  reusing, serving, turning_away, waking
+from Rattle.rill_server.types use link-Link as Link, link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use leb
+from native.List use get_or, length, length-append
+from std.Bool use Bool, cond, true
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+each-map : {A : Type 0} {One Then : A → Type 0} (them : List A) → ((it : A) → One it → Then it) → Each One them → Each Then them
+each-map them step held = each-with them (λ it one _. step it one) held held
+
+each-last : {A : Type 0} (Holds : A → Type 0) (them : List A) (last : A) → Each Holds them → Holds last → Each Holds (them ++ [ last ])
+each-last _ [] _ _ here = (here, tt)
+each-last Holds (_ ∷ rest) last (first, others) here = (first, each-last Holds rest last others here)
+
+reaches : (end seen : ℕ) → end ≤ seen → leb end seen ≡ true
+reaches end seen within = grind (within)
+
+among-older : (time : Time) (end : ℕ) (reading : Reading) (readings : List Reading) → is_among time (times_with end readings)
+    → is_among time (times_with end (reading ∷ readings))
+among-older time end reading readings found =
+    either-way (leb end reading.seen) (reading.time ∷ times_with end readings) (times_with end readings) (is_among time) (inr found) found
+
+among-read : (time last : Time) (end : ℕ) (input received : Bytes) (readings earlier : List Reading) → readings ≡ record { time = last; seen = length input } ∷ earlier
+    → end ≤ length input → is_among time (times_with end readings) → is_among time (times_with end (having_seen (length (input ++ received)) readings))
+among-read time last end input received readings earlier is within found =
+    rw (is, reaches end (length (input ++ received)) (omega (within, length-append input received))) (rw (is, reaches end (length input) within) at found)
+
+among-now : (time : Time) (end : ℕ) (peer : Peer) → IsTimed time peer → end ≤ length peer.input → is_among time (times_with end peer.readings)
+among-now time end peer (earlier, is) within = rw (is, reaches end (length peer.input) within) (inl refl)
+
+some-peer : {one other : Peer} → Some one ≡ Some other → one ≡ other
+some-peer is = cc is
+
+-- ---- What holds for each client
+
+abbrev as_known : ℕ × Bytes × List Reading → Peer
+as_known it = record (fresh it.0 None) { input = it.1; readings = it.2 }
+
+held-with : {One Then : (file : ℕ) → Time → Peer → Type 0} → ((file : ℕ) (time : Time) (peer : Peer) → One file time peer → Then file time peer)
+    → (it : Option Server) → HeldIn One it → HeldIn Then it
+held-with _ None _ = tt
+held-with step (Some server) held = λ file peer there. step file server.time peer (held file peer there)
+
+held-both : {One Two Then : (file : ℕ) → Time → Peer → Type 0} → ((file : ℕ) (time : Time) (peer : Peer) → One file time peer → Two file time peer → Then file time peer)
+    → (it : Option Server) → HeldIn One it → HeldIn Two it → HeldIn Then it
+held-both _ None _ _ = tt
+held-both step (Some server) one two = λ file peer there. step file server.time peer (one file peer there) (two file peer there)
+
+mod _ (config : Config) where
+  abbrev HasSent : Peer → Place → Request → (end : ℕ) → Type 0
+  HasSent peer place request end = Spans config.limits config.body_limits peer.input place.start request end × (end ≤ length peer.input)
+
+  abbrev HasAsked : Peer → Place → Request → Type 0
+  HasAsked peer place request = peer.accepted_at ≡ place.accepted_at → (end : ℕ) × HasSent peer place request end
+
+  abbrev CallerFits : Peer → Caller Place → Type 0
+  CallerFits peer caller = HasAsked peer caller.talk.place caller.talk.request
+
+  abbrev ReplyFits : Peer → Finished Done Question Told → Type 0
+  ReplyFits peer one =
+    peer.accepted_at ≡ one.place.place.accepted_at
+      → (end : ℕ) × HasSent peer one.place.place one.request end × is_among one.place.time (times_with end peer.readings)
+
+  abbrev Fits : (made : ℕ) → Waiting_ones → Finished_ones → (file : ℕ) → Time → Peer → Type 0
+  Fits made callers finished _ time peer = (peer.accepted_at ≤ made) × IsTimed time peer × Each (CallerFits peer) callers × Each (ReplyFits peer) finished
+
+  abbrev IsWithin : (made : ℕ) → Waiting_ones → Finished_ones → Type 0
+  IsWithin made callers finished =
+    Each (λ (caller : Caller Place). caller.talk.place.accepted_at ≤ made) callers
+      × Each (λ (one : Finished Done Question Told). one.place.place.accepted_at ≤ made) finished
+
+  sent-more : (peer : Peer) (received : Bytes) (is_spent : Bool) (place : Place) (request : Request) (end : ℕ) → HasSent peer place request end
+      → HasSent (after_read config peer received is_spent) place request end
+  sent-more peer received _ place request end (spans, within) =
+      let (_, _, _, ends, _, _, _) = spans in
+      ( spans-extends config.limits config.body_limits peer.input received place.start end request (omega (ends, within)) spans,
+        omega (within, length-append peer.input received) )
+
+  mod _ (made : ℕ) (callers : Waiting_ones) (finished : Finished_ones) where
+    fits-keep : {file : ℕ} {time : Time} {old new : Peer} → Keeps old new → Fits made callers finished file time old → Fits made callers finished file time new
+    fits-keep {file} {time} (read, input, same) =
+        subst (λ (it : ℕ × Bytes × List Reading). Fits made callers finished file time (as_known it)) (λ i. (sym same i, sym input i, sym read i))
+
+    fits-read : {file : ℕ} {time : Time} (peer : Peer) (received : Bytes) (is_spent : Bool) → Fits made callers finished file time peer
+        → Fits made callers finished file time (after_read config peer received is_spent)
+    fits-read {time = time} peer received is_spent (fewer, timed, asked, replied) =
+        ( fewer, more-read config peer received is_spent timed,
+          each-map callers
+            (λ caller fits same.
+              let (end, sent) = fits same in
+              (end, sent-more peer received is_spent caller.talk.place caller.talk.request end sent)) asked,
+          each-map finished
+            (λ one fits same.
+              let (end, sent, found) = fits same in
+              ( end, sent-more peer received is_spent one.place.place one.request end sent,
+                among-read one.place.time time end peer.input received peer.readings timed.0 timed.1 sent.1 found )) replied )
+
+    fits-dated : {file : ℕ} {earlier time : Time} (peer : Peer) → Fits made callers finished file earlier peer → Fits made callers finished file time (dated_peer time peer)
+    fits-dated {time = time} peer (fewer, _, asked, replied) =
+        ( fewer, (peer.readings, refl), asked,
+          each-map finished
+            (λ one fits same.
+              let (end, sent, found) = fits same in
+              (end, sent, among-older one.place.time end (record { time = time; seen = length peer.input }) peer.readings found)) replied )
+
+    fits-more : (later : ℕ) → made ≤ later → (file : ℕ) (time : Time) (peer : Peer) → Fits made callers finished file time peer → Fits later callers finished file time peer
+    fits-more _ grew _ _ _ (fewer, timed, asked, replied) = (omega (fewer, grew), timed, asked, replied)
+
+    within-more : (later : ℕ) → made ≤ later → IsWithin made callers finished → IsWithin later callers finished
+    within-more _ grew (asked, replied) = (each-map callers (λ _ fewer. omega (fewer, grew)) asked, each-map finished (λ _ fewer. omega (fewer, grew)) replied)
+
+    -- No request that the account has is of a client that is new.
+    fits-new : (file : ℕ) (time : Time) → IsWithin made callers finished → Fits (suc made) callers finished file time (fresh (suc made) time)
+    fits-new _ _ (asked, replied) =
+        ( omega, ([], refl), each-map callers (λ _ fewer same. absurd (omega (fewer, same))) asked,
+          each-map finished (λ _ fewer same. absurd (omega (fewer, same))) replied )
+
+  -- ---- No two clients have the same number
+
+  abbrev peers_in : Option Server → List (Option Peer)
+  peers_in None = []
+  peers_in (Some server) = server.peers
+
+  abbrev AllUnlike : Option Server → Type 0
+  AllUnlike it =
+    (file other : ℕ) (one two : Peer) → get_or (peers_in it) file None ≡ Some one → get_or (peers_in it) other None ≡ Some two
+      → one.accepted_at ≡ two.accepted_at → file ≡ other
+
+  abbrev ComesFrom : List (Option Peer) → (made : ℕ) → Exchange → (file : ℕ) → Time → Peer → Type 0
+  ComesFrom earlier made call file _ peer =
+    ((before : Peer) × (get_or earlier file None ≡ Some before) × (before.accepted_at ≡ peer.accepted_at))
+      ⊎ ((call.result ≡ pos file) × (peer.accepted_at ≡ suc made))
+
+  comes-keep : (earlier : List (Option Peer)) (made : ℕ) (call : Exchange) {file : ℕ} {time : Time} {old new : Peer} → new.accepted_at ≡ old.accepted_at
+      → ComesFrom earlier made call file time old → ComesFrom earlier made call file time new
+  comes-keep _ _ _ same (inl (before, there, is)) = inl (before, there, is ∙ sym same)
+  comes-keep _ _ _ same (inr (here, is)) = inr (here, same ∙ is)
+
+  comes-at-first : (it : Option Server) (made : ℕ) (call : Exchange) → HeldIn (ComesFrom (peers_in it) made call) it
+  comes-at-first None _ _ = tt
+  comes-at-first (Some _) _ _ = λ _ peer there. inl (peer, there, refl)
+
+  same-file : {one other : ℕ} {call : Exchange} → call.result ≡ pos one → call.result ≡ pos other → one ≡ other
+  same-file one other = cc (sym one ∙ other)
+
+  mod _ (made : ℕ) (callers : Waiting_ones) (finished : Finished_ones) (call : Exchange) where
+    unlike-next : (it later : Option Server) → AllUnlike it → HeldIn (Fits made callers finished) it → HeldIn (ComesFrom (peers_in it) made call) later → AllUnlike later
+    unlike-next _ None _ _ _ _ _ _ _ never _ _ = absurd (cc never)
+    unlike-next it (Some server) unlike fits comes file other one two here there same = by (comes file one here) (comes other two there)
+      where
+        older : (it : Option Server) → HeldIn (Fits made callers finished) it → (file : ℕ) (before : Peer) → get_or (peers_in it) file None ≡ Some before
+            → before.accepted_at ≤ made
+        older None _ _ _ never = absurd (cc never)
+        older (Some _) fits file before there = (fits file before there).0
+
+        by : ComesFrom (peers_in it) made call file server.time one → ComesFrom (peers_in it) made call other server.time two → file ≡ other
+        by (inl (first, was, is)) (inl (second, stood, are)) = unlike file other first second was stood (is ∙ same ∙ sym are)
+        by (inl (first, was, is)) (inr (_, new)) = absurd (omega (older it fits file first was, is, same, new))
+        by (inr (_, new)) (inl (second, stood, are)) = absurd (omega (older it fits other second stood, are, same, new))
+        by (inr (one_is, _)) (inr (other_is, _)) = same-file {call = call} one_is other_is
+
+  -- ---- The whole account
+
+  mod _ {Journal Waiting : Type 0} (moves : Moves Journal Question Told) (waits_for : Awaits Question Told Waiting) (allowed : Replies)
+      (permits : (before after : Journal) (request : Request) (told : List (Question × Told)) (reply : Reply) → moves before request told (replies reply) after → allowed request reply) where
+    abbrev Gives : Finished Done Question Told → Type 0
+    Gives one = allowed one.request one.reply × (is_framed one.reply ≡ true)
+
+    record State (made : ℕ) (callers : Waiting_ones) (finished : Finished_ones) (stage : Stage) : Type 0 where
+      within : IsWithin made callers finished
+      gives : Each Gives finished
+      fits : HeldIn (Fits made callers finished) (server_in stage)
+      unlike : AllUnlike (server_in stage)
+
+    grown : {made later : ℕ} {callers : Waiting_ones} {finished : Finished_ones} {stage : Stage} → made ≤ later → State made callers finished stage → State later callers finished stage
+    grown {made} {later} {callers} {finished} {stage} grew state = record {
+      within = within-more made callers finished later grew state.within; gives = state.gives;
+      fits = held-with (fits-more made callers finished later grew) (server_in stage) state.fits; unlike = state.unlike;
+    }
+
+    confined : {database : Option Bytes} {before after : List Exchange} {callers : Waiting_ones} {finished : Finished_ones} {stage : Stage}
+        → AsidesOf database before after → State (length before) callers finished stage → State (length after) callers finished stage
+    confined {database} made state = grown (asides_of-grow database made) state
+
+    -- Between two calls the server has no clients that could get anything.
+    halfway : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} {stage : Stage} → State made callers finished stage → State made callers finished asking
+    halfway state = record { within = state.within; gives = state.gives; fits = tt; unlike = λ _ _ _ _ never _ _. absurd (cc never) }
+
+    called : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} {stage later : Stage} (call : Exchange) → State made callers finished stage
+        → next config made stage call ≡ Some later → State (suc made) callers finished later
+    called {made} {callers} {finished} {stage} {later} call state is = record {
+      within = within-more made callers finished (suc made) (omega) state.within; gives = state.gives;
+      fits =
+        subst (LeadsTimed (Fits (suc made) callers finished)) is
+          (goes (Fits (suc made) callers finished) config made call (λ file time old new. fits-keep (suc made) callers finished {file = file} {time = time} {old = old} {new = new})
+            (λ file time. fits-read (suc made) callers finished {file = file} {time = time})
+            (λ file time _. fits-new made callers finished file time state.within) (λ file earlier time. fits-dated (suc made) callers finished {file = file} {earlier = earlier} {time = time}) stage
+            (held-with (fits-more made callers finished (suc made) (omega)) (server_in stage) state.fits));
+      unlike =
+        let earlier = peers_in (server_in stage) in
+        unlike-next made callers finished call (server_in stage) (server_in later) state.unlike state.fits
+          (subst (LeadsTimed (ComesFrom earlier made call)) is
+            (goes (ComesFrom earlier made call) config made call (λ _ time old new kept. comes-keep earlier made call {time = time} {old = old} {new = new} kept.2)
+              (λ _ time peer received is_spent. comes-keep earlier made call {time = time} {old = peer} {new = after_read config peer received is_spent} refl) (λ _ _ here. inr (here, refl))
+              (λ _ _ time peer. comes-keep earlier made call {time = time} {old = peer} {new = dated_peer time peer} refl) stage (comes-at-first (server_in stage) made call)));
+    }
+
+    -- ---- A request begins, and gets its reply
+
+    begun : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} (stage : Stage) (place : Place) (request : Request) → IsNextOn config callers finished stage place request
+        → State made callers finished stage → (place.accepted_at ≤ made) × HeldIn (λ _ _ peer. HasAsked peer place request) (server_in stage)
+    begun {made} {callers} {finished} (serving server) place request (file, peer, here, same, _, (_, _, _, (written, answered, _), begins)) state =
+        let (end, spans, inside) =
+              begins-spans config.limits config.body_limits peer.input place.start request
+                (answered-within config.limits config.body_limits (from_served (served_of finished) peer.accepted_at) peer.input place.start written answered) begins in
+        ( subst (λ accepted_at. accepted_at ≤ made) same (state.fits file peer here).0,
+          λ other one there is.
+            let at = state.unlike file other peer one here there (same ∙ sym is) in
+            let peer_is : peer ≡ one = some-peer (sym here ∙ ap (λ file. peer_at server file) at ∙ there) in
+            subst (λ peer. (end : ℕ) × HasSent peer place request end) peer_is (end, (spans, inside)) )
+    begun (opening _) _ _ never _ = absurd never
+    begun (created _ _) _ _ never _ = absurd never
+    begun (reusing _ _) _ _ never _ = absurd never
+    begun (bound _) _ _ never _ = absurd never
+    begun (listening _) _ _ never _ = absurd never
+    begun (polling _ _) _ _ never _ = absurd never
+    begun (waking _) _ _ never _ = absurd never
+    begun (dating _) _ _ never _ = absurd never
+    begun (turning_away _ _) _ _ never _ = absurd never
+    begun (resuming _) _ _ never _ = absurd never
+    begun (pausing _) _ _ never _ = absurd never
+    begun asking _ _ never _ = absurd never
+    begun (closing _) _ _ never _ = absurd never
+
+    replied : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} (stage : Stage) (one : Finished Done Question Told) → IsAwake stage → one.place.time ≡ time_at stage
+        → HeldIn (λ _ _ peer. HasAsked peer one.place.place one.request) (server_in stage) → HeldIn (Fits made callers finished) (server_in stage)
+        → HeldIn (Fits made callers (finished ++ [ one ])) (server_in stage)
+    replied {finished = finished} (serving server) one _ now asked fits = λ file peer there.
+        let (fewer, timed, callers_fit, replies_fit) = fits file peer there in
+        ( fewer, timed, callers_fit,
+          each-last (ReplyFits peer) finished one replies_fit
+            (λ same.
+              let (end, sent) = asked file peer there same in
+              (end, sent, subst (λ time. is_among time (times_with end peer.readings)) (sym now) (among-now server.time end peer timed sent.1))) )
+    replied (opening _) _ never _ _ _ = absurd never
+    replied (created _ _) _ never _ _ _ = absurd never
+    replied (reusing _ _) _ never _ _ _ = absurd never
+    replied (bound _) _ never _ _ _ = absurd never
+    replied (listening _) _ never _ _ _ = absurd never
+    replied (polling _ _) _ never _ _ _ = absurd never
+    replied (waking _) _ never _ _ _ = absurd never
+    replied (dating _) _ never _ _ _ = absurd never
+    replied (turning_away _ _) _ never _ _ _ = absurd never
+    replied (resuming _) _ never _ _ _ = absurd never
+    replied (pausing _) _ never _ _ _ = absurd never
+    replied asking _ never _ _ _ = absurd never
+    replied (closing _) _ never _ _ _ = absurd never
+
+    finishes : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} (stage : Stage) (one : Finished Done Question Told) → IsAwake stage → one.place.time ≡ time_at stage
+        → one.place.place.accepted_at ≤ made → HeldIn (λ _ _ peer. HasAsked peer one.place.place one.request) (server_in stage) → Gives one
+        → State made callers finished stage → State made callers (finished ++ [ one ]) stage
+    finishes {made} {callers} {finished} stage one awake now fewer asked gives state = record {
+      within = (state.within.0, each-last (λ (one : Finished Done Question Told). one.place.place.accepted_at ≤ made) finished one state.within.1 fewer);
+      gives = each-last Gives finished one state.gives gives; fits = replied stage one awake now asked state.fits; unlike = state.unlike;
+    }
+
+    waits-too : {made : ℕ} {callers : Waiting_ones} {finished : Finished_ones} (stage : Stage) (caller : Caller Place) → caller.talk.place.accepted_at ≤ made
+        → HeldIn (λ _ _ peer. CallerFits peer caller) (server_in stage) → State made callers finished stage → State made (callers ++ [ caller ]) finished stage
+    waits-too {made} {callers} stage caller fewer asked state = record {
+      within = (each-last (λ (caller : Caller Place). caller.talk.place.accepted_at ≤ made) callers caller state.within.0 fewer, state.within.1);
+      gives = state.gives; unlike = state.unlike;
+      fits = held-both (λ _ _ peer has (few, timed, callers_fit, replies_fit). (few, timed, each-last (CallerFits peer) callers caller callers_fit has, replies_fit))
+        (server_in stage) asked state.fits;
+    }
+
+    -- What a request waits for changes, or it waits no more. The request and its place stay.
+    mod _ {made : ℕ} (earlier later : Waiting_ones) (caller : Caller Place) {finished : Finished_ones} (stage : Stage) (state : State made (earlier ++ caller ∷ later) finished stage) where
+      gone : State made (earlier ++ later) finished stage
+      gone = record {
+        within = ((each-out (λ (caller : Caller Place). caller.talk.place.accepted_at ≤ made) earlier later state.within.0).1, state.within.1); gives = state.gives; unlike = state.unlike;
+        fits = held-with (λ _ _ peer (few, timed, callers_fit, replies_fit). (few, timed, (each-out (CallerFits peer) earlier later callers_fit).1, replies_fit)) (server_in stage) state.fits;
+      }
+
+      had : (caller.talk.place.accepted_at ≤ made) × HeldIn (λ _ _ peer. CallerFits peer caller) (server_in stage)
+      had =
+          ( (each-out (λ (caller : Caller Place). caller.talk.place.accepted_at ≤ made) earlier later state.within.0).0,
+            held-with (λ _ _ peer (_, _, callers_fit, _). (each-out (CallerFits peer) earlier later callers_fit).0) (server_in stage) state.fits )
+
+      turned : (next_one : Caller Place) → next_one.talk.place ≡ caller.talk.place → next_one.talk.request ≡ caller.talk.request → State made (earlier ++ next_one ∷ later) finished stage
+      turned next_one place request = record {
+        within =
+          ( each-in (λ (caller : Caller Place). caller.talk.place.accepted_at ≤ made) earlier later (subst (λ (place : Place). place.accepted_at ≤ made) (sym place) had.0) gone.within.0,
+            state.within.1 );
+        gives = state.gives; unlike = state.unlike;
+        fits =
+          held-with
+            (λ _ _ peer (few, timed, callers_fit, replies_fit).
+              let (here, others) = each-out (CallerFits peer) earlier later callers_fit in
+              ( few, timed,
+                each-in (CallerFits peer) earlier later (subst (λ (it : Place × Request). HasAsked peer it.0 it.1) (λ i. (sym place i, sym request i)) here) others,
+                replies_fit )) (server_in stage) state.fits;
+      }
+
+    mod _ {links : List Link} {address : Bytes} {before : List Exchange} {first : Journal} where
+      holds : {callers : Waiting_ones} {finished : Finished_ones} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+          → Consults moves waits_for links (rules_of config links) first before (opening address) callers finished last free trials calls stage
+          → State (length calls) callers finished stage
+      holds (none_asked _) = record { within = (tt, tt); gives = tt; fits = tt; unlike = λ _ _ _ _ never _ _. absurd (cc never) }
+      holds (calls_own callers finished _ _ _ calls _ later call runs _ (is, _, _, _) _) =
+          subst (λ made. State made callers finished later) (omega (length-append calls [ call ])) (called call (holds runs) is)
+      holds (replies_unasked _ _ between last _ _ _ stage place request reply runs _ awake begins moved whole) =
+          let state = holds runs in
+          let (fewer, asked) = begun stage place request begins.0 state in
+          finishes stage (record { place = record { place = place; time = time_at stage }; request = request; told = []; reply = reply }) awake refl fewer asked
+            (permits between last request [] reply moved, whole.0) state
+      holds (joins_line _ _ _ _ _ _ _ stage place request _ runs _ _ begins _) =
+          let state = holds runs in
+          let (fewer, asked) = begun stage place request begins.0 state in
+          waits-too stage _ fewer asked state
+      holds (starts_to_enter _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (hears_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (tells_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (works_on_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (cuts_entrance _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (looks_at _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ made) = confined made (holds runs)
+      holds (is_refused earlier later _ _ _ _ _ stage _ _ runs _ _ _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (leaves_line earlier later _ _ _ _ _ _ stage _ _ _ _ _ runs _ _ _ _ _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (has_nobody_to_ask earlier later _ _ _ _ _ stage _ runs _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (hears earlier later _ _ _ _ _ _ stage _ _ _ _ runs _ _ _ _ made) = confined made (turned earlier later _ stage (holds runs) _ refl refl)
+      holds (tells earlier later _ _ _ _ _ _ stage _ _ _ _ runs _ _ _ _ made) = confined made (turned earlier later _ stage (holds runs) _ refl refl)
+      holds (gives_up earlier later _ _ _ _ _ stage _ _ _ _ runs _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (has_nobody_to_answer earlier later _ _ _ _ _ stage _ runs _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (asks_more earlier later _ _ _ _ _ _ stage _ _ _ _ _ runs _ _ _) = turned earlier later _ stage (holds runs) _ refl refl
+      holds (replies_told earlier later _ between last _ _ _ _ stage talk _ _ answer reply runs awake moved whole _ made) =
+          let state = holds runs in
+          let (fewer, asked) = had earlier later _ stage state in
+          confined made
+            (finishes stage (record { place = record { place = talk.place; time = time_at stage }; request = talk.request; told = told_with talk answer; reply = reply }) awake refl fewer asked
+              (permits between last talk.request (told_with talk answer) reply moved, whole.0) (gone earlier later _ stage state))
+      holds (lets_go earlier later _ _ _ _ _ _ stage _ _ runs _ _ made) = confined made (gone earlier later _ stage (holds runs))
+      holds (leaves_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ made) = confined made (holds runs)
+      holds (is_midway _ _ _ _ _ _ _ _ runs _ _ made) = halfway (confined made (holds runs))
+      holds (is_letting_go _ _ _ _ _ _ _ _ _ _ runs _ _ made) = halfway (confined made (holds runs))
+      holds (is_leaving_entrance _ _ _ _ _ _ _ _ _ _ _ runs _ _ made) = halfway (confined made (holds runs))
+
+      reply-dated : (finished : Finished_ones) (peer : Peer) → Each (ReplyFits peer) finished → Each Gives finished → (start : ℕ) (request : Request) (reply : Reply)
+          → from_served (served_of finished) peer.accepted_at start request reply → dated_by config allowed peer.input peer.readings start request reply
+      reply-dated [] _ _ _ _ _ _ never = absurd never
+      reply-dated (one ∷ _) peer (fits, _) ((may, framed), _) _ _ _ (inl here) =
+          let (end, (spans, _), found) = fits (sym (ap (λ (it : Served). it.accepted_at) here)) in
+          subst (λ (turn : Turn). dated_by config allowed peer.input peer.readings turn.start turn.request turn.reply) (ap (λ (it : Served). it.turn) here)
+            (one.reply, one.place.time, end, may, framed, spans, found, refl)
+      reply-dated (_ ∷ rest) peer (_, fits) (_, gives) start request reply (inr there) = reply-dated rest peer fits gives start request reply there
+
+      -- So whatever the server may write to a client by the account, it may write by what the client can see.
+      pub all-dated : {callers : Waiting_ones} {finished : Finished_ones} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+          → Consults moves waits_for links (rules_of config links) first before (opening address) callers finished last free trials calls stage
+          → HeldIn (λ _ _ peer. (start : ℕ) (request : Request) (reply : Reply) → from_served (served_of finished) peer.accepted_at start request reply
+              → dated_by config allowed peer.input peer.readings start request reply) (server_in stage)
+      all-dated {finished = finished} {stage = stage} runs =
+          let state = holds runs in
+          held-with (λ _ _ peer (_, _, _, fits). reply-dated finished peer fits state.gives) (server_in stage) state.fits

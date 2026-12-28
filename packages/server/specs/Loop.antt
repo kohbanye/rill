@@ -4,12 +4,13 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String
 from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
 from RattleGuarantees.Calls use is_named
-from Rattle.rill_http.specs.Connection use Answered, Converses, PlacedReplies, Request, continue_response
+from Rattle.rill_http.specs.Connection use Answered, Converses, PlacedReplies, Request, Times, continue_response
+from Rattle.rill_http.specs.Date use Time, is_among
 from Rattle.rill_http.specs.Turns use Begins
 from Rattle.rill_server.specs.Asides use HasOutside, IsAside, makes
 from Rattle.rill_server.specs.Conversations use
-  Config, Service, Tasks, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, reads_clock, same, same_parts,
-  timeout_answer, waits_for_same
+  Config, Reading, Service, Tasks, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, reads_clock, same, same_parts,
+  reads_wall_clock, timeout_answer, times_with, wall_time, waits_for_same
 from Rattle.rill_http.specs.Awaiting use awaits
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
@@ -52,13 +53,18 @@ pub record Peer : Type 0 where
   pub is_over : Bool
   -- The client's time ran out, and this much of the 408 is yet to be written.
   pub farewell : Option Bytes
+  -- What the real-time clock said when the server accepted the connection, and each time that it woke since. The last one is first.
+  pub readings : List Reading
+  -- What the server tried to write and the client did not take. The server tries just that again before anything else, so that a
+  -- response of which a part may be written already keeps its date.
+  pub unsent : Bytes
 
-abbrev pub fresh : (accepted_at : ℕ) → Peer
-fresh accepted_at =
+abbrev pub fresh : (accepted_at : ℕ) → Time → Peer
+fresh accepted_at time =
   record {
     accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; is_watched = false;
     writes = false; is_unwatched = false; is_muted = false; is_spent = false; has_read = false; has_written = false; is_still = false;
-    is_over = false; farewell = None
+    is_over = false; farewell = None; readings = [ record { time = time; seen = 0 } ]; unsent = []
   }
 
 pub record Server : Type 0 where
@@ -68,6 +74,8 @@ pub record Server : Type 0 where
   pub peers : List (Option Peer)
   -- What the last call read from the clock, if it did, and the server has turned to its clients since it woke.
   pub now : Option ℕ
+  -- What the real-time clock said when the server last woke.
+  pub time : Time
   -- The descriptors that the last wait reported, but for those that the server has turned to since.
   pub ready : List ℕ
   -- The server could not accept a client that may still be there, and epoll was told not to watch the listener.
@@ -83,6 +91,8 @@ pub data Stage : Type 0 where
   -- The server has just waited, and reads the clock next. Whether a client's time is up goes by this reading, so that
   -- the time which the server spends on other clients does not count.
   waking : Server → Stage
+  -- It reads the real-time clock right after that, for the dates of the responses that it makes until it waits again.
+  dating : Server → Stage
   serving : Server → Stage
   -- The server woke after it rested, and lets epoll watch the listener again.
   resuming : Server → Stage
@@ -168,6 +178,10 @@ all_woken config now (peer ∷ rest) = woken config now peer ∷ all_woken confi
 abbrev pub fails : Exchange → Bool
 fails call = elim call.result [ pos _ ↦ false | negsuc errno ↦ not (eqb errno 3 || eqb errno 10) ]
 
+abbrev pub having_seen : (count : ℕ) → List Reading → List Reading
+having_seen _ [] = []
+having_seen count (last ∷ earlier) = record last { seen = count } ∷ earlier
+
 abbrev pub after_read : Config → Peer → (received : Bytes) → (is_spent : Bool) → Peer
 after_read config peer received is_spent =
   let input = peer.input ++ received in
@@ -175,15 +189,16 @@ after_read config peer received is_spent =
   record peer {
     input = input; is_spent = is_spent; has_read = true;
     since = cond is_same peer.since None; is_over = is_same && peer.is_over;
-    still_since = cond (is_empty received) peer.still_since None; is_still = is_empty received && peer.is_still
+    still_since = cond (is_empty received) peer.still_since None; is_still = is_empty received && peer.is_still;
+    readings = having_seen (length input) peer.readings
   }
 
 -- Bytes sent start the time again, so that the client is not charged for the time that an answer takes.
-abbrev pub after_write : Peer → (sent : Bytes) → (is_spent : Bool) → Peer
-after_write peer sent is_spent =
+abbrev pub after_write : Peer → (offered sent : Bytes) → (is_spent : Bool) → Peer
+after_write peer offered sent is_spent =
   let is_same = is_empty sent in
   let resting = record peer {
-    is_muted = false; is_spent = is_spent; has_written = true;
+    is_muted = false; is_spent = is_spent; has_written = true; unsent = drop (length sent) offered;
     since = cond is_same peer.since None; is_over = is_same && peer.is_over;
     still_since = cond is_same peer.still_since None; is_still = is_same && peer.is_still
   } in
@@ -202,12 +217,12 @@ abbrev pub is_out : Peer → Bool
 is_out peer = is_late peer && (peer.has_read || peer.has_written)
 
 -- Once the client's time is up, the server writes nothing but a 408, which gets time of its own.
-abbrev pub in_farewell : Peer → Peer
-in_farewell peer =
+abbrev pub in_farewell : Time → Peer → Peer
+in_farewell time peer =
   elim peer.farewell [
     Some _ ↦ peer
   | None ↦ cond (is_out peer)
-      (record peer { farewell = Some timeout_answer; since = None; still_since = None; is_still = false; is_over = false }) peer
+      (record peer { farewell = Some (timeout_answer time); since = None; still_since = None; is_still = false; is_over = false }) peer
   ]
 
 -- An `epoll_event` for `events` on `file`, whose data is the descriptor.
@@ -262,11 +277,14 @@ muting peer is_done = cond is_done
     (record peer { is_spent = true })
 
 -- Where a call on the connection takes it, `Some None` if it is closed; and `None` for a call that is none of these.
-abbrev pub peer_next : Config → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
-peer_next config poller file peer call =
+abbrev pub offered : Exchange → Bytes
+offered call = elim call.request.sent [ [] ↦ [] | bytes ∷ _ ↦ bytes ]
+
+abbrev pub peer_next : Config → Time → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
+peer_next config time poller file peer call =
   cond (reads call) (Some (Some (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call))))
     (cond (writes_some call)
-      (Some (Some (after_write (in_farewell peer) (bytes_out file [ call ]) (is_zero call || fails call))))
+      (Some (Some (after_write (in_farewell time peer) (offered call) (bytes_out file [ call ]) (is_zero call || fails call))))
       (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
         (cond (peer.is_watched && (peer.is_unwatched || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
           (cond (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
@@ -274,19 +292,25 @@ peer_next config poller file peer call =
               (Some (Some (muting peer (is_zero call))))
               (cond (is_named "close" call.request.name) (Some None) None))))))
 
+-- @req REQ-HTTP-020
+-- When the server may have refused a request: since it last read from the connection. The log of system calls doesn't tell more than that
+-- before the server first tries to write the refusal, and `unsent` settles it then.
+abbrev pub times_of : Peer → Times
+times_of peer time = is_among time (times_with (length peer.input) peer.readings)
+
 abbrev pub replies_to : Service → Peer → PlacedReplies
-replies_to service peer = service.replies peer.accepted_at
+replies_to service peer = service.replies peer.accepted_at peer.input peer.readings
 
 -- The server has answered every complete request of the client, and sent any `100 Continue` for the next one.
 abbrev pub Answered_all : Service → Peer → Type 0
 Answered_all service peer =
-  Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input peer.output false
+  Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output false
 
 -- What the server has written, and then `pending`, is right for what it has read, and answers every complete request there.
 abbrev pub Owes : Service → Peer → (pending : Bytes) → Type 0
 Owes service peer pending =
   (closes : Bool)
-    × Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input (peer.output ++ pending) closes
+    × Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input (peer.output ++ pending) closes
 
 -- @req REQ-HTTP-026
 -- What the server has written, and then `pending`, answers the first requests that it has read, and nothing of a later one.
@@ -313,12 +337,12 @@ MayGiveUp service peer =
   (is_out peer ≡ true) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
 
 -- The server writes once before it waits again, but for the start of a 408.
-abbrev pub MayWrite : Service → Peer → (bytes : Bytes) → Type 0
-MayWrite service peer bytes =
+abbrev pub MayWrite : Service → Time → Peer → (bytes : Bytes) → Type 0
+MayWrite service time peer bytes =
   (peer.is_spent ≡ false)
     × (((peer.has_written ≡ false) × (peer.farewell ≡ Some bytes))
-      ⊎ (MayGiveUp service peer × (bytes ≡ timeout_answer))
-      ⊎ ((peer.has_written ≡ false) × (is_out peer ≡ false) × (peer.farewell ≡ None)
+      ⊎ (MayGiveUp service peer × (bytes ≡ timeout_answer time))
+      ⊎ ((peer.has_written ≡ false) × (is_out peer ≡ false) × (peer.farewell ≡ None) × ((more : Bytes) × (bytes ≡ peer.unsent ++ more))
         × (Owes service peer bytes ⊎ Owes_first service peer bytes)))
 
 -- Bytes are yet to be written.
@@ -341,7 +365,7 @@ Matches service peer false = (peer.farewell ≡ None) × Answered_all service pe
 abbrev pub MayClose : Service → Peer → Type 0
 MayClose service peer =
   (peer.is_spent ≡ true)
-    ⊎ Converses service.config.limits service.config.body_limits (replies_to service peer) peer.input peer.output true
+    ⊎ Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output true
     ⊎ (peer.farewell ≡ Some [])
     ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
 
@@ -356,11 +380,11 @@ HasSentBefore service peer =
 
 -- What a call on the connection needs, besides `peer_next`. The server waits for room to write only once it has tried to
 -- write.
-abbrev pub PeerPermits : Service → (poller file : ℕ) → Peer → Exchange → Type 0
-PeerPermits service poller file peer call =
+abbrev pub PeerPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
+PeerPermits service time poller file peer call =
   (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
     × (reads call ≡ true → MayRead service peer)
-    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service peer bytes)
+    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service time peer bytes)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
     × (mutes poller file call ≡ true → (peer.is_spent ≡ false) × HasSentBefore service peer)
@@ -439,7 +463,7 @@ after_accept made server call =
   let turned = record server { now = None; ready = without server.ready server.listener } in
   elim call.result [
     pos it ↦ cond (ltb it (length server.peers))
-      (serving (record turned { peers = set server.peers it (Some (fresh (suc made))); ready = without turned.ready it }))
+      (serving (record turned { peers = set server.peers it (Some (fresh (suc made) server.time)); ready = without turned.ready it }))
       (cond (is_descriptor it) (turning_away turned it) (stopping server))
   | negsuc errno ↦ cond (is_broken (suc errno)) (stopping server) (cond (is_passing (suc errno)) (serving turned) (pausing turned))
   ]
@@ -463,9 +487,23 @@ arising server = cond server.rests (resuming server) (serving server)
 abbrev pub after_waking : Config → Server → Exchange → Stage
 after_waking config server call =
   elim (clock_answer call) [
-    Ok now ↦ arising (record server { peers = all_woken config now server.peers })
+    Ok now ↦ dating (record server { peers = all_woken config now server.peers })
   | Err _ ↦ stopping server
   ]
+
+abbrev pub dated_peer : Time → Peer → Peer
+dated_peer time peer = record peer { readings = record { time = time; seen = length peer.input } ∷ peer.readings }
+
+abbrev pub all_dated : Time → List (Option Peer) → List (Option Peer)
+all_dated _ [] = []
+all_dated time (None ∷ rest) = None ∷ all_dated time rest
+all_dated time (Some peer ∷ rest) = Some (dated_peer time peer) ∷ all_dated time rest
+
+abbrev pub dated_at : Server → Time → Server
+dated_at server time = record server { time = time; peers = all_dated time server.peers }
+
+abbrev pub after_dating : Server → Exchange → Stage
+after_dating server call = arising (dated_at server (wall_time call))
 
 abbrev pub after_clock : Server → Exchange → Stage
 after_clock server call =
@@ -492,7 +530,7 @@ serve_next config made server call =
           (Some (serving (record server { now = None })))
         (elim (peer_at server (about call)) [
           None ↦ None
-        | Some peer ↦ elim (peer_next config server.poller (about call) peer call) [
+        | Some peer ↦ elim (peer_next config server.time server.poller (about call) peer call) [
             None ↦ None
           | Some later ↦ Some (after_peer server (about call) later call)
           ]
@@ -528,7 +566,7 @@ Permits service (serving server) call =
     × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → service.tasks.may_arm_at (about call) adds sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
       → reads_clock call || waits server.poller call || accepts server.listener call || arms_any server.poller (about call) call ≡ false
-      → PeerPermits service server.poller (about call) peer call)
+      → PeerPermits service server.time server.poller (about call) peer call)
 Permits _ _ _ = ⊤
 
 -- A new descriptor, unless the call failed.
@@ -541,7 +579,7 @@ and_done given failed call = cond (is_zero call) given (closing failed)
 
 abbrev pub new_server : Config → (listener poller : ℕ) → Server
 new_server config listener poller =
-  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; ready = []; rests = false }
+  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; time = None; ready = []; rests = false }
 
 -- Where a call takes a server, if the server may make it: a TCP socket that does not block, which may reuse its address,
 -- is bound to the address and listened on; epoll watches it; and the server serves until it can't go on.
@@ -562,6 +600,7 @@ next config _ (polling listener poller) call =
       [ poller, listener ] call))
     None
 next config _ (waking server) call = cond (reads_clock call) (Some (after_waking config server call)) None
+next _ _ (dating server) call = cond (reads_wall_clock call) (Some (after_dating server call)) None
 next config made (serving server) call = serve_next config made server call
 next _ _ (resuming server) call =
   cond (watches "epoll_ctl_mod" 3 server.poller server.listener false call) (Some (serving (resting server (not (is_zero call))))) None

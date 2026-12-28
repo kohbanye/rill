@@ -1,0 +1,307 @@
+-- @req REQ-HTTP-020
+-- A dated head can be written, and has one date at most.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+  Bool, List, None, Option, Some, [], cond, drop, eqb, false, ltb, not, refl, take, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named, chunked_not_last, chunked_repeated, conflicting_lengths, encoding_in_http10, invalid_length, length_and_encoding, unsupported_encoding
+from Rattle.rill_http.specs.Connection use Reply, dated_reply, is_framed
+from Rattle.rill_http.specs.Date use
+  Time, calendar_date, date, date_at, date_bound, date_field, date_part, dated, dateless, day_and_month, day_names, fixdate, four_digits, has_right_date, imf_fixdate, is_fixdate, month_lengths,
+  days_in_year, days_in_years, month_names, month_search, name_at, number_at, redated, seconds_in, time_part, two_digits, year_and_day
+from Rattle.rill_http.specs.Head use Field, are_fields, ends_in_field_vchar, is_field, is_field_content, is_field_value, is_field_vchar
+from Rattle.rill_http.specs.Parsing use field_too_large, head_too_large, malformed, request_line_too_long, too_many_fields
+from Rattle.rill_http.specs.Refusing use Refusal, oversized_body, refusal, timed_out, unacceptable, unparsable, unreadable_body
+from Rattle.rill_http.specs.Requests use faulty_framing, invalid_host, missing_host, repeated_host, tunnel_requested, unfit_target, unsupported_version
+from Rattle.rill_http.specs.Response use ResponseHead, fits_body, is_reason_byte, is_response_head, is_unnamed, is_written_status, names_apart, no_server_fields, set_cookie
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between, decimal_from, lower
+
+both : (one other : Bool) → one ≡ true → other ≡ true → one && other ≡ true
+both true true _ _ = refl
+both true false _ never = never
+both false _ never _ = never
+
+all-append : (accepted : ℕ → Bool) (xs ys : Bytes) → all accepted xs ≡ true → all accepted ys ≡ true → all accepted (xs ++ ys) ≡ true
+all-append _ [] _ _ same = same
+all-append accepted (x ∷ xs) ys first more = grind (first, all-append accepted xs ys, more)
+
+digit : (n : ℕ) → n < 10 → is_field_content (48 + n) ≡ true
+digit zero _ = refl
+digit (suc zero) _ = refl
+digit (suc (suc zero)) _ = refl
+digit (suc (suc (suc zero))) _ = refl
+digit (suc (suc (suc (suc zero)))) _ = refl
+digit (suc (suc (suc (suc (suc zero))))) _ = refl
+digit (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+digit (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+digit (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = refl
+digit (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) _ = refl
+digit (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _)))))))))) less = absurd (omega less)
+
+two : (n : ℕ) → all is_field_content (two_digits n) ≡ true
+two n = both _ _ (digit (n / 10 % 10) omega) (both _ _ (digit (n % 10) omega) refl)
+
+four : (n : ℕ) → all is_field_content (four_digits n) ≡ true
+four n =
+  both _ _ (digit (n / 1000 % 10) omega)
+    (both _ _ (digit (n / 100 % 10) omega) (both _ _ (digit (n / 10 % 10) omega) (both _ _ (digit (n % 10) omega) refl)))
+
+abbrev all_named : List Bytes → Bool
+all_named [] = true
+all_named (name ∷ rest) = all is_field_content name && all_named rest
+
+name-at : (names : List Bytes) (index : ℕ) → all_named names ≡ true → all is_field_content (name_at names index) ≡ true
+name-at [] _ _ = refl
+name-at (name ∷ rest) zero named = grind named
+name-at (name ∷ rest) (suc index) named = name-at rest index (grind named)
+
+calendar : (year day : ℕ) → all is_field_content (calendar_date year day) ≡ true
+calendar year day =
+  let found = month_search 0 (month_lengths year) day in
+  let name = name_at month_names found.0 in
+  both _ _ (digit ((found.1 + 1) / 10 % 10) omega) (both _ _ (digit ((found.1 + 1) % 10) omega)
+    (all-append is_field_content (name ++ [ 32 ]) (four_digits year)
+      (all-append is_field_content name [ 32 ] (name-at month_names found.0 refl) refl) (four year)))
+
+time : (seconds : ℕ) → all is_field_content (time_part seconds) ≡ true
+time seconds =
+  both _ _ (digit (seconds / 3600 % 24 / 10 % 10) omega) (both _ _ (digit (seconds / 3600 % 24 % 10) omega)
+    (both _ _ (digit (seconds / 60 % 60 / 10 % 10) omega) (both _ _ (digit (seconds / 60 % 60 % 10) omega) (two (seconds % 60)))))
+
+ends-append : (xs : Bytes) (y : ℕ) (ys : Bytes) → ends_in_field_vchar (xs ++ (y ∷ ys)) ≡ ends_in_field_vchar (y ∷ ys)
+ends-append [] _ _ = refl
+ends-append (_ ∷ []) _ _ = refl
+ends-append (_ ∷ x ∷ xs) y ys = ends-append (x ∷ xs) y ys
+
+abbrev after_day : Bytes → Bytes → Bytes
+after_day calendar time = 32 ∷ (calendar ++ 32 ∷ (time ++ [ 32, 71, 77, 84 ]))
+
+by-day : (day : ℕ) (rest : Bytes) → day < 7 → all is_field_content rest ≡ true → ends_in_field_vchar (44 ∷ rest) ≡ true
+    → is_field_value (name_at day_names day ++ 44 ∷ rest) ≡ true
+by-day zero rest _ within ends = both _ _ within ends
+by-day (suc zero) rest _ within ends = both _ _ within ends
+by-day (suc (suc zero)) rest _ within ends = both _ _ within ends
+by-day (suc (suc (suc zero))) rest _ within ends = both _ _ within ends
+by-day (suc (suc (suc (suc zero)))) rest _ within ends = both _ _ within ends
+by-day (suc (suc (suc (suc (suc zero))))) rest _ within ends = both _ _ within ends
+by-day (suc (suc (suc (suc (suc (suc zero)))))) rest _ within ends = both _ _ within ends
+by-day (suc (suc (suc (suc (suc (suc (suc _))))))) _ less _ _ = absurd (omega less)
+
+-- @req REQ-HTTP-001, REQ-HTTP-020
+pub a_fixdate_is_a_value : (seconds : ℕ) → is_field_value (fixdate seconds) ≡ true
+a_fixdate_is_a_value seconds =
+  let days = seconds / 86400 in
+  let calendar_part = calendar_date (year_and_day days).0 (year_and_day days).1 in
+  let rest = after_day calendar_part (time_part seconds) in
+  let within : all is_field_content rest ≡ true =
+        all-append is_field_content calendar_part (32 ∷ (time_part seconds ++ [ 32, 71, 77, 84 ])) (calendar (year_and_day days).0 (year_and_day days).1)
+          (all-append is_field_content (time_part seconds) [ 32, 71, 77, 84 ] (time seconds) refl) in
+  let ends : ends_in_field_vchar (44 ∷ rest) ≡ true =
+        ends-append (44 ∷ 32 ∷ calendar_part) 32 (time_part seconds ++ [ 32, 71, 77, 84 ]) ∙ ends-append (32 ∷ time_part seconds) 32 [ 71, 77, 84 ] in
+  let name = name_at day_names (days % 7) in
+  let ending = time_part seconds ++ [ 32, 71, 77, 84 ] in
+  ap is_field_value (append_assoc (name ++ [ 44, 32 ] ++ calendar_part ++ [ 32 ]) (time_part seconds) [ 32, 71, 77, 84 ]
+      ∙ append_assoc (name ++ [ 44, 32 ] ++ calendar_part) [ 32 ] ending ∙ append_assoc (name ++ [ 44, 32 ]) calendar_part (32 ∷ ending)
+      ∙ append_assoc name [ 44, 32 ] (calendar_part ++ 32 ∷ ending))
+    ∙ by-day (days % 7) rest omega within ends
+
+dateless-fields : (fields : List Field) → are_fields fields ≡ true → are_fields (dateless fields) ≡ true
+dateless-fields [] _ = refl
+dateless-fields (field ∷ rest) valid = by (dateless-fields rest) (bytes_equal (lower field.name) date) refl
+  where
+    by : (are_fields rest ≡ true → are_fields (dateless rest) ≡ true) → (named : Bool) → bytes_equal (lower field.name) date ≡ named
+      → are_fields (dateless (field ∷ rest)) ≡ true
+    by later true is = rw is (later (grind valid))
+    by later false is = rw is (both _ _ (grind valid) (later (grind valid)))
+
+dateless-unserved : (fields : List Field) → no_server_fields fields ≡ true → no_server_fields (dateless fields) ≡ true
+dateless-unserved [] _ = refl
+dateless-unserved (field ∷ rest) valid = by (dateless-unserved rest) (bytes_equal (lower field.name) date) refl
+  where
+    by : (no_server_fields rest ≡ true → no_server_fields (dateless rest) ≡ true) → (named : Bool) → bytes_equal (lower field.name) date ≡ named
+      → no_server_fields (dateless (field ∷ rest)) ≡ true
+    by later true is = rw is (later (grind valid))
+    by later false is = rw is (both _ _ (grind valid) (later (grind valid)))
+
+dateless-unnamed : (name : Bytes) (fields : List Field) → is_unnamed name fields ≡ true → is_unnamed name (dateless fields) ≡ true
+dateless-unnamed _ [] _ = refl
+dateless-unnamed name (field ∷ rest) valid = by (dateless-unnamed name rest) (bytes_equal (lower field.name) date) (bytes_equal (lower field.name) name) refl refl
+  where
+    by : (is_unnamed name rest ≡ true → is_unnamed name (dateless rest) ≡ true) → (dates named : Bool)
+      → bytes_equal (lower field.name) date ≡ dates → bytes_equal (lower field.name) name ≡ named
+      → is_unnamed name (dateless (field ∷ rest)) ≡ true
+    by _ _ true _ is = absurd (cc (rw is at valid))
+    by later true false dates is = rw dates (later (rw is at valid))
+    by later false false dates is = rw (dates, is) (later (rw is at valid))
+
+-- @req REQ-HTTP-020
+pub dateless-has-none : (fields : List Field) → values_named date (dateless fields) ≡ []
+dateless-has-none [] = refl
+dateless-has-none (field ∷ rest) = by (dateless-has-none rest) (bytes_equal (lower field.name) date) refl
+  where
+    by : values_named date (dateless rest) ≡ [] → (named : Bool) → bytes_equal (lower field.name) date ≡ named
+      → values_named date (dateless (field ∷ rest)) ≡ []
+    by later true is = rw is later
+    by later false is = rw (is, is) later
+
+dateless-apart : (fields : List Field) → names_apart fields ≡ true → names_apart (dateless fields) ≡ true
+dateless-apart [] _ = refl
+dateless-apart (field ∷ rest) valid = by (dateless-apart rest) (bytes_equal (lower field.name) date) refl
+  where
+    apart : (repeats unnamed : Bool) → bytes_equal (lower field.name) set_cookie ≡ repeats → is_unnamed (lower field.name) rest ≡ unnamed
+      → bytes_equal (lower field.name) set_cookie || is_unnamed (lower field.name) (dateless rest) ≡ true
+    apart true _ is _ = rw is refl
+    apart false true is alone = rw is (dateless-unnamed (lower field.name) rest alone)
+    apart false false is alone = absurd (cc (rw (is, alone) at valid))
+    by : (names_apart rest ≡ true → names_apart (dateless rest) ≡ true) → (named : Bool) → bytes_equal (lower field.name) date ≡ named
+      → names_apart (dateless (field ∷ rest)) ≡ true
+    by later true is = rw is (later (grind valid))
+    by later false is = rw is (both _ _ (apart _ _ refl refl) (later (grind valid)))
+
+one : (a b c d e : Bool) → a && b && c && d && e ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true) × (e ≡ true)
+one true true true true true _ = (refl, refl, refl, refl, refl)
+one false _ _ _ _ never = absurd cc
+one true false _ _ _ never = absurd cc
+one true true false _ _ never = absurd cc
+one true true true false _ never = absurd cc
+one true true true true false never = absurd cc
+
+head-parts : (head : ResponseHead) → is_response_head head ≡ true
+    → (is_written_status head.status ≡ true) × (all is_reason_byte head.reason ≡ true) × (are_fields head.fields ≡ true) × (names_apart head.fields ≡ true)
+      × (no_server_fields head.fields ≡ true)
+head-parts head valid =
+  one (is_written_status head.status) (all is_reason_byte head.reason) (are_fields head.fields) (names_apart head.fields) (no_server_fields head.fields) valid
+
+inside : {one other : Bytes} → ◌≡◌ {A = Option Bytes} (Some one) (Some other) → one ≡ other
+inside same = cc same
+
+date-value : (value : Bytes) (time : Time) → date_at time ≡ Some value → is_field_value value ≡ true
+date-value _ None never = absurd cc
+date-value value (Some seconds) is = by (ltb seconds date_bound) refl
+  where
+    by : (early : Bool) → ltb seconds date_bound ≡ early → is_field_value value ≡ true
+    by true early = subst (λ value. is_field_value value ≡ true) (inside (rw early at is)) (a_fixdate_is_a_value seconds)
+    by false late = absurd (cc (rw late at is))
+
+pub date-is-field : (time : Time) (value : Bytes) → date_at time ≡ Some value → is_field (date_field value) ≡ true
+date-is-field time value is = date-value value time is
+
+redated-is-head : (written : Option Bytes) (time : Time) (head : ResponseHead) → date_at time ≡ written → is_response_head head ≡ true
+    → is_response_head (record head { fields = redated time head.fields }) ≡ true
+redated-is-head None time head none valid =
+  let (status, reason, fields, apart, unserved) = head-parts head valid in
+  rw none (both _ _ (both _ _ (both _ _ (both _ _ status reason) (dateless-fields head.fields fields)) (dateless-apart head.fields apart))
+    (dateless-unserved head.fields unserved))
+redated-is-head (Some value) time head some valid =
+  let (status, reason, fields, apart, unserved) = head-parts head valid in
+  let alone : is_unnamed date (dateless head.fields) ≡ true = rw (dateless-has-none head.fields) refl in
+  rw some (both _ _ (both _ _ (both _ _ (both _ _ status reason) (both _ _ (date-value value time some) (dateless-fields head.fields fields)))
+    (both _ _ alone (dateless-apart head.fields apart))) (dateless-unserved head.fields unserved))
+
+pub redated-is-valid : (time : Time) (head : ResponseHead) → is_response_head head ≡ true
+    → is_response_head (record head { fields = redated time head.fields }) ≡ true
+redated-is-valid time head valid = redated-is-head (date_at time) time head refl valid
+
+-- @req REQ-HTTP-020
+-- Code that has looked for a right date first gives what `dated` says.
+pub dated-by : (time : Time) (head : ResponseHead) → dated time head ≡ cond (has_right_date head.fields) head (record head { fields = redated time head.fields })
+dated-by time head = by (values_named date head.fields) refl
+  where
+    by : (values : List Bytes) → values_named date head.fields ≡ values
+      → dated time head ≡ cond (has_right_date head.fields) head (record head { fields = redated time head.fields })
+    by [] is = rw is refl
+    by (_ ∷ _) is = rw is refl
+
+-- @req REQ-HTTP-001, REQ-HTTP-020
+pub dated-is-head : (time : Time) (head : ResponseHead) → is_response_head head ≡ true → is_response_head (dated time head) ≡ true
+dated-is-head time head valid = rw (dated-by time head) (by (has_right_date head.fields))
+  where
+    by : (right : Bool) → is_response_head (cond right head (record head { fields = redated time head.fields })) ≡ true
+    by true = valid
+    by false = redated-is-valid time head valid
+
+refusal-is-head : (reason : Refusal) → is_response_head (refusal reason) ≡ true
+refusal-is-head (unparsable malformed) = refl
+refusal-is-head (unparsable head_too_large) = refl
+refusal-is-head (unparsable request_line_too_long) = refl
+refusal-is-head (unparsable field_too_large) = refl
+refusal-is-head (unparsable too_many_fields) = refl
+refusal-is-head (unacceptable unsupported_version) = refl
+refusal-is-head (unacceptable missing_host) = refl
+refusal-is-head (unacceptable repeated_host) = refl
+refusal-is-head (unacceptable invalid_host) = refl
+refusal-is-head (unacceptable tunnel_requested) = refl
+refusal-is-head (unacceptable unfit_target) = refl
+refusal-is-head (unacceptable (faulty_framing length_and_encoding)) = refl
+refusal-is-head (unacceptable (faulty_framing invalid_length)) = refl
+refusal-is-head (unacceptable (faulty_framing conflicting_lengths)) = refl
+refusal-is-head (unacceptable (faulty_framing encoding_in_http10)) = refl
+refusal-is-head (unacceptable (faulty_framing chunked_not_last)) = refl
+refusal-is-head (unacceptable (faulty_framing chunked_repeated)) = refl
+refusal-is-head (unacceptable (faulty_framing unsupported_encoding)) = refl
+refusal-is-head oversized_body = refl
+refusal-is-head unreadable_body = refl
+refusal-is-head timed_out = refl
+
+-- @req REQ-HTTP-020, REQ-HTTP-024
+pub dated-refusal : (time : Time) (reason : Refusal) → is_response_head (dated time (refusal reason)) ≡ true
+dated-refusal time reason = dated-is-head time (refusal reason) (refusal-is-head reason)
+
+-- @req REQ-HTTP-003, REQ-HTTP-020
+pub dated-is-framed : (time : Time) (reply : Reply) → is_framed reply ≡ true → is_framed (dated_reply time reply) ≡ true
+dated-is-framed time reply framed =
+  let (valid, fits) = parts (is_response_head reply.head) (fits_body reply.head reply.body) framed in
+  both _ _ (dated-is-head time reply.head valid) (by (has_right_date reply.head.fields) fits)
+  where
+    parts : (one other : Bool) → one && other ≡ true → (one ≡ true) × (other ≡ true)
+    parts true true _ = (refl, refl)
+    parts true false never = absurd cc
+    parts false _ never = absurd cc
+    by : (right : Bool) → fits_body reply.head reply.body ≡ true → fits_body (dated time reply.head) reply.body ≡ true
+    by _ fits = rw (dated-by time reply.head) (whichever (has_right_date reply.head.fields))
+      where
+        whichever : (right : Bool) → fits_body (cond right reply.head (record reply.head { fields = redated time reply.head.fields })) reply.body ≡ true
+        whichever true = fits
+        whichever false = fits
+
+digits-drop : (count at : ℕ) (total : ℕ) (text : Bytes)
+    → decimal_from total (take (suc count) (drop at text)) ≡ decimal_from (decimal_from total (take 1 (drop at text))) (take count (drop (suc at) text))
+digits-drop zero zero _ [] = refl
+digits-drop (suc _) zero _ [] = refl
+digits-drop zero (suc _) _ [] = refl
+digits-drop (suc _) (suc _) _ [] = refl
+digits-drop _ zero _ (_ ∷ _) = refl
+digits-drop count (suc at) total (_ ∷ rest) = digits-drop count at total rest
+
+-- Numbers of two and of four digits, a digit at a time
+pub two-digits-at : (at : ℕ) (text : Bytes)
+    → decimal_from (decimal_from 0 (take 1 (drop at text))) (take 1 (drop (at + 1) text)) ≡ decimal_from 0 (take 2 (drop at text))
+two-digits-at at text =
+  let next : at + 1 ≡ suc at = omega in
+  rw next (sym (digits-drop 1 at 0 text))
+
+pub four-digits-at : (at : ℕ) (text : Bytes)
+    → decimal_from (decimal_from (decimal_from (decimal_from 0 (take 1 (drop at text))) (take 1 (drop (at + 1) text))) (take 1 (drop (at + 2) text)))
+        (take 1 (drop (at + 3) text)) ≡ decimal_from 0 (take 4 (drop at text))
+four-digits-at at text =
+  let second : at + 1 ≡ suc at = omega in
+  let third : at + 2 ≡ suc (suc at) = omega in
+  let fourth : at + 3 ≡ suc (suc (suc at)) = omega in
+  rw (second, third, fourth) (sym (digits-drop 3 at 0 text ∙ digits-drop 2 (suc at) _ text ∙ digits-drop 1 (suc (suc at)) _ text))
+
+days-more : (years more from : ℕ) → days_in_years years from ≤ days_in_years (years + more) from
+days-more zero _ _ = omega
+days-more (suc years) more from =
+  let same : suc years + more ≡ suc (years + more) = omega in
+  let grown : days_in_years (suc years + more) from ≡ days_in_year from + days_in_years (years + more) (suc from) = ap (λ years. days_in_years years from) same in
+  omega (grown, days-more years more (suc from))
+
+-- @req REQ-HTTP-020
+pub too-late : (value : Bytes) → 9999 < number_at 12 4 value → is_fixdate value ≡ false
+too-late value late =
+  let year = number_at 12 4 value in
+  let years : 8030 + (year - 10000) ≡ year - 1970 = omega (late) in
+  let all_days : 2932897 ≤ days_in_years (year - 1970) 1970 = subst (λ years. 2932897 ≤ days_in_years years 1970) years (days-more 8030 (year - 10000) 1970) in
+  let past : ltb (seconds_in value) date_bound ≡ false = grind (all_days) in
+  rw past refl

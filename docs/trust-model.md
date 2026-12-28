@@ -24,6 +24,7 @@ None of these is an axiom. E7, and E4 for idempotency keys, are written in Rill'
 | E5 | The TLS-terminating proxy is correct and its link to Rill is trusted. | Confidentiality, integrity, peer identity | Here and in [deployment.md](deployment.md) |
 | E6 | A supervisor restarts the process after an abort. | Availability | Here and in [deployment.md](deployment.md) |
 | E7 | In the log of system calls, no call gives out a descriptor number that is still open, unless it asks to replace it (`GivesNew`). Linux keeps to this if the calls that hand out, replace or close descriptors don't overlap, as in a program with one thread. | That the server and the application's database connections never use each other's descriptors (REQ-APP-002), and that a new client is no other's (REQ-HTTP-025) | A hypothesis in `Asides` and in the lemmas `Separate` of `rill-server` and `Apart` of `rill-db` |
+| E8 | The system's real-time clock is right. | That a `Date` from the server is the time at which the response was generated (REQ-HTTP-020) | Here only. What is proved is that such a date is the clock's reading, whatever that is. For a `Date` that the application gives, the application answers |
 
 Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, and wrong readiness can only delay work.
 
@@ -33,6 +34,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 |---|---|---|
 | Liveness: requests are answered, nothing deadlocks | Rattle cannot state liveness for code that does I/O | Load and soak tests, and the server's timeouts |
 | What a system call does that never returns, as when the process is killed during it | `always io` is about system calls that have returned. Rattle also proves that an unfinished call keeps to it with some reply, which may be an error. That limits which call is made, but not the bytes that it sends | Nothing |
+| The moment at which a handler returned that makes no system call, or at which the server refused a request | The log has only system calls. What is proved is that the `Date` of its reply is the last reading before some moment after the request was read whole and before its reply was sent. In the same way, the `Date` of a refusal is a reading between the server's last read from the client and its first try to write the refusal, and that try settles it | Nothing |
 | Latency and throughput | No notion of time in the logic | `tests/live` fails if a small load gets no answer within a generous bound. `tests/load` measures both under recorded conditions and compares them with targets, when someone runs it. Measuring them continuously is planned (REQ-NFR-001) |
 | No stack overflow | Rattle's theorem allows one at any call | No recursion by convention, and tests. Code that walks a JSON value does recurse; `encode` takes, and `decode` gives, only values nested no deeper than a constant. A value that a program itself nests deeper can still overflow the stack when it is dropped. |
 | No heap exhaustion | Only partly expressible | Connection and size limits, and a memory limit set by whoever runs the server |
