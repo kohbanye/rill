@@ -1,0 +1,267 @@
+-- @req REQ-RT-005, REQ-RT-010, REQ-RT-011
+-- Tasks that run beside each other in one handler. Each has a talk and a policy of its own, and its questions go out through the handler's talk.
+--
+-- Nothing here says that a task ends, since Rattle can't state that. `Both_are_over` and `All_are_over` hold of a scope that is over. Of what a task
+-- gave they say that its policy allows it after the task's own turns, or that the task was `Stuck`. That it is what this very task computed isn't
+-- stated. With each answer the task's future comes to where it is next, and once the task is over that future has ended, or was dropped, which
+-- makes the task `Stuck`. That it was polled isn't stated, nor that a `Stuck` task had no reply and waited for no other answer.
+from Rattle.rill_web.specs.Agreement use Model
+from Rattle.rill_web.specs.Asynchronous use Allowed, Is_open, Went_over, is_given
+from Rattle.rill_web.types use Poses, asking-Turn as Turn, asynchronous-Stuck as Stuck
+from RattleGenerated.Prelude use [], Bool, Err, Lift, List, None, Ok, Option, Result, Some, false, inl, inr, true, length, refl, ℕ, ⊤, ◌+◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use map
+from std.Path use ap, subst, sym
+
+abbrev pub Are_empty : {A : Type 0} → List (List A) → Type 0
+Are_empty [] = ⊤
+Are_empty (list ∷ lists) = (list ≡ []) × Are_empty lists
+
+-- `all` has the entries of all lists, each once, and those of one list in their order.
+pub data Mixed {A : Type 0} : (lists : List (List A)) → (all : List A) → Type 0 where
+  nothing : {lists : List (List A)} → Are_empty lists → Mixed lists []
+  one_more : {lists : List (List A)} {all : List A} → (before after : List (List A)) → (list so_far : List A) → (next : A)
+    → lists ≡ before ++ (list ++ [ next ]) ∷ after → all ≡ so_far ++ [ next ]
+    → Mixed (before ++ list ∷ after) so_far → Mixed lists all
+
+abbrev pub Every {𝓁} : {A : Type 0} → (A → Type 𝓁) → List A → Type 𝓁
+Every _ [] = Lift ⊤
+Every Holds (it ∷ rest) = Holds it × Every Holds rest
+
+abbrev pub Any_of : {A : Type 0} → (A → Type 0) → List A → Type 0
+Any_of _ [] = ⊥
+Any_of Holds (it ∷ rest) = Holds it ⊎ Any_of Holds rest
+
+-- What both gave, unless one is `Stuck`.
+abbrev pub both_gave : {Output Output-2 : Type 0} → Result Output Stuck → Result Output-2 Stuck → Result (Output × Output-2) Stuck
+both_gave (Ok output) (Ok other) = Ok (output, other)
+both_gave (Err stuck) _ = Err stuck
+both_gave (Ok _) (Err stuck) = Err stuck
+
+-- What each gave, in their order, unless one is `Stuck`.
+abbrev pub all_gave : {Output : Type 0} → List (Result Output Stuck) → Result (List Output) Stuck
+all_gave [] = Ok []
+all_gave (Err stuck ∷ _) = Err stuck
+all_gave (Ok output ∷ rest) = elim (all_gave rest) [ Ok outputs ↦ Ok (output ∷ outputs) | Err stuck ↦ Err stuck ]
+
+abbrev pub asked_now : {Question Waiting Output : Type 0} → Turn Question Waiting Output → Option Question
+asked_now (Poses question _) = Some question
+asked_now (Turn.Gives _) = None
+
+abbrev pub is_asking : {Question Waiting Output : Type 0} → Turn Question Waiting Output → Bool
+is_asking (Poses _ _) = true
+is_asking (Turn.Gives _) = false
+
+abbrev pub Asks_at : {Question Waiting Output : Type 0} → List (Turn Question Waiting Output) → ℕ → Type 0
+Asks_at turns at = elim (get_elem? turns at) [ Some turn ↦ is_asking turn ≡ true | None ↦ ⊥ ]
+
+-- How a task waits: `line_of` is its end of the talk, and `running_of` its future.
+pub record Way {𝓁} (Input Waiting Running : Type 0) : Type (𝓁 + 1) where
+  pub line_of : Waiting → Model × Input
+  pub running_of : Waiting → Running
+  pub step : Running → Running → Type 𝓁
+  pub ended : Running → Type 𝓁
+  pub dropped : Running → Type 𝓁
+
+-- What a task's policy says, and which questions and answers there are at all.
+pub record Rules (Input Question Told Output : Type 0) : Type 1 where
+  pub question_in : Model → Question
+  pub told_in : Model → Told
+  pub is_question : Question → Type 0
+  pub is_told : Told → Type 0
+  pub asks : Input → List (Question × Told) → Question → Type 0
+  pub gives : Input → List (Question × Told) → Output → Type 0
+
+abbrev pub rules : {Input Question Told Output : Type 0} → (Model → Question) → (Question → Type 0) → (Model → Told) → (Told → Type 0)
+  → (Input → List (Question × Told) → Question → Type 0) → (Input → List (Question × Told) → Output → Type 0) → Rules Input Question Told Output
+rules question_in is_question told_in is_told asks gives =
+  record { question_in = question_in; told_in = told_in; is_question = is_question; is_told = is_told; asks = asks; gives = gives }
+
+abbrev pub way {𝓁} : {Input Waiting Running : Type 0} → (Waiting → Model × Input) → (Waiting → Running) → (Running → Running → Type 𝓁) → (Running → Type 𝓁) → (Running → Type 𝓁)
+  → Way {𝓁} Input Waiting Running
+way line_of running_of step ended dropped = record { line_of = line_of; running_of = running_of; step = step; ended = ended; dropped = dropped }
+
+mod _ {Question Told : Type 0} where
+  -- Each question was one that the policy allows after the turns before it.
+  abbrev pub Kept : {Input Output : Type 0} → Rules Input Question Told Output → Input → List (Question × Told) → Type 0
+  Kept rules input turns =
+    (before after : List (Question × Told)) (question : Question) (told : Told) → turns ≡ before ++ (question, told) ∷ after
+      → rules.asks input before question × rules.is_question question × rules.is_told told
+
+  -- What `begun` is after these turns: only the question that is open on its line is answered, and with each answer its future goes on: it waits
+  -- again, or ended, or was dropped, if the task is `Stuck` then.
+  pub data Goes_to {𝓁} {Input Waiting Running Output : Type 0} (rules : Rules Input Question Told Output) (way : Way {𝓁} Input Waiting Running)
+      (input : Input) (begun : Turn Question Waiting (Result Output Stuck)) : (turns : List (Question × Told)) → (now : Turn Question Waiting (Result Output Stuck)) → Type 𝓁 where
+    stays : Goes_to rules way input begun [] begun
+    answered : {later : List (Question × Told)} → (turns : List (Question × Told)) → (question : Question) → (waiting : Waiting) → (answer : Told)
+      → (next : Turn Question Waiting (Result Output Stuck)) → later ≡ turns ++ [ (question, answer) ]
+      → ((asked : Question) (after : Waiting) → next ≡ Poses asked after → way.step (way.running_of waiting) (way.running_of after))
+      → Went_over way.step way.ended way.dropped (way.running_of waiting) next
+      → Is_open rules.question_in rules.told_in (way.line_of waiting) (turns, Some question) input
+      → Goes_to rules way input begun turns (Poses question waiting) → Goes_to rules way input begun later next
+
+  -- Where a task is after its turns that was at `begun` before them: it asks what its policy allows then, or gave what its policy allows then,
+  -- or is `Stuck`.
+  abbrev pub Is_at {𝓁} : {Input Output Waiting Running : Type 0} → Rules Input Question Told Output → Way {𝓁} Input Waiting Running
+    → Input → (begun : Turn Question Waiting (Result Output Stuck)) → List (Question × Told) → Turn Question Waiting (Result Output Stuck) → Type 𝓁
+  Is_at rules way input begun turns turn =
+    Goes_to rules way input begun turns turn × Kept rules input turns
+      × Allowed rules.question_in rules.told_in rules.asks rules.gives way.line_of input (turns, None) turn
+
+  -- The future of a task that waits is dropped. That of one that is over ended or was dropped, as `Goes_to` says.
+  abbrev pub Is_dropped {𝓁} : {Input Waiting Running Output : Type 0} → Way {𝓁} Input Waiting Running → Turn Question Waiting Output → Type 𝓁
+  Is_dropped way (Poses _ waiting) = way.dropped (way.running_of waiting)
+  Is_dropped way (Turn.Gives _) = Lift ⊤
+
+  -- ---- Two tasks
+
+  mod _ {𝓁} {Input Output Waiting Running Input-2 Output-2 Waiting-2 Running-2 : Type 0} (rules : Rules Input Question Told Output) (way : Way {𝓁} Input Waiting Running)
+    (rules_2 : Rules Input-2 Question Told Output-2) (way_2 : Way {𝓁} Input-2 Waiting-2 Running-2)
+    (input : Input) (begun : Turn Question Waiting (Result Output Stuck)) (input_2 : Input-2) (begun_2 : Turn Question Waiting-2 (Result Output-2 Stuck))
+    (start : List (Question × Told)) where
+
+    -- The handler may ask whatever a task may ask next, wherever both are.
+    abbrev pub Lets_both : (may_ask : List (Question × Told) → Question → Type 0) → Type 𝓁
+    Lets_both may_ask =
+      (mine others all : List (Question × Told)) (left : Turn Question Waiting (Result Output Stuck)) (right : Turn Question Waiting-2 (Result Output-2 Stuck))
+        (question : Question) → Mixed [ mine, others ] all → Is_at rules way input begun mine left → Is_at rules_2 way_2 input_2 begun_2 others right
+        → (Some question ≡ asked_now left) ⊎ (Some question ≡ asked_now right) → rules.is_question question → may_ask (start ++ all) question
+
+    -- What the handler asked since `start` are the turns of both tasks.
+    abbrev pub Beside : (now : List (Question × Told)) → Turn Question Waiting (Result Output Stuck) → Turn Question Waiting-2 (Result Output-2 Stuck) → Type 𝓁
+    Beside now left right =
+      (mine others all : List (Question × Told)) × Mixed [ mine, others ] all × (now ≡ start ++ all)
+        × Is_at rules way input begun mine left × Is_at rules_2 way_2 input_2 begun_2 others right
+
+    abbrev pub Both_are_over : (now : List (Question × Told)) → Result (Output × Output-2) Stuck → Type 𝓁
+    Both_are_over now result = (one : Result Output Stuck) × (other : Result Output-2 Stuck) × Beside now (Turn.Gives one) (Turn.Gives other) × (result ≡ both_gave one other)
+
+    -- Both tasks are dropped where they were. The question that is open, if any, is the one that a task waits with.
+    abbrev pub Both_are_dropped : (now : List (Question × Told)) → (open_now : Option Question) → Type 𝓁
+    Both_are_dropped now open_now =
+      (left : Turn Question Waiting (Result Output Stuck)) × (right : Turn Question Waiting-2 (Result Output-2 Stuck))
+        × Beside now left right × ((open_now ≡ None) ⊎ (open_now ≡ asked_now left) ⊎ (open_now ≡ asked_now right))
+        × Is_dropped way left × Is_dropped way_2 right
+
+  -- ---- Any number of tasks with one policy
+
+  mod _ {𝓁} {Task Input Output Waiting Running : Type 0} (rules : Rules Input Question Told Output) (way : Way {𝓁} Input Waiting Running)
+    (input_of : Task → Input) (begun_of : Task → Turn Question Waiting (Result Output Stuck)) (tasks : List Task) (start : List (Question × Told)) where
+
+    -- What the handler asked since `start` are the turns of all tasks. `turns` says where each is.
+    abbrev pub Together : (now : List (Question × Told)) → (turns : List (Turn Question Waiting (Result Output Stuck))) → Type 𝓁
+    Together now turns =
+      (places : List (Task × List (Question × Told) × Turn Question Waiting (Result Output Stuck))) × (all : List (Question × Told))
+        × (map (λ it. it.0) places ≡ tasks) × (map (λ it. it.2) places ≡ turns) × Mixed (map (λ it. it.1) places) all × (now ≡ start ++ all)
+        × Every (λ it. Is_at rules way (input_of it.0) (begun_of it.0) it.1 it.2) places
+
+    -- The handler may ask whatever a task may ask next, wherever all are.
+    abbrev pub Lets_all : (may_ask : List (Question × Told) → Question → Type 0) → Type 𝓁
+    Lets_all may_ask =
+      (now : List (Question × Told)) (turns : List (Turn Question Waiting (Result Output Stuck))) (question : Question) → Together now turns
+        → Any_of (λ turn. Some question ≡ asked_now turn) turns → rules.is_question question → may_ask now question
+
+    abbrev pub All_are_over : (now : List (Question × Told)) → Result (List Output) Stuck → Type 𝓁
+    All_are_over now result = (ends : List (Result Output Stuck)) × Together now (map Turn.Gives ends) × (result ≡ all_gave ends)
+
+    abbrev pub All_are_dropped : (now : List (Question × Told)) → (open_now : Option Question) → Type 𝓁
+    All_are_dropped now open_now =
+      (turns : List (Turn Question Waiting (Result Output Stuck)))
+        × Together now turns × ((open_now ≡ None) ⊎ Any_of (λ turn. open_now ≡ asked_now turn) turns) × Every (λ turn. Is_dropped way turn) turns
+
+-- ---- What a handler needs to run a scope and to use what it gave
+
+mod _ {A : Type 0} {Holds : A → Type 0} where
+  any_before : (list more : List A) → Any_of Holds list → Any_of Holds (list ++ more)
+  any_before [] _ never = absurd never
+  any_before (_ ∷ _) more (inl holds) = inl holds
+  any_before (_ ∷ list) more (inr any) = inr (any_before list more any)
+
+  any_after : (before list : List A) → Any_of Holds list → Any_of Holds (before ++ list)
+  any_after [] list any = any
+  any_after (_ ∷ before) list any = inr (any_after before list any)
+
+  any_of_both : (list more : List A) → Any_of Holds (list ++ more) → Any_of Holds list ⊎ Any_of Holds more
+  any_of_both [] more any = inr any
+  any_of_both (_ ∷ list) more (inl holds) = inl (inl holds)
+  any_of_both (_ ∷ list) more (inr any) = elim (any_of_both list more any) [ inl here ↦ inl (inr here) | inr there ↦ inr there ]
+
+none_has_any : {A : Type 0} {Holds : A → Type 0} → (lists : List (List A)) → Are_empty lists → Any_of (Any_of Holds) lists → ⊥
+none_has_any [] _ never = absurd never
+none_has_any (list ∷ lists) (empty, _) (inl any) = subst (Any_of _) empty any
+none_has_any (_ ∷ lists) (_, empty) (inr any) = none_has_any lists empty any
+
+-- What a task asked or was told, the scope asked or was told.
+pub any_in_all : {A : Type 0} {Holds : A → Type 0} {lists : List (List A)} {all : List A} → Mixed lists all → Any_of (Any_of Holds) lists → Any_of Holds all
+any_in_all {lists} (nothing empty) any = none_has_any lists empty any
+any_in_all {Holds} (one_more before after list so_far next splits ends rest) any =
+  subst (Any_of Holds) (sym ends) (elim (any_of_both before ((list ++ [ next ]) ∷ after) (subst (Any_of (Any_of Holds)) splits any)) [
+    | inl there ↦ any_before so_far [ next ] (any_in_all rest (any_before before (list ∷ after) there))
+    | inr (inl here) ↦ elim (any_of_both list [ next ] here) [
+      | inl earlier ↦ any_before so_far [ next ] (any_in_all rest (any_after before (list ∷ after) (inl earlier)))
+      | inr last ↦ any_after so_far [ next ] last
+      ]
+    | inr (inr there) ↦ any_before so_far [ next ] (any_in_all rest (any_after before (list ∷ after) (inr there)))
+    ])
+
+length_of_all : {A : Type 0} → List (List A) → ℕ
+length_of_all [] = 0
+length_of_all (list ∷ lists) = length list + length_of_all lists
+
+length_together : {A : Type 0} → (list more : List A) → length (list ++ more) ≡ length list + length more
+length_together [] more = omega
+length_together (_ ∷ list) more = omega (length_together list more)
+
+one_longer : {A : Type 0} → (before after : List (List A)) → (list : List A) → (next : A)
+  → length_of_all (before ++ (list ++ [ next ]) ∷ after) ≡ length_of_all (before ++ list ∷ after) + 1
+unfolding length_of_all
+one_longer [] after list next = omega (length_together list [ next ])
+one_longer (first ∷ before) after list next = omega (one_longer before after list next)
+
+none_long : {A : Type 0} → (lists : List (List A)) → Are_empty lists → length_of_all lists ≡ 0
+unfolding length_of_all
+none_long [] _ = refl
+none_long (list ∷ lists) (empty, all) = omega (ap length empty, none_long lists all)
+
+as_long : {A : Type 0} {lists : List (List A)} {all : List A} → Mixed lists all → length all ≡ length_of_all lists
+as_long {lists} (nothing empty) = sym (none_long lists empty)
+as_long (one_more before after list so_far next splits ends rest) =
+  omega (ap length ends, length_together so_far [ next ], as_long rest, one_longer before after list next, ap length_of_all splits)
+
+-- A scope of two tasks asked as many questions as they did.
+pub length_of_both : {A : Type 0} {mine others all : List A} → Mixed [ mine, others ] all → length all ≡ length mine + length others
+unfolding length_of_all
+length_of_both mixes = omega (as_long mixes)
+
+pub both_are_ok : {Output Output-2 : Type 0} → (one : Result Output Stuck) → (other : Result Output-2 Stuck) → (output : Output) → (output-2 : Output-2)
+  → both_gave one other ≡ Ok (output, output-2) → (one ≡ Ok output) × (other ≡ Ok output-2)
+both_are_ok (Ok _) (Ok _) output output-2 is = (cc (is), cc (is))
+both_are_ok (Err _) _ output output-2 is = absurd (cc (is))
+both_are_ok (Ok _) (Err _) output output-2 is = absurd (cc (is))
+
+mod _ {𝓁} {Question Told Input Output Waiting Running : Type 0} (rules : Rules Input Question Told Output) (way : Way {𝓁} Input Waiting Running) where
+  -- What a task asks next, its policy allows.
+  pub its_question : (input : Input) → (begun : Turn Question Waiting (Result Output Stuck)) → (turns : List (Question × Told))
+    → (turn : Turn Question Waiting (Result Output Stuck)) → (question : Question) → Is_at rules way input begun turns turn → Some question ≡ asked_now turn
+    → rules.asks input turns question
+  its_question input begun turns (Poses asked _) question (_, _, (_, asks)) is = subst (rules.asks input turns) (sym (cc (is))) asks
+  its_question input begun turns (Turn.Gives _) question _ is = absurd (cc (is))
+
+  -- What a task gave, its policy allows.
+  pub its_output : (input : Input) → (begun : Turn Question Waiting (Result Output Stuck)) → (turns : List (Question × Told)) → (gave : Result Output Stuck)
+    → (output : Output) → Is_at rules way input begun turns (Turn.Gives gave) → gave ≡ Ok output → rules.gives input turns output
+  its_output input begun turns gave output (_, _, allowed) is = subst (is_given (rules.gives input turns)) is allowed
+
+  pub one_asks : {Task : Type 0} → (input_of : Task → Input) → (begun_of : Task → Turn Question Waiting (Result Output Stuck)) → (tasks : List Task)
+    → (start now : List (Question × Told)) → (turns : List (Turn Question Waiting (Result Output Stuck))) → (question : Question)
+    → Together rules way input_of begun_of tasks start now turns → Any_of (λ turn. Some question ≡ asked_now turn) turns
+    → (task : Task) × (mine : List (Question × Told)) × rules.asks (input_of task) mine question
+  one_asks {Task} input_of begun_of tasks start now turns question (places, _, _, are_turns, _, _, every) any =
+    among places every (subst (Any_of _) (sym are_turns) any)
+    where
+    among : (places : List (Task × List (Question × Told) × Turn Question Waiting (Result Output Stuck)))
+      → Every (λ it. Is_at rules way (input_of it.0) (begun_of it.0) it.1 it.2) places → Any_of (λ turn. Some question ≡ asked_now turn) (map (λ it. it.2) places)
+      → (task : Task) × (mine : List (Question × Told)) × rules.asks (input_of task) mine question
+    among [] _ never = absurd never
+    among ((task, mine, turn) ∷ _) (at, _) (inl is) = (task, mine, its_question (input_of task) (begun_of task) mine turn question at is)
+    among (_ ∷ places) (_, every) (inr any) = among places every any

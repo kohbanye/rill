@@ -1268,7 +1268,8 @@ class RunTest(ToolTest):
 
     def test_passes_a_second_signal_on(self):
         self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsent = {signal.SIGINT, signal.SIGTERM}\nsignal.pthread_sigmask(signal.SIG_BLOCK, sent)\n'
-                     'print(os.getpid(), sys.argv[0], flush=True)\nwhile signal.sigpending() != sent:\n    time.sleep(0.01)\nprint("both", flush=True)\n')
+                     'print(os.getpid(), sys.argv[0], flush=True)\nuntil = time.monotonic() + 20\nwhile signal.sigpending() != sent:\n    if time.monotonic() > until:\n        sys.exit(1)\n    time.sleep(0.01)\n'
+                     'print("both", flush=True)\n')
         process, number, folder = self.start()
         process.send_signal(signal.SIGINT)
         process.send_signal(signal.SIGTERM)
