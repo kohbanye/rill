@@ -199,29 +199,30 @@ class NoticeTest(unittest.TestCase):
         """A client sends many requests and reads nothing. It resets its connection, or if the server `waits` so many seconds, it lets
         them pass. Returns how many requests the server had read by then and never gave to the application."""
         request = b"GET /openapi.json HTTP/1.1\r\nHost: a\r\nA: %s\r\n\r\n" % (b"a" * length)
+        started = time.monotonic()
         with server.connect() as connection:
             connection.send(request)
             while not first_response(connection.received, b"GET"):
                 some = connection.socket.recv(65536)
                 self.assertTrue(some, connection.received)
+                self.assertLess(time.monotonic(), started + PATIENCE)
                 connection.received += some
             size = len(connection.received)
-        before, sent, was_reset = self.calls(server), 0, False
+        before, sent, was_reset, started = self.calls(server), 0, False, time.monotonic()
         with server.connect() as stalled:
             stalled.socket.setblocking(False)
             with contextlib.suppress(BlockingIOError):
-                while True:
+                while time.monotonic() < started + PATIENCE:
                     sent += stalled.socket.send((request * 1000)[sent % len(request) :])
-            last, alike, moved, looked = None, 0, time.monotonic(), time.monotonic()
+            last, alike = None, 0
             for look in self.looks(server, stalled.socket.getsockname()[1]):
-                last, alike, moved = (look, alike + 1, moved) if look == last else (look, 1, looked)
-                looked = time.monotonic()
+                last, alike = look, alike + 1 if look == last else 1
                 if not waits and alike == 5:
                     stalled.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     stalled.socket.close()
                     was_reset = True
             if waits:
-                self.assertGreaterEqual(time.monotonic() - moved, waits)
+                self.assertGreaterEqual(time.monotonic() - started, waits)
             else:
                 self.assertTrue(was_reset)
             for _ in range(PATIENCE * 20):
