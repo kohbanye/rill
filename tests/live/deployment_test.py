@@ -10,6 +10,7 @@ thrown away, as in CI. Without it, the tests of systemd are left out, and those 
 
 import contextlib
 import http.client
+import os
 import re
 import secrets
 import shutil
@@ -263,6 +264,14 @@ class UnderSystemd(CleansUp):
         self.assertEqual(sudo("readlink", process / "fd/2"), sudo("readlink", process / "fd/1"))
         self.assertRegex(sudo("cat", process / "limits"), r"Max open files +4096 +4096 ")
         self.assertEqual(self.state("MemoryMax"), str(1 << 30))
+
+    def test_stops_in_order(self):
+        """@req REQ-RT-013, REQ-IO-006"""
+        self.start(self.port)
+        wait_until(lambda: answers_hello(self.port), "an answer")
+        sudo("systemctl", "stop", self.name)
+        exited = str(os.CLD_EXITED)
+        self.assertEqual([self.state(name) for name in ("ActiveState", "ExecMainCode", "ExecMainStatus")], ["inactive", exited, "0"])
 
     def test_shares_a_port_between_processes(self):
         """@req REQ-RT-002"""
