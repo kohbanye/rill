@@ -109,6 +109,13 @@ The 415 comes before the others. `ReadsJson` in the contract says all this, for 
 
 The server has a limit of its own, of 2 MiB where `Json` has 1 MiB. It answers 413 to a body past that, before the router sees the request.
 
+None of these refusals has content. A layer around the router gives them some, such as `{"title":"Unprocessable Content","status":422}`, a problem details object of RFC 9457. It takes a change in two places:
+
+- In `main`, serve `&Explained(Problems, Router::new(routes))`.
+- In the specification, `app = explaining problem_of (routes_request table)`, with `explaining` and `problem_of` from `Rattle.rill_web.specs`.
+
+[architecture.md](architecture.md) says under Refusals how an application writes something else. The server's own 413 has no content in any case.
+
 ## 4. The routes
 
 The table in the specification has what the routes in `main` say, in the same order:
