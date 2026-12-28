@@ -35,7 +35,7 @@ for version; do
   limit=5h
   if [ "$version" = baseline ]; then
     version=$(cat tests/load/baseline) limit=30m
-    if [[ ! $version =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$version" HEAD; then
+    if [[ ! $version =~ ^[0-9a-f]{40}$ ]] || [ "$(git cat-file -t "$version")" != commit ] || ! git merge-base --is-ancestor "$version" HEAD; then
       echo "::error::tests/load/baseline has to name an earlier commit of this branch, in full"
       exit 1
     fi

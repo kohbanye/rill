@@ -131,11 +131,11 @@ done
         self.assertEqual((self.root / "built/order").read_text().split(), self.commits[1:])
 
     def test_the_baseline_is_a_commit_of_the_branch_in_full(self):
-        self.git("tag", "v1", self.commits[0])
+        self.git("tag", "--annotate", "--message=v1", "v1", self.commits[0])
         self.git("switch", "--quiet", "--create", "other", self.commits[0])
         other = self.commit("other")
         self.git("switch", "--quiet", "--detach", self.commits[2])
-        for baseline in ("v1", self.commits[0][:12], other, "HEAD"):
+        for baseline in ("v1", self.git("rev-parse", "v1"), self.commits[0][:12], other, "HEAD"):
             status, said, built = self.build("baseline", "HEAD", baseline=baseline)
             self.assertEqual((status, built), (1, []), said)
             self.assertIn("::error::tests/load/baseline", said)
