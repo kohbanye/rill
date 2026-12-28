@@ -1267,14 +1267,13 @@ class RunTest(ToolTest):
         self.assertGone(number, folder)
 
     def test_passes_a_second_signal_on(self):
-        self.program('#!/usr/bin/env python3\nimport os, signal, sys\nsignal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])\n'
-                     'print(os.getpid(), sys.argv[0], flush=True)\nfor said in ("first", "second"):\n    signal.sigwait([signal.SIGTERM])\n'
-                     '    print(said, flush=True)\n')
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsent = {signal.SIGINT, signal.SIGTERM}\nsignal.pthread_sigmask(signal.SIG_BLOCK, sent)\n'
+                     'print(os.getpid(), sys.argv[0], flush=True)\nwhile signal.sigpending() != sent:\n    time.sleep(0.01)\nprint("both", flush=True)\n')
         process, number, folder = self.start()
-        for said in ("first\n", "second\n"):
-            process.send_signal(signal.SIGINT)
-            self.assertEqual(process.stdout.readline(), said)
+        process.send_signal(signal.SIGINT)
+        process.send_signal(signal.SIGTERM)
         self.assertEqual(process.wait(timeout=10), 130)
+        self.assertEqual(process.stdout.read(), "both\n")
         self.assertGone(number, folder)
 
     def test_ends_a_build_and_what_it_started(self):
