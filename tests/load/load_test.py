@@ -80,7 +80,7 @@ done
         self.builds = Path(folder.name, "builds")
 
     def git(self, *arguments):
-        return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", *arguments], cwd=self.root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", *arguments], cwd=self.root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
 
     def commit(self, text):
         (self.root / "text").write_text(text)
@@ -124,6 +124,11 @@ done
                     if not is_left_out:
                         self.assertNotEqual(status, 0, said)
                     self.assertEqual([path.name for path in (self.root / "built").iterdir() if path.name not in ("order", "new")], [])
+
+    def test_a_script_that_cannot_tell_the_variables_of_a_hook_stops(self):
+        (self.root / "bin/git").write_text("#!/bin/sh\n[ \"$2\" != --local-env-vars ] || exit 128\necho git >> \"$BUILDS\"\n")
+        (self.root / "bin/git").chmod(0o755)
+        self.assertEqual(self.build("HEAD")[::2], (128, []))
 
     def test_a_baseline_that_takes_too_long_may_be_the_commit_before(self):
         status, said, built = self.build("baseline", "HEAD^", "HEAD", baseline=self.commits[1], fail="time-once")

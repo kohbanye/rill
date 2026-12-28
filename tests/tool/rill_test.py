@@ -60,7 +60,7 @@ for part, says, status in json.loads((here / "answers").read_text()):
             if (here / "locks").exists():
                 Path("MODULE.bazel.lock").write_text("new")
             if (here / "moves").exists():
-                os.system("git -C '{}' -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty --message b".format((here / "moves").read_text()))
+                os.system("git -C '{}' -c core.hooksPath=/dev/null -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty --message b".format((here / "moves").read_text()))
             if (here / "keep").exists():
                 shutil.copy("apps/shop/src/main.rt", here / "kept")
             (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
@@ -105,7 +105,7 @@ class ToolTest(unittest.TestCase):
         self.answer()
 
     def git(self, folder, *arguments):
-        done = subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
+        done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
         return done.stdout.strip()
 
     def commit(self, folder):

@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "trial"
 WORKFLOW = ".github/workflows/verify.yml"
-AUTHOR = ("-c", "user.name=Trial", "-c", "user.email=trial@example.invalid")
+SETTINGS = ("-c", "core.hooksPath=/dev/null", "-c", "user.name=Trial", "-c", "user.email=trial@example.invalid")
 FAILED = "failure()"
 # Each condition in the workflow, and whether it holds where no cache is restored.
 CONDITIONS = {
@@ -129,7 +129,7 @@ def run(steps, folder):
 def make(made):
     subprocess.run([ROOT / "tools/rill", "new", NAME, "--repository", made], check=True)
     subprocess.run(["git", "-C", made, "add", "--all"], check=True)
-    subprocess.run(["git", "-C", made, *AUTHOR, "commit", "--quiet", "--message=A new application"], check=True)
+    subprocess.run(["git", "-C", made, *SETTINGS, "commit", "--quiet", "--message=A new application"], check=True)
 
 
 def main(folder):
