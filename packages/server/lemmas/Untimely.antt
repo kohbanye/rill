@@ -1,0 +1,284 @@
+-- @req REQ-RT-013, REQ-IO-006, REQ-HTTP-009
+-- What a server that a signal stops must not do: break off a request while there is time, take up another one, stay longer than it has, or close a
+-- connection without a word about it.
+from Prim.Native.Nat use min, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use None, Ok, Option, Some, drop, inl, inr, length, refl, take
+from native.List use take-append-drop
+from Rattle.rill_http.specs.BodyFraming use Framing, without_body
+from Rattle.rill_http.specs.Connection use
+  Allowed, Answered, ConversesFrom, PlacedReplies, Reply, Request, Times, answer, answered_next, answered_none, answers_and_goes_on, answers_last, body_read, closes_after,
+  default_body_limits, default_limits, interim, refuses_body, refuses_head, refuses_request, waits_for_body, waits_for_head
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Lemmas.Awaiting use unfinished-open
+from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
+from Rattle.rill_http.specs.Machine use parse_head
+from Rattle.rill_http.specs.Parsing use HeadParse, Parses, complete
+from Rattle.rill_http.specs.Requests use accept
+from Rattle.rill_http.specs.Turns use Turn
+from Rattle.rill_server.specs.Accounts use Finished_ones, Has_all_made, IsAwake, IsNext, IsNextOn, Place, SaysAll, Served, Waiting_ones, from_served, served_of
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, no_tasks
+from Rattle.rill_server.specs.Lemmas.Stopped use accepts_client, asks_database, closes, get, get_request, half, last_reply, no_content, open_reply, server_of, service, settings, shuts
+from Rattle.rill_server.specs.Loop use
+  Comes_to, IsInTime, Leaving, MayPart, MayRead, MayWait, MayWrite, Peer, Permits, Server, done, fresh, left_of, left_until, nap, next, serving
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.List use get_or
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], List, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What a client is told
+
+accepts_it : accept get_request.head ≡ Ok without_body
+unfolding Rattle.rill_http.specs.Target.target_fits
+accepts_it = refl
+
+framed_so : (other : RequestHead) (framing : Framing) → other ≡ get_request.head → accept other ≡ Ok framing → framing ≡ without_body
+framed_so other framing same accepted =
+  let both : Ok without_body ≡ Ok framing = sym (ap accept same ∙ accepts_it) ∙ accepted in
+  cc (both)
+
+is_whole : (input : Bytes) → parse_head default_limits input ≡ complete get_request.head 27 → (parse : HeadParse) → Parses default_limits input parse
+    → parse ≡ complete get_request.head (length (take 27 input))
+is_whole input is parse parses =
+  let sound = subst (Parses default_limits input) is (parse_head_parses default_limits input) in
+  parses.1 get_request.head (take 27 input) (drop 27 input) sound.0.1 sound.0.2 (sym (take-append-drop 27 input))
+
+abbrev Tells : PlacedReplies → (start : ℕ) → (output : Bytes) → (closes : Bool) → Type 0
+Tells replies start output closes =
+  (reply : Reply) × Allowed replies start get_request reply closes × (rest : Bytes) × (output ≡ answer closes get_request reply ++ rest)
+
+one_request : (other : RequestHead) (body : Bytes) → other ≡ get_request.head → body ≡ [] → ◌≡◌ {A = Request} (record { head = other; body = body }) get_request
+one_request other body same none = rw (same, none) refl
+
+goes_on_so : (other : RequestHead) (framing : Framing) (body rest : Bytes) (reply : Reply) → other ≡ get_request.head → framing ≡ without_body → body ≡ []
+    → interim default_body_limits other framing ++ answer false (record { head = other; body = body }) reply ++ rest ≡ answer false get_request reply ++ rest
+goes_on_so other framing body rest reply same framed none = rw (framed, same) refl
+
+says_so : (other : RequestHead) (framing : Framing) (body : Bytes) (closes : Bool) (reply : Reply) → other ≡ get_request.head → framing ≡ without_body → body ≡ []
+    → interim default_body_limits other framing ++ answer closes (record { head = other; body = body }) reply ≡ answer closes get_request reply ++ []
+says_so other framing body closes reply same framed none = rw (framed, same) (sym (append-nil (answer closes get_request reply)))
+
+mod _ (replies : PlacedReplies) where
+  -- Whatever is said for an input that starts with the request starts with a reply to it, which says that the connection closes if and only if it is the last.
+  starts_with_a_reply : {times : Times} {start : ℕ} {input output : Bytes} {closes : Bool} → ConversesFrom default_limits default_body_limits replies times start input output closes
+      → parse_head default_limits input ≡ complete get_request.head 27 → (is_last : Bool) × Tells replies start output is_last
+  starts_with_a_reply (waits_for_head input parses) starts = absurd (cc (is_whole input starts _ parses))
+  starts_with_a_reply (refuses_head input _ _ _ parses) starts = absurd (cc (is_whole input starts _ parses))
+  starts_with_a_reply (refuses_request input other size fault _ _ parses refused) starts =
+    let same : other ≡ get_request.head = cc (is_whole input starts _ parses) in
+    let accepted : accept other ≡ Ok without_body = ap accept same ∙ accepts_it in
+    absurd (cc (accepted, refused))
+  starts_with_a_reply (waits_for_body input other size framing parses accepted read) starts =
+    let same : other ≡ get_request.head = cc (is_whole input starts _ parses) in
+    absurd (cc (rw (framed_so other framing same accepted) at read))
+  starts_with_a_reply (refuses_body input other size framing _ _ _ parses accepted read) starts =
+    let same : other ≡ get_request.head = cc (is_whole input starts _ parses) in
+    absurd (cc (rw (framed_so other framing same accepted) at read))
+  starts_with_a_reply {start} (answers_last input other size framing body used parses accepted read is_last closing reply allowed) starts =
+    let same : other ≡ get_request.head = cc (is_whole input starts _ parses) in
+    let framed = framed_so other framing same accepted in
+    let empty : body_read [] 0 ≡ body_read body used = rw framed at read in
+    let none : body ≡ [] = cc (empty) in
+    let asked = one_request other body same none in
+    let marked : is_last ≡ true = grind only (ap closes_after same, closing) in
+    ( true,
+      ( reply, subst (Allowed replies start get_request reply) marked (subst (λ request. Allowed replies start request reply is_last) asked allowed), [],
+        says_so other framing body true reply same framed none ) )
+  starts_with_a_reply {start} (answers_and_goes_on input other size framing body used rest closes parses accepted read stays reply allowed _) starts =
+    let same : other ≡ get_request.head = cc (is_whole input starts _ parses) in
+    let framed = framed_so other framing same accepted in
+    let empty : body_read [] 0 ≡ body_read body used = rw framed at read in
+    let none : body ≡ [] = cc (empty) in
+    ( false,
+      ( reply, subst (λ request. Allowed replies start request reply false) (one_request other body same none) allowed, rest,
+        goes_on_so other framing body rest reply same framed none ) )
+
+  -- What answers the first requests of it is nothing, or starts with a reply that is not the last one.
+  answers_so : {input written : Bytes} {consumed : ℕ} → Answered default_limits default_body_limits replies input consumed written
+      → parse_head default_limits input ≡ complete get_request.head 27 → ((consumed ≡ 0) × (written ≡ [])) ⊎ Tells replies 0 written false
+  answers_so (answered_none _) starts = inl (refl, refl)
+  answers_so (answered_next input consumed written other size framing body used earlier parses accepted read stays reply allowed) starts =
+    elim (answers_so earlier starts) [
+      | inr (gave, may, rest, is) ↦
+          inr (gave, may, rest ++ (interim default_body_limits other framing ++ answer false (record { head = other; body = body }) reply),
+            ap (λ it. it ++ (interim default_body_limits other framing ++ answer false (record { head = other; body = body }) reply)) is
+              ∙ append_assoc (answer false get_request gave) rest _)
+      | inl (none, nothing) ↦
+          let here : Parses default_limits input (complete other size) = subst (λ n. Parses default_limits (drop n input) (complete other size)) none parses in
+          let same : other ≡ get_request.head = cc (is_whole input starts _ here) in
+          let framed = framed_so other framing same accepted in
+          let empty : body_read [] 0 ≡ body_read body used = rw framed at read in
+          let bare : body ≡ [] = cc (empty) in
+          inr (reply, subst (λ n. Allowed replies n get_request reply false) none (subst (λ request. Allowed replies consumed request reply false) (one_request other body same bare) allowed), [],
+            ap (λ it. it ++ (interim default_body_limits other framing ++ answer false (record { head = other; body = body }) reply)) nothing ∙ says_so other framing body false reply same framed bare)
+    ]
+
+  -- Nothing after a reply that is the last one is answered.
+  answers_nothing_after : ((start : ℕ) (request : Request) (reply : Reply) → replies start request reply false → ⊥)
+      → {config : Config} {input written : Bytes} {consumed : ℕ} → Answered config.limits config.body_limits replies input consumed written → consumed ≡ 0
+  answers_nothing_after all_last (answered_none _) = refl
+  answers_nothing_after all_last (answered_next _ consumed _ _ _ _ _ _ _ _ _ _ _ reply allowed) = absurd (all_last consumed _ reply allowed.0)
+
+-- ---- A client whose request the server has read, or half of it
+
+abbrev in_time : (until : ℕ) → Option Leaving
+in_time until = Some (record { until = until; is_over = false })
+
+abbrev too_late : (until : ℕ) → Option Leaving
+too_late until = Some (record { until = until; is_over = true })
+
+abbrev client_with : (input : Bytes) → Peer
+client_with input = record (fresh 5 None) { input = input; is_watched = true; has_read = true }
+
+abbrev any_service : (replies : (connection : ℕ) → PlacedReplies) → Tasks → Service
+any_service replies tasks = record service { replies = λ connection _ _. replies connection; tasks = tasks }
+
+mod _ (replies : (connection : ℕ) → PlacedReplies) (tasks : Tasks) (until : ℕ) where
+  -- So it can't close the connection either (`ends_in_stages`), nor epoll, and hasn't left.
+  pub does_not_part_from_half_a_request : MayPart (any_service replies tasks) (in_time until) (client_with half) → ⊥
+  does_not_part_from_half_a_request (_, inl (inl spent)) = absurd (cc spent)
+  does_not_part_from_half_a_request (_, inl (inr (inl said))) = absurd (cc (unfinished-open default_limits default_body_limits half refl said))
+  does_not_part_from_half_a_request (_, inl (inr (inr (inl farewell)))) = absurd (cc farewell)
+  does_not_part_from_half_a_request (_, inl (inr (inr (inr (out, _))))) = absurd (cc out)
+  does_not_part_from_half_a_request (_, inr (inl (_, unbegun, _))) = absurd (cc unbegun)
+  does_not_part_from_half_a_request (_, inr (inr (over, _))) = absurd (cc over)
+
+  not_silent : {closes : Bool} {times : Times} → ConversesFrom default_limits default_body_limits (replies 5) times 0 get [] closes → ⊥
+  not_silent said = let (is_last, (reply, _, rest, is)) = starts_with_a_reply (replies 5) said refl in by is_last reply rest is
+    where
+      by : (is_last : Bool) (reply : Reply) (rest : Bytes) → [] ≡ answer is_last get_request reply ++ rest → ⊥
+      by true reply rest is = absurd (cc is)
+      by false reply rest is = absurd (cc is)
+
+  -- Whether it waits for the database or not.
+  pub does_not_part_from_a_whole_request : MayPart (any_service replies tasks) (in_time until) (client_with get) → ⊥
+  does_not_part_from_a_whole_request (_, inl (inl spent)) = absurd (cc spent)
+  does_not_part_from_a_whole_request (_, inl (inr (inl said))) = not_silent said
+  does_not_part_from_a_whole_request (_, inl (inr (inr (inl farewell)))) = absurd (cc farewell)
+  does_not_part_from_a_whole_request (_, inl (inr (inr (inr (out, _))))) = absurd (cc out)
+  does_not_part_from_a_whole_request (_, inr (inl (_, _, said))) = not_silent said
+  does_not_part_from_a_whole_request (_, inr (inr (over, _))) = absurd (cc over)
+
+-- ---- Breaking off
+
+-- A server that is still there, or that gave up, has not left in order.
+pub is_not_done_while_it_serves : (server : Server) → Comes_to 0 (serving server) → ⊥
+is_not_done_while_it_serves server (inl (_, is)) = absurd (cc is)
+is_not_done_while_it_serves server (inr (is, _)) = absurd (cc is)
+
+pub does_not_call_a_failure_success : Comes_to 0 done → ⊥
+does_not_call_a_failure_success (inl (_, is)) = absurd (cc is)
+does_not_call_a_failure_success (inr (is, _)) = absurd (cc is)
+
+pub keeps_epoll_while_a_client_is_there : (made : ℕ) (client : Peer) (leaving : Leaving)
+    → next settings made (serving (record (server_of (Some client) None) { leaving = Some leaving })) (closes 4) ≡ None
+keeps_epoll_while_a_client_is_there made client leaving = refl
+
+-- A request waits for the database, whether its client is still there or not.
+pub does_not_leave_while_a_request_waits : (tasks : Tasks) (until connection start : ℕ) → tasks.waits_at connection ≡ Some start
+    → Permits (record service { tasks = tasks }) (serving (record (server_of None None) { leaving = in_time until })) (closes 4) → ⊥
+does_not_leave_while_a_request_waits tasks until connection start waits (_, _, _, _, ends, _, _) =
+  let idle : tasks.waits_at connection ≡ None = ends refl refl connection in
+  absurd (cc (waits, idle))
+
+-- ---- Taking up more
+
+pub accepts_nobody : (made : ℕ) (client other : Option Peer) (leaving : Leaving)
+    → next settings made (serving (record (server_of client other) { leaving = Some leaving })) (accepts_client 9) ≡ None
+accepts_nobody made client other leaving = refl
+
+-- An idle connection is not read any more.
+pub does_not_wait_for_another_request : (replies : (connection : ℕ) → PlacedReplies) (tasks : Tasks) (until : ℕ) → MayRead (any_service replies tasks) (in_time until) (client_with []) → ⊥
+does_not_wait_for_another_request replies tasks until ((_, begun), _, _, _, _, _) = absurd (cc begun)
+
+-- The request got its reply after the signal.
+abbrev finished : Finished_ones
+finished =
+  [
+    record { place = record { place = record { accepted_at = 5; start = 0 }; time = None; is_last = true }; request = get_request; told = []; reply = no_content }
+  ]
+
+all_are_last : (start : ℕ) (request : Request) (reply : Reply) → from_served (served_of finished) 5 start request reply false → ⊥
+all_are_last start request reply (inl is) = absurd (cc is)
+all_are_last start request reply (inr never) = absurd never
+
+-- So a second request that came with it is never given to the application.
+pub begins_no_later_request : (peer : Peer) → peer.accepted_at ≡ 5 → (start : ℕ) (request : Request) → IsNext settings (served_of finished) peer start request → ⊥
+begins_no_later_request peer same start request (_, _, _, below, (written, answered, _), _) =
+  let here = subst (λ it. Answered default_limits default_body_limits (from_served (served_of finished) it) peer.input start written) same answered in
+  let first : start ≡ 0 = answers_nothing_after (from_served (served_of finished) 5) all_are_last {config = settings} here in
+  let later : 0 < start = below.0 (sym same) in
+  absurd (omega (first, later))
+
+-- Nor is one whose client has gone.
+pub begins_nothing_for_a_departed_client : (callers : Waiting_ones) (ended : Finished_ones) (server : Server) (place : Place) (request : Request)
+    → ((file : ℕ) (peer : Peer) → get_or server.peers file None ≡ Some peer → peer.accepted_at ≡ place.accepted_at → ⊥)
+    → IsNextOn settings callers ended (serving server) place request → ⊥
+begins_nothing_for_a_departed_client callers ended server place request gone (file, peer, at, same, _, _) = gone file peer at same
+
+-- ---- `Connection: close`
+
+abbrev after_the_signal : Service
+after_the_signal = record service { replies = λ connection _ _. from_served (served_of finished) connection }
+
+-- The reply was made after the signal. The server may not send it as if the connection stayed open, nor with more after it.
+pub says_that_it_is_the_last : (until : ℕ) (more : Bytes) → MayWrite after_the_signal (in_time until) None (client_with get) (open_reply ++ more) → ⊥
+says_that_it_is_the_last until more (_, inl (_, farewell)) = absurd (cc farewell)
+says_that_it_is_the_last until more (_, inr (inl ((_, out, _, _, _), _))) = absurd (cc out)
+says_that_it_is_the_last until more (_, inr (inr (_, _, _, _, inl (closes, said)))) =
+  let (is_last, (reply, allowed, rest, is)) = starts_with_a_reply (from_served (served_of finished) 5) said refl in
+  by is_last reply rest allowed.0 is
+  where
+    by : (is_last : Bool) (reply : Reply) (rest : Bytes) → from_served (served_of finished) 5 0 get_request reply is_last → open_reply ++ more ≡ answer is_last get_request reply ++ rest → ⊥
+    by false reply rest found is = all_are_last 0 get_request reply found
+    by true reply rest (inl found) is =
+      let given : no_content ≡ reply = ap (λ (it : Served). it.turn.reply) found in
+      let whole : open_reply ++ more ≡ last_reply ++ rest = is ∙ ap (λ it. answer true get_request it ++ rest) (sym given) in
+      absurd (cc whole)
+    by true reply rest (inr never) is = absurd never
+says_that_it_is_the_last until more (_, inr (inr (_, _, _, _, inr (consumed, answered)))) =
+  elim (answers_so (from_served (served_of finished) 5) answered refl) [
+    | inl (_, nothing) ↦ absurd (cc nothing)
+    | inr (reply, allowed, _, _) ↦ all_are_last 0 get_request reply allowed.0
+  ]
+
+-- ---- Staying too long
+
+mod _ (tasks : Tasks) (server : Server) (leaving : Leaving) (told : server.leaving ≡ Some leaving) where
+  -- No wait goes on after the server's time.
+  pub waits_no_longer : (call : Exchange) → MayWait (record service { tasks = tasks }) server call
+      → (now : ℕ) × (server.now ≡ Some now) × (milliseconds : ℕ) × (call.request.arguments ≡ [ server.poller, 64, milliseconds ]) × (milliseconds ≤ left_until leaving.until now)
+  waits_no_longer call (now, read, _, asked, _, _, _) = (now, read, _, asked, bounded now server.rests told)
+    where
+      bounded : (now : ℕ) (rests : Bool) {rest : ℕ} → server.leaving ≡ Some leaving → nap rests (min (left_of server.leaving now) rest) ≤ left_until leaving.until now
+      bounded now true told = rw told omega
+      bounded now false told = rw told omega
+
+  mod _ (over : leaving.is_over ≡ true) where
+    pub waits_no_more : (call : Exchange) → MayWait (record service { tasks = tasks }) server call → ⊥
+    waits_no_more call (_, _, time, _, _, _, _) = absurd (cc (rw told at time, over))
+
+    pub reads_no_more : (peer : Peer) → MayRead (record service { tasks = tasks }) server.leaving peer → ⊥
+    reads_no_more peer (goes_on, _, _, _, _, _) = let (time, _) = rw told at goes_on in absurd (cc (time, over))
+
+    -- The application begins nothing and goes on with nothing.
+    pub is_not_awake : IsAwake settings (serving server) → ⊥
+    is_not_awake (_, _, time) = absurd (cc (rw told at time, over))
+
+    pub tells_the_database_nothing : IsInTime (serving server) asks_database → ⊥
+    tells_the_database_nothing in_time = let is_over : leaving.is_over ≡ true = over in absurd (cc (in_time (rw told is_over)))
+
+-- ---- The last write
+
+-- The reply was made, and the server parts from the client without having tried to send it.
+pub leaves_no_reply_out : (until : ℕ) → SaysAll settings finished (serving (record (server_of (Some (client_with get)) None) { leaving = too_late until })) (shuts 6) → ⊥
+leaves_no_reply_out until says = by ((says refl (client_with get) refl refl refl).1 refl)
+  where
+    by : Has_all_made settings finished (client_with get) [] → ⊥
+    by (inl (closes, said)) = not_silent (λ _. from_served (served_of finished) 5) no_tasks until said
+    by (inr (start, replied, below, answered, _)) =
+      let first : start ≡ 0 = answers_nothing_after (from_served (served_of finished) 5) all_are_last {config = settings} answered in
+      let later : 0 < start = below.0 refl in
+      absurd (omega (first, later))
