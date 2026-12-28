@@ -38,3 +38,7 @@ After the tag, before the draft is published:
 - [ ] The tag still names the commit that was built, and `build-info.txt` names it too, and the commit and hash of the pinned compiler.
 - [ ] Every file in `verdicts/` that ends in `.axioms` begins with `none` (REQ-VER-004). Rattle writes such a list only for a program whose rule lists axioms, and `evidence.py` writes `none` for the others.
 - [ ] The check in [deployment.md](deployment.md) passes for an executable of the draft (REQ-VER-011).
+
+After the release:
+
+- [ ] `tests/load/baseline` names its commit, so that later ones are compared with its speed.

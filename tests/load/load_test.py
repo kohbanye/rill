@@ -224,7 +224,7 @@ class LoadTest(unittest.TestCase):
         measurements[1]["runs"][-1]["p99"] = None
         line = "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +5.0% | +2.5% to +7.5% | +10.0% |"
         self.assertEqual(last_line(measurements, "p99", "a"), line)
-        self.assertEqual(last_line(measurements[1:2], "p99", "a"), "| echo, GET, 128 connections | 1 | 1 | | | |")
+        self.assertEqual(last_line(measurements[1:2], "p99", "a"), "| echo, GET, 128 connections | 1 | 1 | | | | |")
 
         for values, warned in (((940, 940, 2000), 1), ((940, 2000, 2000), 0), ((960, 960, 100), 0), ((940, 100), 0)):
             with self.subTest(values), tempfile.TemporaryDirectory() as folder:
