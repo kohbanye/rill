@@ -810,10 +810,11 @@ class RepositoryTest(ToolTest):
             environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), VERIFY_ANYWAY=anyway)
             done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=environment, capture_output=True, encoding="utf-8")
             self.assertEqual((done.returncode, "::error::" in done.stdout, "::warning::" in done.stdout), (status, status == 1, anyway == "true"), done.stderr)
-        (self.programs / "free").write_text("#!/bin/sh\nexit 1\n")
-        for anyway, status in (("", 1), ("true", 0)):
-            done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
-            self.assertEqual(done.returncode, status, done.stderr)
+        for useless in ("exit 1", "echo nothing"):
+            (self.programs / "free").write_text("#!/bin/sh\n{}\n".format(useless))
+            for anyway, status in (("", 1), ("true", 0)):
+                done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
+                self.assertEqual(done.returncode, status, done.stderr)
 
     def test_the_workflows_try_twice_to_restore_the_cache(self):
         for workflow, tool, jobs in ((".github/workflows/ci.yml", "tools/ci/", 4), ("templates/repository/.github/workflows/verify.yml", "rill/tools/ci/", 1)):
@@ -830,12 +831,14 @@ class RepositoryTest(ToolTest):
 
     def test_empties_a_cache_that_is_half_written(self):
         bazel = self.root.parent / "bazel"
-        for _ in range(2):
-            done = subprocess.run([ROOT / "tools/ci/empty-cache.sh", bazel], capture_output=True, encoding="utf-8")
-            self.assertEqual((done.returncode, bazel.is_dir() and [path.name for path in bazel.iterdir()]), (0, bazel.is_dir() and ["root"]), done.stderr)
-            for folder in ("disk/ac", "repos/content", "root"):
-                (bazel / folder).mkdir(parents=True, exist_ok=True)
-            (bazel / "repos/content").chmod(0o555)
+        empty = [ROOT / "tools/ci/empty-cache.sh", bazel]
+        self.assertEqual(subprocess.run(empty).returncode, 0)
+        for folder in ("disk/ac", "repos/content", "root"):
+            (bazel / folder).mkdir(parents=True)
+        (bazel / "repos/content/file").touch()
+        (bazel / "repos/content").chmod(0o555)
+        self.assertEqual(subprocess.run(empty).returncode, 0)
+        self.assertEqual(sorted(str(path.relative_to(bazel)) for path in bazel.rglob("*")), ["disk", "repos", "root"])
 
     def test_the_workflow_says_that_a_disk_may_be_full(self):
         for room, is_little in ((2999999999, True), (3000000000, False)):

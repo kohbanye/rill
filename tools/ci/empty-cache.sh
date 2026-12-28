@@ -4,6 +4,6 @@ set -euo pipefail
 for cache in "${1:-/mnt/bazel}"/{disk,repos}; do
   if [ -e "$cache" ]; then
     chmod -R u+w "$cache"
-    rm -rf "$cache"
+    find "$cache" -mindepth 1 -delete
   fi
 done
