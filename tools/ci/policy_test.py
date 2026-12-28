@@ -221,6 +221,9 @@ class PolicyTest(unittest.TestCase):
         for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
             entry.write_text(mods, encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)
+        entry.write_text("pub mod Lemmas\n", encoding="utf-8")
+        with mock.patch.dict(policy.POLICY, left_out_allowed=["tests/low/inner"]):
+            self.assertEqual(len(list(policy.lemma_problems())), 1)
 
     def test_finds_preconditions_without_a_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"

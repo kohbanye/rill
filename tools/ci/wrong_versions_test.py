@@ -208,7 +208,8 @@ class Label(unittest.TestCase):
         return wrong_versions.label_flaw(label, refusal)
 
     def test_is_wanted_if_no_contract_is_broken(self):
-        of_proofs = [self.goal.format(name) for name in ("scan-init", "scan-smaller-2", "scan-settled", "scan-bounded", "scan-finite", "prove", "prove-2", "prove-in-Some")]
+        of_proofs = [self.goal.format(name) for name in ("scan-init", "scan-smaller-2", "scan-settled", "scan-bounded", "scan-finite", "prove", "prove-2", "prove-in-Some", "prove-then-allowed",
+                                                               "returns-preserved", "cast-init", "overflow_add-smaller")]
         for refusal in (*of_proofs, self.in_proof, self.in_lemma, self.in_specification, self.preserved, self.fails, self.in_source, self.in_proof + "\n" + self.preserved):
             self.assertIsNotNone(self.flaw(refusal))
             self.assertIsNotNone(self.flaw(refusal, case=" "))
@@ -217,7 +218,8 @@ class Label(unittest.TestCase):
             self.assertIsNone(self.flaw(refusal, case="A case.", lemma=self.lemma))
 
     def test_is_refused_if_one_is(self):
-        of_contracts = [self.goal.format(name) for name in ("returns-clause-bounded", "ask-in-Err-requires", "call-requires-clause-method", "listen-always")]
+        of_contracts = [self.goal.format(name) for name in ("returns-clause-bounded", "ask-in-Err-requires", "call-requires-clause-method", "listen-always",
+                                                                  "canceled", "await-told-canceled", "canceled-clause-dropped")]
         both = self.of_contract + "    goal loop-pair-preserved, line one + 1 : ⊥\n"
         for refusal in (self.of_contract, *of_contracts, both, self.in_proof + "\n" + self.of_contract, self.in_source + "\n" + self.of_contract):
             self.assertIsNone(self.flaw(refusal))
@@ -227,7 +229,7 @@ class Label(unittest.TestCase):
     def test_holds_a_case_that_can_be_seen(self):
         apart = "error: the goal fails, at `length one`\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n| one = omega\n|       ^^^^^\n      = 99\n"
         wrapped = self.fails.replace("= `1`", "=\n        `1`")
-        for refusal in (self.fails, apart, wrapped, self.in_source):
+        for refusal in (self.fails, self.fails.replace("goal", "part"), apart, wrapped, self.in_source):
             self.assertIsNone(self.flaw(refusal, case="A case."))
         without_values = self.in_proof + "      the goal fails, where it asks for `one ≡ 2`\n| let one = 1\n"
         of_another_goal = self.preserved + "      the goal fails, where it asks for `one ≡ 2`\n    goal loop-init, line 2 : ⊥\n      It read `one` = `1`\n"
