@@ -212,7 +212,10 @@ class LoadTest(unittest.TestCase):
         measurements = [measured(1000, 1100), measured(2000, 1600), measured(1000, 1000)]
         for key, values in (("per_second", "1,000 to 2,000"), ("p99", "2,000 to 4,000")):
             *_, line = noise.table(measurements, key, "")
-            self.assertEqual(line, "| echo, GET, 128 connections | 3 | {} | -10.0% to +5.0% | -20.0% |".format(values))
+            self.assertEqual(line, "| echo, GET, 128 connections | 3 | 0 | {} | -10.0% to +5.0% | -20.0% |".format(values))
+        measurements[1]["runs"][-1]["p99"] = None
+        self.assertEqual(list(noise.table(measurements, "p99", ""))[-1], "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +2.5% to +7.5% | +10.0% |")
+        self.assertEqual(list(noise.table(measurements[1:2], "p99", ""))[-1], "| echo, GET, 128 connections | 1 | 1 | | | |")
 
     def test_the_echo_server_answers_every_request(self):
         measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])
