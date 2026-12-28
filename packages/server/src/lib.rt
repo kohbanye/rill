@@ -4,8 +4,6 @@
 use rill_http::{BodyLimits, Decoder, Limits, Moment, Progress, Refusal, Respond, Consult, refuse};
 use std::io;
 use std::marker::Model;
-use std::mem::ManuallyDrop;
-use std::os::fd::AsRawFd;
 use std::os::linux;
 use std::signal::{Signal, Signals};
 
@@ -33,6 +31,11 @@ const AF_INET: u32 = 2;
 const SOCK_STREAM: u32 = 1;
 const SOCK_NONBLOCK: u32 = 0x800;
 const SOCK_CLOEXEC: u32 = 0x80000;
+const NEW_DESCRIPTOR: u32 = 0xffff_ffff;
+const SFD_NONBLOCK: u32 = 0x800;
+const SFD_CLOEXEC: u32 = 0x80000;
+/// Linux's form of a set of signals: SIGINT is bit 1, and SIGTERM bit 14.
+const STOP_SIGNALS: [u8; 8] = [0x02, 0x40, 0, 0, 0, 0, 0, 0];
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
 const SO_REUSEPORT: u32 = 15;
@@ -44,7 +47,6 @@ const EPOLLIN: u8 = 1;
 const EPOLLOUT: u8 = 4;
 const LONGEST_WAIT: u32 = 0x7fff_ffff;
 const LONGEST_REST: u32 = 100;
-const FIONBIO: u32 = 21537;
 /// How a `signalfd` tells of a signal.
 const SIGNAL_SIZE: usize = 128;
 const SIGINT: u8 = 2;
@@ -166,7 +168,8 @@ impl Model for Setup {
 
 impl Setup {
     fn new(config: &Config, stops: Option<Stops>) -> Setup
-        ensures { result ≡ record config.now { stops = stops } }
+        ensures made { result ≡ record config.now { stops = stops } }
+        ensures unstopped { stops ≡ None → result ≡ config.now }
     {
         let Limits { max_head_bytes, max_request_line, max_field_bytes, max_fields } = &config.limits;
         Setup {
@@ -1825,28 +1828,33 @@ pub fn run_asking<J, H: Consult<J, Question, Told>>(config: &Config, handler: &H
 /// seconds it has for that, at least 1 and less than 2^31. Then, or when a signal comes once more, it writes once to each client for which it
 /// has something, closes all connections, and returns 0 as well. It returns 1 if it can't listen or go on.
 ///
-/// `signals` have to be subscribed to with `stop_signals`. They stay blocked and are read by nobody after this returns.
+/// `signals` have to be subscribed to with `stop_signals`. The server closes their descriptor and opens its own. They stay blocked and are read by nobody after this
+/// returns.
 /// @req REQ-RT-013, REQ-IO-006
 pub fn run_until_stopped<J, H: Consult<J, Question, Told>>(
     config: &Config, signals: Signals, time: u32, handler: &H, journal: &mut J, links: &mut Vec<Link>, port: u16,
 ) -> u8
-    requires valid { specs.is_config (specs.stopping_on signals time config.now) ≡ true }
+    requires valid { specs.is_config (specs.stopping_on 0 time config.now) ≡ true }
     requires fits { length links.old + 7 ≤ config.now.places }
     requires configured { specs.AreConfigured links.old config.now.database }
     requires alike { specs.AreAlike links.old }
     requires unopened { specs.AllUnopened links.old }
     always io {
-        specs.Own (λ calls. specs.has_signals signals io.old ≡ true → (last : specs.Kept J)
-          × specs.HasRun (specs.stopping_on signals time config.now) (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)) (specs.opening (specs.loopback port)) io.old calls (journal.old, links.old) last) io.log
+        specs.Own (λ calls. specs.IsServing_until_stopped config.now signals time (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now))
+          (specs.opening (specs.loopback port)) io.old calls (journal.old, links.old)) io.log
     }
     ensures io {
-        specs.has_signals signals io.old ≡ true
-          → specs.Serves_until_stopped config.now signals time (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)) (specs.opening (specs.loopback port)) io.old io.new (journal.old, links.old) (journal.new, links.new) result
-            × specs.HaveLinks links.new io.new × specs.AreSameLinks links.old links.new × specs.AreConfigured links.new config.now.database
+        specs.Serves_until_stopped config.now signals time (specs.consulting (H-Consult.moves handler.now) (H-Consult.waits handler.now)) (specs.opening (specs.loopback port))
+          io.old io.new (journal.old, links.old) (journal.new, links.new) result
+          × specs.HaveLinks links.new io.new × specs.AreSameLinks links.old links.new × specs.AreConfigured links.new config.now.database
     }
 {
-    let signals = ManuallyDrop::new(signals);
-    let stops = Stops { signals: signals.as_raw_fd() as u32, time };
+    let _ = signals.close();
+    let opened = linux::signalfd4(NEW_DESCRIPTOR, &STOP_SIGNALS, 8, SFD_NONBLOCK | SFD_CLOEXEC);
+    if opened < 0 || opened > 0x7fff_ffff {
+        return 1;
+    }
+    let stops = Stops { signals: opened as u32, time };
     listen_on_with(&Setup::new(config, Some(stops)), handler, journal, links, port)
 }
 
@@ -1947,9 +1955,6 @@ fn watch_signals(stops: &Option<Stops>, poller: u32) -> bool
     }
 {
     let Some(stops) = stops else { return true };
-    if linux::ioctl_fionbio(stops.signals, FIONBIO, Some(&[1, 0, 0, 0])) != 0 {
-        return false;
-    }
     linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, stops.signals, Some(&event(false, stops.signals))) == 0
 }
 
