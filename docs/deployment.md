@@ -86,7 +86,7 @@ server {
 - `keepalive` is for each worker, and idle connections may come on top of `max_conns`. All together have to stay well below the 1000 places that Rill has by default.
 - `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
 - Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
-- Rill writes no `Date` field yet. nginx writes its own.
+- Rill writes a `Date` field from the system's real-time clock, so keep that clock right. nginx replaces the field with its own.
 - Rill gives an application the `X-Forwarded-*` fields as the client or proxy sent them, and does nothing with them itself. An application may trust only fields that the proxy sets or removes, and only if no untrusted process can connect to Rill's port itself: Rill doesn't tell where a connection comes from. The `proxy_set_header` lines of a `location` replace all those of the blocks around it, so repeat here any that you set there.
 
 ## Under a supervisor

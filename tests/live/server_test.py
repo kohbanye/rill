@@ -7,6 +7,8 @@ they are no soak test, and one machine is client and server.
 @req REQ-REL-003
 """
 
+import calendar
+import re
 import select
 import selectors
 import socket
@@ -15,9 +17,10 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from client import GONE, BadResponse, Connection, Response, Server, first_response
+from client import DATE, GONE, BadResponse, Connection, Response, Server, first_response
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+DATED = b"Date: Sat, 26 Dec 2026 00:00:00 GMT\r\n"
 CHUNKED = b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 
@@ -69,6 +72,22 @@ class ByDefault(ServerTest):
             for number in range(1000):
                 self.assertEqual(connection.ask(get(b"/%d" % number)), greeting(b"/%d" % number))
             self.assertEqual(connection.end(), [])
+
+    def test_dates_its_responses(self):
+        """@req REQ-HTTP-020"""
+        with self.server.connect() as connection:
+            for request in (GET, GET, b"GET /\r\n\r\n"):
+                before = int(time.time())
+                connection.send(request)
+                while b"\r\n\r\n" not in connection.received:
+                    some = connection.socket.recv(65536)
+                    self.assertTrue(some)
+                    connection.received += some
+                after = int(time.time())
+                date = re.search(rb"\r\nDate: (.*)\r\n", connection.received)[1].decode()
+                self.assertTrue(before <= calendar.timegm(time.strptime(date, DATE)) <= after)
+                self.assertEqual(connection.response(), GREETING if request == GET else refused(400))
+                time.sleep(1.1)
 
     def test_answers_pipelined_requests_in_order(self):
         with self.server.connect() as connection:
@@ -346,27 +365,29 @@ class WithDistinctTimes(ServerTest):
 
 class StrictClient(unittest.TestCase):
     def test_refuses_malformed_responses(self):
-        start = b"HTTP/1.1 200 OK\r\n"
+        start = b"HTTP/1.1 200 OK\r\n" + DATED
         for fields in (b"", b"Content-Length: -40\r\n", b"Content-Length: 0\r\ncontent-length: 14\r\n", b"Content-Length : 0\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"GET")
 
-        for head in (b"HTTP/1.1 101 Switching Protocols\r\n", b"HTTP/1.1 000 No\r\n", b"HTTP/1.1 204 No\r\nContent-Length: 1\r\n",
-                     b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n"):
+        for head in (b"HTTP/1.1 101 Switching Protocols\r\n" + DATED, b"HTTP/1.1 000 No\r\n" + DATED, b"HTTP/1.1 204 No\r\nContent-Length: 1\r\n" + DATED,
+                     b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n", b"HTTP/1.1 100 Continue\r\n" + DATED, b"HTTP/1.1 204 No\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Upgrade: h2c\r\n", b"Date: Sun, 26 Dec 2026 00:00:00 GMT\r\n"):
+        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Upgrade: h2c\r\n", DATED):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"HEAD")
+        with self.assertRaises(BadResponse):
+            first_response(b"HTTP/1.1 200 OK\r\nDate: Sun, 26 Dec 2026 00:00:00 GMT\r\n\r\n", b"HEAD")
 
     def test_waits_for_the_whole_response(self):
-        whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nDate: Sat, 26 Dec 2026 00:00:00 GMT\r\n\r\nab"
+        whole = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n" + DATED + b"\r\nab"
         for length in range(len(whole)):
             self.assertIsNone(first_response(whole[:length], b"GET"))
         self.assertEqual(first_response(whole + b"HTTP", b"GET"), (Response(200, False, b"ab"), len(whole)))
 
     def test_refuses_an_answer_before_its_request(self):
-        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED + b"\r\n"
         for is_read in (False, True):
             with self.subTest(is_read=is_read), socket.create_server(("127.0.0.1", 0)) as listener:
                 listener.settimeout(5)
@@ -391,7 +412,7 @@ class StrictClient(unittest.TestCase):
                 connection.sendall(answer)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
-        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED
         for pieces in ([b"a"], [b"a"] * 2, [b"a"] * 4):
             for answer, is_accepted in ((b"", False), (ok + b"\r\n", False), (ok + b"Connection: close\r\n\r\n", True)):
                 with self.subTest(pieces=len(pieces), answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:
