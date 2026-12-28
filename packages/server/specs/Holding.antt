@@ -21,7 +21,7 @@ from Rattle.rill_db.specs.Opening use is_working
 from Rattle.rill_server.specs.Tending use Tended
 from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first_reading, is_empty, no_tasks, reads_clock
 from Rattle.rill_server.specs.Loop use
-  MayClose, MayWrite, Peer, Permits, Server, Stage, all_read_time, all_woken, bound, created, dating, in_farewell, is_ready, listening, next, number_from, opening, pausing, peer_at, polling, resuming, reusing, serving, times_of, turning_away, waits, waking
+  IsDone, MayWrite, Peer, Permits, Server, Stage, all_read_time, all_woken, bound, created, dating, in_farewell, is_ready, listening, next, number_from, opening, pausing, peer_at, polling, resuming, reusing, serving, times_of, turning_away, waits, waking
 from Rattle.rill_server.types use Connection as ConnectionWith
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
@@ -49,27 +49,35 @@ no_connection =
   record {
     buffer = []; continued = false; decoder = fresh_decoder; in_body = false; out = []; is_ending = false; is_behind = false; writes = false;
     since = None; still_since = None; is_still = false; is_over = false; has_tried = false; has_written = false; waits = None; owes_continue = false; is_unwatched = false;
-    is_muted = false
+    is_muted = false; is_spent = false; is_parting = false
+  }
+
+-- What is left of a connection once the server has shut down writing.
+abbrev pub parting_since : (since still_since : Option ℕ) → (is_over has_tried has_written : Bool) → Connection
+parting_since since still_since is_over has_tried has_written =
+  record no_connection {
+    since = since; still_since = still_since; is_over = is_over; has_tried = has_tried; has_written = has_written; is_parting = true
   }
 
 -- What the program works out from a connection, as `Loop` does from a peer.
 abbrev pub time_of : Config → Connection → ℕ
-time_of config connection = cond connection.in_body config.body_time config.head_time
+time_of config connection = cond connection.is_parting config.linger_time (cond connection.in_body config.body_time config.head_time)
 
 abbrev pub is_too_still : Config → Connection → (now : ℕ) → Bool
 is_too_still config connection now =
   let since = first_reading connection.still_since now in
-  not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
+  not connection.is_parting && not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
 
 abbrev pub is_too_long : Config → Connection → (now : ℕ) → Bool
 is_too_long config connection now =
   let since = first_reading connection.since now in
-  not connection.writes && not (leb since now && ltb now (since + time_of config connection * 10 ^ 9))
+  (connection.is_parting || not connection.writes) && not (leb since now && ltb now (since + time_of config connection * 10 ^ 9))
 
 abbrev pub time_left : Config → Connection → (now : ℕ) → ℕ
 time_left config connection now =
   let still = first_reading connection.still_since now + config.max_wait * 10 ^ 9 in
-  let latest = cond connection.writes still (min still (first_reading connection.since now + time_of config connection * 10 ^ 9)) in
+  let deadline = first_reading connection.since now + time_of config connection * 10 ^ 9 in
+  let latest = cond connection.is_parting deadline (cond connection.writes still (min still deadline)) in
   cond connection.is_muted 2147483647 (cond (is_too_still config connection now || is_too_long config connection now) 0 ((latest - now + 999999) / 1000000))
 
 abbrev pub time_read : (now : ℕ) → Connection → Connection
@@ -184,6 +192,20 @@ Relates config callers served peer connection =
     × (connection.is_ending ≡ false → is_waiting connection ≡ false → ServedBelow served peer.accepted_at (awaits config.limits config.body_limits peer.input).start)
     × (peer.has_written ≡ connection.has_written) × (peer.is_unwatched ≡ connection.is_unwatched) × (peer.is_muted ≡ connection.is_muted)
     × (connection.waits ≡ None → waiting_at callers peer.accepted_at ≡ None) × ((more : Bytes) × (connection.out ≡ peer.unsent ++ more))
+    × (peer.is_parting ≡ false) × (connection.is_parting ≡ false) × (connection.is_spent ≡ false)
+
+-- @req REQ-HTTP-021
+-- The server has shut down writing, and the program throws away what comes.
+abbrev pub Lingers : Peer → Connection → Type 0
+Lingers peer connection =
+  (peer.is_parting ≡ true) × (connection ≡ parting_since connection.since connection.still_since connection.is_over connection.has_tried connection.has_written)
+    × (peer.is_watched ≡ true) × (peer.is_spent ≡ false) × (peer.writes ≡ false) × (peer.is_unwatched ≡ false) × (peer.is_muted ≡ false)
+    × (peer.since ≡ connection.since) × (peer.still_since ≡ connection.still_since) × (peer.is_still ≡ false) × (peer.is_over ≡ connection.is_over)
+    × (peer.has_read || peer.has_written ≡ connection.has_tried) × (peer.has_written ≡ connection.has_written)
+
+-- How the program keeps a connection, whichever side of it is still open.
+abbrev pub Stays : Config → Waiting_ones → List Served → Peer → Connection → Type 0
+Stays config callers served peer connection = Relates config callers served peer connection ⊎ Lingers peer connection
 
 -- What the program does with a connection to have epoll watch for what the server waits for next.
 abbrev pub watched : Connection → Connection
@@ -379,8 +401,16 @@ MaySay config callers served server file peer connection =
       × Relates config callers served (in_farewell server.time peer) connection
       × MayWrite (own_service config callers served) server.time peer connection.out)
 
-abbrev pub MayEnd : Config → Waiting_ones → List Served → Peer → Type 0
-MayEnd config callers served peer = MayClose (own_service config callers served) peer
+-- A call on the connection failed or the client has ended its side; or the server is done with the client.
+abbrev pub MayEnd : Config → Waiting_ones → List Served → Peer → Connection → Type 0
+MayEnd config callers served peer connection =
+  ((peer.is_spent ≡ true) × (connection.is_spent ≡ true))
+    ⊎ (IsDone (own_service config callers served) peer × Relates config callers served peer connection)
+
+-- @req REQ-HTTP-021
+-- The connection may be closed.
+abbrev pub IsFinished : Peer → Type 0
+IsFinished peer = (peer.is_spent ≡ true) ⊎ ((peer.is_parting ≡ true) × (peer.is_over ≡ true) × (peer.has_read ≡ true))
 
 -- The descriptor in event `index`.
 abbrev pub file_of : Bytes → (index : ℕ) → ℕ
@@ -394,6 +424,7 @@ files_before events (suc index) = files_before events index ++ [ file_of events 
 
 pub data Paired (config : Config) (callers : Waiting_ones) (served : List Served) : Option Peer → Option Connection → Type 0 where
   both_free : Paired config callers served None None
+  both_parting : (peer : Peer) (connection : Connection) → Lingers peer connection → Paired config callers served (Some peer) (Some connection)
   both_taken : (peer : Peer) (connection : Connection) → Relates config callers served peer connection
     → Paired config callers served (Some peer) (Some connection)
 

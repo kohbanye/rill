@@ -314,6 +314,54 @@ class WithShortTimes(ServerTest):
             self.assertEqual(other.end(), [])
 
 
+class WithLongerLinger(ServerTest):
+    """@req REQ-HTTP-021"""
+
+    seconds = 7
+    slack = 10
+    settings = dict(LINGER_SECONDS=seconds)
+
+    def sends_until_it_fails(self, connection):
+        while time.monotonic() < connection.deadline:
+            try:
+                connection.send(b"a" * 1000)
+            except OSError as error:
+                self.assertIn(error.errno, GONE)
+                return time.monotonic()
+            time.sleep(0.05)
+        self.fail("the server never closes")
+
+    def test_keeps_reading_after_its_last_response(self):
+        with self.server.connect() as connection:
+            connection.send(get(b"/last").replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n"))
+            self.assertEqual(connection.rest(), [greeting(b"/last")._replace(closes=True)])
+            ended = time.monotonic()
+            while time.monotonic() - ended < self.seconds / 2:
+                connection.send(GET)
+                time.sleep(0.05)
+            with self.server.connect() as other:
+                self.assertEqual(other.ask(GET), GREETING)
+                self.assertEqual(other.end(), [])
+
+    def test_lets_a_client_read_the_refusal_of_a_body_that_it_goes_on_sending(self):
+        with self.server.connect() as connection:
+            connection.send(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000000\r\n\r\n")
+            for _ in range(20):
+                connection.send(bytes(100000))
+                time.sleep(0.02)
+            self.assertEqual(connection.rest(), [refused(413)])
+
+    def test_gives_a_client_that_goes_on_sending_no_more_time(self):
+        with self.server.connect() as connection:
+            asked = time.monotonic()
+            connection.send(b"GET /\r\n\r\n")
+            self.assertEqual(connection.rest(), [refused(400)])
+            answered = time.monotonic()
+            closed = self.sends_until_it_fails(connection)
+            self.assertGreaterEqual(closed - asked, self.seconds)
+            self.assertLess(closed - answered, self.seconds + self.slack)
+
+
 class WithDistinctTimes(ServerTest):
     head_seconds, idle_seconds, body_seconds = 5, 9, 14
     slack = 15

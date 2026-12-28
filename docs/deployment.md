@@ -84,6 +84,7 @@ server {
 - Rill closes a connection that sends no request for `RILL_MAX_WAIT_SECONDS` or `RILL_HEAD_SECONDS`, whichever is shorter. Both are 60 by default. The proxy's `keepalive_timeout` has to be shorter than both, or it may send a request on a connection that Rill is closing.
 - `max_conns` limits the connections, and `zone` makes all workers of nginx count together. Rill keeps a request in memory until it has all of it, so 200 bodies of 2 MiB take 400 MiB, and what the application makes of them comes on top. When all are taken, nginx answers 502.
 - `keepalive` is for each worker, and idle connections may come on top of `max_conns`. All together have to stay well below the 1000 places that Rill has by default.
+- When Rill closes a connection, it ends its own side first and reads on until the client ends the other, for up to `RILL_LINGER_SECONDS`, which are 5 by default. nginx does the same for up to 30 seconds in all and 5 without input, as `lingering_time` and `lingering_timeout`. Rill has fewer places than nginx, so its time is shorter. An application that takes large uploads over slow connections may need more, or a client may lose the answer that refuses one.
 - `client_max_body_size` is Rill's default limit, `RILL_MAX_BODY`. A larger body gets 413 from either.
 - Rill refuses some targets that a proxy may let through, such as a path with `..` or `%2F`, with 400.
 - Rill writes a `Date` field from the system's real-time clock, so keep that clock right. nginx replaces the field with its own.
@@ -116,4 +117,5 @@ WantedBy=multi-user.target
 - These settings leave descriptors 0, 1 and 2 as systemd has them by default, which systemd.exec(5) gives as `/dev/null`, the journal, and the same as 1. So all three are open.
 - `RestartPreventExitStatus=2` leaves a program with a wrong setting stopped, since starting it again would not help.
 - The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
+- A connection that Rill closes keeps its place until the client has ended its side, and for `RILL_LINGER_SECONDS` if the client never does. A server that takes many short connections from such clients needs more places: 200 of them a second fill 1000 places in 5 seconds. `Config::places` sets the number, or set `RILL_LINGER_SECONDS` to less. Closing in stages also costs time: on one core at full load, a server that answers one request per connection serves about a tenth fewer connections than one that closes at once. Clients that keep their connections don't pay for it.
 - Nothing limits the memory of all connections together, so set `MemoryMax`.
