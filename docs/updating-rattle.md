@@ -16,14 +16,14 @@ set -e
 git submodule update --init third_party/rattle
 pinned=$(git rev-parse HEAD:third_party/rattle)
 git -C third_party/rattle fetch https://github.com/anthropics/rattle.git main
-git -C third_party/rattle diff --stat "$pinned" FETCH_HEAD
+git -C third_party/rattle diff --name-status "$pinned" FETCH_HEAD
 git -C third_party/rattle diff "$pinned" FETCH_HEAD -- rattle/docs antt/docs
 )
 ```
 
 This compares with what the commit of Rill that is checked out pins, whatever the submodule has at the moment. Before a release, that is the commit to be released. The submodule is a shallow clone, so the commits between the two and their messages are on GitHub.
 
-Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names as its sources. A fix can be missing there, so look at every changed path of the first list, too. Leave one out only if nothing that Rill builds or trusts comes from it. A mistake in these can mean:
+Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names as its sources. A fix can be missing there, so look at every changed path of the first list, too. Leave one out only if neither Rill nor an application can build with it or rely on it. An application may use libraries of Rattle that Rill doesn't, such as those in `rattle/examples/`. A mistake in these can mean:
 
 | Path in Rattle | What a mistake can mean |
 |---|---|
@@ -57,7 +57,7 @@ If in doubt between two rows, take the upper one. If the fix can't be taken in s
 One pull request does all of this, and nothing else:
 
 1. Move `third_party/rattle` to the new commit, and compare `MODULE.bazel` with Rattle's: it repeats the version of `rules_rust` and the Rust toolchain.
-2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. Set all three values in `tools/ci/rattle-toolchain.env` anew: `RATTLE_COMMIT`, `RATTLE_RELEASE` and `RATTLE_SHA256`. The hash stays the same if the fix isn't in the compiler. Keep the earlier release of the compiler, since earlier commits name it. Then run `tools/ci/install-rattle.sh` in a fresh clone with its submodules, which tries the three together.
+2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. Set all three values in `tools/ci/rattle-toolchain.env` anew: `RATTLE_COMMIT`, `RATTLE_RELEASE` and `RATTLE_SHA256`. The hash is that of the executable that you built, which can be the same as before. Keep the earlier release of the compiler, since earlier commits name it. Then run `tools/ci/install-rattle.sh` in a fresh clone with its submodules, which tries the three together.
 3. If there is a program that shows the mistake, try it with the new Rattle: the rest of these steps may never meet the mistake. Then run `bazel build //...` and `bazel test //...`. If a proof fails, find out why before you repair it: the fix may have shown that the statement was false. A specification or a public contract that has to change is reviewed like any other change of one.
 4. Run `python3 tools/ci/wrong_versions.py`. It tells whether proofs still refuse what they should. If only the wording of the errors changed, record them again with `--record`, and read them.
 5. Go through [rattle-issues.md](rattle-issues.md) again, and name the new commit there. A risk that was accepted for the earlier commit stays accepted only if its text still holds.
