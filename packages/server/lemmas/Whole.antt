@@ -1,0 +1,540 @@
+-- @req REQ-RT-013, REQ-HTTP-025, REQ-WEB-008, REQ-DB-001
+-- One example of all that a server says of itself, with the requests, the words to the database and the calls: a signal comes while a request
+-- waits for the database. The server logs in, asks, is told to stop, gets the answer, gives the last reply and leaves. Its listener is 3, epoll 4,
+-- the signals 5, the client 6, and the connection to the database 7.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌, ◌≤◌, ◌<◌
+from Prim.Native.String use String
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, inl, inr, refl, ⊤
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from Rattle.rill_db.specs.Inquiry use AreAsides, Inquiry, Inquiry_Reaches, Leads, Stands
+from Rattle.rill_db.specs.Lemmas.Arriving use holds-extends, holds-then
+from Rattle.rill_db.specs.Lemmas.Inquiry use a_question_can_stand
+from Rattle.rill_db.specs.Opening use Opening, first_opening
+from Rattle.rill_db.specs.Query use Settles, proceed, question
+from Rattle.rill_db.specs.Requests use startup
+from Rattle.rill_db.specs.Session use Ends
+from Rattle.rill_db.specs.Wire use Holds
+from Rattle.rill_db.types use
+  Asked, Back, Begun, Bound, Completed, Done, Ended, Entered, Halfway, Idle, Open, Login as LoginReply, NoRows, Parsed, Ready, Settled, Table, Underway, query-Answer as Answer, query-Broken as Broken, query-Phase as Phase,
+  query-Turn as Turn, replies-Reply as DatabaseReply, replies-Status as Status, session-Server as Database, session-Session as Session, table-Statement as Statement
+from Rattle.rill_http.specs.BodyFraming use without_body
+from Rattle.rill_http.specs.Connection use
+  Answered, Converses, Reply, Request, answer, answered_none, answers_last, dated_reply, default_body_limits, default_limits, waits_for_head
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
+from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
+from Rattle.rill_http.specs.Turns use Begins
+from Rattle.rill_server.specs.Accounts use
+  Accounted, Dealings, Done as DoneWith, Finished_ones, Place, Views, Waiting_ones, poller_of, rules_of, service_from, tasks_of, tended_for
+from Rattle.rill_server.specs.Answering use Kept, consulting
+from Rattle.rill_server.specs.Asides use OnlyAsides, no_call, one_aside
+from Rattle.rill_server.specs.Consulting use
+  Caller, Consults, LeavesSessions, Spare, Trials, asks_on, calls_own, hears, hears_entrance, in_line, joins_line, leaves_line, leaves_link, no_trials, none_asked, is_told, opens, replies_told, rests, starts_to_enter, tells, tells_entrance, touches
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, config, longest_wait, loopback, on, reads_clock
+from Rattle.rill_server.specs.Lemmas.Stopped use get, get_request, no_content, server_of, settings
+from Rattle.rill_server.specs.Link use HaveEnded, Told
+from Rattle.rill_server.specs.Loop use
+  HasMore, IsFirst, IsIdle, IsLeft, Matches, MayWait, Peer, PeerPermits, Permits, Server, Stage, about, accepts, arms, event, event_once, fresh, holds_file, is_leaving, is_over, is_ready, left, next, peer_at, serving, waits
+from Rattle.rill_server.specs.Underway use Entrance
+from Rattle.rill_server.types use Answered as AnsweredWith, Entered as EnteredWith, Enters, Waits, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev made : String → List ℕ → (sent received : List Bytes) → ℤ → Exchange
+made name arguments sent received result =
+  record { request = record { name = name; arguments = arguments; sent = sent }; received = received; result = result }
+
+-- What the server takes for the time then: it counts from as early as a clock can go.
+abbrev at_second : ℕ → ℕ
+at_second seconds = (2 ^ 63 + seconds) * 10 ^ 9
+
+abbrev clock_at : (seconds : ℕ) → Exchange
+clock_at seconds = made "clock_gettime" [ 1 ] [] [ [ seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ] (pos 0)
+
+abbrev date_at : (seconds : ℕ) → Exchange
+date_at seconds = made "clock_gettime" [ 0 ] [] [ [ seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ] (pos 0)
+
+abbrev waits_for : (milliseconds : ℕ) → (events : Bytes) → (count : ℕ) → Exchange
+waits_for milliseconds events count = made "epoll_wait" [ 4, 64, milliseconds ] [] [ events ] (pos count)
+
+abbrev input_on : ℕ → Bytes
+input_on file = [ 1, 0, 0, 0, file, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev reads_sigterm : Exchange
+reads_sigterm = made "read" [ 5, 128 ] [] [ 15 ∷ replicate 127 0 ] (pos 128)
+
+abbrev accepts_client : ℕ → Exchange
+accepts_client file = made "accept4" [ 3, 1, 526336 ] [ [ 128, 0, 0, 0 ] ] [] (pos file)
+
+abbrev watches_client : ℕ → Exchange
+watches_client file = made "epoll_ctl_add" [ 4, 1, file, 1 ] [ event 1 file ] [] (pos 0)
+
+abbrev awaits_room : ℕ → Exchange
+awaits_room file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event 4 file ] [] (pos 0)
+
+abbrev awaits_input : ℕ → Exchange
+awaits_input file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event 1 file ] [] (pos 0)
+
+abbrev awaits_nothing : ℕ → Exchange
+awaits_nothing file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event_once 0 file ] [] (pos 0)
+
+abbrev reads_from : (file : ℕ) → Bytes → Exchange
+reads_from file bytes = made "read" [ file, 16384 ] [] [ bytes ] (pos (length bytes))
+
+abbrev writes_to : (file : ℕ) → Bytes → ℤ → Exchange
+writes_to file bytes = made "write" [ file, length bytes ] [ bytes ] []
+
+abbrev shuts : ℕ → Exchange
+shuts file = made "shutdown" [ file, 1 ] [] [] (pos 0)
+
+abbrev closes : ℕ → Exchange
+closes file = made "close" [ file ] [] [] (pos 0)
+
+-- ---- The database
+
+abbrev local : Database
+local = record { address = [ 127, 0, 0, 1 ]; port = 5432; wait = 5; most = 1048576 }
+
+abbrev closed_link : Link
+closed_link =
+  record { server = local; user = [ 97 ]; database = [ 98 ]; password = None; rounds = record { least = 4096; most = 4096 }; session = None; failure = None }
+
+abbrev session : Session
+session = record { file = 7; unread = []; most = 1048576; is_over = false; status = Idle }
+
+abbrev open_link : Link
+open_link = record closed_link { session = Some session }
+
+abbrev random : Bytes
+random = [ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- "DELETE FROM a"
+abbrev statement : Statement
+statement = record { text = [ 68, 69, 76, 69, 84, 69, 32, 70, 82, 79, 77, 32, 97 ]; arguments = [] }
+
+abbrev asked : Question
+asked = record { statement = statement; limit = 0 }
+
+abbrev words : Bytes
+words = question statement.text [] 0
+
+-- "DELETE 1"
+abbrev tag : Bytes
+tag = [ 68, 69, 76, 69, 84, 69, 32, 49 ]
+
+abbrev welcome : Bytes
+welcome = [ 82, 0, 0, 0, 8, 0, 0, 0, 0, 90, 0, 0, 0, 5, 73 ]
+
+abbrev answer_bytes : Bytes
+answer_bytes = [ 49, 0, 0, 0, 4, 50, 0, 0, 0, 4, 110, 0, 0, 0, 4, 67, 0, 0, 0, 13 ] ++ tag ++ [ 0, 90, 0, 0, 0, 5, 73 ]
+
+abbrev answer_replies : List DatabaseReply
+answer_replies = [ Parsed, Bound, NoRows, Completed tag, Ready Idle ]
+
+abbrev table : Answer
+table = Table (record { columns = []; rows = []; tag = tag; is_cut = false })
+
+abbrev answered : Told
+answered = Ok (table, Idle)
+
+abbrev begun_opening : Opening
+begun_opening = first_opening local [ 97 ] [ 98 ] None closed_link.rounds random 7 true
+
+abbrev entrance : Entrance
+entrance = record { link = closed_link; opening = begun_opening }
+
+abbrev waiting_entrance : Entrance
+waiting_entrance = record entrance { opening = record begun_opening { unsent = [] } }
+
+abbrev posed : Inquiry
+posed = record { session = session; unsent = words; has_begun = false; question = record { limit = 0; phase = Asked } }
+
+abbrev sent : Inquiry
+sent = record posed { unsent = []; has_begun = true }
+
+abbrev open_question : Inquiry → OpenQuestion
+open_question inquiry = record { link = closed_link; statement = statement; before = Idle; inquiry = inquiry }
+
+abbrev draws_random : Exchange
+draws_random = made "getrandom" [ 18, 1 ] [] [ random ] (pos 18)
+
+abbrev makes_a_socket : Exchange
+makes_a_socket = made "socket" [ 2, 524289, 0 ] [] [] (pos 7)
+
+abbrev lets_go_on : Exchange
+lets_go_on = made "ioctl_fionbio" [ 7, 21537, 1 ] [ [ 1, 0, 0, 0 ] ] [] (pos 0)
+
+abbrev connects : Exchange
+connects = made "connect" [ 7, 1, 16 ] [ loopback 5432 ] [] (pos 0)
+
+abbrev listens : (name : String) → (operation : ℕ) → Exchange
+listens name operation = made name [ 4, operation, 7, 1 ] [ event_once 1 7 ] [] (pos 0)
+
+-- However the question came to stand there, sending all of it takes it on.
+sending_goes : (old : Session) (whole : Bytes) (limit : ℕ) (input output : Bytes) → Stands old whole limit posed input output
+    → Leads old whole limit (input ++ []) (output ++ words) (Underway sent)
+sending_goes old whole limit input output (same, going, limited, inl (_, none, all, _, _, (asides, holds, are, more))) =
+  let input_same : input ≡ input ++ [] = sym (append-nil input) in
+  let out_same : output ++ words ≡ words = ap (◌++ words) none in
+  ( same, going, limited,
+    inr (refl, λ is. absurd (cc (out_same, is)), append-nil (output ++ words) ∙ out_same ∙ all, refl,
+      (input, [], [], refl, (asides, holds, are), refl, refl, more)) )
+sending_goes old whole limit input output (_, _, _, inr (has_begun, _, _, _, _)) = absurd (cc has_begun)
+
+settles_after : (limit : ℕ) (from now : Phase) (earlier later : List DatabaseReply) (found : Answer) (status : Status)
+    → Inquiry_Reaches limit from now earlier → Settles limit now later found status → Settles limit from (earlier ++ later) found status
+settles_after limit from now [] later found status reaches settles = subst (λ phase. Settles limit phase later found status) (sym reaches) settles
+settles_after limit from now (reply ∷ earlier) later found status reaches settles =
+  go (λ after goes. settles_after limit after now earlier later found status goes settles) (proceed limit from reply) reaches
+  where
+    go : ((after : Phase) → Inquiry_Reaches limit after now earlier → Settles limit after (earlier ++ later) found status) → (act : Result Turn Broken) → elim act [ Err _ ↦ ⊥ | Ok (Settled _ _) ↦ ⊥ | Ok (Halfway after) ↦ Inquiry_Reaches limit after now earlier ]
+      → elim act [
+          Err _ ↦ ⊥
+        | Ok (Settled some state) ↦ (some ≡ found) × (state ≡ status) × (earlier ++ later ≡ [])
+        | Ok (Halfway after) ↦ Settles limit after (earlier ++ later) found status
+        ]
+    go _ (Err _) none = absurd none
+    go _ (Ok (Settled _ _)) none = absurd none
+    go onwards (Ok (Halfway after)) reaches = onwards after reaches
+
+-- Whatever else came before, this answer ends the question.
+hearing_ends : (old : Session) (whole : Bytes) (limit : ℕ) (input output : Bytes) → Stands old whole limit sent input output
+    → Leads old whole limit (input ++ answer_bytes) (output ++ []) (Back session (Ok (table, Idle)))
+hearing_ends old whole limit input output (_, _, _, inl (has_begun, _, _, _, _, _)) = absurd (cc has_begun)
+hearing_ends old whole limit input output (same, going, limited, inr (_, _, all, _, (early, late, earlier, split, cleared, holds, reaches, _))) =
+  let most : 1048576 ≡ old.most = ap (λ (it : Session). it.most) same in
+  let idle : Idle ≡ old.status = ap (λ (it : Session). it.status) same in
+  let comes : Holds old.most answer_bytes answer_replies [] =
+    subst (λ limit. Holds limit answer_bytes answer_replies []) most
+      (5, refl, (5, refl, (5, refl, (14, refl, (6, refl, refl))))) in
+  let zero_limit : Settles limit Asked answer_replies table Idle = (refl, refl, refl) in
+  ( ap (λ (it : Session). record it { status = Idle }) same, going,
+    (early, late ++ answer_bytes, earlier ++ answer_replies, ap (◌++ answer_bytes) split ∙ append_assoc early late answer_bytes, cleared,
+      holds-then old.most (late ++ answer_bytes) earlier answer_bytes answer_replies [] (holds-extends old.most late answer_bytes earlier [] holds) comes,
+      settles_after limit Asked Asked earlier answer_replies table Idle reaches zero_limit, all) )
+
+-- ---- The application
+
+abbrev deletes : Moves ⊤ Question Told
+deletes _ _ told move _ = elim told [ [] ↦ move ≡ asks asked | _ ∷ _ ↦ move ≡ replies no_content ]
+
+abbrev never_minds : Awaits Question Told ⊤
+never_minds _ _ _ _ = ⊤
+
+abbrev acts : Dealings (Kept ⊤)
+acts = consulting deletes never_minds
+
+abbrev opened : Stage
+opened = serving (server_of None None)
+
+abbrev after : (made : ℕ) → Stage → List Exchange → Stage
+after _ stage [] = stage
+after made stage (call ∷ rest) = elim (next settings made stage call) [ Some later ↦ after (suc made) later rest | None ↦ after (suc made) stage rest ]
+
+abbrev server_in : Stage → Server
+server_in (serving server) = server
+server_in _ = server_of None None
+
+abbrev client_in : (file : ℕ) → Stage → Peer
+client_in file stage = elim (peer_at (server_in stage) file) [ Some peer ↦ peer | None ↦ fresh 0 None ]
+
+never_arms : (poller file : ℕ) (call : Exchange) → is_named "epoll_ctl_add" call.request.name ≡ false → is_named "epoll_ctl_mod" call.request.name ≡ false
+    → (adds sends : Bool) → arms poller file adds sends call ≡ true → ⊥
+never_arms poller file call added changed true sends is = absurd (cc (rw added at is))
+never_arms poller file call added changed false sends is = absurd (cc (rw changed at is))
+
+mod _ (own : Service) (server : Server) (call : Exchange) (first : IsFirst own.config server call)
+    (no_arm : (adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → ⊥) where
+  turns_to : reads_clock call ≡ false → waits server.poller call ≡ false → accepts server.listener call ≡ false → on "close" server.poller call ≡ false
+      → (peer : Peer) → peer_at server (about call) ≡ Some peer → PeerPermits own server.leaving server.time server.poller (about call) peer call
+      → Permits own (serving server) call
+  turns_to no_clock no_wait no_accept stays peer at permits =
+    (first, λ is. absurd (cc (is, no_clock)), λ is. absurd (cc (is, no_accept)), λ is. absurd (cc (is, no_wait)), λ is. absurd (cc (is, stays)),
+      λ adds sends is. absurd (no_arm adds sends is),
+      λ it is _.
+        let same_peer : peer ≡ it = cc only (at, is) in
+        subst (λ (p : Peer). PeerPermits own server.leaving server.time server.poller (about call) p call) same_peer permits)
+
+  turns_elsewhere : (reads_clock call ≡ true → (server.now ≡ None) × HasMore own server) → (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+      → (waits server.poller call ≡ true → MayWait own server call)
+      → (on "close" server.poller call ≡ true → is_over server ≡ false → IsIdle own.tasks)
+      → peer_at server (about call) ≡ None → Permits own (serving server) call
+  turns_elsewhere clock accept wait ends at =
+    (first, clock, accept, wait, λ is. ends is, λ adds sends is. absurd (no_arm adds sends is), λ it is _. absurd (cc (at, is)))
+
+never_changes : (server_poller events file : ℕ) → (adds sends : Bool) → arms 4 file adds sends (made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event events file ] [] (pos 0)) ≡ true → ⊥
+never_changes _ events file true true is = absurd (cc is)
+never_changes _ events file true false is = absurd (cc is)
+never_changes _ events file false true is = absurd (grind (is))
+never_changes _ events file false false is = absurd (grind (is))
+
+never_adds : (file : ℕ) → (adds sends : Bool) → arms 4 file adds sends (watches_client file) ≡ true → ⊥
+never_adds file true true is = absurd (grind (is))
+never_adds file true false is = absurd (grind (is))
+never_adds file false true is = absurd (cc is)
+never_adds file false false is = absurd (cc is)
+
+never_mutes : (adds sends : Bool) → arms 4 6 adds sends (awaits_nothing 6) ≡ true → ⊥
+never_mutes true true is = absurd (cc is)
+never_mutes true false is = absurd (cc is)
+never_mutes false true is = absurd (cc is)
+never_mutes false false is = absurd (cc is)
+
+all_fine : (first second : Option Peer) (Fine : Peer → Type 0) → ((peer : Peer) → first ≡ Some peer → Fine peer) → ((peer : Peer) → second ≡ Some peer → Fine peer)
+    → (file : ℕ) (peer : Peer) → get_or [ None, None, None, None, None, None, first, None, second ] file None ≡ Some peer → Fine peer
+all_fine first second Fine one two zero peer is = absurd (cc is)
+all_fine first second Fine one two (suc zero) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc zero)) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc zero))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc zero)))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc zero))))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc zero)))))) peer is = one peer is
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc zero))))))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) peer is = two peer is
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc (suc (suc file))))))))) peer is = absurd (cc is)
+
+nobody : (Fine : Peer → Type 0) (peer : Peer) → None ≡ Some peer → Fine peer
+nobody Fine peer is = absurd (cc is)
+
+only : (client : Peer) (Fine : Peer → Type 0) → Fine client → (peer : Peer) → Some client ≡ Some peer → Fine peer
+only client Fine fine peer is = let same : client ≡ peer = cc only (is) in subst Fine same fine
+
+abbrev Patient : Service → Server → Peer → Type 0
+Patient own server peer =
+  (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
+    × (IsLeft own peer
+      ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches own server.leaving peer peer.writes)))
+
+-- epoll reported the connection to the database, which is no matter of the server's own.
+only_the_database : (peers : List (Option Peer)) (is_leaving : Bool) (Left : Peer → Type 0) → get_or peers 7 None ≡ None → (file : ℕ) → holds_file [ 7 ] file ≡ true
+    → (is_leaving || not (eqb file 3) ≡ true) × ((peer : Peer) → get_or peers file None ≡ Some peer → Left peer)
+only_the_database peers is_leaving Left free file is =
+  let same : 7 ≡ file = grind (is) in
+  subst (λ file. (is_leaving || not (eqb file 3) ≡ true) × ((peer : Peer) → get_or peers file None ≡ Some peer → Left peer)) same
+    (either is_leaving, λ peer at. absurd (cc (free, at)))
+  where
+    either : (it : Bool) → it || true ≡ true
+    either true = refl
+    either false = refl
+
+get_begins : Begins default_limits default_body_limits get 0 get_request
+unfolding Rattle.rill_http.specs.Target.target_fits
+get_begins = (27, without_body, 0, parse_head_parses default_limits get, refl, refl)
+
+abbrev the_place : Place
+the_place = record { accepted_at = 5; start = 0 }
+
+abbrev at_question : (told : List (Question × Told)) → (inquiry : Inquiry) → Waiting_ones
+at_question told inquiry =
+  [ record { talk = record { place = the_place; request = get_request; told = told; question = asked }; turned = asks_on 23 (open_question inquiry) } ]
+
+abbrev at_line : Waiting_ones
+at_line = [ record { talk = record { place = the_place; request = get_request; told = []; question = asked }; turned = in_line } ]
+
+leaves_closed : (call : Exchange) (link : Link) → link.session ≡ None → leaves_link call link
+leaves_closed call link none one is = absurd (cc (none, is))
+
+leaves_open : (call : Exchange) → touches 7 call ≡ false → leaves_link call open_link
+leaves_open call leaves one is =
+  let same : session ≡ one = cc only (is) in
+  subst (λ (it : Session). touches it.file call ≡ false) same leaves
+
+abbrev seen_by : List Exchange → Views
+seen_by calls begun_at errand = tended_for 4 calls begun_at errand
+
+abbrev own_service : List Exchange → Waiting_ones → List Spare → Trials → Finished_ones → Service
+own_service calls callers free trials finished = service_from settings (tasks_of calls (seen_by calls) callers free trials) finished
+
+-- The date of the reply is the one that the server read when it last woke.
+abbrev dated : Reply
+dated = dated_reply (Some 4) no_content
+
+abbrev last : Bytes
+last = answer true get_request dated
+
+abbrev calls_made : List Exchange
+calls_made =
+  [
+    clock_at 0,
+    waits_for longest_wait (input_on 3) 1,
+    clock_at 0,
+    date_at 0,
+    accepts_client 6,
+    watches_client 6,
+    clock_at 0,
+    waits_for 60000 (input_on 6) 1,
+    clock_at 1,
+    date_at 1,
+    reads_from 6 get,
+    draws_random,
+    makes_a_socket,
+    lets_go_on,
+    connects,
+    writes_to 7 (startup [ 97 ] [ 98 ]) (pos (length (startup [ 97 ] [ 98 ]))),
+    listens "epoll_ctl_add" 1,
+    awaits_nothing 6,
+    clock_at 1,
+    waits_for 5000 (input_on 7) 1,
+    clock_at 2,
+    date_at 2,
+    reads_from 7 welcome,
+    writes_to 7 words (pos (length words)),
+    listens "epoll_ctl_mod" 3,
+    clock_at 2,
+    waits_for 5000 (input_on 5) 1,
+    clock_at 3,
+    date_at 3,
+    reads_sigterm,
+    clock_at 3,
+    closes 3,
+    clock_at 3,
+    waits_for 4000 (input_on 7) 1,
+    clock_at 4,
+    date_at 4,
+    reads_from 7 answer_bytes,
+    writes_to 6 last (pos (length last)),
+    shuts 6,
+    awaits_input 6,
+    clock_at 4,
+    waits_for 5000 (input_on 6) 1,
+    clock_at 5,
+    date_at 5,
+    reads_from 6 [],
+    closes 6,
+    closes 4
+  ]
+
+abbrev at_ : ℕ → Stage
+at_ count = after 0 opened (take count calls_made)
+
+abbrev finished_one : Finished_ones
+finished_one =
+  [ record { place = record { place = the_place; time = Some 4; is_last = true }; request = get_request; told = [ (asked, answered) ]; reply = no_content } ]
+
+abbrev Until : ℕ → Waiting_ones → Finished_ones → List Spare → Type 0
+Until count callers finished free =
+  Consults deletes never_minds [ closed_link ] (rules_of settings [ closed_link ]) tt [] opened callers finished tt free no_trials (take count calls_made) (at_ count)
+
+only_add : (tasks : Tasks) → tasks.may_arm_at 7 true false ≡ true → (time : ⊤) → (adds sends : Bool) → arms 4 7 adds sends (listens "epoll_ctl_add" 1) ≡ true
+    → ⊤ × (tasks.may_arm_at 7 adds sends ≡ true)
+only_add tasks may _ true false is = (tt, may)
+only_add tasks may _ true true is = absurd (cc is)
+only_add tasks may _ false true is = absurd (cc is)
+only_add tasks may _ false false is = absurd (cc is)
+
+only_mod : (tasks : Tasks) → tasks.may_arm_at 7 false false ≡ true → (time : ⊤) → (adds sends : Bool) → arms 4 7 adds sends (listens "epoll_ctl_mod" 3) ≡ true
+    → ⊤ × (tasks.may_arm_at 7 adds sends ≡ true)
+only_mod tasks may _ false false is = (tt, may)
+only_mod tasks may _ true false is = absurd (cc is)
+only_mod tasks may _ true true is = absurd (cc is)
+only_mod tasks may _ false true is = absurd (cc is)
+
+-- What the whole server says of itself fits together: one that is told to stop while a request waits for the database can get the answer, give the
+-- last reply and leave, by the same rules as `main` states.
+pub answers_what_the_database_was_asked :
+  Accounted settings acts opened [] calls_made (tt, [ closed_link ]) (tt, [ open_link ]) left
+unfolding Rattle.rill_http.specs.Target.target_fits Rattle.rill_http.specs.Date.year_and_day
+answers_what_the_database_was_asked =
+  let drawn : length (get_or draws_random.received 0 []) ≡ 18 = refl in
+  let s0 : Until 0 [] [] [ rests 0 false closed_link ] = none_asked (refl, refl, tt) in
+  let s1 : Until 1 [] [] [ rests 0 false closed_link ] =
+    calls_own [] [] tt [ rests 0 false closed_link ] no_trials (take 0 calls_made) (at_ 0) (at_ 1) (clock_at 0) s0 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 0)) (take 0 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 0 calls_made) [] [ rests 0 false closed_link ] no_trials []) (server_in (at_ 0)) (clock_at 0) refl (never_arms 4 1 (clock_at 0) refl refl) (λ _. (refl, (tt, λ is. absurd (cc is)))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (clock_at 0) closed_link refl, tt)) in
+  let s2 : Until 2 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 false closed_link ] no_trials (take 1 calls_made) (at_ 1) (at_ 2) (waits_for longest_wait (input_on 3) 1) s1 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 1)) (take 1 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 1 calls_made) [] [ rests 0 false closed_link ] no_trials []) (server_in (at_ 1)) (waits_for longest_wait (input_on 3) 1) refl (never_arms 4 4 (waits_for longest_wait (input_on 3) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 0, refl, (tt, λ is. absurd (cc is)), refl, (λ file is. absurd (cc is)), all_fine None None (Patient (own_service (take 1 calls_made) [] [ rests 0 false closed_link ] no_trials []) (server_in (at_ 1))) (nobody (Patient (own_service (take 1 calls_made) [] [ rests 0 false closed_link ] no_trials []) (server_in (at_ 1)))) (nobody (Patient (own_service (take 1 calls_made) [] [ rests 0 false closed_link ] no_trials []) (server_in (at_ 1)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (waits_for longest_wait (input_on 3) 1) closed_link refl, tt)) in
+  let s3 : Until 3 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 2 calls_made) (at_ 2) (at_ 3) (clock_at 0) s2 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 2)) (take 2 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_closed (clock_at 0) closed_link refl, tt)) in
+  let s4 : Until 4 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 3 calls_made) (at_ 3) (at_ 4) (date_at 0) s3 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 3)) (take 3 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_closed (date_at 0) closed_link refl, tt)) in
+  let s5 : Until 5 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 4 calls_made) (at_ 4) (at_ 5) (accepts_client 6) s4 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 4)) (take 4 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 4 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 4)) (accepts_client 6) refl (never_arms 4 3 (accepts_client 6) refl refl) (λ is. absurd (cc is)) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (accepts_client 6) closed_link refl, tt)) in
+  let s6 : Until 6 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 5 calls_made) (at_ 5) (at_ 6) (watches_client 6) s5 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 5)) (take 5 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 5 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 5)) (watches_client 6) refl (never_adds 6) refl refl refl refl (client_in 6 (at_ 5)) refl (λ _. refl, (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (watches_client 6) closed_link refl, tt)) in
+  let s7 : Until 7 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 6 calls_made) (at_ 6) (at_ 7) (clock_at 0) s6 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 6)) (take 6 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 6 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 6)) (clock_at 0) refl (never_arms 4 1 (clock_at 0) refl refl) (λ _. (refl, (tt, λ is. absurd (cc is)))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (clock_at 0) closed_link refl, tt)) in
+  let s8 : Until 8 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 7 calls_made) (at_ 7) (at_ 8) (waits_for 60000 (input_on 6) 1) s7 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 7)) (take 7 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 7 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 7)) (waits_for 60000 (input_on 6) 1) refl (never_arms 4 4 (waits_for 60000 (input_on 6) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 0, refl, (tt, λ is. absurd (cc is)), refl, (λ file is. absurd (cc is)), all_fine (Some (client_in 6 (at_ 7))) None (Patient (own_service (take 7 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 7))) (only (client_in 6 (at_ 7)) (Patient (own_service (take 7 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 7))) (refl, refl, inr (refl, refl, (tt, refl, waits_for_head [] (parse_head_parses default_limits []))))) (nobody (Patient (own_service (take 7 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 7)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (waits_for 60000 (input_on 6) 1) closed_link refl, tt)) in
+  let s9 : Until 9 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 8 calls_made) (at_ 8) (at_ 9) (clock_at 1) s8 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 8)) (take 8 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_closed (clock_at 1) closed_link refl, tt)) in
+  let s10 : Until 10 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 9 calls_made) (at_ 9) (at_ 10) (date_at 1) s9 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 9)) (take 9 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_closed (date_at 1) closed_link refl, tt)) in
+  let s11 : Until 11 [] [] [ rests 0 true closed_link ] =
+    calls_own [] [] tt [ rests 0 true closed_link ] no_trials (take 10 calls_made) (at_ 10) (at_ 11) (reads_from 6 get) s10 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 10)) (take 10 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 10 calls_made) [] [ rests 0 true closed_link ] no_trials []) (server_in (at_ 10)) (reads_from 6 get) refl (never_arms 4 6 (reads_from 6 get) refl refl) refl refl refl refl (client_in 6 (at_ 10)) refl ((λ is. absurd (cc is)), λ _. (tt, refl, refl, refl, refl, waits_for_head [] (parse_head_parses default_limits [])), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_closed (reads_from 6 get) closed_link refl, tt)) in
+  let s12 : Until 11 at_line [] [ rests 0 true closed_link ] =
+    joins_line [] [] tt tt [ rests 0 true closed_link ] no_trials (take 11 calls_made) (at_ 11) the_place get_request asked s11 tt (refl, refl, tt) ((6, client_in 6 (at_ 11), refl, refl, refl, (refl, refl, refl, tt, ([], answered_none _, omega), get_begins)), λ is. absurd (cc is)) (refl, (tt, tt)) in
+  let s13 : Until 15 at_line [] [ opens 15 entrance ] =
+    starts_to_enter at_line [] tt [] [] no_trials (take 11 calls_made) (take 15 calls_made) (at_ 11) 0 true closed_link (Enters entrance) s12 (refl, tt) (refl, refl, tt) (tt, ((6, client_in 6 (at_ 11), refl, refl, refl, refl), tt), refl) (refl, refl, Ok begun_opening, (refl, random, 7, true, (take 12 calls_made), (take 13 calls_made), ((record { call = draws_random; is_call = (refl, (omega drawn, tt)); is_next = refl }), refl, refl), ((record { call = makes_a_socket; is_call = (refl, (omega, tt)); is_next = refl }), refl), ((take 14 calls_made), ((record { call = lets_go_on; is_call = (refl, (omega, tt)); is_next = refl }), refl), (record { call = connects; is_call = (refl, (omega, tt)); is_next = refl }), refl, refl), refl), refl) (one_aside (take 14 calls_made) connects (one_aside (take 13 calls_made) lets_go_on (one_aside (take 12 calls_made) makes_a_socket (one_aside (take 11 calls_made) draws_random no_call (refl, λ _. refl)) (refl, λ _. refl)) (refl, λ _. refl)) (refl, λ _. refl)) in
+  let s14 : Until 16 at_line [] [ opens 15 waiting_entrance ] =
+    tells_entrance at_line [] tt [] [] no_trials (take 15 calls_made) (take 16 calls_made) (at_ 15) 15 entrance (Enters waiting_entrance) s13 (refl, tt) (refl, refl, tt) (λ _. refl) (refl, Underway waiting_entrance.opening, (take 16 calls_made), ((record { call = (writes_to 7 (startup [ 97 ] [ 98 ]) (pos (length (startup [ 97 ] [ 98 ])))); is_next = refl; name = refl; arguments = refl; not_empty = omega; sent = refl; at_most = omega }), refl), (refl, refl)) (one_aside (take 15 calls_made) (writes_to 7 (startup [ 97 ] [ 98 ]) (pos (length (startup [ 97 ] [ 98 ])))) no_call (refl, λ _. refl)) in
+  let s15 : Until 17 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 16 calls_made) (at_ 16) (at_ 17) (listens "epoll_ctl_add" 1) s14 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 16)) (take 16 calls_made) begun_at errand), λ _ _ _. refl, (refl, (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), only_add (own_service (take 16 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []).tasks refl tt, λ it is _. absurd (cc is)), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (tt, (refl, tt))) in
+  let s16 : Until 18 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 17 calls_made) (at_ 17) (at_ 18) (awaits_nothing 6) s15 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 17)) (take 17 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 17 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 17)) (awaits_nothing 6) refl never_mutes refl refl refl refl (client_in 6 (at_ 17)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), λ _. (tt, refl, (0, refl, get_request, get_begins, [], answered_none _, inl refl)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (tt, (refl, tt))) in
+  let s17 : Until 19 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 18 calls_made) (at_ 18) (at_ 19) (clock_at 1) s16 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 18)) (take 18 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 18 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 18)) (clock_at 1) refl (never_arms 4 1 (clock_at 1) refl refl) (λ _. (refl, (tt, λ is. absurd (cc is)))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inr (λ is. absurd (cc is), refl, refl, refl, refl), ((6, client_in 6 (at_ 18), refl, refl, refl), tt), (tt, tt), (refl, tt)))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (tt, (refl, tt))) in
+  let s18 : Until 20 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 19 calls_made) (at_ 19) (at_ 20) (waits_for 5000 (input_on 7) 1) s17 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 19)) (take 19 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 19 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 19)) (waits_for 5000 (input_on 7) 1) refl (never_arms 4 4 (waits_for 5000 (input_on 7) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 1, refl, (tt, λ is. absurd (cc is)), refl, (λ file is. absurd (cc is)), all_fine (Some (client_in 6 (at_ 19))) None (Patient (own_service (take 19 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 19))) (only (client_in 6 (at_ 19)) (Patient (own_service (take 19 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 19))) (refl, refl, inl (refl, (0, refl, get_request, get_begins, [], answered_none _, inl refl)))) (nobody (Patient (own_service (take 19 calls_made) at_line [ opens 15 waiting_entrance ] no_trials []) (server_in (at_ 19)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inr (λ is. absurd (cc is), refl, refl, refl, refl), ((6, client_in 6 (at_ 19), refl, refl, refl), tt), (tt, tt), (refl, tt)))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (tt, (refl, tt))) in
+  let s19 : Until 21 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 20 calls_made) (at_ 20) (at_ 21) (clock_at 2) s18 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 20)) (take 20 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (tt, (refl, tt))) in
+  let s20 : Until 22 at_line [] [ opens 15 waiting_entrance ] =
+    calls_own at_line [] tt [ opens 15 waiting_entrance ] no_trials (take 21 calls_made) (at_ 21) (at_ 22) (date_at 2) s19 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 21)) (take 21 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (tt, (refl, tt))) in
+  let s21 : Until 23 at_line [] [ rests 23 false open_link ] =
+    hears_entrance at_line [] tt [] [] no_trials (take 22 calls_made) (take 23 calls_made) (at_ 22) 15 waiting_entrance (EnteredWith open_link) s20 (refl, tt) (refl, refl, tt) (refl, λ _. refl) (Open session, (take 23 calls_made), ((record { call = (reads_from 7 welcome); is_next = refl; name = refl; arguments = refl; not_empty = omega; at_most = omega; has_bytes = refl }), ([ LoginReply Done, Ready Idle ], (refl, 9, refl, refl, (refl, 6, refl, refl, refl)))), (refl, refl)) (one_aside (take 22 calls_made) (reads_from 7 welcome) no_call (refl, λ _. refl)) in
+  let s22 : Until 23 (at_question [] posed) [] [] =
+    leaves_line [] [] [] tt [] [] no_trials (take 23 calls_made) (at_ 23) (record { place = the_place; request = get_request; told = []; question = asked }) 23 false open_link (Waits (open_question posed)) s21 tt (refl, refl, tt) tt refl refl (6, client_in 6 (at_ 23), refl, refl, refl, refl) (session, refl, (Underway posed, a_question_can_stand session words 0 refl refl, refl)) in
+  let s23 : Until 24 (at_question [] sent) [] [] =
+    tells [] [] [] tt [] no_trials (take 23 calls_made) (take 24 calls_made) (at_ 23) (record { place = the_place; request = get_request; told = []; question = asked }) 23 (open_question posed) (Waits (open_question sent)) s22 tt (refl, refl, tt) (λ _. refl) (refl, Underway sent, ((record { call = (writes_to 7 words (pos (length words))); is_next = refl; name = refl; arguments = refl; not_empty = omega; sent = refl; at_most = omega }), sending_goes), refl) (one_aside (take 23 calls_made) (writes_to 7 words (pos (length words))) no_call (refl, λ _. refl)) in
+  let s24 : Until 25 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 24 calls_made) (at_ 24) (at_ 25) (listens "epoll_ctl_mod" 3) s23 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 24)) (take 24 calls_made) begun_at errand), λ _ _ _. refl, (refl, (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), only_mod (own_service (take 24 calls_made) (at_question [] sent) [] no_trials []).tasks refl tt, λ it is _. absurd (cc is)), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s25 : Until 26 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 25 calls_made) (at_ 25) (at_ 26) (clock_at 2) s24 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 25)) (take 25 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 25 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 25)) (clock_at 2) refl (never_arms 4 1 (clock_at 2) refl refl) (λ _. (refl, (tt, λ is. absurd (cc is)))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inl (refl, tt), (tt, tt), (refl, tt), tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s26 : Until 27 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 26 calls_made) (at_ 26) (at_ 27) (waits_for 5000 (input_on 5) 1) s25 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 26)) (take 26 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 26 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 26)) (waits_for 5000 (input_on 5) 1) refl (never_arms 4 4 (waits_for 5000 (input_on 5) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 2, refl, (tt, λ is. absurd (cc is)), refl, (only_the_database (server_in (at_ 26)).peers (is_leaving (server_in (at_ 26))) (IsLeft (own_service (take 26 calls_made) (at_question [] sent) [] no_trials [])) refl), all_fine (Some (client_in 6 (at_ 26))) None (Patient (own_service (take 26 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 26))) (only (client_in 6 (at_ 26)) (Patient (own_service (take 26 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 26))) (refl, refl, inl (refl, (0, refl, get_request, get_begins, [], answered_none _, inl refl)))) (nobody (Patient (own_service (take 26 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 26)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inl (refl, tt), (tt, tt), (refl, tt), tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s27 : Until 28 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 27 calls_made) (at_ 27) (at_ 28) (clock_at 3) s26 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 27)) (take 27 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s28 : Until 29 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 28 calls_made) (at_ 28) (at_ 29) (date_at 3) s27 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 28)) (take 28 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s29 : Until 30 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 29 calls_made) (at_ 29) (at_ 30) (reads_sigterm) s28 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 29)) (take 29 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 29 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 29)) (reads_sigterm) refl (never_arms 4 5 (reads_sigterm) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s30 : Until 31 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 30 calls_made) (at_ 30) (at_ 31) (clock_at 3) s29 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 30)) (take 30 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s31 : Until 32 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 31 calls_made) (at_ 31) (at_ 32) (closes 3) s30 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 31)) (take 31 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s32 : Until 33 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 32 calls_made) (at_ 32) (at_ 33) (clock_at 3) s31 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 32)) (take 32 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 32 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 32)) (clock_at 3) refl (never_arms 4 1 (clock_at 3) refl refl) (λ _. (refl, (refl, λ _. inl refl))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inl (refl, tt), (tt, tt), (refl, tt), tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s33 : Until 34 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 33 calls_made) (at_ 33) (at_ 34) (waits_for 4000 (input_on 7) 1) s32 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 33)) (take 33 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 33 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 33)) (waits_for 4000 (input_on 7) 1) refl (never_arms 4 4 (waits_for 4000 (input_on 7) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 3, refl, (refl, λ _. inl refl), refl, (λ file is. absurd (cc is)), all_fine (Some (client_in 6 (at_ 33))) None (Patient (own_service (take 33 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 33))) (only (client_in 6 (at_ 33)) (Patient (own_service (take 33 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 33))) (refl, refl, inl (refl, (0, refl, get_request, get_begins, [], answered_none _, inl refl)))) (nobody (Patient (own_service (take 33 calls_made) (at_question [] sent) [] no_trials []) (server_in (at_ 33)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inl (refl, tt), (tt, tt), (refl, tt), tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (refl, tt)) in
+  let s34 : Until 35 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 34 calls_made) (at_ 34) (at_ 35) (clock_at 4) s33 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 34)) (take 34 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s35 : Until 36 (at_question [] sent) [] [] =
+    calls_own (at_question [] sent) [] tt [] no_trials (take 35 calls_made) (at_ 35) (at_ 36) (date_at 4) s34 (refl, tt) (refl, ((λ begun_at errand. tended_for (poller_of (at_ 35)) (take 35 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (refl, tt)) in
+  let s36 : Until 37 [ record { talk = record { place = the_place; request = get_request; told = []; question = asked }; turned = is_told (Some open_link) answered } ] [] [] =
+    hears [] [] [] tt [] no_trials (take 36 calls_made) (take 37 calls_made) (at_ 36) (record { place = the_place; request = get_request; told = []; question = asked }) 23 (open_question sent) (AnsweredWith open_link answered) s35 tt (refl, refl, refl) (λ _. refl) (Back session (Ok (table, Idle)), ((record { call = (reads_from 7 answer_bytes); is_next = refl; name = refl; arguments = refl; not_empty = omega; at_most = omega; has_bytes = refl }), hearing_ends), refl) (one_aside (take 36 calls_made) (reads_from 7 answer_bytes) no_call (refl, λ _. refl)) in
+  let s37 : Until 37 [] finished_one [ rests 37 true open_link ] =
+    replies_told [] [] [] tt tt [] no_trials (take 37 calls_made) (take 37 calls_made) (at_ 37) (record { place = the_place; request = get_request; told = []; question = asked }) (Some open_link) (Some open_link) answered no_content s36 (refl, refl, refl) refl (refl, refl) (open_link, refl, ((refl, refl, refl, refl, refl), refl, (refl, refl))) no_call in
+  let s38 : Until 38 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 37 calls_made) (at_ 37) (at_ 38) (writes_to 6 last (pos (length last))) s37 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 37)) (take 37 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 37 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 37)) (writes_to 6 last (pos (length last))) refl (never_arms 4 6 (writes_to 6 last (pos (length last))) refl refl) refl refl refl refl (client_in 6 (at_ 37)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), λ _. (last, refl, (refl, inr (inr (refl, refl, refl, (last, refl), inl (true, answers_last get get_request.head 27 without_body [] 0 (parse_head_parses default_limits get) refl refl true refl dated (inl refl, refl, refl)))))), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (writes_to 6 last (pos (length last))) refl, tt)) in
+  let s39 : Until 39 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 38 calls_made) (at_ 38) (at_ 39) (shuts 6) s38 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 38)) (take 38 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 38 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 38)) (shuts 6) refl (never_arms 4 6 (shuts 6) refl refl) refl refl refl refl (client_in 6 (at_ 38)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), λ _. (refl, inl (inr (inl (answers_last get get_request.head 27 without_body [] 0 (parse_head_parses default_limits get) refl refl true refl dated (inl refl, refl, refl))))), (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (shuts 6) refl, tt)) in
+  let s40 : Until 40 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 39 calls_made) (at_ 39) (at_ 40) (awaits_input 6) s39 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 39)) (take 39 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 39 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 39)) (awaits_input 6) refl (never_changes 4 1 6) refl refl refl refl (client_in 6 (at_ 39)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), refl, λ _. refl, refl, (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (awaits_input 6) refl, tt)) in
+  let s41 : Until 41 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 40 calls_made) (at_ 40) (at_ 41) (clock_at 4) s40 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 40)) (take 40 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 40 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 40)) (clock_at 4) refl (never_arms 4 1 (clock_at 4) refl refl) (λ _. (refl, (refl, λ _. inl refl))) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (clock_at 4) refl, tt)) in
+  let s42 : Until 42 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 41 calls_made) (at_ 41) (at_ 42) (waits_for 5000 (input_on 6) 1) s41 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 41)) (take 41 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 41 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 41)) (waits_for 5000 (input_on 6) 1) refl (never_arms 4 4 (waits_for 5000 (input_on 6) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _. (at_second 4, refl, (refl, λ _. inl refl), refl, (only_the_database (server_in (at_ 41)).peers (is_leaving (server_in (at_ 41))) (IsLeft (own_service (take 41 calls_made) [] [ rests 37 true open_link ] no_trials finished_one)) refl), all_fine (Some (client_in 6 (at_ 41))) None (Patient (own_service (take 41 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 41))) (only (client_in 6 (at_ 41)) (Patient (own_service (take 41 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 41))) (refl, refl, inr (refl, refl, refl))) (nobody (Patient (own_service (take 41 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 41)))))) (λ is. absurd (cc is)) refl), (λ _ _. (inl tt, tt, tt, tt))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (waits_for 5000 (input_on 6) 1) refl, tt)) in
+  let s43 : Until 43 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 42 calls_made) (at_ 42) (at_ 43) (clock_at 5) s42 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 42)) (take 42 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_open (clock_at 5) refl, tt)) in
+  let s44 : Until 44 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 43 calls_made) (at_ 43) (at_ 44) (date_at 5) s43 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 43)) (take 43 calls_made) begun_at errand), λ _ _ _. refl, tt, (λ serves. absurd serves)), λ is. absurd (cc is), (λ none. absurd none), tt) (λ _. (leaves_open (date_at 5) refl, tt)) in
+  let s45 : Until 45 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 44 calls_made) (at_ 44) (at_ 45) (reads_from 6 []) s44 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 44)) (take 44 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 44 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 44)) (reads_from 6 []) refl (never_arms 4 6 (reads_from 6 []) refl refl) refl refl refl refl (client_in 6 (at_ 44)) refl ((λ is. absurd (cc is)), λ _. (refl, refl, refl), refl, (λ is. absurd (cc is)), refl, (λ is. absurd (cc is)))), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (reads_from 6 []) refl, tt)) in
+  let s46 : Until 46 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 45 calls_made) (at_ 45) (at_ 46) (closes 6) s45 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 45)) (take 45 calls_made) begun_at errand), λ _ _ _. refl, (turns_to (own_service (take 45 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 45)) (closes 6) refl (never_arms 4 6 (closes 6) refl refl) refl refl refl refl (client_in 6 (at_ 45)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), refl, (λ is. absurd (cc is)), refl, λ _. inl refl)), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ is. absurd (cc is)), (λ over. absurd (cc over))) (λ _. (leaves_open (closes 6) refl, tt)) in
+  let s47 : Until 47 [] finished_one [ rests 37 true open_link ] =
+    calls_own [] finished_one tt [ rests 37 true open_link ] no_trials (take 46 calls_made) (at_ 46) (at_ 47) (closes 4) s46 tt (refl, ((λ begun_at errand. tended_for (poller_of (at_ 46)) (take 46 calls_made) begun_at errand), λ _ _ _. refl, (turns_elsewhere (own_service (take 46 calls_made) [] [ rests 37 true open_link ] no_trials finished_one) (server_in (at_ 46)) (closes 4) refl (never_arms 4 4 (closes 4) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _ _ _. refl) refl), (λ _ is. absurd (cc is))), λ is. absurd (cc is), (λ _. (refl, tt)), (λ over. absurd (cc over))) (λ _. (leaves_open (closes 4) refl, tt)) in
+  ([], finished_one, ([ rests 37 true open_link ], no_trials, refl, s47))

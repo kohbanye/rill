@@ -628,10 +628,13 @@ abbrev pub hushed : Config → Server → Server
 hushed config server =
   elim config.stops [ None ↦ server | Some stops ↦ cond (is_over server) (record server { ready = without server.ready stops.signals }) server ]
 
+abbrev pub all_awake : Config → Server → (now : ℕ) → Server
+all_awake config server now = hushed config (record server { peers = all_woken config now server.peers; leaving = leaving_at now server.leaving })
+
 abbrev pub after_waking : Config → Server → Exchange → Stage
 after_waking config server call =
   elim (clock_answer call) [
-    Ok now ↦ dating (hushed config (record server { peers = all_woken config now server.peers; leaving = leaving_at now server.leaving }))
+    Ok now ↦ dating (all_awake config server now)
   | Err _ ↦ stopping server
   ]
 
@@ -728,6 +731,11 @@ IsIdle tasks = (connection : ℕ) → tasks.waits_at connection ≡ None
 abbrev pub IsLeft : Service → Peer → Type 0
 IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 
+-- @req REQ-RT-013
+-- There is something to wait for. A server that is told to stop has nothing more once its time is up, or once nobody is there and no work is under way.
+abbrev pub HasMore : Service → Server → Type 0
+HasMore service server = HasTime server.leaving × (is_leaving server ≡ true → (is_deserted server.peers ≡ false) ⊎ IsUnderway service.tasks)
+
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
 -- all whose time was up. So a connection that it may close is closed by then. Then each other one is watched for what the server waits for there, and the wait ends when the
@@ -735,10 +743,9 @@ IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 -- for the database is left alone meanwhile.
 abbrev pub MayWait : Service → Server → Exchange → Type 0
 MayWait service server call =
-  (now : ℕ) × (server.now ≡ Some now) × HasTime server.leaving
+  (now : ℕ) × (server.now ≡ Some now) × HasMore service server
     × (call.request.arguments
       ≡ [ server.poller, 64, nap server.rests (min (left_of server.leaving now) (min (service.tasks.question_left now) (wait_for service.config now server.peers))) ])
-    × (is_leaving server ≡ true → (is_deserted server.peers ≡ false) ⊎ IsUnderway service.tasks)
     × ((file : ℕ) → is_ready server file ≡ true → (is_leaving server || not (eqb file server.listener) ≡ true)
       × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
@@ -757,11 +764,11 @@ IsFirst config server call =
   elim config.stops [ None ↦ ⊤ | Some stops ↦ is_ready server stops.signals ≡ reads_signal config call ]
 
 -- @req REQ-HTTP-025
--- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
+-- What a call needs, besides `next`. The server reads the clock only to wait then. It neither reads it twice in a row nor accepts twice before it waits
 -- again, so with the bounds for each connection it has to wait time and again, and to turn to all that are ready.
 abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
-  IsFirst service.config server call × (reads_clock call ≡ true → server.now ≡ None) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+  IsFirst service.config server call × (reads_clock call ≡ true → (server.now ≡ None) × HasMore service server) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
     × (waits server.poller call ≡ true → MayWait service server call)
     × (on "close" server.poller call ≡ true → is_over server ≡ false → IsIdle service.tasks)
     × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → HasTime server.leaving × service.tasks.may_arm_at (about call) adds sends ≡ true)
@@ -840,6 +847,19 @@ AreTasks service tasks calls =
   (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
 
+abbrev pub is_stage_leaving : Stage → Bool
+is_stage_leaving (serving server) = is_leaving server
+is_stage_leaving _ = false
+
+-- @req REQ-HTTP-009, REQ-RT-013
+-- What a client may be told now: only a server that is told to stop says of its own accord that a reply is the last one. This does not say that every
+-- reply which is made then is the last one. `Accounted` does.
+abbrev pub as_of : Service → Stage → Service
+as_of service stage = record service {
+  replies = λ connection input readings start request reply is_last.
+    (is_last ≡ true → is_stage_leaving stage ≡ true) × service.replies connection input readings start request reply is_last
+}
+
 -- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
 -- `Permits` allow, or are calls of the application in between, which the server knows nothing of. This does not say what the server has to
 -- do for requests that wait for the database: `Runs` does. A server without a database has none.
@@ -848,7 +868,7 @@ pub data Steps (service : Service) (start : Stage) (before : List Exchange) : Li
   stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
     → (tasks : Tasks) → (tasks ≡ no_tasks) ⊎ AreTasks service tasks calls
-    → Permits (record service { tasks = tasks }) stage call → Steps service start before (calls ++ [ call ]) later
+    → Permits (as_of (record service { tasks = tasks }) stage) stage call → Steps service start before (calls ++ [ call ]) later
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
     → Steps service start before calls stage → MayTurn service.config stage → IsInTime stage call → service.asks ≡ true → service.config.database ≡ Some address
     → IsAside address calls call
