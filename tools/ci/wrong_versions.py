@@ -34,8 +34,9 @@ KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in
 REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
 HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
 GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
-OF_AN_INVARIANT = re.compile(r"-(?:init|preserved)(?:-\d+)?$")
-VALUES = "the goal fails"
+OF_A_PROOF = re.compile(r"-(?:init|preserved|smaller)(?:-\d+)?$")
+EXCERPT = re.compile(r"^(?:\|.*| *\^+|\S+\.\w+, .*column \d+)\n", re.M)
+VALUES = re.compile(r"the goal fails, .*?`\s+(?:-- )?= \S", re.S)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
@@ -124,35 +125,43 @@ def refusal_in(status, output, folder):
     return "\n".join(sorted(reason_in(error, folder) for error in errors))
 
 
-def is_from_proofs_alone(refusal):
-    """Whether every error is in a hand-written proof, or an open goal about a loop's invariant, which is part of one. Such a proof can also
-    fail because it has to be written anew."""
+def breaks_a_contract(refusal):
+    """Whether a goal is open that isn't about a loop's invariant or measure. Those are parts of a hand-written proof, and an error in such a
+    proof can also mean that it has to be written anew."""
+    errors = filter(OPEN_GOALS.match, ERROR.split(refusal)[1:])
+    return any(not OF_A_PROOF.search(goal) for error in errors for goal in GOAL.findall(error))
 
-    def is_from_a_proof(error):
-        if OPEN_GOALS.match(error):
-            goals = GOAL.findall(error)
-            return bool(goals) and all(map(OF_AN_INVARIANT.search, goals))
-        place = REFUSED_AT.search(error)
-        return bool(place and HAND_WRITTEN.search(place.group(1)))
 
-    return all(map(is_from_a_proof, ERROR.split(refusal)[1:]))
+def is_from_the_code(refusal):
+    """Whether the compiler refuses something outside of the hand-written proofs, such as a type that lacks a trait."""
+    errors = [error for error in ERROR.split(refusal)[1:] if not OPEN_GOALS.match(error)]
+    return any(place and not HAND_WRITTEN.search(place.group(1)) for place in map(REFUSED_AT.search, errors))
+
+
+def prints_values(refusal):
+    """Whether an error says with which values the goal fails."""
+    return any(VALUES.search(EXCERPT.sub("", error)) for error in ERROR.split(refusal)[1:])
 
 
 def label_flaw(version, refusal):
     """Why the version doesn't say what its refusal shows, or None if it does. `policy.py` looks for the lemma."""
-    case, proof_only = (version.get("case") or "").strip(), version.get("proof_only", False)
-    if not is_from_proofs_alone(refusal):
-        return "needs no label: more than a proof refuses it" if case or proof_only or "lemma" in version else None
-    if proof_only not in (True, False) or bool(case) == proof_only:
-        return "is refused in proofs alone: it needs either a `case` that the specification refuses, or `proof_only`"
-    if "lemma" in version:
-        return None if case else "names a lemma without a `case`"
-    return "has a `case`, but neither a `lemma` nor values with which a goal fails" if case and VALUES not in refusal else None
+    case, uncounted, lemma = (version.get("case") or "").strip(), version.get("uncounted", False), "lemma" in version
+    if breaks_a_contract(refusal):
+        return "needs no label: a goal of a contract is open" if case or uncounted or lemma else None
+    if uncounted not in (True, False) or bool(case) == uncounted:
+        return "leaves no goal of a contract open: it needs either a `case` or `uncounted`"
+    if lemma and not case:
+        return "names a lemma without a `case`"
+    if case and not lemma and not prints_values(refusal) and not is_from_the_code(refusal):
+        return "has a `case` that neither a lemma, nor values with which a goal fails, nor an error in the code shows"
+    return None
 
 
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
+    if HAND_WRITTEN.search(version["source"]):
+        return "changes a proof, not what is proved"
     count = (ROOT / version["source"]).read_bytes().count(version["right"].encode())
     return None if count == 1 else "has its right text in the source {} times".format(count)
 

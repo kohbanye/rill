@@ -515,7 +515,13 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
     module = re.fullmatch(r"((?:packages|examples)/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
-    if not module or not (ROOT / path).is_file() or not is_package(ROOT / module[1]):
+    if not module or not (ROOT / path).is_file():
+        return False
+    build_files = [ROOT / module[1] / name for name in BUILD_FILES if (ROOT / module[1] / name).is_file()]
+    if not any(crates_of(build_file, tested=False) for build_file in build_files if not is_ignored(build_file)):
+        return False
+    root = ROOT / module[1] / "specs/Lib.antt"
+    if module[2] == "lemmas" and not (root.is_file() and re.search(r"^pub mod Lemmas$", code_of(root), re.M)):
         return False
     parent = ROOT / module[1] / {"proofs": "proofs/Lib.antt", "lemmas": "specs/Lemmas.antt"}[module[2]]
     if not parent.is_file() or not re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M):

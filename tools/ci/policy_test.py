@@ -186,7 +186,8 @@ class PolicyTest(unittest.TestCase):
     def test_finds_a_wrong_version_without_its_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"
         lemma.parent.mkdir(parents=True)
-        (self.root / "packages/low/BUILD").write_text("", encoding="utf-8")
+        build_file = self.root / "packages/low/BUILD"
+        build_file.write_text('rattle_library(name = "low")\n', encoding="utf-8")
         lemma.write_text("-- @req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
         versions = self.root / "tools/ci/wrong_versions.json"
         versions.parent.mkdir(parents=True)
@@ -202,11 +203,28 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(count("-- pub mod A\n", lemma=named), 1)
         self.assertEqual(count("pub mod A\n", lemma=named + "s"), 1)
         self.assertEqual(count("pub mod A\n", lemma=named, requirement="REQ-IO-002"), 1)
+        for rules in ("", 'rattle_test(name = "low_test", crate = ":low")\n'):
+            build_file.write_text(rules, encoding="utf-8")
+            self.assertEqual(count("pub mod A\n", lemma=named), 1)
+
+    def test_finds_a_wrong_version_whose_lemma_is_not_in_the_specification(self):
+        lemma = self.root / "packages/low/lemmas/A.antt"
+        entry = self.root / "packages/low/specs/Lib.antt"
+        versions = self.root / "tools/ci/wrong_versions.json"
+        for path in (lemma, entry, versions):
+            path.parent.mkdir(parents=True)
+        (self.root / "packages/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
+        lemma.write_text("-- @req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        entry.with_name("Lemmas.antt").write_text("pub mod A\n", encoding="utf-8")
+        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "packages/low/lemmas/A.antt, refused"}]), encoding="utf-8")
+        for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
+            entry.write_text(mods, encoding="utf-8")
+            self.assertEqual(len(list(policy.lemma_problems())), count)
 
     def test_finds_preconditions_without_a_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"
         lemma.parent.mkdir(parents=True)
-        (self.root / "packages/low/BUILD").write_text("", encoding="utf-8")
+        (self.root / "packages/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
         lemma.with_name("Lib.antt").write_text("pub mod A\npub mod B\n-- pub mod D\n", encoding="utf-8")
         lemma.write_text("-- @req REQ-VER-008\npub met : 1 < 2\nmet = omega\n\nlong\n  : 1 < 2\n\n{-out\nout : 1 < 2\n-}\n", encoding="utf-8")
         lemma.with_name("D.antt").write_text(lemma.read_text(encoding="utf-8"), encoding="utf-8")

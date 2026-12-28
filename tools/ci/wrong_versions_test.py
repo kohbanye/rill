@@ -190,38 +190,47 @@ class Flaw(unittest.TestCase):
         self.assertIn("does not exist", self.flaw(requirement="REQ-VER-999"))
         self.assertIn("0 times", self.flaw(right="class " + "Absent"))
 
+    def test_reports_a_change_of_a_proof(self):
+        self.assertIn("changes a proof", self.flaw(source="packages/http/proofs/Invariants.antt"))
+
 
 class Label(unittest.TestCase):
     in_proof = "error: the two types differ\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n"
     in_lemma = in_proof.replace("proofs", "lemmas")
-    in_source = "error: not in scope\npackages/a/src/lib.rt, one + 1, column 2\n|\n"
+    in_source = "error: `One` doesn't implement `Two`\npackages/a/src/lib.rt, one + 1, column 2\n|\n"
     goal = "error: `one` has goals that its tactic doesn't prove\npackages/a/src/lib.rt, one + 0, column 1\n    goal {}, line one + 1 : ⊥\n"
     preserved, of_contract = goal.format("loop-pair-preserved"), goal.format("returns")
-    fails = in_proof + "      the goal fails, at `one` = 1\n"
+    fails = in_proof + "      the goal fails, at `one` = `1`\n"
     lemma = "packages/a/proofs/A.antt, one"
 
     def flaw(self, refusal, **label):
         return wrong_versions.label_flaw(label, refusal)
 
-    def test_is_wanted_if_proofs_alone_refuse(self):
-        for refusal in (self.in_proof, self.in_lemma, self.preserved, self.fails, self.in_proof + "\n" + self.preserved):
+    def test_is_wanted_if_no_contract_is_broken(self):
+        in_a_measure = self.goal.format("scan-smaller")
+        for refusal in (self.in_proof, self.in_lemma, self.preserved, in_a_measure, self.fails, self.in_source, self.in_proof + "\n" + self.preserved):
             self.assertIsNotNone(self.flaw(refusal))
             self.assertIsNotNone(self.flaw(refusal, case=" "))
-            self.assertIsNotNone(self.flaw(refusal, case="A case.", proof_only=True))
-            self.assertIsNone(self.flaw(refusal, proof_only=True))
+            self.assertIsNotNone(self.flaw(refusal, case="A case.", uncounted=True))
+            self.assertIsNone(self.flaw(refusal, uncounted=True))
             self.assertIsNone(self.flaw(refusal, case="A case.", lemma=self.lemma))
 
-    def test_is_refused_if_more_does(self):
+    def test_is_refused_if_one_is(self):
         both = self.of_contract + "    goal loop-pair-preserved, line one + 1 : ⊥\n"
-        for refusal in (self.in_source, self.of_contract, both, self.in_proof + "\n" + self.of_contract, self.in_proof + "\n" + self.in_source):
+        for refusal in (self.of_contract, both, self.in_proof + "\n" + self.of_contract, self.in_source + "\n" + self.of_contract):
             self.assertIsNone(self.flaw(refusal))
-            for label in ({"proof_only": True}, {"case": "A case."}, {"lemma": self.lemma}):
+            for label in ({"uncounted": True}, {"case": "A case."}, {"lemma": self.lemma}):
                 self.assertIsNotNone(self.flaw(refusal, **label))
 
     def test_holds_a_case_that_can_be_seen(self):
-        self.assertIsNone(self.flaw(self.fails, case="A case."))
-        self.assertIsNotNone(self.flaw(self.in_proof, case="A case."))
-        self.assertIsNotNone(self.flaw(self.in_proof, proof_only=True, lemma=self.lemma))
+        apart = "error: the goal fails, at `length one`\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n| one = omega\n|       ^^^^^\n      = 99\n"
+        for refusal in (self.fails, apart, self.in_source):
+            self.assertIsNone(self.flaw(refusal, case="A case."))
+        without_values = self.in_proof + "      the goal fails, where it asks for `one ≡ 2`\n| let one = 1\n"
+        out_of_steps = self.in_proof + "      to decide whether all that it read can hold while the goal fails took more than 9 steps. It read `one` = 1\n"
+        for refusal in (self.in_proof, self.preserved, without_values, out_of_steps):
+            self.assertIsNotNone(self.flaw(refusal, case="A case."))
+        self.assertIsNotNone(self.flaw(self.in_proof, uncounted=True, lemma=self.lemma))
 
     def test_fits_what_is_recorded(self):
         refusals = wrong_versions.read_refusals(wrong_versions.REFUSALS.read_text(encoding="utf-8"))

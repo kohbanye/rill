@@ -130,8 +130,8 @@ def find_citations(report):
 
 
 def evidenced(versions):
-    """The requirements with a wrong version that more than a hand-written proof refuses."""
-    return {version["requirement"] for version in versions if not version.get("proof_only")}
+    """The requirements with a wrong version that counts as evidence."""
+    return {version["requirement"] for version in versions if not version.get("uncounted")}
 
 
 def wrong_version_problems(stated, tried, excepted):
@@ -176,10 +176,10 @@ def main():
     partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
     versions = json.loads(WRONG_VERSIONS.read_text(encoding="utf-8"))
-    proof_only = [version for version in versions if version.get("proof_only")]
+    uncounted = [version for version in versions if version.get("uncounted")]
     tried = evidenced(versions)
     excepted = json.loads(POLICY.read_text(encoding="utf-8"))["without_wrong_version"]
-    weakly_tried = {version["requirement"] for version in proof_only}
+    weakly_tried = {version["requirement"] for version in uncounted}
     stated = [rid for rid in requirements if rid in weakly_tried or rid in proof_requirements and rid in specified]
     for problem in wrong_version_problems(stated, tried, excepted):
         report.error(problem)
@@ -194,8 +194,8 @@ def main():
         "| v1 proof requirements | {} |".format(len(proof_requirements)),
         "| ... cited by a specification | {} |".format(len(proof_requirements) - len(unspecified)),
         "| ... stated only in part | {} |".format(len(partial)),
-        "| Wrong versions that count as evidence | {} |".format(len(versions) - len(proof_only)),
-        "| ... that don't, since only a proof refuses them | {} |".format(len(proof_only)),
+        "| Wrong versions that count as evidence | {} |".format(len(versions) - len(uncounted)),
+        "| ... that don't | {} |".format(len(uncounted)),
     ]
     if unspecified:
         report.lines += ["", "<details><summary>v1 proof requirements without a specification</summary>", ""]
@@ -205,10 +205,10 @@ def main():
         report.lines += ["", "<details><summary>v1 proof requirements stated only in part, and what is missing</summary>", ""]
         report.lines += ["- {}: {}".format(rid, gaps[rid]) for rid in partial]
         report.lines += ["", "</details>"]
-    if proof_only:
-        report.lines += ["", "<details><summary>Wrong versions that only a proof refuses</summary>", ""]
+    if uncounted:
+        report.lines += ["", "<details><summary>Wrong versions that don't count as evidence</summary>", ""]
         report.lines += [
-            "- {}: {}{}".format(v["requirement"], v["is"], "" if v["requirement"] in tried else " (it has no other)") for v in proof_only
+            "- {}: {}{}".format(v["requirement"], v["is"], "" if v["requirement"] in tried else " (it has no other)") for v in uncounted
         ]
         report.lines += ["", "</details>"]
     if arguments.strict and unspecified:

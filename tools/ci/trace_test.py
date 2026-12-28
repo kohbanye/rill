@@ -118,8 +118,8 @@ class WrongVersions(unittest.TestCase):
         for reason in (None, "", " "):
             self.assertEqual(self.count(excepted=["REQ-DB-001"], reason=reason), 1)
 
-    def test_does_not_count_what_only_a_proof_refuses(self):
-        weak, strong = {"requirement": "REQ-DB-001", "proof_only": True}, {"requirement": "REQ-DB-001"}
+    def test_leaves_out_what_does_not_count(self):
+        weak, strong = {"requirement": "REQ-DB-001", "uncounted": True}, {"requirement": "REQ-DB-001"}
         self.assertEqual(self.count(tried=trace.evidenced([weak])), 1)
         self.assertEqual(self.count(tried=trace.evidenced([weak, strong])), 0)
 
