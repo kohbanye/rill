@@ -25,6 +25,7 @@ NOTICE = ROOT / "bazel-bin/examples/notice/notice"
 FIRST = "Nothing to announce."
 PAGE = "https://notices.example"
 MOST_CONTENT = 4096
+LONG = 4000
 MOST_UNSENT = 65536
 JSON = {"Content-Type": "application/json"}
 NOT_SENT = 'Bearer realm="notice"'
@@ -198,7 +199,7 @@ class NoticeTest(unittest.TestCase):
     def requests_left(self, server, length, waits):
         """A client sends many requests and reads nothing. It resets its connection, or if the server `waits` so many seconds, it lets
         them pass. Returns how many requests the server had read by then and never gave to the application."""
-        request = b"GET /openapi.json HTTP/1.1\r\nHost: a\r\nA: %s\r\n\r\n" % (b"a" * length)
+        request = b"GET /notice HTTP/1.1\r\nHost: a\r\nA: %s\r\n\r\n" % (b"a" * length)
         started = time.monotonic()
         with server.connect() as connection:
             connection.send(request)
@@ -242,7 +243,10 @@ class NoticeTest(unittest.TestCase):
         return (sent - unread) // len(request) - (calls - before)
 
     def assert_leaves_requests(self, server, waits=0):
-        """How many requests the server has read when it stops depends on their length and on the kernel, so this tries some lengths."""
+        """The replies are long, so the server has far more requests from one read than it answers before it waits for room. Where it stands
+        then depends on the length of the requests and on the kernel, so this tries some lengths."""
+        with self.client(server) as client:
+            self.assertEqual(self.put(client, "x" * LONG), 204)
         self.assertTrue(any(self.requests_left(server, length, waits) > 0 for length in range(0, 100, 5)))
 
     def test_gives_no_request_to_the_application_after_a_reset(self):

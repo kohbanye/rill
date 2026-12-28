@@ -3,13 +3,15 @@
 to listen on, the paths of the certificate and the name of the program differ. Build //examples/configured first.
 
 With `--as-root`, it also puts a program into /usr/local/bin and starts it as a service, with `sudo`. Use that only on a machine that is
-thrown away, as in CI. Without it, the tests of systemd are left out, and those of nginx too if there is none.
+thrown away, as in CI. Outside GitHub Actions it is refused unless `--on-a-throwaway-machine` is given too. Without `--as-root`, the
+tests of systemd are left out, and those of nginx too if there is none.
 
 @req REQ-HTTP-015, REQ-NFR-003
 """
 
 import contextlib
 import http.client
+import os
 import re
 import secrets
 import shutil
@@ -22,6 +24,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from client import PATIENCE, ROOT, CleansUp, Server, is_date, uninterrupted
 
@@ -32,6 +35,8 @@ HELLO = b"Hello, world!\n"
 LARGEST_BODY = 2 << 20
 KILLS = 7
 AS_ROOT = "--as-root"
+THROWAWAY = "--on-a-throwaway-machine"
+REFUSAL = "{} changes the machine with sudo. Outside CI it needs {} too.".format(AS_ROOT, THROWAWAY)
 WRONG_SETTING = 2
 SYSTEM = Path("/run/systemd/system")
 INSTALLED = Path("/usr/local/bin")
@@ -174,8 +179,14 @@ class BehindNginx(CleansUp):
         self.assertEqual(self.ask()[0], 502)
 
 
+def may_be_root():
+    return AS_ROOT in sys.argv and (THROWAWAY in sys.argv or os.environ.get("GITHUB_ACTIONS") == "true")
+
+
 def sudo(*command, **options):
     """In a session of its own, so that Ctrl-C reaches only the test, which waits for the command and then cleans up."""
+    if not may_be_root():
+        raise PermissionError(REFUSAL)
     with uninterrupted():
         return subprocess.run(
             ["sudo", "-n", *map(str, command)],
@@ -183,7 +194,7 @@ def sudo(*command, **options):
         ).stdout
 
 
-@unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
+@unittest.skipUnless(may_be_root(), "needs " + AS_ROOT)
 class UnderSystemd(CleansUp):
     def setUp(self):
         self.name = "rill-test-" + secrets.token_hex(4)
@@ -292,8 +303,26 @@ class UnderSystemd(CleansUp):
         )
 
 
+class Refuses(unittest.TestCase):
+    def test_sudo_outside_ci(self):
+        in_ci, elsewhere = {"GITHUB_ACTIONS": "true"}, {"GITHUB_ACTIONS": ""}
+        for arguments, environment, may in (
+            ([AS_ROOT], elsewhere, False), ([THROWAWAY], elsewhere, False), ([], in_ci, False),
+            ([AS_ROOT], in_ci, True), ([AS_ROOT, THROWAWAY], elsewhere, True),
+        ):
+            with self.subTest(arguments=arguments, environment=environment), mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.dict(os.environ, environment), mock.patch.object(subprocess, "run") as run:
+                if may:
+                    sudo("true")
+                else:
+                    self.assertRaises(PermissionError, sudo, "true")
+                self.assertEqual(run.called, may)
+
+
 if __name__ == "__main__":
+    if AS_ROOT in sys.argv and not may_be_root():
+        sys.exit(REFUSAL)
     for number in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) != signal.SIG_IGN:
             signal.signal(number, signal.default_int_handler)
-    unittest.main(argv=[argument for argument in sys.argv if argument != AS_ROOT])
+    unittest.main(argv=[argument for argument in sys.argv if argument not in (AS_ROOT, THROWAWAY)])
