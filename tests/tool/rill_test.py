@@ -1056,11 +1056,29 @@ class NewApplicationTest(unittest.TestCase):
             pattern = r"^    {}: .*$".format(key)
             self.assertEqual(re.findall(pattern, own, re.M), re.findall(pattern, self.template, re.M))
 
+    def test_it_verifies_once_if_nothing_fails(self):
+        steps, _ = self.script.steps_of(self.template)
+        with mock.patch.object(self.script.subprocess, "run", return_value=mock.Mock(returncode=0)) as started:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(self.script.run(steps, "."))
+        commands = [call.args[0][-1] for call in started.call_args_list]
+        self.assertEqual(commands.count("rill/tools/rill verify"), 1)
+        self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
+
     def test_it_refuses_what_it_does_not_know(self):
         for old, new in (
             ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
+            ("${{ vars.VERIFY_ANYWAY }}", "'true'"),
             ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
             ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
+            ("run: rill/tools/rill verify", "run: >-\n          exit 1"), ("run: rill/tools/rill verify", "run: |-\n          exit 1"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n          shop"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify # all"),
+            ("run: rill/tools/rill verify", "run: 'rill/tools/rill verify'"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n        run: true"),
+            ("    steps:\n", "    defaults:\n      run:\n        working-directory: rill\n    steps:\n"),
+            ("    steps:\n", "    if: false\n    steps:\n"), ("    steps:\n", "    env:\n      A: b\n    steps:\n"),
+            ("\njobs:\n", "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n"), ("\njobs:\n", "\nenv:\n  A: b\n\njobs:\n"),
         ):
             self.assertIn(old, self.template)
             with self.subTest(new), self.assertRaises(self.script.Unknown):

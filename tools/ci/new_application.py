@@ -27,6 +27,24 @@ CONDITIONS = {
 # What the variables of the repository are, if nobody has set them.
 EXPRESSIONS = {"${{ vars.VERIFY_ANYWAY }}": ""}
 
+# What stands above the steps, but for comments. Other settings there could change where or whether GitHub runs them.
+ABOVE = re.compile(
+    r"""name: .*
+on:
+(?:  .*
+)+permissions:
+  contents: read
+jobs:
+  [\w-]+:
+    name: .*
+    runs-on: .*
+    timeout-minutes: \d+
+"""
+)
+KEY = re.compile(r"(?:        )?([\w-]+):(?: (.*))?\n((?:          .*\n|\n)*)")
+# How a value starts that YAML reads as something else than the text that is there.
+MARKS = tuple("|>&*!%@`'\"[]{}#?,- ")
+
 Step = namedtuple("Step", "name condition environment command")
 
 
@@ -34,21 +52,40 @@ class Unknown(Exception):
     """The workflow has something that this script can't run as GitHub does."""
 
 
+def is_plain(value):
+    """Whether YAML reads this as it stands there."""
+    return not value.startswith(MARKS) and " #" not in value
+
+
+def keys_of(step):
+    keys, end = {}, 0
+    while end < len(step):
+        key = KEY.match(step, end)
+        if not key or key[1] in keys:
+            raise Unknown("the lines {!r}".format(step[end:][:200]))
+        inside, is_block = re.sub(r"^          ", "", key[3], flags=re.M).rstrip("\n"), key[2] in (None, "|")
+        if not is_block and (inside or not is_plain(key[2]) and key[1] != "uses"):
+            raise Unknown("the value of {}: {}".format(key[1], key[2]))
+        keys[key[1]], end = inside if is_block else key[2], key.end()
+    return keys
+
+
 def steps_of(workflow):
     """The steps that have a command, and the names of the others."""
-    _, _, text = workflow.partition("\n    steps:\n")
+    above, _, text = workflow.partition("    steps:\n")
+    if not ABOVE.fullmatch(re.sub(r"^(?:#.*)?\n", "", above, flags=re.M)):
+        raise Unknown("the settings above the steps")
     found, left_out = [], []
     for part in re.split(r"^      - ", text, flags=re.M)[1:]:
-        keys = {}
-        for key in re.finditer(r"^(?:        )?([\w-]+):(?: (.*))?\n((?:          .*\n|\n)*)", part, re.M):
-            inside = re.sub(r"^          ", "", key[3], flags=re.M).rstrip("\n")
-            keys[key[1]] = inside if key[2] in (None, "|") else key[2]
+        keys = keys_of(part)
         if "uses" in keys:
             left_out.append(keys.get("name", keys["uses"]))
             continue
         if not {"name", "run"} <= set(keys) <= {"name", "run", "if", "env"}:
             raise Unknown("the keys {} of a step".format(", ".join(keys)))
         environment = dict(line.split(": ", 1) for line in keys.get("env", "").splitlines())
+        if not all(map(is_plain, environment.values())):
+            raise Unknown("the environment {}".format(environment))
         for name, value in environment.items():
             environment[name] = EXPRESSIONS.get(value, value)
         for value in (keys["run"], *environment.values()):
