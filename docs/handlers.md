@@ -186,6 +186,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | Parts of the path, and what `main` sets up, as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
+| Rows of a database that only one principal may see | `tests/letters` |
 | An `async fn` handler behind an access control | `tests/letters_server` |
 | Settings from the environment | `examples/configured` |
 | A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
