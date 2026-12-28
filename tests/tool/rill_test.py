@@ -1260,11 +1260,10 @@ class RunTest(ToolTest):
     def test_ends_a_program_that_does_not_want_to(self):
         self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
                      'print(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
-        for seconds, least, most in (("1", 6, 15), ("7", 12, 21)):
+        for seconds, least, most in (("1", 25, 29), ("00000000000030", 35, 45)):
             with self.subTest(seconds), mock.patch.dict(os.environ, RILL_STOP_SECONDS=seconds):
                 process, number, folder = self.start()
                 started = time.monotonic()
-                process.send_signal(signal.SIGINT)
                 process.send_signal(signal.SIGINT)
                 self.assertEqual(process.wait(timeout=60), 130)
                 self.assertTrue(least <= time.monotonic() - started < most)
