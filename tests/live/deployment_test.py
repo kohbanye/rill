@@ -23,7 +23,7 @@ import time
 import unittest
 from pathlib import Path
 
-from client import PATIENCE, ROOT, Server, is_date, uninterrupted
+from client import PATIENCE, ROOT, CleansUp, Server, is_date, uninterrupted
 
 CONFIGURED = ROOT / "bazel-bin/examples/configured/configured"
 GUIDE = ROOT / "docs/deployment.md"
@@ -82,20 +82,6 @@ def answers_hello(port):
     except (OSError, http.client.HTTPException):
         return False
     return (status, body) == (200, HELLO)
-
-
-class CleansUp(unittest.TestCase):
-    """Cleans up after an interrupted test too, which unittest itself doesn't."""
-
-    def run(self, result=None):
-        try:
-            return super().run(result)
-        finally:
-            self.doCleanups()
-
-    def doCleanups(self):
-        with uninterrupted():
-            return super().doCleanups()
 
 
 @unittest.skipUnless(shutil.which("nginx") or AS_ROOT in sys.argv, "there is no nginx")

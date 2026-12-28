@@ -16,7 +16,7 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
-from client import PATIENCE, ROOT, BadResponse, Reset, Response, Server
+from client import PATIENCE, ROOT, BadResponse, CleansUp, Reset, Response, Server, uninterrupted
 from postgres import Postgres
 
 CONFIGURED = ROOT / "bazel-bin/examples/configured/configured"
@@ -42,10 +42,11 @@ def wait_until(is_so, what):
         time.sleep(0.005)
 
 
-class StopTest(unittest.TestCase):
+class StopTest(CleansUp):
     def started(self, program, **settings):
-        server = Server(program, **settings)
-        self.addCleanup(server.stop)
+        with uninterrupted():
+            server = Server(program, **settings)
+            self.addCleanup(server.stop)
         return server
 
     def connected(self, server):
@@ -102,7 +103,7 @@ class WithoutDatabase(StopTest):
         opened = [self.connected(server) for _ in range(OPEN)]
         for number, connection in enumerate(opened):
             connection.send(HELLO[: 1 + number % (len(HELLO) - 1)])
-        busy = [threading.Thread(target=ask_on) for _ in range(BUSY)]
+        busy = [threading.Thread(target=ask_on, daemon=True) for _ in range(BUSY)]
         for thread in busy:
             thread.start()
         for connection in opened:

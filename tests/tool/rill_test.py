@@ -1271,6 +1271,15 @@ class RunTest(ToolTest):
                 shutil.rmtree(self.root / "apps")
                 shutil.rmtree(self.root / "out")
 
+    def test_waits_no_longer_than_before_for_what_a_program_leaves_behind(self):
+        self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+                     'if os.fork():\n    time.sleep(0.5)\n    os._exit(0)\nprint(os.getpid(), sys.argv[0], flush=True)\ntime.sleep(100)\n')
+        process, number, folder = self.start(there=False)
+        started = time.monotonic()
+        self.assertEqual(process.wait(timeout=60), 0)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertGone(number, folder)
+
     def test_passes_a_second_signal_on(self):
         self.program('#!/usr/bin/env python3\nimport os, signal, sys, time\nsent = {signal.SIGINT, signal.SIGTERM}\nsignal.pthread_sigmask(signal.SIG_BLOCK, sent)\n'
                      'print(os.getpid(), sys.argv[0], flush=True)\nuntil = time.monotonic() + 20\nwhile signal.sigpending() != sent:\n    if time.monotonic() > until:\n        sys.exit(1)\n    time.sleep(0.01)\n'
