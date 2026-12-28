@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 import ast
+import importlib.util
 import json
 import os
 import re
 import sys
 from pathlib import Path
 
-import trace
-
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
 MODULE = "rill"
+DATA = {"List", "Option", "Result", "Type"}
 
 TEXT = r'"[^"\\\n]*"'
 VALUE = r"(?:" + TEXT + r"|\w+)"
@@ -504,8 +504,32 @@ def lemma_problems():
     """A wrong version may name a lemma that says why the specification refuses it. It says so only if a build proves it."""
     here = "tools/ci/wrong_versions.json"
     for version in json.loads((ROOT / here).read_text(encoding="utf-8")):
-        if "lemma" in version and not is_stated(version["lemma"], version["requirement"]):
+        if "lemma" not in version:
+            continue
+        if not is_stated(version["lemma"], version["requirement"]):
             yield "{}: there is no lemma {} in a file that cites {} (REQ-VER-009)".format(here, version["lemma"], version["requirement"])
+        elif not is_proof(version["lemma"]):
+            yield "{}: {} is not known to be a proof (REQ-VER-009)".format(here, version["lemma"])
+
+
+def trace_script():
+    """`trace.py` beside this file. Python runs this one with `-I`, which leaves its folder out of the search, and has a `trace` of its own."""
+    spec = importlib.util.spec_from_file_location("rill_trace", Path(__file__).with_name("trace.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+TRACE = trace_script()
+
+
+def is_proof(lemma):
+    """Whether what the lemma gives reads as a statement: a relation, `⊥`, or a predicate of something. So it is no function that computes data."""
+    path, name = lemma.split(", ")
+    signature = re.search(r"^( *)(?:pub )?{0}(?: \{{\w+\}})?\s*:\s(.*?)\n\1{0}\b".format(re.escape(name)), code_of(ROOT / path), re.M | re.S)
+    result = signature.group(2).split("→")[-1].strip() if signature else ""
+    predicate = re.match(r"([A-Z]\w*)\s+\S", result)
+    return bool(re.search(r"[≡≢≤<⊥]", result) or predicate and predicate.group(1) not in DATA)
 
 
 def in_figures(text):
@@ -538,7 +562,7 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     if ROOT / path != parent and not (parent.is_file() and re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M)):
         return False
     lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
-    if not any(requirement in trace.cited_in(line)[0] for line in lines if line.lstrip().startswith("--")):
+    if not any(requirement in TRACE.cited_in(line)[0] for line in lines if line.lstrip().startswith("--")):
         return False
     declared = r"^(?:pub )?{0}(?: \{{\w+\}})?\s*:\s|^  pub {0}\s*:\s[^=]*\n  {0}\s".format(re.escape(name))
     return bool(re.search(declared, code_of(ROOT / path), re.M))

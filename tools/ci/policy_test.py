@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -188,7 +189,7 @@ class PolicyTest(unittest.TestCase):
         lemma.parent.mkdir(parents=True)
         build_file = self.root / "packages/low/BUILD"
         build_file.write_text('rattle_library(name = "low")\n', encoding="utf-8")
-        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\nrefused = omega\n", encoding="utf-8")
         versions = self.root / "tools/ci/wrong_versions.json"
         versions.parent.mkdir(parents=True)
 
@@ -200,7 +201,7 @@ class PolicyTest(unittest.TestCase):
         named = "packages/low/proofs/A.antt, refused"
         self.assertEqual(count("pub mod A\n"), 0)
         self.assertEqual(count("pub mod A\n", lemma=named), 0)
-        self.assertEqual(count("-- @" + "req REQ-IO-001\nrefused : 1 < 2\n", lemma="packages/low/proofs/Lib.antt, refused"), 0)
+        self.assertEqual(count("-- @" + "req REQ-IO-001\nrefused : 1 < 2\nrefused = omega\n", lemma="packages/low/proofs/Lib.antt, refused"), 0)
         self.assertEqual(count("-- pub mod A\n", lemma=named), 1)
         self.assertEqual(count("pub mod A\n", lemma=named + "s"), 1)
         self.assertEqual(count("pub mod A\n", lemma=named, requirement="REQ-IO-002"), 1)
@@ -215,7 +216,7 @@ class PolicyTest(unittest.TestCase):
         for path in (lemma, entry, versions):
             path.parent.mkdir(parents=True)
         (self.root / "tests/low/inner/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
-        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\nrefused = omega\n", encoding="utf-8")
         entry.with_name("Lemmas.antt").write_text("pub mod A\n", encoding="utf-8")
         versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "tests/low/inner/lemmas/A.antt, refused"}]), encoding="utf-8")
         for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
@@ -226,13 +227,27 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(len(list(policy.lemma_problems())), 1)
         (self.root / ".bazelignore").write_text("tests/lower\n", encoding="utf-8")
         for declared, count in (("pub refused {𝓁}", 0), ("  refused", 1), ("  pub refused", 1)):
-            lemma.write_text("-- @" + "req REQ-IO-001\n" + declared + " : 1 < 2\n", encoding="utf-8")
+            lemma.write_text("-- @" + "req REQ-IO-001\n" + declared + " : 1 < 2\n" + ("" if count else "refused = omega\n"), encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)
         lemma.write_text("mutual\n  -- @" + "req REQ-IO-002 (here), REQ-IO-001\n  pub refused : 1 < 2\n  refused = omega\n", encoding="utf-8")
         self.assertEqual(list(policy.lemma_problems()), [])
         for left_out in ("left_out_allowed", "unproved_allowed"):
             with mock.patch.dict(policy.POLICY, {left_out: ["tests/low/inner"]}):
                 self.assertEqual(len(list(policy.lemma_problems())), 1)
+
+    def test_takes_no_function_for_a_lemma(self):
+        lemma = self.root / "packages/low/proofs/A.antt"
+        lemma.parent.mkdir(parents=True)
+        for result, is_proof in (
+            ("ℕ → 1 < 2", True), ("(a : ℕ) → Holds a\n    → ⊥", True), ("ℕ → Keeps a b", True),
+            ("ℕ → Bool", False), ("(a : ℕ) → a ≡ 1 → Bytes", False), ("ℕ → List ℕ", False),
+        ):
+            lemma.write_text("pub one : {}\none = two\n".format(result), encoding="utf-8")
+            self.assertEqual(policy.is_proof("packages/low/proofs/A.antt, one"), is_proof, result)
+
+    def test_runs_as_in_ci(self):
+        run = subprocess.run([sys.executable, "-I", policy.__file__], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertEqual(run.returncode, 0, run.stdout.decode())
 
     def test_finds_preconditions_without_a_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"
