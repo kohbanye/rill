@@ -7,6 +7,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -82,7 +83,7 @@ class ToolTest(unittest.TestCase):
         for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
-        shutil.copytree(ROOT / "templates/service", self.root / "templates/service")
+        shutil.copytree(ROOT / "templates", self.root / "templates")
         (self.programs / "bazel").write_text(BAZEL)
         (self.programs / "bazel").chmod(0o755)
         (self.programs / "overrides").write_text("{}")
@@ -715,7 +716,7 @@ class RepositoryTest(ToolTest):
     def setUp(self):
         super().setUp()
         self.of_rill, self.output = self.root, self.root.parent / "shop-1"
-        for name in ("MODULE.bazel", ".bazelrc", ".bazelversion"):
+        for name in ("MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", ".bazelversion"):
             shutil.copy(ROOT / name, self.of_rill / name)
         (self.of_rill / ".gitignore").write_text("/user.bazelrc\n")
         (self.of_rill / "user.bazelrc").write_text("build --jobs=4")
@@ -759,8 +760,93 @@ class RepositoryTest(ToolTest):
         self.assertIn('path = "rill/third_party/rattle/rattle",', module)
         self.git(self.root, "add", "--all")
         self.assertEqual(set(self.git(self.root, "ls-files").split("\n")), {
-            "MODULE.bazel", ".bazelrc", ".bazelversion", ".bazelignore", ".gitignore", ".gitmodules", "rill",
+            "MODULE.bazel", "MODULE.bazel.lock", ".bazelrc", ".bazelversion", ".bazelignore", ".gitignore", ".gitmodules", ".github/workflows/verify.yml", "rill",
             *(path.relative_to(self.root).as_posix() for path in application.rglob("*") if path.is_file())})
+
+    def test_makes_a_workflow_for_the_first_branch(self):
+        template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
+        settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch"}
+        for branch, pattern in (("main", "main"), ("its/first", "its/first"), ("\U0001f680\x81", r"\U0001f680\U00000081"), ("!a+b]!", r"\\!a\\+b\\]!")):
+            with mock.patch.dict(os.environ, settings, GIT_CONFIG_VALUE_0=branch):
+                folder = self.root.parent / branch.replace("/", "-")
+                self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
+            made = (folder / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+            self.assertEqual(made, template.replace('branches: ["main"]', 'branches: ["{}"]'.format(pattern)))
+            self.assertIn('    branches: ["{}"]\n'.format(pattern), made)
+        programs = re.findall(r"run: rill/(\S+)", template)
+        self.assertIn("        run: rill/tools/rill verify\n", template)
+        self.assertEqual([program for program in programs if not os.access(ROOT / program, os.X_OK)], [])
+
+    def test_the_workflow_wants_all_files_in_the_commit(self):
+        self.make()
+        text = (self.root / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+        script = text.split("        run: |\n")[1].split("\n\n")[0]
+        lock, temporary = self.root / "MODULE.bazel.lock", self.root.parent / "temporary"
+        temporary.mkdir()
+
+        def compare():
+            return subprocess.run(["bash", "--norc", "-e", "-c", script], cwd=self.root, env=dict(os.environ, RUNNER_TEMP=str(temporary)), capture_output=True, encoding="utf-8")
+
+        self.commit(self.root)
+        self.assertEqual((compare().returncode, compare().stdout), (0, ""))
+        with lock.open("a") as file:
+            file.write("\n")
+        self.assertEqual(compare().returncode, 1)
+        self.assertRegex(compare().stdout, r"::error::.*rill/tools/rill verify.*\n M MODULE.bazel.lock\n")
+        self.git(self.root, "rm", "--quiet", "--cached", "MODULE.bazel.lock")
+        (self.root / ".gitignore").write_text("*.lock\n/out\n/user.bazelrc\n")
+        self.commit(self.root)
+        self.assertEqual(compare().returncode, 1)
+        self.assertIn("MODULE.bazel.lock is not in the commit", compare().stdout)
+
+    def test_the_workflow_says_that_a_disk_may_be_full(self):
+        for room, is_little in ((2999999999, True), (3000000000, False)):
+            (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /\\n"\n'.format(room, room))
+            (self.programs / "df").chmod(0o755)
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]))
+            done = subprocess.run([ROOT / "tools/ci/room-left.sh"], env=environment, capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, done.stdout.count("::error::The disk at / has less than 3 GB left")), (0, int(is_little)), done.stderr)
+
+    def test_configures_bazel_for_the_repository_that_it_is_given(self):
+        (self.programs / "sudo").write_text("#!/bin/sh\n")
+        (self.programs / "sudo").chmod(0o755)
+        environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), USER="me")
+        done = subprocess.run([ROOT / "tools/ci/configure-bazel.sh", "."], cwd=self.root.parent, env=environment, capture_output=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("build --disk_cache=/mnt/bazel/disk\n", (self.root.parent / "user.bazelrc").read_text())
+
+    def test_says_which_tests_it_did_not_run(self):
+        self.make()
+        library = self.root / "packages/orders/src/lib.rt"
+        library.parent.mkdir(parents=True)
+        library.write_text("#![never_panics]\n// #[test]\n")
+        rules = self.root / "packages/orders/BUILD.bazel"
+        rules.write_text('rattle_library(name = "orders")\n')
+        library.with_name("gone.rs").symlink_to("nowhere")
+        library.with_name("other.rs").write_bytes(b"\xff")
+        self.assertNotIn("NOT run", self.rill("verify", "shop").stdout)
+        library.with_name("closed.rs").touch(mode=0)
+        if not os.access(library.with_name("closed.rs"), os.R_OK):
+            self.assertIn("The tests in packages/orders were NOT run", self.rill("verify", "shop").stdout)
+        library.with_name("closed.rs").unlink()
+        with library.open("a") as source:
+            source.write("#[test]\nfn a() {}\n")
+        done = self.rill("verify", "shop")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("The tests in packages/orders were NOT run", done.stdout)
+        self.assertNotIn("The tests in rill", done.stdout)
+        self.says("shop", packages=["@rill//packages/web", "packages/orders"], tests="//apps/shop:shop_test")
+        self.fail("test", self.results("ok      orders::a"), 0)
+        with (self.root / "apps/shop/BUILD.bazel").open("a") as more:
+            more.write('rattle_test(name = "shop_test", crate = "//packages/orders")\n')
+        library.with_name("gone.rs").unlink()
+        library.with_name("other.rs").unlink()
+        done = self.rill("verify", "shop")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotIn("NOT run", done.stdout)
+        with rules.open("a") as more:
+            more.write('rattle_binary(name = "counter")\n')
+        self.assertIn("Perhaps some tests in packages/orders were NOT run", self.rill("verify", "shop").stdout)
 
     def test_names_the_rattle_whose_compiler_is_built(self):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"

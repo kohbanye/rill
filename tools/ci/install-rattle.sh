@@ -19,7 +19,8 @@ if [ "$submodule_commit" != "$RATTLE_COMMIT" ]; then
 fi
 
 mkdir -p "$destination"
-gh release download "$RATTLE_RELEASE" --pattern rattle --dir "$destination" --clobber
+curl --fail --silent --show-error --location --proto =https --retry 3 --output "$destination/rattle" \
+  "https://github.com/kohbanye/rill/releases/download/$RATTLE_RELEASE/rattle"
 echo "$RATTLE_SHA256  $destination/rattle" | sha256sum --check --strict
 chmod +x "$destination/rattle"
 echo "available=true" >> "$output"
