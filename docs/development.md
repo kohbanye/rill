@@ -205,6 +205,14 @@ These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the s
 
 `python3 tests/load/measure.py --targets` measures these cases alone, for one checkout, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing. They are measured before each release ([releasing.md](releasing.md)).
 
+`tests/load/processes.py` measures how the throughput grows with the number of processes that serve one port (REQ-NFR-002, REQ-RT-002): one, two and four of them, each on a core of its own, for the echo server and for `examples/notes` with 10 rows. It needs nine cores that nothing else uses:
+
+```sh
+python3 tests/load/processes.py
+```
+
+Four generators ask at once, each on a core of its own over 64 connections. The figures are the medians of five runs, with the lowest and the highest in brackets, and how many times that of one process each median is. The kernel deals the connections out by their addresses and ports, so some processes get more of them than others, and four processes may give less than four times as much. The script measures the reference before and after on each of the four cores, and fails if one of these figures changed by more than 5%.
+
 Measure from a local disk: put the programs, and PostgreSQL with its data, on one. Linux may drop parts of a running program from memory and read them again, and a server whose program is on a network file system then stands still until that answers.
 
 CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
