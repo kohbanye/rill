@@ -985,6 +985,17 @@ class RepositoryTest(ToolTest):
                 self.assertEqual({path: path.is_file() and path.read_bytes() for path in other.rglob("*")}, before)
         self.assertEqual(self.git(self.root.parent / "made", "log", "--format=%s"), "A new application")
 
+    def test_the_commit_that_is_recorded_is_not_that_of_a_hook(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "file").write_text("")
+        self.assertNotEqual(self.commit(other), self.git(self.of_rill, "rev-parse", "HEAD"))
+        for folder, asks in (("tools/ci", "evidence.said('git', 'rev-parse', 'HEAD', at=it)"), ("tests/load", "measure.output_of('git', '-C', it, 'rev-parse', 'HEAD')")):
+            script = "import sys; sys.path.insert(0, sys.argv[1]); it = sys.argv[2]; import {}; print({})".format(asks.split(".")[0], asks)
+            with self.subTest(folder):
+                done = subprocess.run([sys.executable, "-c", script, ROOT / folder, self.of_rill], env=dict(os.environ, GIT_DIR=other / ".git"), capture_output=True, encoding="utf-8")
+                self.assertEqual((done.stdout.strip(), done.returncode), (self.git(self.of_rill, "rev-parse", "HEAD"), 0), done.stderr)
+
     def test_makes_no_repository_where_something_is(self):
         self.assertRefused(self.rill("new", "Shop", "--repository", self.root), "is no name")
         for folder in (self.of_rill / "own", self.of_rill.parent, self.root / "own"):

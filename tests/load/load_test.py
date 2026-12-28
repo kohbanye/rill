@@ -30,10 +30,6 @@ from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
 
 from client import Server
 
-# As a hook of Git has them, they would have each command here change the repository of the hook.
-for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
-    os.environ.pop(name, None)
-
 EVERYWHERE = "0-4095"
 PERIOD = 0.5
 STOPPED = 0.1

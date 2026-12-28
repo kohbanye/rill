@@ -15,6 +15,15 @@ ROOT = Path(__file__).resolve().parents[2]
 NO_AXIOMS = "none: the rule of this program lists no axiom, and Rattle refuses a proof that uses one which isn't listed\n"
 NO_RELEASE = "This was built to try a release. It is no release.\n"
 
+# As a hook of Git has them, they would send each command of this script and of tools/rill to another repository than it names. They are
+# GIT_NAMESPACE and what `git rev-parse --local-env-vars` lists, but for the settings of `git -c`, which Git too passes on to submodules.
+for name in (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+):
+    os.environ.pop(name, None)
+
 
 def said(*command, at=ROOT):
     return subprocess.run(command, cwd=at, stdout=subprocess.PIPE, encoding="utf-8", check=True).stdout.strip()
