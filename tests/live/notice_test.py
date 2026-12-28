@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `examples/notice` as its clients see it. Build //examples/notice first.
 
-@req REQ-WEB-010, REQ-WEB-013, REQ-WEB-015, REQ-WEB-024, REQ-NFR-004, REQ-NFR-007
+@req REQ-HTTP-026, REQ-WEB-010, REQ-WEB-013, REQ-WEB-015, REQ-WEB-024, REQ-NFR-004, REQ-NFR-007
 """
 
 import contextlib
@@ -11,17 +11,21 @@ import os
 import re
 import secrets
 import signal
+import socket
+import struct
 import subprocess
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from client import PATIENCE, ROOT, Server
+from client import LONGEST_CONNECTION, PATIENCE, ROOT, Server, first_response
 
 NOTICE = ROOT / "bazel-bin/examples/notice/notice"
 FIRST = "Nothing to announce."
 PAGE = "https://notices.example"
 MOST_CONTENT = 4096
+MOST_UNSENT = 65536
 JSON = {"Content-Type": "application/json"}
 NOT_SENT = 'Bearer realm="notice"'
 NOT_VALID = 'Bearer realm="notice", error="invalid_token"'
@@ -48,9 +52,9 @@ class NoticeTest(unittest.TestCase):
         self.token = secrets.token_hex(16)
 
     @contextlib.contextmanager
-    def serving(self):
+    def serving(self, **settings):
         with mock.patch.dict(os.environ, NOTICE_TOKEN=self.token):
-            server = Server(NOTICE)
+            server = Server(NOTICE, **settings)
         try:
             yield server
             self.assertTrue(server.is_running())
@@ -158,23 +162,96 @@ class NoticeTest(unittest.TestCase):
                     self.assertEqual(fields["Access-Control-Allow-Headers"], sees and "Authorization, Content-Type")
                     self.assertIsNone(fields["Access-Control-Allow-Credentials"])
 
-    def test_counts_its_replies(self):
-        def counted(client):
-            status, fields, body = self.ask(client, "GET", "/metrics")
-            self.assertEqual((status, fields.get_content_type(), fields.get_param("version")), (200, "text/plain", "0.0.4"))
-            found = re.findall(r'^rill_http_responses_total\{code="(.)xx"\} (\d+)$', body.decode(), re.MULTILINE)
-            return {digit: int(number) for digit, number in found}
+    def counted(self, client):
+        status, fields, body = self.ask(client, "GET", "/metrics")
+        self.assertEqual((status, fields.get_content_type(), fields.get_param("version")), (200, "text/plain", "0.0.4"))
+        found = re.findall(r'^rill_http_responses_total\{code="(.)xx"\} (\d+)$', body.decode(), re.MULTILINE)
+        return {digit: int(number) for digit, number in found}
 
+    def test_counts_its_replies(self):
         with self.serving() as server, self.client(server) as client:
-            before = counted(client)
+            before = self.counted(client)
             for _ in range(3):
                 self.assert_shows(client, FIRST)
             self.assertEqual(self.put(client, "mine", "Bearer x"), 401)
             self.assertEqual(self.put(client, "x" * MOST_CONTENT), 413)
             self.assertEqual(self.ask(client, "GET", "/nowhere")[0], 404)
-            after = counted(client)
+            after = self.counted(client)
             self.assertEqual(before.keys(), {"2", "3", "4", "5"})
             self.assertEqual({digit: after[digit] - before[digit] for digit in after}, {"2": 3, "3": 0, "4": 3, "5": 0})
+
+    def calls(self, server):
+        with self.client(server) as client:
+            return sum(self.counted(client).values())
+
+    def looks(self, server, port):
+        """How often the server has called the application, and what the kernel holds for the client at this port, each time that this
+        is seen. Ends with the connection."""
+        deadline = time.monotonic() + LONGEST_CONNECTION
+        while held := server.held(port):
+            self.assertLess(time.monotonic(), deadline)
+            calls = self.calls(server)
+            if server.held(port) == held:
+                yield calls, held
+            time.sleep(0.05)
+
+    def requests_left(self, server, length, waits):
+        """A client sends many requests and reads nothing. It resets its connection, or if the server `waits` so many seconds, it lets
+        them pass. Returns how many requests the server had read by then and never gave to the application."""
+        request = b"GET /openapi.json HTTP/1.1\r\nHost: a\r\nA: %s\r\n\r\n" % (b"a" * length)
+        started = time.monotonic()
+        with server.connect() as connection:
+            connection.send(request)
+            while not first_response(connection.received, b"GET"):
+                some = connection.socket.recv(65536)
+                self.assertTrue(some, connection.received)
+                self.assertLess(time.monotonic(), started + PATIENCE)
+                connection.received += some
+            size = len(connection.received)
+        before, sent, was_reset, started = self.calls(server), 0, False, time.monotonic()
+        with server.connect() as stalled:
+            stalled.socket.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while time.monotonic() < started + PATIENCE:
+                    sent += stalled.socket.send((request * 1000)[sent % len(request) :])
+            last, alike = None, 0
+            for look in self.looks(server, stalled.socket.getsockname()[1]):
+                if alike >= 5 and look[1] == last[1]:
+                    self.assertEqual(look, last)
+                last, alike = look, alike + 1 if look == last else 1
+                if not waits and alike == 5:
+                    stalled.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    stalled.socket.close()
+                    was_reset = True
+            if waits:
+                self.assertGreaterEqual(time.monotonic() - started, waits)
+            else:
+                self.assertTrue(was_reset)
+            for _ in range(PATIENCE * 20):
+                if server.sockets() == 1:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(server.sockets(), 1)
+        if not last:
+            return 0
+        calls, (written, unread) = last
+        if (calls - before) * size <= written:
+            return 0
+        self.assertLess((calls - before) * size, written + MOST_UNSENT + size)
+        self.assertEqual(self.calls(server), calls)
+        return (sent - unread) // len(request) - (calls - before)
+
+    def assert_leaves_requests(self, server, waits=0):
+        """How many requests the server has read when it stops depends on their length and on the kernel, so this tries some lengths."""
+        self.assertTrue(any(self.requests_left(server, length, waits) > 0 for length in range(0, 100, 5)))
+
+    def test_gives_no_request_to_the_application_after_a_reset(self):
+        with self.serving() as server:
+            self.assert_leaves_requests(server)
+
+    def test_gives_no_request_to_the_application_once_the_time_is_up(self):
+        with self.serving(MAX_WAIT_SECONDS=1, LINGER_SECONDS=1) as server:
+            self.assert_leaves_requests(server, waits=1)
 
     def test_describes_itself(self):
         with self.serving() as server, self.client(server) as client:
