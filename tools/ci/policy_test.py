@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-008, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
+"""@req REQ-APP-004, REQ-VER-001, REQ-VER-003, REQ-VER-004, REQ-VER-006, REQ-VER-007, REQ-VER-008, REQ-VER-009, REQ-VER-010, REQ-VER-012, REQ-NFR-008, REQ-NFR-010, REQ-APP-002, REQ-APP-003, REQ-DB-002"""
 import json
 import os
 import re
@@ -188,7 +188,7 @@ class PolicyTest(unittest.TestCase):
         lemma.parent.mkdir(parents=True)
         build_file = self.root / "packages/low/BUILD"
         build_file.write_text('rattle_library(name = "low")\n', encoding="utf-8")
-        lemma.write_text("-- @req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
         versions = self.root / "tools/ci/wrong_versions.json"
         versions.parent.mkdir(parents=True)
 
@@ -208,15 +208,15 @@ class PolicyTest(unittest.TestCase):
             self.assertEqual(count("pub mod A\n", lemma=named), 1)
 
     def test_finds_a_wrong_version_whose_lemma_is_not_in_the_specification(self):
-        lemma = self.root / "packages/low/lemmas/A.antt"
-        entry = self.root / "packages/low/specs/Lib.antt"
+        lemma = self.root / "tests/low/lemmas/A.antt"
+        entry = self.root / "tests/low/specs/Lib.antt"
         versions = self.root / "tools/ci/wrong_versions.json"
         for path in (lemma, entry, versions):
             path.parent.mkdir(parents=True)
-        (self.root / "packages/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
-        lemma.write_text("-- @req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        (self.root / "tests/low/BUILD").write_text('rattle_library(name = "low")\n', encoding="utf-8")
+        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
         entry.with_name("Lemmas.antt").write_text("pub mod A\n", encoding="utf-8")
-        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "packages/low/lemmas/A.antt, refused"}]), encoding="utf-8")
+        versions.write_text(json.dumps([{"requirement": "REQ-IO-001", "lemma": "tests/low/lemmas/A.antt, refused"}]), encoding="utf-8")
         for mods, count in (("pub mod Lemmas\n", 0), ("-- pub mod Lemmas\n", 1)):
             entry.write_text(mods, encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)

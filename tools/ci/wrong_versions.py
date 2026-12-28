@@ -34,7 +34,7 @@ KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in
 REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
 HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
 GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
-OF_A_PROOF = re.compile(r"-(?:init|preserved|smaller)(?:-\d+)?$")
+OF_A_PROOF = re.compile(r"(?:^prove|(?<!-clause)-(?:init|preserved|smaller|settled|bounded))(?:-\d+)?$")
 EXCERPT = re.compile(r"^(?:\|.*| *\^+|\S+\.\w+, .*column \d+)\n", re.M)
 VALUES = re.compile(r"the goal fails, .*?`\s+(?:-- )?= \S", re.S)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
@@ -126,16 +126,16 @@ def refusal_in(status, output, folder):
 
 
 def breaks_a_contract(refusal):
-    """Whether a goal is open that isn't about a loop's invariant or measure. Those are parts of a hand-written proof, and an error in such a
+    """Whether a goal is open that isn't about a `prove!`, or a loop's invariant or measure. Those are parts of a hand-written proof, and an error in such a
     proof can also mean that it has to be written anew."""
     errors = filter(OPEN_GOALS.match, ERROR.split(refusal)[1:])
     return any(not OF_A_PROOF.search(goal) for error in errors for goal in GOAL.findall(error))
 
 
 def is_from_the_code(refusal):
-    """Whether the compiler refuses something outside of the hand-written proofs, such as a type that lacks a trait."""
+    """Whether the compiler refuses something in a Rattle source, such as a type that lacks a trait."""
     errors = [error for error in ERROR.split(refusal)[1:] if not OPEN_GOALS.match(error)]
-    return any(place and not HAND_WRITTEN.search(place.group(1)) for place in map(REFUSED_AT.search, errors))
+    return any(place and place.group(1).endswith(".rt") for place in map(REFUSED_AT.search, errors))
 
 
 def prints_values(refusal):

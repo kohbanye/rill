@@ -514,7 +514,7 @@ def in_figures(text):
 def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
-    module = re.fullmatch(r"((?:packages|examples)/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
+    module = re.fullmatch(r"((?:packages|examples|tests)/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
     if not module or not (ROOT / path).is_file():
         return False
     build_files = [ROOT / module[1] / name for name in BUILD_FILES if (ROOT / module[1] / name).is_file()]
