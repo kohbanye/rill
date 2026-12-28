@@ -148,9 +148,11 @@ def prints_values(refusal):
 def label_flaw(version, refusal):
     """Why the version doesn't say what its refusal shows, or None if it does. `policy.py` looks for the lemma."""
     case, uncounted, lemma = (version.get("case") or "").strip(), version.get("uncounted", False), "lemma" in version
+    if type(uncounted) is not bool:
+        return "has an `uncounted` that is neither true nor false"
     if breaks_a_contract(refusal):
         return "needs no `case` without a lemma: a goal of a contract is open" if bool(case) != lemma or case and uncounted else None
-    if uncounted not in (True, False) or bool(case) == uncounted:
+    if bool(case) == uncounted:
         return "leaves no goal of a contract open: it needs either a `case` or `uncounted`"
     if lemma and not case:
         return "names a lemma without a `case`"

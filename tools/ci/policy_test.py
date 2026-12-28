@@ -225,10 +225,10 @@ class PolicyTest(unittest.TestCase):
         (self.root / ".bazelignore").write_text("tests/low\n", encoding="utf-8")
         self.assertEqual(len(list(policy.lemma_problems())), 1)
         (self.root / ".bazelignore").write_text("tests/lower\n", encoding="utf-8")
-        for declared, count in (("  pub refused", 0), ("pub refused {𝓁}", 0), ("  refused", 1)):
+        for declared, count in (("pub refused {𝓁}", 0), ("  refused", 1), ("  pub refused", 1)):
             lemma.write_text("-- @" + "req REQ-IO-001\n" + declared + " : 1 < 2\n", encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)
-        lemma.write_text("-- @" + "req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        lemma.write_text("mutual\n  -- @" + "req REQ-IO-002 (here), REQ-IO-001\n  pub refused : 1 < 2\n  refused = omega\n", encoding="utf-8")
         self.assertEqual(list(policy.lemma_problems()), [])
         for left_out in ("left_out_allowed", "unproved_allowed"):
             with mock.patch.dict(policy.POLICY, {left_out: ["tests/low/inner"]}):

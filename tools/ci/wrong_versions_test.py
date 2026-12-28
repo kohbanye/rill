@@ -228,6 +228,11 @@ class Label(unittest.TestCase):
             for label in ({"case": "A case."}, {"lemma": self.lemma}, {"uncounted": True, "case": "A case.", "lemma": self.lemma}):
                 self.assertIsNotNone(self.flaw(refusal, **label))
 
+    def test_takes_only_true_and_false_for_uncounted(self):
+        for refusal in (self.of_contract, self.in_proof):
+            for uncounted in ("false", 0, 1, None):
+                self.assertIn("neither", self.flaw(refusal, uncounted=uncounted))
+
     def test_holds_a_case_that_can_be_seen(self):
         apart = "error: the goal fails, at `length one`\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n| one = omega\n|       ^^^^^\n      = 99\n"
         wrapped = self.fails.replace("= `1`", "=\n        `1`")

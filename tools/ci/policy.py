@@ -6,6 +6,8 @@ import re
 import sys
 from pathlib import Path
 
+import trace
+
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = json.loads((ROOT / "tools" / "ci" / "policy.json").read_text(encoding="utf-8"))
 NOT_OURS = {".git", "third_party"}
@@ -535,8 +537,11 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     parent = ROOT / module[1] / {"proofs": "proofs/Lib.antt", "lemmas": "specs/Lemmas.antt"}[module[2]]
     if ROOT / path != parent and not (parent.is_file() and re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M)):
         return False
-    cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*{}\b".format(requirement), (ROOT / path).read_text(encoding="utf-8"))
-    return bool(cites and re.search(r"^(?:(?: {{2}})?pub )?{}(?: \{{\w+\}})?\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
+    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    if not any(requirement in trace.cited_in(line)[0] for line in lines if line.lstrip().startswith("--")):
+        return False
+    declared = r"^(?:pub )?{0}(?: \{{\w+\}})?\s*:\s|^  pub {0}\s*:\s[^=]*\n  {0}\s".format(re.escape(name))
+    return bool(re.search(declared, code_of(ROOT / path), re.M))
 
 
 def says_always(code, place):
