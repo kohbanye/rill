@@ -73,11 +73,11 @@ def seconds_of(date):
     return calendar.timegm(time.strptime(date, DATE))
 
 
-def check_date(date, since):
-    """Refuses the Date of a reply that was made between `since` and now, unless it says so, give or take `MOST_WRONG_SECONDS`."""
-    now = time.time()
-    if not since - MOST_WRONG_SECONDS <= seconds_of(date) <= now + MOST_WRONG_SECONDS:
-        raise BadResponse("dated {}, but it was made in the last {:.1f} s before {}".format(date, now - since, time.strftime(DATE, time.gmtime(now))))
+def check_date(date, since, until):
+    """Refuses the Date of a reply that was made between the two times, unless it says so, give or take `MOST_WRONG_SECONDS`."""
+    if not since - MOST_WRONG_SECONDS <= seconds_of(date) <= until + MOST_WRONG_SECONDS:
+        came = time.strftime(DATE, time.gmtime(until))
+        raise BadResponse("dated {}, but it was made in the last {:.1f} s before {}".format(date, until - since, came))
 
 
 def first_response(written, method):
@@ -142,7 +142,7 @@ class Connection:
                 dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n"))
                 if dated:
                     self.date = dated[1].decode()
-                    check_date(self.date, self.opened)
+                    check_date(self.date, self.opened, time.time())
                 del self.received[: found[1]]
                 return found[0]
             if len(self.received) > MOST_UNREAD or time.monotonic() > self.deadline:

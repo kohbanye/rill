@@ -22,12 +22,12 @@ class Database:
     """The table alone."""
 
     def __init__(self):
-        self.rows = []
+        self.rows, self.holding = [], mock.MagicMock()
 
     def ask(self, statement):
-        if "pg_stat_activity" in statement:
-            return "1"
-        rows, self.rows = self.rows, []
+        rows = self.rows
+        if "DELETE" in statement:
+            self.rows = []
         return json.dumps(rows)
 
 
@@ -41,62 +41,71 @@ class NotesTest(unittest.TestCase):
         self.notes.database, self.notes.other = Database(), mock.Mock()
         self.loss = self.notes.other.submit.return_value = Future()
 
-    def turn(self, *replies, passed=0.01):
-        """One in which each reply is that to a new note, or to a list if it is one."""
+    def turn(self, *replies, stored=(), passed=0.01):
+        """One in which each reply is that to a new note, or to a list if it is one or None, which is refused. The new notes whose
+        numbers are in `stored` get into the table, as do those that the server says it has added."""
         self.notes.begin_turn()
-        texts = []
-        for reply in replies:
+        texts = {}
+        for number, reply in enumerate(replies):
             if reply in (ADDED, UNAVAILABLE):
-                texts.append("note {}".format(self.now + len(texts)))
-                self.notes.sent.add(texts[-1])
+                texts[number] = "note {} {}".format(self.now, number)
+                self.notes.sent.add(texts[number])
+                if reply == ADDED or number in stored:
+                    self.notes.database.rows.append(texts[number])
         self.notes.all_have_asked()
         self.now += passed
-        new = iter(texts)
-        for reply in replies:
-            if reply in (ADDED, UNAVAILABLE):
-                self.assertTrue(self.notes.is_right(reply, next(new)))
+        for number, reply in enumerate(replies):
+            if number in texts:
+                self.assertTrue(self.notes.is_right(reply, texts[number]))
             elif reply is None:
                 self.assertTrue(self.notes.is_right(UNAVAILABLE, None))
             else:
                 self.assertTrue(self.is_right_list(reply))
         self.notes.end_turn()
-        return texts
+        return list(texts.values())
 
     def is_right_list(self, texts):
         return self.notes.is_right(soak.Response(200, False, json.dumps([{"text": text} for text in texts]).encode()), None)
 
-    def lose(self):
+    def lose(self, **more):
         self.notes.lose_database(is_restart=False)
         self.now += 2
         self.turn([])
         self.assertTrue(self.notes.is_lost)
-        return self.turn(UNAVAILABLE, None)[0]
+        return self.turn(UNAVAILABLE, None, **more)[0]
 
     def test_a_list_may_be_refused_only_while_the_database_is_lost(self):
         self.assertFalse(self.notes.is_right(UNAVAILABLE, None))
         self.lose()
         self.loss.set_result(self.now)
         self.now += 1
-        self.turn([])
+        self.turn([], ADDED)
         self.assertFalse(self.notes.is_losing())
         self.assertFalse(self.notes.is_right(UNAVAILABLE, None))
 
     def test_only_a_turn_that_began_after_the_loss_shows_recovery(self):
         self.lose()
         self.loss.set_result(self.now + 0.005)
-        self.turn([])
-        self.assertTrue(self.notes.is_losing())
-        self.turn(None, [])
-        self.assertTrue(self.notes.is_losing())
-        self.turn([])
-        self.assertFalse(self.notes.is_losing())
+        for replies, is_losing in ((([], ADDED), True), ((None, [], ADDED), True), (([],), True), (([], ADDED), False)):
+            listed = list(self.notes.database.rows)
+            self.turn(*(listed if reply == [] else reply for reply in replies))
+            self.assertEqual(self.notes.is_losing(), is_losing, replies)
+
+    def test_a_server_that_no_longer_adds_notes_has_not_recovered(self):
+        self.lose()
+        self.loss.set_result(self.now)
+        with self.assertRaisesRegex(soak.Failure, "within 10 s"):
+            for _ in range(200):
+                self.turn([], UNAVAILABLE, passed=0.1)
+                self.assertTrue(self.notes.is_losing())
+                self.assertLess(len(self.notes.unsure), soak.CLIENTS)
 
     def test_a_late_recovery_fails_even_if_the_turn_is_right(self):
         self.lose()
         self.loss.set_result(self.now)
         self.now += 0.01
         with self.assertRaisesRegex(soak.Failure, "within 10 s"):
-            self.turn([], passed=10)
+            self.turn([], ADDED, passed=10)
 
     def test_a_note_that_was_refused_and_then_seen_has_to_stay(self):
         text = self.lose()
@@ -106,44 +115,71 @@ class NotesTest(unittest.TestCase):
         with self.assertRaisesRegex(soak.Failure, "0 notes in the table, and 1 were added"):
             self.notes.empty()
 
-    def test_a_note_that_was_refused_may_be_in_the_table_or_not(self):
-        for is_there in (False, True):
-            text = self.lose()
-            self.notes.database.rows = [text] * is_there
-            self.notes.empty()
+    def test_a_note_that_was_refused_but_is_in_the_table_has_to_be_listed(self):
+        text = self.lose(stored=[0])
+        self.assertTrue(self.is_right_list([]))
+        self.loss.set_result(self.now)
+        self.turn([])
+        self.assertFalse(self.is_right_list([]))
+        self.assertTrue(self.is_right_list([text]))
+
+    def test_a_note_that_was_refused_and_is_not_in_the_table_may_not_be_listed(self):
+        text = self.lose()
+        self.assertTrue(self.is_right_list([text]))
+        self.notes.lists = []
+        self.loss.set_result(self.now)
+        self.turn([])
+        self.assertFalse(self.is_right_list([text]))
+
+    def test_a_note_waits_to_be_added_when_the_database_leaves(self):
+        for seed in range(50):
             self.setUp()
-
-    def test_notes_can_be_added_when_the_database_leaves(self):
-        self.notes.lose_database(is_restart=True)
-        self.notes.kept = {str(number) for number in range(soak.MOST_NOTES)}
-        self.notes.database.rows = sorted(self.notes.kept)
-        self.now += 2
-        self.notes.end_turn()
-        for _ in range(soak.CLIENTS):
+            self.notes.source.seed(seed)
+            self.notes.lose_database(is_restart=True)
+            self.notes.kept = {str(number) for number in range(soak.MOST_NOTES)}
+            self.notes.database.rows = sorted(self.notes.kept)
+            self.now += 2
+            self.notes.end_turn()
+            self.notes.database.holding.assert_called_once()
             self.notes.requests()
-        self.notes.other.submit.assert_not_called()
-        self.notes.all_have_asked()
-        self.notes.other.submit.assert_called_once()
-        self.assertGreater(self.notes.interrupted, 0)
+            self.assertEqual(len(self.notes.sent), 1)
+            self.notes.other.submit.assert_not_called()
+            self.notes.all_have_asked()
+            self.notes.other.submit.assert_called_once()
 
-    def test_a_run_in_which_no_loss_met_a_new_note_fails(self):
-        self.notes.losses, self.notes.added = 1, 1
-        with self.assertRaisesRegex(soak.Failure, "no note was being added"):
-            self.notes.end()
+    def test_a_run_with_fewer_losses_than_were_due_fails(self):
+        self.lose()
+        with self.assertRaisesRegex(soak.Failure, "lost 1 times instead of 2"):
+            self.notes.end(losses=2)
+
+
+def dated(seconds):
+    return time.strftime(client.DATE, time.gmtime(seconds))
+
+
+class StalledTest(unittest.TestCase):
+    """The clock stands at 100 s, and the client connected at 90 s or as said."""
+
+    def check(self, date=98, began=90, status=408):
+        connection = mock.Mock(date=dated(date))
+        connection.rest.return_value = [soak.refused(status)]
+        with mock.patch.object(soak.time, "monotonic", lambda: 100.0), mock.patch.object(soak.time, "time", lambda: 100.0):
+            soak.check_stalled(connection, began, began)
+
+    def test_a_refusal_is_in_time_and_dated_when_it_was_made(self):
+        self.check()
+        for wrong in (dict(began=93), dict(began=81, date=95), dict(date=94), dict(date=104), dict(status=400)):
+            with self.subTest(wrong), self.assertRaises((soak.Failure, client.BadResponse)):
+                self.check(**wrong)
 
 
 class DateTest(unittest.TestCase):
     def test_a_date_is_within_the_time_in_which_the_reply_was_made(self):
-        now = time.time()
-
-        def dated(seconds):
-            return time.strftime(client.DATE, time.gmtime(now + seconds))
-
-        for seconds in (-12, -1, 0, 2):
-            client.check_date(dated(seconds), now - 10)
-        for seconds in (-86400, -15, 6, 86400):
+        for seconds in (988, 999, 1000, 1002):
+            client.check_date(dated(seconds), 990, 1000)
+        for seconds in (0, 985, 1006, 90000):
             with self.assertRaises(client.BadResponse):
-                client.check_date(dated(seconds), now - 10)
+                client.check_date(dated(seconds), 990, 1000)
 
 
 if __name__ == "__main__":
