@@ -10,8 +10,8 @@ fi
 for folder in /mnt/bazel /mnt /; do
   [ ! -d "$folder" ] || break
 done
-memory=$(LC_ALL=C free --bytes | awk '/^Mem:/ {print int($2 / 1e9)}' || true)
-disk=$(df --block-size=1 --output=avail "$folder" | awk 'NR == 2 {print int($1 / 1e9)}' || true)
+memory=$(LC_ALL=C free --bytes | awk '/^Mem:/ {print int($2 / 1e9)}') || memory=
+disk=$(df --block-size=1 --output=avail "$folder" | awk 'NR == 2 {print int($1 / 1e9)}') || disk=
 if ! [[ "$memory" =~ ^[0-9]+$ && "$disk" =~ ^[0-9]+$ ]]; then
   echo "::error::This can't tell how much memory and disk this runner has. To go on all the same, set the variable VERIFY_ANYWAY of the repository to true."
   exit 1

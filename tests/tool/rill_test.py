@@ -810,8 +810,13 @@ class RepositoryTest(ToolTest):
             environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), VERIFY_ANYWAY=anyway)
             done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=environment, capture_output=True, encoding="utf-8")
             self.assertEqual((done.returncode, "::error::" in done.stdout, "::warning::" in done.stdout), (status, status == 1, anyway == "true"), done.stderr)
-        for useless in ("exit 1", "echo nothing"):
-            (self.programs / "free").write_text("#!/bin/sh\n{}\n".format(useless))
+        works = {name: (self.programs / name).read_text() for name in ("free", "df")}
+        self.assertIn("Mem: 8000000000", works["free"])
+        works["free"] = works["free"].replace("8000000000", "16000000000")
+        works["df"] = works["df"].replace("9000000000", "30000000000")
+        for name, useless in (("free", "exit 1\n"), ("free", "echo nothing\n"), ("free", works["free"] + "exit 1\n"), ("df", works["df"] + "exit 1\n")):
+            for each, script in dict(works, **{name: useless if useless.startswith("#!") else "#!/bin/sh\n" + useless}).items():
+                (self.programs / each).write_text(script)
             for anyway, status in (("", 1), ("true", 0)):
                 done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
                 self.assertEqual((done.returncode, "::error::This can't tell" in done.stdout), (status, status == 1), done.stderr)
