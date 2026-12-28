@@ -814,7 +814,7 @@ class RepositoryTest(ToolTest):
             (self.programs / "free").write_text("#!/bin/sh\n{}\n".format(useless))
             for anyway, status in (("", 1), ("true", 0)):
                 done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
-                self.assertEqual(done.returncode, status, done.stderr)
+                self.assertEqual((done.returncode, "::error::This can't tell" in done.stdout), (status, status == 1), done.stderr)
 
     def test_the_workflows_try_twice_to_restore_the_cache(self):
         for workflow, tool, jobs in ((".github/workflows/ci.yml", "tools/ci/", 4), ("templates/repository/.github/workflows/verify.yml", "rill/tools/ci/", 1)):
