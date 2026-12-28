@@ -135,7 +135,7 @@ def evidenced(versions):
 
 
 def wrong_version_problems(stated, tried, excepted):
-    """What keeps each v1 proof requirement that is stated from having either a wrong version that counts or a reason."""
+    """What keeps each of the stated requirements from having either a wrong version that counts or a reason to have none."""
     for requirement_id in stated:
         if requirement_id not in tried and not (excepted.get(requirement_id) or "").strip():
             yield "{}: {} has no wrong version that counts, and `without_wrong_version` in {} gives no reason (REQ-VER-009)".format(
@@ -179,7 +179,9 @@ def main():
     proof_only = [version for version in versions if version.get("proof_only")]
     tried = evidenced(versions)
     excepted = json.loads(POLICY.read_text(encoding="utf-8"))["without_wrong_version"]
-    for problem in wrong_version_problems([rid for rid in proof_requirements if rid in specified], tried, excepted):
+    weakly_tried = {version["requirement"] for version in proof_only}
+    stated = [rid for rid in requirements if rid in weakly_tried or rid in proof_requirements and rid in specified]
+    for problem in wrong_version_problems(stated, tried, excepted):
         report.error(problem)
 
     report.lines += [
