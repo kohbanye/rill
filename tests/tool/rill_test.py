@@ -810,6 +810,32 @@ class RepositoryTest(ToolTest):
             environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), VERIFY_ANYWAY=anyway)
             done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=environment, capture_output=True, encoding="utf-8")
             self.assertEqual((done.returncode, "::error::" in done.stdout, "::warning::" in done.stdout), (status, status == 1, anyway == "true"), done.stderr)
+        (self.programs / "free").write_text("#!/bin/sh\nexit 1\n")
+        for anyway, status in (("", 1), ("true", 0)):
+            done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=dict(environment, VERIFY_ANYWAY=anyway), capture_output=True, encoding="utf-8")
+            self.assertEqual(done.returncode, status, done.stderr)
+
+    def test_the_workflows_try_twice_to_restore_the_cache(self):
+        for workflow, tool, jobs in ((".github/workflows/ci.yml", "tools/ci/", 4), ("templates/repository/.github/workflows/verify.yml", "rill/tools/ci/", 1)):
+            steps = (ROOT / workflow).read_text(encoding="utf-8").split("\n      - ")
+            firsts = [at for at, step in enumerate(steps) if "uses: actions/cache/restore@" in step and "id: again" not in step]
+            self.assertEqual(len(firsts), jobs)
+            for at in firsts:
+                first, empty, again, last = (step.strip("\n") for step in steps[at:at + 4])
+                nothing = "        if: steps.{}outputs.cache-matched-key == ''\n"
+                self.assertEqual(empty.split("\n", 1)[1], nothing.format("restore.") + "        run: {}empty-cache.sh".format(tool))
+                title, rest = first.split("\n        id: restore\n")
+                self.assertEqual(again, title + ", second try\n        id: again\n" + nothing.format("restore.") + rest)
+                self.assertEqual(last.split("\n", 1)[1], "        if: steps.again.outcome == 'success' && steps.again.outputs.cache-matched-key == ''\n        run: {}empty-cache.sh".format(tool))
+
+    def test_empties_a_cache_that_is_half_written(self):
+        bazel = self.root.parent / "bazel"
+        for _ in range(2):
+            done = subprocess.run([ROOT / "tools/ci/empty-cache.sh", bazel], capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, bazel.is_dir() and [path.name for path in bazel.iterdir()]), (0, bazel.is_dir() and ["root"]), done.stderr)
+            for folder in ("disk/ac", "repos/content", "root"):
+                (bazel / folder).mkdir(parents=True, exist_ok=True)
+            (bazel / "repos/content").chmod(0o555)
 
     def test_the_workflow_says_that_a_disk_may_be_full(self):
         for room, is_little in ((2999999999, True), (3000000000, False)):
