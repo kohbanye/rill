@@ -1,0 +1,137 @@
+-- @req REQ-DB-006
+-- What follows for an application whose transactions are all SERIALIZABLE, from what one of them does when it runs alone. PostgreSQL 19,
+-- §13.2.3: "The guarantee that any set of successfully committed concurrent Serializable transactions will have the same effect as if they
+-- were run one at a time means that if you can demonstrate that a single transaction, as written, will do the right thing when run by
+-- itself, you can have confidence that it will do the right thing in any mix of Serializable transactions".
+from RattleGenerated.Prelude use [], Bool, List, None, Option, Some, cond, false, ℕ, ⊤, ◌||◌, ◌⊎◌, ◌∷◌, ◌≡◌
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Transaction use begin_text, commit_text, has_begun, is_query, rollback_text, told_ending
+from Rattle.rill_db.types use
+  Committed, RolledBack, Serializable, Unknown, Unresolved, query-Answer as Answer, replies-Status as Status, table-Statement as Statement
+
+-- A statement, and the most rows that its answer may have.
+abbrev pub Asked : Type 0
+Asked = Statement × ℕ
+
+-- What came back, if anything that can be read did.
+abbrev pub Answered : Type 0
+Answered = Option (Answer × Status)
+
+-- What one request asked and was answered, in its order, and the question that is still open, if it stopped while one was.
+abbrev pub Visit : Type 0
+Visit = List (Asked × Answered) × Option Asked
+
+-- Whether what a transaction did is there for others. `Unclear` is one that was asked to commit and whose end nobody told.
+pub data Fate : Type 0 where
+  Kept : Fate
+  Gone : Fate
+  Unclear : Fate
+
+abbrev pub fate_told : Answered → Fate
+fate_told None = Unclear
+fate_told (Some (answer, status)) =
+  elim (told_ending answer status) [ Committed ↦ Kept | RolledBack _ ↦ Gone | Unresolved _ ↦ Unclear | Unknown _ ↦ Unclear ]
+
+abbrev pub is_serializable : Asked → Bool
+is_serializable (statement, _) = is_text (begin_text Serializable) statement.text
+
+abbrev pub began : Answered → Bool
+began None = false
+began (Some (answer, status)) = has_begun answer status
+
+-- The queries of a transaction with their answers, and its fate.
+abbrev pub Transacted : Type 0
+Transacted = List (Asked × Answered) × Fate
+
+abbrev pub if_last : List (Asked × Answered) → Option Asked → Fate → Option Transacted
+if_last [] None fate = Some ([], fate)
+if_last _ _ _ = None
+
+abbrev pub left_open : Option Asked → Option Transacted
+left_open None = Some ([], Gone)
+left_open (Some (statement, _)) =
+  cond (is_text commit_text statement.text) (Some ([], Unclear))
+    (cond (is_text rollback_text statement.text || is_query statement.text) (Some ([], Gone)) None)
+
+abbrev pub before : (Asked × Answered) → Option Transacted → Option Transacted
+before _ None = None
+before turn (Some (turns, fate)) = Some (turn ∷ turns, fate)
+
+abbrev pub within : List (Asked × Answered) → Option Asked → Option Transacted
+within [] pending = left_open pending
+within (((statement, limit), answered) ∷ more) pending =
+  cond (is_text commit_text statement.text) (if_last more pending (fate_told answered))
+    (cond (is_text rollback_text statement.text) (if_last more pending Gone)
+      (cond (is_query statement.text) (before ((statement, limit), answered) (within more pending)) None))
+
+-- The one SERIALIZABLE transaction of a visit, if it has no other, asks nothing outside of it, and asks only SELECT, INSERT, UPDATE and
+-- DELETE in it. Without a `COMMIT` it is gone: the server ends the connection after such a visit, and PostgreSQL then rolls back. A visit
+-- that asks nothing has done nothing.
+abbrev pub transaction_in : Visit → Option Transacted
+transaction_in ([], None) = Some ([], Gone)
+transaction_in ([], Some asked) = cond (is_serializable asked) (Some ([], Gone)) None
+transaction_in ((asked, answered) ∷ more, pending) =
+  cond (is_serializable asked) (cond (began answered) (within more pending) (if_last more pending Gone)) None
+
+-- What a query may answer and leave, given what is in the tables, if no other transaction is at work. An application says this of its own
+-- queries, for as much of its tables as it cares for, and nothing checks it: it is a premise like those of the server. A serial order
+-- explains only what depends on the rows of the tables. An answer that depends on something else, such as the locks of others (`SKIP
+-- LOCKED`, `NOWAIT`), a sequence, the clock or a snapshot that is looked at, has to be left open here: any answer has to be
+-- allowed, with what it then leaves. So has a query that goes on after an error of its own, such as a function that catches a
+-- `unique_violation`: another transaction can cause one that no serial order explains (§13.2.3).
+abbrev pub Meaning : Type 0 → Type 1
+Meaning State = (now : State) → Asked → Answered → (next : State) → Type 0
+
+-- What the last query leaves is what is committed, so a `COMMIT` has to do nothing more to these rows, as a deferred trigger would.
+abbrev pub Runs : {State : Type 0} → Meaning State → (now : State) → List (Asked × Answered) → (next : State) → Type 0
+Runs _ now [] next = next ≡ now
+Runs means now ((asked, answered) ∷ more) next = (between : _) × means now asked answered between × Runs means between more next
+
+-- Nothing is said of what a transaction was answered that did not commit. "Applications must not depend on results read during a
+-- transaction that later aborted" (§13.2.3).
+abbrev pub Leaves : {State : Type 0} → Meaning State → (now : State) → Transacted → (next : State) → Type 0
+Leaves means now (turns, Kept) next = Runs means now turns next
+Leaves _ now (_, Gone) next = next ≡ now
+Leaves means now (turns, Unclear) next = (next ≡ now) ⊎ Runs means now turns next
+
+-- Nothing is assumed of a visit that is not one SERIALIZABLE transaction.
+abbrev pub Leaves_by : {State : Type 0} → Meaning State → (now : State) → Option Transacted → (next : State) → Type 0
+Leaves_by _ _ None _ = ⊤
+Leaves_by means now (Some transacted) next = Leaves means now transacted next
+
+-- The premise about the server: the visits in some order in which each leaves what it would leave alone, from what the one before left.
+-- `Holds` is what the constraints of the tables see to. The order is that of no clock. PostgreSQL promises that there is one, and not that
+-- a transaction which began after the end of another comes behind it. All that writes to these tables has to be in the list, and a
+-- commit has to outlast a crash, which it may not with `synchronous_commit = off`.
+abbrev pub One_by_one : {State Input : Type 0} → Meaning State → (Holds : State → Type 0) → (now : State) → List (Input × Visit) → (last : State) → Type 0
+One_by_one _ _ now [] last = last ≡ now
+One_by_one means Holds now ((_, visit) ∷ more) last =
+  (next : _) × Leaves_by means now (transaction_in visit) next × Holds next × One_by_one means Holds next more last
+
+-- What an application shows of a visit of its own: that it is one such transaction, and that this is a step if it runs alone.
+abbrev pub Right_alone : {State Input : Type 0} → Meaning State → (Holds Invariant : State → Type 0)
+  → (Steps : Input → (now next : State) → Type 0) → Input → Visit → Type 0
+Right_alone means Holds Invariant Steps input visit =
+  (transacted : Transacted) × (transaction_in visit ≡ Some transacted)
+    × ((transacted.1 ≡ Gone → ⊥) → (now next : _) → Invariant now → Holds next → Runs means now transacted.0 next
+      → Steps input now next × Invariant next)
+
+abbrev pub All_right : {State Input : Type 0} → Meaning State → (Holds Invariant : State → Type 0)
+  → (Steps : Input → (now next : State) → Type 0) → List (Input × Visit) → Type 0
+All_right _ _ _ _ [] = ⊤
+All_right means Holds Invariant Steps ((input, visit) ∷ more) =
+  Right_alone means Holds Invariant Steps input visit × All_right means Holds Invariant Steps more
+
+abbrev pub Stepped : {State : Type 0} → (Steps : (now next : State) → Type 0) → Option Transacted → (now next : State) → Type 0
+Stepped _ None _ _ = ⊥
+Stepped Steps (Some (_, Kept)) now next = Steps now next
+Stepped _ (Some (_, Gone)) now next = next ≡ now
+Stepped Steps (Some (_, Unclear)) now next = (next ≡ now) ⊎ Steps now next
+
+-- What follows for any mix of them: each committed visit is a step, every other one changes nothing, one of unclear fate did one or the
+-- other, and the invariant holds after each.
+abbrev pub Goes_right : {State Input : Type 0} → (Invariant : State → Type 0) → (Steps : Input → (now next : State) → Type 0)
+  → (now : State) → List (Input × Visit) → (last : State) → Type 0
+Goes_right _ _ now [] last = last ≡ now
+Goes_right Invariant Steps now ((input, visit) ∷ more) last =
+  (next : _) × Stepped (Steps input) (transaction_in visit) now next × Invariant next × Goes_right Invariant Steps next more last

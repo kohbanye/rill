@@ -1,0 +1,188 @@
+//! For tests, with keys that anyone can read here: letters in the table `letter` of a PostgreSQL database. `GET /letters/{code}` gives a letter
+//! as JSON to its reader, and to nobody else: another gets the same 404 as for a letter that isn't there. The table is made by `CREATE TABLE
+//! letter (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL, CHECK (length(code || reader || text) <= 10000),
+//! CHECK (getdatabaseencoding() = 'UTF8'))`. Without these checks, a row that is too large for an answer of the database, or isn't UTF-8,
+//! would give 503 to everybody, and so tell that it is there. `Authorization` has to be the first field, and the only one of its name.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::{select_by, typed, QueryFailure, Table};
+use rill_db::query::Answer;
+use rill_db::session::socket_address;
+use rill_db::settings::Settings as Database;
+use rill_http::{count_named, is_named, Request, RequestHead};
+use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
+use rill_web::{Access, End, Failure, Json, Path, Status};
+use rill_web::asking::{Guard, Route, Router};
+use rill_web::asynchronous::{Admitted, AsyncProtected, Policy, Replied, Start};
+
+ghost { from Rattle.rill_server.specs use Own, all_calls, environment, settings_in };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 6;
+
+/// @req REQ-DB-003, REQ-CODEC-006
+#[derive(Drop, rill_db::Row, rill_codec::ToJson)]
+pub struct Letter {
+    pub code: String,
+    pub reader: String,
+    pub text: String,
+}
+
+impl Table for Letter {
+    ghost name = { specs.letter_table };
+    ghost sound = { refl };
+
+    fn name() -> &'static str {
+        "letter"
+    }
+}
+
+/// Why a client doesn't get a letter.
+#[derive(Drop)]
+pub enum Refused {
+    /// There is none, or it is for somebody else.
+    Missing,
+    Unavailable,
+}
+
+impl Failure for Refused {
+    ghost status_of = { specs.status_of };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            Refused::Missing => Status::not_found(),
+            Refused::Unavailable => Status::service_unavailable(),
+        }
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[derive(Drop)]
+struct Read;
+
+impl Policy for Read {
+    type Input = Admitted<String, Path<String>>;
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Json<Letter>, Refused>;
+
+    ghost asks = { specs.asks_letter };
+    ghost gives = { specs.gives_letter };
+}
+
+/// Whose letter it is stands in the database, so the access control can't tell before the question.
+#[never_panics]
+async fn read(start: Start<Read>) -> Replied<Read> {
+    let (admitted, mut talk) = start.begin();
+    let (who, Path(code)) = admitted.open();
+    let told = talk.ask(Question { statement: select_by::<Letter, String>("code", code.clone()), limit: 1 }).await;
+    talk.reply(letter_for(code.as_bytes(), who.as_bytes(), told))
+}
+
+#[never_panics]
+fn letter_for(code: &[u8], reader: &[u8], told: Told) -> Result<Json<Letter>, Refused>
+    ensures { result ≡ specs.letter_for code.now reader.now told }
+{
+    match told {
+        Ok((Answer::Table(rows), _)) => match typed::<Letter>(rows.columns.as_slice(), rows.rows) {
+            Err(_) => Err(Refused::Unavailable),
+            Ok(letters) => match letters.into_iter().next() {
+                None => Err(Refused::Missing),
+                Some(letter) => {
+                    let is_theirs = letter.code.as_bytes() == code && letter.reader.as_bytes() == reader;
+                    if is_theirs { Ok(Json(letter)) } else { Err(Refused::Missing) }
+                }
+            },
+        },
+        Err(AskFailure::Failed(QueryFailure::NotSent)) => Err(Refused::Missing),
+        _ => Err(Refused::Unavailable),
+    }
+}
+
+fn owned(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(text);
+    bytes
+}
+
+#[derive(Drop)]
+struct Keys;
+
+impl Access for Keys {
+    type Principal = String;
+    type Operation = ();
+
+    ghost authenticated = { λ _ head. specs.signed_in head };
+    ghost permits = { λ _ _ _ _ _. true };
+    ghost challenge = { λ _ _. specs.key_wanted };
+    ghost denial = { λ _ _ _. None };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<String> {
+        let (field, _) = head.fields.split_first()?;
+        if !is_named(field.name.as_slice(), b"authorization") || count_named(head.fields.as_slice(), b"authorization") != 1 {
+            return None;
+        }
+        let is_first = field.value.as_slice() == b"Bearer a";
+        if is_first {
+            return Some(String::from("Aiko"));
+        }
+        let is_second = field.value.as_slice() == b"Bearer b";
+        if is_second { Some(String::from("Ben")) } else { None }
+    }
+
+    fn permits(&self, who: &String, operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
+        true
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        owned(b"Bearer realm=\"letters\"")
+    }
+
+    fn denial(&self, who: &String, request: &Request) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[partial]
+#[never_panics]
+fn serve(mut config: Config, port: u16, database: &Database) -> u8
+    requires { (specs.is_config config ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 6 ≤ config.places) }
+    ensures { result ≡ 1 }
+    ensures io { specs.HasServed config port database.now io.old io.new }
+    always io { Own (specs.Serves config port database.now io.old) io.log }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let routes = Route::get(b"/letters/{code}", Guard::new(Keys, AsyncProtected::new((), |start| read(start))), End);
+    let code = run_asking(&config, &Router::new(routes), &mut (), &mut links, port);
+    Link::close_all(links);
+    code
+}
+
+/// @req REQ-APP-002, REQ-APP-003
+#[partial]
+#[never_panics]
+fn main() -> u8
+    ensures io {
+        specs.Ends (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment) result
+          (all_calls io.log)
+    }
+    always io {
+        Own (specs.Runs (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment)) io.log
+    }
+{
+    let Settings { config, port } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    match Database::from_environment() {
+        Ok(database) if database.connections + OTHER_PLACES <= config.places as usize => serve(config, port, &database),
+        _ => 2,
+    }
+}

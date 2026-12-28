@@ -2,6 +2,7 @@ use core::marker::Model;
 
 use crate::accept::{Framing, is_named, trim};
 use crate::list::{Quoting, joined_lines, quoting_after, separates};
+use crate::date::{Moment, dated};
 use crate::dechunk::{ChunkError, Dechunked, Decoder, resume};
 use crate::accept::accept;
 use crate::machine::{Field, HeadParse, Limits, RequestHead, parse_head};
@@ -221,12 +222,22 @@ impl Model for Progress {
     ghost Open = { λ consumed continued. specs.stays_open consumed continued };
 }
 
-/// Writes the response that refuses a request, after which the connection closes.
-/// @req REQ-HTTP-006, REQ-HTTP-024
-pub fn refuse(reason: &Refusal, out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.refuse reason.now }
+/// The reply as it is sent, with the date of `moment` if it has none of its own.
+/// @req REQ-HTTP-020
+pub fn dated_reply(moment: &Moment, reply: Reply) -> Reply
+    ensures { result ≡ specs.dated_reply moment.now reply }
+    ensures framed { specs.is_framed reply ≡ true → specs.is_framed result ≡ true }
 {
-    let head = refusal(reason);
+    let Reply { head, body } = reply;
+    Reply { head: dated(moment, head), body }
+}
+
+/// Writes the response that refuses a request, after which the connection closes. Its date is that of `moment`.
+/// @req REQ-HTTP-006, REQ-HTTP-020, REQ-HTTP-024
+pub fn refuse(moment: &Moment, reason: &Refusal, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.refuse moment.now reason.now }
+{
+    let head = dated(moment, refusal(reason));
     write_response(&head, b"", true, false, out);
 }
 
@@ -250,19 +261,19 @@ impl Model for Heard {
     ghost Asks = { λ request size. specs.asks request size };
 }
 
-/// Hears the first request in `input`, and appends to `out` what has to be written before its answer: `100 Continue`, or
-/// the response that refuses it. `continued` and `decoder` are as for `converse`. Once the request is answered, the next
-/// one starts with `Decoder::fresh()`, and with `continued` false.
-/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-WEB-008
+/// Hears the first request in `input`, and appends to `out` what has to be written before its answer: `100 Continue`,
+/// or the response that refuses it, with the date of `moment`. `continued` and `decoder` are as for `converse`. Once
+/// the request is answered, the next one starts with `Decoder::fresh()`, and with `continued` false.
+/// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-020, REQ-WEB-008
 pub fn hear(
-    limits: &Limits, body_limits: &BodyLimits, input: &[u8], continued: bool, decoder: &mut Decoder, out: &mut Vec<u8>,
+    limits: &Limits, body_limits: &BodyLimits, moment: &Moment, input: &[u8], continued: bool, decoder: &mut Decoder, out: &mut Vec<u8>,
 ) -> Heard
     requires { body_limits.now.max_body < 2 ^ 59 }
     requires resumes { specs.Resumes limits.now body_limits.now input.now decoder.old }
     requires sent { continued ≡ true → specs.continues_first limits.now body_limits.now input.now ≡ true }
     ensures {
         (written : List ℕ) × (out.new ≡ out.old ++ written)
-          × specs.Hears limits.now body_limits.now input.now continued written result
+          × specs.Hears limits.now body_limits.now input.now continued moment.now written result
     }
     ensures resumes {
         (in_body still : Bool) → result ≡ specs.waits in_body still
@@ -276,7 +287,7 @@ pub fn hear(
     let (head, size) = match parse_head(limits, input) {
         HeadParse::Incomplete => return Heard::Waits { in_body: false, continued },
         HeadParse::Invalid(error) => {
-            refuse(&Refusal::Unparsable(error), out);
+            refuse(moment, &Refusal::Unparsable(error), out);
             return Heard::Refused;
         }
         HeadParse::Complete(head, size) => (head, size),
@@ -284,7 +295,7 @@ pub fn hear(
     let framing = match accept(&head) {
         Ok(framing) => framing,
         Err(fault) => {
-            refuse(&Refusal::Unacceptable(fault), out);
+            refuse(moment, &Refusal::Unacceptable(fault), out);
             return Heard::Refused;
         }
     };
@@ -295,7 +306,7 @@ pub fn hear(
     match read_body(body_limits, &framing, decoder, &input[size..]) {
         BodyRead::Waits => Heard::Waits { in_body: true, continued: continues },
         BodyRead::Refused(reason) => {
-            refuse(&reason, out);
+            refuse(moment, &reason, out);
             Heard::Refused
         }
         BodyRead::Read(body, used) => Heard::Asks(Request { head, body }, size + used),
@@ -319,6 +330,7 @@ pub fn write_answer(request: &Request, reply: &Reply, out: &mut Vec<u8>) -> bool
 /// Answers each request that `input` holds in full, appending the responses to `out`. `continued` says that
 /// `100 Continue` is already sent for the first request, and `decoder` has read a first part of its body if that is
 /// chunked. A connection starts with `Decoder::fresh()`, and gives back the same decoder with the bytes left to answer.
+/// It reads no clock, so its refusals have no date.
 /// If the connection stays open, `in_body` tells whether those bytes hold a head already, and so wait for its body; then
 /// `100 Continue` is sent if it is due.
 /// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019
@@ -341,7 +353,7 @@ pub fn converse<J, H: Respond<J>>(
         (turns : List specs.Turn) × (bound : ℕ) × specs.Takes (H-Respond.acts handler.now) journal.old turns bound journal.new
           × ((consumed : ℕ) (kept : Bool) → result ≡ specs.stays_open consumed kept → bound ≤ consumed)
           × (written : List ℕ) × (out.new ≡ out.old ++ written)
-          × specs.Settles limits.now body_limits.now (specs.from_turns turns) input.now
+          × specs.Settles limits.now body_limits.now (specs.from_turns turns) specs.timeless input.now
               (specs.sent_before continued ++ written) result
           × specs.Asked limits.now body_limits.now input.now turns
     }
@@ -363,10 +375,11 @@ pub fn converse<J, H: Respond<J>>(
           → kept ≡ specs.continues_first limits.now body_limits.now (drop consumed input.now)
     }
 {
+    let moment = Moment::unknown();
     let mut offset: usize = 0;
     let mut skip = continued;
     loop {
-        match hear(limits, body_limits, &input[offset..], skip, decoder, out) {
+        match hear(limits, body_limits, &moment, &input[offset..], skip, decoder, out) {
             Heard::Waits { in_body: waits_for_body, continued: still } => {
                 *in_body = waits_for_body;
                 return Progress::Open { consumed: offset, continued: still };
@@ -472,10 +485,10 @@ fn goes_on_hearing_a_request()
     let mut decoder = Decoder::fresh();
     let part = b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nh";
     let whole = b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\nGET";
-    let heard = hear(&limits, &body_limits, part, false, &mut decoder, &mut out);
+    let heard = hear(&limits, &body_limits, &Moment::unknown(), part, false, &mut decoder, &mut out);
     let Heard::Waits { in_body, continued } = heard else { panic!() };
     assert!(in_body && continued);
-    let heard = hear(&limits, &body_limits, whole, continued, &mut decoder, &mut out);
+    let heard = hear(&limits, &body_limits, &Moment::unknown(), whole, continued, &mut decoder, &mut out);
     let Heard::Asks(request, size) = heard else { panic!() };
     assert!(size == whole.len() - 3 && request.body.as_slice() == b"hi");
     let reply = Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields: Vec::new() }, body: owned(b"ok") };

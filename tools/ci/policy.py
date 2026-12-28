@@ -335,8 +335,8 @@ def check_problems(name, text, entries):
 
 
 def job_problems():
-    folder = ROOT / ".github" / "workflows"
-    for workflow in sorted(path for path in folder.glob("*") if path.suffix in (".yml", ".yaml")):
+    folders = [ROOT / ".github/workflows", ROOT / "templates/repository/.github/workflows"]
+    for workflow in sorted(path for folder in folders for path in folder.glob("*") if path.suffix in (".yml", ".yaml")):
         name = str(workflow.relative_to(ROOT))
         try:
             entries = entries_of(workflow)
