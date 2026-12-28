@@ -4,13 +4,17 @@
 @req REQ-DX-003, REQ-DX-005, REQ-VER-010
 """
 
+import contextlib
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1030,6 +1034,93 @@ class RepositoryTest(ToolTest):
         self.commit(self.root / "rill")
         self.assertRefused(self.rill("release", "shop", self.output), "a release is of a commit")
         self.assertFalse(self.output.exists())
+
+
+class NewApplicationTest(unittest.TestCase):
+    """The script that runs the commands of a new repository's workflow, on Rill's own runner."""
+
+    def setUp(self):
+        with mock.patch.object(sys, "path", [str(ROOT / "tools/ci"), *sys.path]):
+            self.script = importlib.import_module("new_application")
+        self.template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
+
+    def test_it_runs_each_command_of_the_template_on_the_same_runner(self):
+        steps, left_out = self.script.steps_of(self.template)
+        self.assertEqual(len(steps) + len(left_out), len(re.findall(r"^      - ", self.template, re.M)))
+        self.assertEqual(len(steps), self.template.count("        run: "))
+        lines = [line.strip() for step in steps for line in step.command.splitlines()]
+        self.assertEqual([line for line in lines if line not in self.template], [])
+        self.assertIn("rill/tools/rill verify", lines)
+        own = (ROOT / ".github/workflows/new-application.yml").read_text(encoding="utf-8")
+        for key in ("runs-on", "timeout-minutes"):
+            pattern = r"^    {}: .*$".format(key)
+            self.assertEqual(re.findall(pattern, own, re.M), re.findall(pattern, self.template, re.M))
+
+    def test_it_verifies_once_if_nothing_fails(self):
+        steps, _ = self.script.steps_of(self.template)
+        with mock.patch.object(self.script.subprocess, "run", return_value=mock.Mock(returncode=0)) as started:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(self.script.run(steps, Path(".")))
+        commands = [call.args[0][-1] for call in started.call_args_list]
+        lines = [line.strip() for command in commands for line in command.splitlines()]
+        self.assertEqual([line for line in lines if "rill verify" in re.sub('"[^"]*"', "", line)], ["rill/tools/rill verify"])
+        self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
+
+    def test_it_refuses_what_it_does_not_know(self):
+        for old, new in (
+            ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
+            ("run: rill/tools/rill verify", 'run: echo BAZEL_JOBS=4 >> "$GITHUB_ENV"'),
+            ("${{ vars.VERIFY_ANYWAY }}", "'true'"), ("          VERIFY_ANYWAY: ", "            VERIFY_ANYWAY: "),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
+            ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
+            ("run: rill/tools/rill verify", "run: >-\n          exit 1"), ("run: rill/tools/rill verify", "run: |-\n          exit 1"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n          shop"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify # all"),
+            ("run: rill/tools/rill verify", "run: 'rill/tools/rill verify'"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n        run: true"),
+            ("    steps:\n", "    defaults:\n      run:\n        working-directory: rill\n    steps:\n"),
+            ("    steps:\n", "    if: false\n    steps:\n"), ("    steps:\n", "    env:\n      A: b\n    steps:\n"),
+            ("\njobs:\n", "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n"), ("\njobs:\n", "\nenv:\n  A: b\n\njobs:\n"),
+        ):
+            self.assertIn(old, self.template)
+            with self.subTest(new), self.assertRaises(self.script.Unknown):
+                self.script.steps_of(self.template.replace(old, new))
+
+    def test_the_workspace_is_the_repository_of_the_application(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, GITHUB_WORKSPACE=str(ROOT)):
+                step = self.script.Step("compare", "", {}, '[ "$GITHUB_WORKSPACE" = "$(pwd -P)" ]')
+                self.assertTrue(self.script.run([step], Path(folder)))
+
+    def test_it_refuses_a_script_that_sets_the_environment_of_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            script = Path(folder, "script")
+            for name in ("GITHUB_ENV", "GITHUB_PATH"):
+                script.write_text('echo A=b >> "${}"\n'.format(name))
+                with self.subTest(name), self.assertRaisesRegex(self.script.Unknown, "the step `set`"):
+                    self.script.run([self.script.Step("set", "", {}, "bash script")], Path(folder))
+
+    def test_it_runs_on_a_runner_only(self):
+        environment = {name: value for name, value in os.environ.items() if name != "GITHUB_ACTIONS"}
+        with tempfile.TemporaryDirectory() as folder:
+            done = subprocess.run(
+                [ROOT / "tools/ci/new_application.py", folder], env=environment, stderr=subprocess.PIPE, encoding="utf-8",
+            )
+            self.assertEqual((done.returncode, os.listdir(folder)), (1, []))
+            self.assertIn("on a runner of GitHub only", done.stderr)
+
+    def test_after_a_failure_only_the_steps_for_one_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for failing, wanted in (("true", "a b\nd\n"), ("false", "a b\nc\n")):
+                file = Path(folder, "said")
+                file.write_text("")
+                steps = [self.script.Step(*step) for step in (
+                    ("first", "", {"WORD": "a b"}, 'echo "$WORD" >> said'), ("second", "", {}, failing + "\ntrue"),
+                    ("third", "failure()", {}, "echo c >> said"), ("fourth", "", {}, "echo d >> said"),
+                )]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.script.run(steps, Path(folder)), failing == "true")
+                self.assertEqual(file.read_text(), wanted)
 
 
 class RunTest(ToolTest):
