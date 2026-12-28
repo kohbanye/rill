@@ -79,9 +79,9 @@ def without_repeats(pairs):
     return dict(pairs)
 
 
-def specifications(root=ROOT):
-    """The version of Rill's specifications in this checkout of Rill."""
-    told = json.loads((root / "specification-version.json").read_text(encoding="utf-8"), object_pairs_hook=without_repeats)
+def specifications(commit, root=ROOT):
+    """The version of the specifications in this commit of Rill, whatever its checkout has by now."""
+    told = json.loads(said("git", "show", commit + ":specification-version.json", at=root), object_pairs_hook=without_repeats)
     version = told.get("specifications") if isinstance(told, dict) else None
     if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("specification-version.json needs `specifications` as a text of two numbers, such as \"1.2\", and has {!r}".format(version))
@@ -95,7 +95,8 @@ def main():
     try:
         # Before any query, which could put another one there than the build had.
         compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
-        version = specifications()
+        commit = said("git", "rev-parse", "HEAD")
+        version = specifications(commit)
     except ValueError as reason:
         sys.exit("::error::{}".format(reason))
     if not said("git", "ls-files", "MODULE.bazel.lock"):
@@ -112,7 +113,7 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **version, **compiler}
+    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": commit, **version, **compiler}
     collect(output, build_log, kind, verdicts, about)
 
 

@@ -1,6 +1,6 @@
 # Versions
 
-Nothing is released yet, so nothing here has been promised so far. This page says how versions count from v1.0.0 on (REQ-NFR-009).
+Nothing is released yet, so nothing here has been promised so far. This page says how versions count from v1.0.0 on (REQ-NFR-009). At v1.0.0 the specifications get the version `1.0`. A version that begins with 0 promises nothing.
 
 Rill has two numbers for the whole repository, since an application takes all of it at one commit:
 
@@ -20,8 +20,8 @@ A change of a specification is compatible if whoever relied on the old statement
 | The contract of a function that applications call | whoever met the old `requires` meets the new one, and then the new `ensures` says at least what the old one said: `old_requires → new_requires × (new_ensures → old_ensures)` |
 | What else a contract promises, such as `always`, `canceled`, `total_if` and `panics_only_if`, or a crate for all its functions, such as `#![total]` | for whoever met the old `requires`, it still holds wherever it held before. So a function ends and does not panic in each case in which it did before, and what held at each moment, or of a future that is dropped, still does |
 | A lemma | the same holds of its premises and its conclusion |
-| A clause of a trait's method that applications both call and implement | the new clause is equivalent to the old one. A stronger `requires` or a weaker `ensures` breaks those who call the method, and a weaker `requires` or a stronger `ensures` those who implement it. The clauses of the second row count here as well |
-| A definition | the changes of all statements of Rill that use it are compatible. If applications are meant to use it in statements of their own, they can do so in either direction, so the new one has to be equivalent to the old one |
+| A clause of a trait's method that applications both call and implement | the new clause is as the old one, or computes to the same. A stronger `requires` or a weaker `ensures` breaks those who call the method, and a weaker `requires` or a stronger `ensures` those who implement it. The clauses of the second row count here as well |
+| A definition | the changes of all statements of Rill that use it are compatible. If applications are meant to use it in statements of their own, they can do so in any way, also by taking a part of it such as `.0`. So it has to stay as it was, or compute to the same. That it is equivalent is not enough |
 | Something new | nothing that exists changes by it, as with a new function, lemma or definition. A new constructor, a new field or a new member of a trait changes what exists. Such a member is compatible only if it has a default with which each implementation of before still holds, and with which generic functions still promise what they did |
 
 Any other change is breaking, such as removing or renaming a definition. So is one after which a name no longer fits where it was used, even if the table allows it. For instance, a function that gets its first `requires` is no longer `Unconditional`, so it can't be passed where that is asked for, even if the clause always holds. Then the first number of the specifications goes up, and so does that of the API, since the proofs of applications cite contracts. The API can also break while the specifications don't, for instance when only a function's name changes.

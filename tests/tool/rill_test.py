@@ -677,6 +677,27 @@ class ReleaseTest(ToolTest):
         self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
         self.assertNothingLeft()
 
+    def test_names_the_version_of_the_commit_that_it_names(self):
+        (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + """
+
+checked, homes = rattle, []
+
+
+def rattle(home, root=ROOT):
+    homes.append(home)
+    if sys.argv[1] == "release" and len(homes) == 2:
+        (ROOT / "specification-version.json").write_text('{"specifications": "7.7"}')
+        said("git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--all", "--message", "b")
+    return checked(home, root)
+""")
+        head = self.commit(self.root)
+        done = self.rill("release", "shop", self.output, "--rehearsal")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(self.git(self.root, "rev-parse", "HEAD"), head)
+        facts = (self.output / "build-info.txt").read_text().splitlines()
+        self.assertIn("rill_commit=" + head, facts)
+        self.assertIn("rill_specifications=" + SPECIFICATIONS, facts)
+
     def test_reads_the_version_only_from_an_object_that_has_it_once(self):
         for text, reason in (
             ("[]", "needs `specifications`"),
