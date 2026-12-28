@@ -195,51 +195,57 @@ class NoticeTest(unittest.TestCase):
                 yield calls, held
             time.sleep(0.05)
 
-    def requests_left(self, server, length, end):
-        """A client sends many requests, reads nothing, and is ended by `end`. Returns how many requests the server had read by then
-        and never gave to the application."""
+    def requests_left(self, server, length, waits):
+        """A client sends many requests and reads nothing. It resets its connection, or if the server `waits` so many seconds, it lets
+        them pass. Returns how many requests the server had read by then and never gave to the application."""
         request = b"GET /openapi.json HTTP/1.1\r\nHost: a\r\nA: %s\r\n\r\n" % (b"a" * length)
         with server.connect() as connection:
             connection.send(request)
             while not first_response(connection.received, b"GET"):
-                connection.received += connection.socket.recv(65536)
+                some = connection.socket.recv(65536)
+                self.assertTrue(some, connection.received)
+                connection.received += some
             size = len(connection.received)
-        before, sent, seen = self.calls(server), 0, []
+        before, sent, was_reset = self.calls(server), 0, False
         with server.connect() as stalled:
             stalled.socket.setblocking(False)
             with contextlib.suppress(BlockingIOError):
                 while True:
                     sent += stalled.socket.send((request * 1000)[sent % len(request) :])
+            last, alike, moved, looked = None, 0, time.monotonic(), time.monotonic()
             for look in self.looks(server, stalled.socket.getsockname()[1]):
-                seen.append(look)
-                if seen[-5:] == [look] * 5:
-                    end(stalled.socket)
+                last, alike, moved = (look, alike + 1, moved) if look == last else (look, 1, looked)
+                looked = time.monotonic()
+                if not waits and alike == 5:
+                    stalled.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    stalled.socket.close()
+                    was_reset = True
+            if waits:
+                self.assertGreaterEqual(time.monotonic() - moved, waits)
+            else:
+                self.assertTrue(was_reset)
             for _ in range(PATIENCE * 20):
                 if server.sockets() == 1:
                     break
                 time.sleep(0.05)
             self.assertEqual(server.sockets(), 1)
-        calls, (written, unread) = seen[-1]
+        calls, (written, unread) = last
         self.assertGreater((calls - before) * size, written)
         self.assertLess((calls - before) * size, written + MOST_UNSENT + size)
         self.assertEqual(self.calls(server), calls)
         return (sent - unread) // len(request) - (calls - before)
 
-    def assert_leaves_requests(self, server, end):
+    def assert_leaves_requests(self, server, waits=0):
         """How many requests the server has read when it stops depends on their length and on the kernel, so this tries some lengths."""
-        self.assertTrue(any(self.requests_left(server, length, end) > 0 for length in range(0, 100, 5)))
+        self.assertTrue(any(self.requests_left(server, length, waits) > 0 for length in range(0, 100, 5)))
 
     def test_gives_no_request_to_the_application_after_a_reset(self):
-        def reset(connection):
-            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-            connection.close()
-
         with self.serving() as server:
-            self.assert_leaves_requests(server, reset)
+            self.assert_leaves_requests(server)
 
     def test_gives_no_request_to_the_application_once_the_time_is_up(self):
         with self.serving(MAX_WAIT_SECONDS=1, LINGER_SECONDS=1) as server:
-            self.assert_leaves_requests(server, lambda _: None)
+            self.assert_leaves_requests(server, waits=1)
 
     def test_describes_itself(self):
         with self.serving() as server, self.client(server) as client:

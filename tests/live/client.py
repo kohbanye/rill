@@ -279,7 +279,11 @@ class Server:
 
     def sockets(self):
         """How many sockets the server has, with the one that listens."""
-        return sum(os.readlink(file).startswith("socket:") for file in Path("/proc", str(self.process.pid), "fd").iterdir())
+        count = 0
+        for file in Path("/proc", str(self.process.pid), "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                count += os.readlink(file).startswith("socket:")
+        return count
 
     def waiting_sockets(self):
         """The descriptors of the server's sockets whose calls wait."""
