@@ -5,14 +5,15 @@
 """
 
 import json
+import os
 import secrets
 import select
 import signal
 import socket
-import subprocess
 import threading
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from client import PATIENCE, ROOT, BadResponse, Reset, Response, Server
@@ -27,7 +28,8 @@ MORE_HELLO = Response(200, False, b"Hello, world!\n")
 BLOCKED = "SELECT count(DISTINCT pid) FROM pg_locks JOIN pg_stat_activity USING (pid) WHERE usename = 'notes' AND NOT granted"
 BUSY, OPEN = 16, 64
 STARTS = 400
-LONGEST_DELAY = 0.004
+LONGEST_DELAY = 0.002
+STEP = 0.00002
 BLOCKS_TERM = 1 << (signal.SIGTERM - 1)
 
 
@@ -152,31 +154,57 @@ class WithoutDatabase(StopTest):
         self.assertLess(time.monotonic() - told, 10)
         self.assert_no_reply(slow)
 
-    def test_is_never_killed_by_a_signal_that_it_blocks(self):
-        """A signal at any moment of the start. One that comes before the program has blocked it ends the process, which has served nobody then. Once it is
-        seen to be blocked, it has to be read, however soon after that it came."""
-        in_time = 0
+    def test_ends_in_order_or_has_not_started(self):
+        """Signals around the moment at which the program blocks them. After a start that the signal killed, the next one is sent a little later, and
+        after one that ended in order a little earlier, so that they stay close to that moment on any machine."""
+        seen, delay = Counter(), 0
+        for _ in range(STARTS):
+            process = self.start_unblocked()
+            self.pause(delay)
+            os.kill(process, signal.SIGTERM)
+            status = self.status_of(process)
+            seen[status] += 1
+            delay = max(0, delay + (STEP if status else -STEP))
+        self.assertEqual(set(seen), {0, -signal.SIGTERM}, seen)
+
+    def test_reads_a_signal_that_came_once_it_blocks_them(self):
+        """Once the signals are seen to be blocked, one that comes is read, however early in the start."""
         for count in range(STARTS):
-            with self.subTest(count=count):
-                with socket.create_server(("127.0.0.1", 0)) as probe:
-                    port = probe.getsockname()[1]
-                delay = LONGEST_DELAY * (count // 2) / (STARTS // 2)
-                process = subprocess.Popen([CONFIGURED], env={"RILL_PORT": str(port)}, stdin=subprocess.DEVNULL)
-                self.addCleanup(process.wait)
-                self.addCleanup(process.kill)
-                if count % 2:
-                    wait_until(lambda: self.blocks(process) or process.poll() is not None, "the subscription")
-                self.pause(delay)
-                blocks = self.blocks(process)
-                process.send_signal(signal.SIGTERM)
-                status = process.wait(PATIENCE)
-                self.assertIn(status, (0,) if blocks else (0, -signal.SIGTERM))
-                in_time += blocks
-        self.assertGreaterEqual(in_time, STARTS // 2)
+            process = self.start_unblocked()
+            wait_until(lambda: self.blocks(process), "the subscription")
+            self.pause(LONGEST_DELAY * count / STARTS)
+            os.kill(process, signal.SIGTERM)
+            self.assertEqual(self.status_of(process), 0)
+
+    @staticmethod
+    def start_unblocked():
+        """Returns before the program has replaced the child, which `subprocess` would wait for."""
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            port = probe.getsockname()[1]
+        process = os.fork()
+        if process == 0:
+            try:
+                os.execve(CONFIGURED, [str(CONFIGURED)], {"RILL_PORT": str(port)})
+            finally:
+                os._exit(127)
+        return process
+
+    @staticmethod
+    def status_of(process):
+        deadline = time.monotonic() + PATIENCE
+        while True:
+            ended, status = os.waitpid(process, os.WNOHANG)
+            if ended:
+                return os.waitstatus_to_exitcode(status)
+            if time.monotonic() > deadline:
+                os.kill(process, signal.SIGKILL)
+                os.waitpid(process, 0)
+                raise AssertionError("still running after {} s".format(PATIENCE))
+            time.sleep(0.0002)
 
     @staticmethod
     def blocks(process):
-        for line in Path("/proc", str(process.pid), "status").read_text().splitlines():
+        for line in Path("/proc", str(process), "status").read_text().splitlines():
             if line.startswith("SigBlk:"):
                 return bool(int(line.split()[1], 16) & BLOCKS_TERM)
         return False
