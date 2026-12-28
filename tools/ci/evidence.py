@@ -73,9 +73,16 @@ def rattle(home, root=ROOT):
     return {"rattle_commit": commit, "rattle_compiler_sha256": compiler}
 
 
+def without_repeats(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("specification-version.json has a name twice")
+    return dict(pairs)
+
+
 def specifications(root=ROOT):
     """The version of Rill's specifications in this checkout of Rill."""
-    version = json.loads((root / "specification-version.json").read_text(encoding="utf-8")).get("specifications")
+    told = json.loads((root / "specification-version.json").read_text(encoding="utf-8"), object_pairs_hook=without_repeats)
+    version = told.get("specifications") if isinstance(told, dict) else None
     if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
         raise ValueError("specification-version.json needs `specifications` as a text of two numbers, such as \"1.2\", and has {!r}".format(version))
     return {"rill_specifications": version}

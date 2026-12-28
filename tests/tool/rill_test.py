@@ -677,6 +677,22 @@ class ReleaseTest(ToolTest):
         self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
         self.assertNothingLeft()
 
+    def test_reads_the_version_only_from_an_object_that_has_it_once(self):
+        for text, reason in (
+            ("[]", "needs `specifications`"),
+            ("null", "needs `specifications`"),
+            ('"1.2"', "needs `specifications`"),
+            ("{}", "needs `specifications`"),
+            ('{"specifications": "1.2", "specifications": "2.0"}', "has a name twice"),
+            ('{"specifications": null, "specifications": "2.0"}', "has a name twice"),
+            ("1.2.3", "Extra data"),
+        ):
+            with self.subTest(text):
+                (self.root / "specification-version.json").write_text(text)
+                self.commit(self.root)
+                self.assertRefused(self.rill("release", "shop", self.output, "--rehearsal"), reason)
+                self.assertNothingLeft()
+
     def test_names_only_a_version_of_two_numbers(self):
         for version, is_one in (("0.0", True), ("1.10", True), ("", False), ("1", False), ("1.2.3", False), ("v1.2", False), ("01.2", False), ("1.2\n", False), (1.10, False), (None, False)):
             with self.subTest(version):
