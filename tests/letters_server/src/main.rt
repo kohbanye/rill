@@ -1,5 +1,6 @@
 //! For tests, with keys that anyone can read here: letters in the table `letter` of a PostgreSQL database. `GET /letters/{code}` gives a letter
-//! as JSON to its reader, and to nobody else: another gets the same 404 as for a letter that isn't there. The table is made by `CREATE TABLE
+//! as JSON to its reader, and to nobody else: another gets the same 404 as for a letter that isn't there. `GET /letters/{code}/and/{other}`
+//! gives two letters, if both are for this reader, and asks for them in two tasks beside each other. The table is made by `CREATE TABLE
 //! letter (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL, CHECK (getdatabaseencoding() = 'UTF8'))`, where the check makes
 //! sure that no name or text is converted. A letter too large for an answer of the database gives 503 to its reader, and 404 to anybody
 //! else, since the database is asked for the code and the reader. `Authorization` has to be the first field, and the only one of its name.
@@ -15,6 +16,7 @@ use rill_http::{count_named, is_named, Request, RequestHead};
 use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
 use rill_web::{Access, End, Failure, Json, Path, Status};
 use rill_web::asking::{Guard, Route, Router};
+use rill_web::scope::{beside, part, task};
 use rill_web::asynchronous::{Admitted, AsyncProtected, Policy, Replied, Start};
 
 ghost { from Rattle.rill_server.specs use Own, all_calls, environment, settings_in };
@@ -79,15 +81,81 @@ impl Policy for Read {
 async fn read(start: Start<Read>) -> Replied<Read> {
     let (admitted, mut talk) = start.begin();
     let (who, Path(code)) = admitted.open();
-    let mut conditions = Vec::new();
-    conditions.push(equals("code", code.clone()));
-    conditions.push(equals("reader", who.clone()));
-    let told = talk.ask(Question { statement: select_where::<Letter>(conditions), limit: 1 }).await;
+    let told = talk.ask(letter_with(&code, &who)).await;
+    talk.reply(match letter_for(code.as_bytes(), who.as_bytes(), told) {
+        Ok(letter) => Ok(Json(letter)),
+        Err(refused) => Err(refused),
+    })
+}
+
+/// @req REQ-RT-005, REQ-RT-011
+#[derive(Drop)]
+struct ReadTwo;
+
+impl Policy for ReadTwo {
+    type Input = Admitted<String, (Path<String>, Path<String>)>;
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Json<Vec<Letter>>, Refused>;
+
+    ghost asks = { specs.asks_two };
+    ghost gives = { specs.gives_two };
+}
+
+#[partial]
+#[never_panics]
+async fn read_two(start: Start<ReadTwo>) -> Replied<ReadTwo> {
+    let (admitted, mut talk) = start.begin();
+    let (who, (Path(code), Path(other))) = admitted.open();
+    let first = task(part(|start| look_up(start)), (who.clone(), code));
+    let second = task(part(|start| look_up(start)), (who, other));
+    let both = beside(&mut talk, first, second).await;
+    talk.reply(match both {
+        Ok((Ok(first), Ok(second))) => {
+            let mut letters = Vec::new();
+            letters.push(first);
+            letters.push(second);
+            Ok(Json(letters))
+        }
+        Ok((Err(refused), _)) => Err(refused),
+        Ok((Ok(_), Err(refused))) => Err(refused),
+        Err(_) => Err(Refused::Unavailable),
+    })
+}
+
+/// The part of a handler that looks up the letter with a code for a reader.
+#[derive(Drop)]
+struct LookUp;
+
+impl Policy for LookUp {
+    type Input = (String, String);
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Letter, Refused>;
+
+    ghost asks = { specs.asks_letter };
+    ghost gives = { specs.gives_letter };
+}
+
+#[never_panics]
+async fn look_up(start: Start<LookUp>) -> Replied<LookUp> {
+    let ((who, code), mut talk) = start.begin();
+    let told = talk.ask(letter_with(&code, &who)).await;
     talk.reply(letter_for(code.as_bytes(), who.as_bytes(), told))
 }
 
 #[never_panics]
-fn letter_for(code: &[u8], reader: &[u8], told: Told) -> Result<Json<Letter>, Refused>
+fn letter_with(code: &String, reader: &String) -> Question
+    ensures { result ≡ specs.letter_with code.now reader.now }
+{
+    let mut conditions = Vec::new();
+    conditions.push(equals("code", code.clone()));
+    conditions.push(equals("reader", reader.clone()));
+    Question { statement: select_where::<Letter>(conditions), limit: 1 }
+}
+
+#[never_panics]
+fn letter_for(code: &[u8], reader: &[u8], told: Told) -> Result<Letter, Refused>
     ensures { result ≡ specs.letter_for code.now reader.now told }
 {
     match told {
@@ -97,7 +165,7 @@ fn letter_for(code: &[u8], reader: &[u8], told: Told) -> Result<Json<Letter>, Re
                 None => Err(Refused::Missing),
                 Some(letter) => {
                     let is_theirs = letter.code.as_bytes() == code && letter.reader.as_bytes() == reader;
-                    if is_theirs { Ok(Json(letter)) } else { Err(Refused::Missing) }
+                    if is_theirs { Ok(letter) } else { Err(Refused::Missing) }
                 }
             },
         },
@@ -162,7 +230,11 @@ fn serve(mut config: Config, port: u16, database: &Database) -> u8
 {
     config.database = Some(socket_address(&database.server));
     let mut links = Link::several(database);
-    let routes = Route::get(b"/letters/{code}", Guard::new(Keys, AsyncProtected::new((), |start| read(start))), End);
+    let routes = Route::get(
+        b"/letters/{code}",
+        Guard::new(Keys, AsyncProtected::new((), |start| read(start))),
+        Route::get(b"/letters/{code}/and/{other}", Guard::new(Keys, AsyncProtected::new((), |start| read_two(start))), End),
+    );
     let code = run_asking(&config, &Router::new(routes), &mut (), &mut links, port);
     Link::close_all(links);
     code
