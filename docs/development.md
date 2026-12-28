@@ -98,13 +98,14 @@ Only a run on `main` writes the Bazel cache. GitHub's server sometimes fails to 
 `tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `full_test.py` takes all places of a server, and then all its descriptors, and tests what becomes of further clients. `unproved_test.py` tests `tools/build-unproved.sh`, also with `tests/unfinished`, whose proof fails on purpose and which `bazel build //...` therefore leaves out. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notice_test.py` tests `examples/notice`, and compares its whole OpenAPI document with one that was checked against the schema of OpenAPI 3.2. If that document changes, check the new one too. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. `deployment_test.py` runs `examples/configured` behind nginx and under systemd, with the settings that [deployment.md](deployment.md) shows. It leaves nginx out if there is none. The part for systemd installs a program and starts it as a service, so it runs only with `--as-root`, which is for a machine that is thrown away, as in CI. To run them:
 
 ```sh
-bazel build //tests/live/echo_server //tests/letters_server //examples/notes //examples/notice //examples/configured
+bazel build //tests/live/echo_server //tests/letters_server //tests/orders_server //examples/notes //examples/notice //examples/configured
 python3 tests/live/server_test.py
 python3 tests/live/full_test.py
 python3 tests/live/unproved_test.py
 python3 tests/live/notice_test.py
 python3 tests/live/notes_test.py
 python3 tests/live/letters_test.py
+python3 tests/live/orders_test.py
 python3 tests/live/deployment_test.py
 python3 tests/live/fuzz.py --seed 1 --streams 5000
 python3 tests/live/soak.py --minutes 3

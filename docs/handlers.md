@@ -195,6 +195,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Rows of a database that only one principal may see | `tests/letters` |
 | An `async fn` handler behind an access control | `tests/letters_server` |
+| A request that a client may send again, with `Idempotency-Key` | `tests/orders_server` |
 | Settings from the environment | `examples/configured` |
 | A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
