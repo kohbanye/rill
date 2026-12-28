@@ -37,7 +37,7 @@ Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names a
 
 ## Judging it
 
-For each fix, answer in the pull request, or in an issue if there is none yet:
+If the mistake isn't public yet, whoever found it, judge it in private: write nothing of it in an issue, a pull request, a commit or a release until those who reported it and Rattle's authors agree. Ask the authors first how they want to be told. Otherwise write the answers in the pull request, or in an issue if there is none yet. For each fix, ask:
 
 1. Can the mistake affect Rill or an application? Look for what it needs, such as a feature of the language, in `packages/`, `examples/` and `templates/`. If it isn't there, ask whether an application could have it: applications are built and checked with the same compiler, may use all of the language that `tools/rill verify` lets through, and we don't see their code.
 2. If so, is a statement of Rill or of an application false, or only its proof in doubt? Try to write a program that shows the mistake with the pinned compiler.
@@ -45,7 +45,7 @@ For each fix, answer in the pull request, or in an issue if there is none yet:
 
 | The mistake | What to do |
 |---|---|
-| A client can make use of it, or a statement about a released version is false | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. If we found it ourselves, ask Rattle's authors first how they want to be told, without the details in public. |
+| A client can make use of it, or a statement about a released version is false | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. |
 | It can affect Rill, but nothing false is known | Take the fix in before the next release. |
 | It can affect applications only | Do the same, and say in the notes of that release what in an application's code is affected. Start at once if such code would be proved although it is wrong. |
 | It can affect neither | Take it in with the next update. |
@@ -57,8 +57,8 @@ If in doubt between two rows, take the upper one. If the fix can't be taken in s
 One pull request does all of this, and nothing else:
 
 1. Move `third_party/rattle` to the new commit, and compare `MODULE.bazel` with Rattle's: it repeats the version of `rules_rust` and the Rust toolchain.
-2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. All three values in `tools/ci/rattle-toolchain.env` change: `RATTLE_COMMIT`, `RATTLE_RELEASE` and `RATTLE_SHA256`. Keep the earlier release of the compiler, since earlier commits name it. Then run `tools/ci/install-rattle.sh` in a fresh clone with its submodules, which tries the three together.
-3. Run `bazel build //...` and `bazel test //...`. If a proof fails, find out why before you repair it: the fix may have shown that the statement was false. A specification or a public contract that has to change is reviewed like any other change of one.
+2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. Set all three values in `tools/ci/rattle-toolchain.env` anew: `RATTLE_COMMIT`, `RATTLE_RELEASE` and `RATTLE_SHA256`. The hash stays the same if the fix isn't in the compiler. Keep the earlier release of the compiler, since earlier commits name it. Then run `tools/ci/install-rattle.sh` in a fresh clone with its submodules, which tries the three together.
+3. If there is a program that shows the mistake, try it with the new Rattle: the rest of these steps may never meet the mistake. Then run `bazel build //...` and `bazel test //...`. If a proof fails, find out why before you repair it: the fix may have shown that the statement was false. A specification or a public contract that has to change is reviewed like any other change of one.
 4. Run `python3 tools/ci/wrong_versions.py`. It tells whether proofs still refuse what they should. If only the wording of the errors changed, record them again with `--record`, and read them.
 5. Go through [rattle-issues.md](rattle-issues.md) again, and name the new commit there. A risk that was accepted for the earlier commit stays accepted only if its text still holds.
 6. Read the changes of Rattle's skills, which `.claude/skills` links to.
