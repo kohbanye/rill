@@ -156,7 +156,7 @@ GitHub's runners cannot bootstrap Rattle, so CI uses a compiler built once on a 
 
 1. Build it with `bootstrap.sh` at the commit of `third_party/rattle`.
 2. Upload `build/rattle` as the asset `rattle` of a release named `rattle-<first 12 digits of the commit>`.
-3. Put its SHA-256 in `tools/ci/rattle-toolchain.env`, in a reviewed pull request.
+3. Put the commit, the name of the release and the SHA-256 in `tools/ci/rattle-toolchain.env`, in a reviewed pull request.
 
 `tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Without a pinned hash it installs none, and CI fails, since nothing can be built. It needs no token, since repositories made by `tools/rill new --repository` run it too. **Never delete such a release, or its tag or asset, once a published commit names it**: that commit, and every repository that has it as its submodule, could no longer be built in CI. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it; [updating-rattle.md](updating-rattle.md) has all the steps.
 

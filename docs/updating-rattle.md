@@ -11,20 +11,29 @@ At the pinned commit, Rattle has no page on security, and its repository has no 
 - at once when they hear of a mistake in Rattle, from whatever source.
 
 ```sh
+(
+set -e
+git submodule update --init third_party/rattle
+pinned=$(git rev-parse HEAD:third_party/rattle)
 git -C third_party/rattle fetch https://github.com/anthropics/rattle.git main
-git -C third_party/rattle diff --stat HEAD FETCH_HEAD
-git -C third_party/rattle diff HEAD FETCH_HEAD -- rattle/docs antt/docs
+git -C third_party/rattle diff --stat "$pinned" FETCH_HEAD
+git -C third_party/rattle diff "$pinned" FETCH_HEAD -- rattle/docs antt/docs
+)
 ```
 
-The submodule is a shallow clone, so this compares two states and not the commits between them, whose messages are on GitHub. Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names as its sources. A fix can be missing there, so look through the changes of these folders too:
+This compares with what the commit of Rill that is checked out pins, whatever the submodule has at the moment. Before a release, that is the commit to be released. The submodule is a shallow clone, so the commits between the two and their messages are on GitHub.
 
-| Folder | A mistake there can mean |
+Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names as its sources. A fix can be missing there, so look at every changed path of the first list, too. Leave one out only if nothing that Rill builds or trusts comes from it. A mistake in these can mean:
+
+| Path in Rattle | What a mistake can mean |
 |---|---|
 | `antt/` | A false statement was accepted as proved |
 | `rattle/compiler/`, `rattle/logic/` | A contract says something else than it reads, or the executable does something else than the source |
+| `rattle/bootstrap.sh`, `rattle/bootstrap/`, `rattle/reference/` | The compiler that we built isn't the one that its source describes |
 | `rattle/library/` | A contract that Rill relies on is wrong or says less than it seems to |
-| `rattle/bazel/` | A build was reported as verified without all of its proofs |
+| `rattle/bazel/`, `MODULE.bazel` | A build was reported as verified without all of its proofs, or used other tools |
 | `x86-model/` | The machine or the kernel does something that the model leaves out |
+| `rattle/third_party/`, `antt/third_party/` | Any of the above: files of the other folders are symbolic links into these, so a change here doesn't show there |
 
 ## Judging it
 
@@ -47,7 +56,7 @@ If in doubt between two rows, take the upper one. If the fix can't be taken in s
 One pull request does all of this, and nothing else:
 
 1. Move `third_party/rattle` to the new commit, and compare `MODULE.bazel` with Rattle's: it repeats the version of `rules_rust` and the Rust toolchain.
-2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. Keep the earlier release of the compiler, since earlier commits name it.
+2. Build and pin the compiler as in [development.md](development.md#the-pinned-compiler). `bootstrap.sh` ends with an error unless its last two stages gave the same bytes. All three values in `tools/ci/rattle-toolchain.env` change: `RATTLE_COMMIT`, `RATTLE_RELEASE` and `RATTLE_SHA256`. Keep the earlier release of the compiler, since earlier commits name it. Then run `tools/ci/install-rattle.sh` in a fresh clone with its submodules, which tries the three together.
 3. Run `bazel build //...` and `bazel test //...`. If a proof fails, find out why before you repair it: the fix may have shown that the statement was false. A specification or a public contract that has to change is reviewed like any other change of one.
 4. Run `python3 tools/ci/wrong_versions.py`. It tells whether proofs still refuse what they should. If only the wording of the errors changed, record them again with `--record`, and read them.
 5. Go through [rattle-issues.md](rattle-issues.md) again, and name the new commit there. A risk that was accepted for the earlier commit stays accepted only if its text still holds.
@@ -60,4 +69,11 @@ Plan a day for it: the bootstrap alone takes four to six hours on 12 cores.
 
 A fix reaches a server only when its executable is built again. So if a released version is affected, make a new release of Rill as in [releasing.md](releasing.md), whose notes say what was wrong, which versions have it, and that applications have to be built again.
 
-A repository made by `tools/rill new --repository` has Rill as a submodule, and gets Rattle and the hash of its compiler from there. Its owner moves that submodule to the new release, runs `tools/rill verify`, and deploys what it builds. Nothing tells them to, so they have to watch Rill's releases.
+A repository made by `tools/rill new --repository` has Rill as a submodule, and gets Rattle and the hash of its compiler from there. Nothing tells its owner of a fix, so they have to watch Rill's releases. To take one in, they work in the root of their repository:
+
+1. Check the new release out in `rill/`, and then its Rattle with `git -C rill submodule update --init --recursive`. The first doesn't do the second.
+2. Install the compiler that it pins, with `rill/tools/ci/install-rattle.sh`.
+3. Remove from `user.bazelrc` each line with `override_module=rattle=`, which `tools/rill new` may have put there. It names the Rattle of another checkout, which has the mistake still.
+4. Compare the files that started as copies of Rill's, as [development.md](development.md#in-a-repository-of-its-own) says.
+5. Run `rill/tools/rill verify`, and commit.
+6. Run `rill/tools/rill release NAME FOLDER`, and deploy the executable from that folder. It is built afresh, and comes with the evidence of what built it, which the one of `verify` doesn't.
