@@ -1,0 +1,153 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, leb, length, take, true, ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.letters_server.types use Letter, Missing, Refused, Unavailable
+from Rattle.rill_codec.specs use is_text, text_in
+from Rattle.rill_codec.types use json-Json as Json, json-Member-list-back as members_back, make, Object, Text as Text_of
+from Rattle.rill_db.specs.Rows use column, not_null, text_read, typed
+pub from Rattle.rill_db.specs.Startup use settings_in as database_in
+from Rattle.rill_db.specs.Startup use Fault as DatabaseFault, Settings as Database
+from Rattle.rill_db.specs.Session use socket_address
+from Rattle.rill_db.specs.Tables use condition, select_text, statement
+from Rattle.rill_db.types use NotSent, Table, Text, row-Field as Field
+from Rattle.rill_http.specs.Dialogue use Moves
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named
+from Rattle.rill_http.specs.Head use RequestHead
+pub from Rattle.rill_server.specs use is_config
+from Rattle.rill_server.specs use
+  Accounted, AreEnding, Config, Dealings, Fault, HasRun, HaveEnded, Kept, OnlyAsides, Settings, Told, consulting, done, links_of, loopback, opening, unsaid
+from Rattle.rill_server.types use Failed, link-Link as Link, link-Question as Question
+from Rattle.rill_spec.specs use ascii
+from Rattle.rill_spec.specs.Bytes use Bytes, lower
+from Rattle.rill_web.specs use
+  MovesTable, Pattern, async_protected_moves, capture, exactly, get, guarded_moves, is_written, json_reply, literal, path_argument, result_exists,
+  result_reply, routes_moves, taken_count
+from Rattle.std.specs.System.Io use Exchange
+
+abbrev pub letter_table : Bytes
+letter_table = ascii "letter"
+
+abbrev pub letter_columns : List Field
+letter_columns = [ column (ascii "code") Text false, column (ascii "reader") Text false, column (ascii "text") Text false ]
+
+abbrev pub letter_read : List (Option Bytes) → Option Letter
+letter_read (code ∷ reader ∷ text ∷ []) =
+  elim (not_null text_read code) [ None ↦ None | Some code_is ↦
+    elim (not_null text_read reader) [ None ↦ None | Some reader_is ↦
+      elim (not_null text_read text) [ None ↦ None | Some text_is ↦ Some (record { code = code_is; reader = reader_is; text = text_is }) ] ] ]
+letter_read _ = None
+
+abbrev pub letter_written : Letter → List (Option Bytes)
+letter_written letter = [ Some letter.code, Some letter.reader, Some letter.text ]
+
+-- `{"code": ..., "reader": ..., "text": ...}`
+abbrev pub letter_json : Letter → Json
+letter_json letter =
+  Object (members_back [ make (ascii "code") (Text_of letter.code), make (ascii "reader") (Text_of letter.reader), make (ascii "text") (Text_of letter.text) ])
+
+abbrev pub status_of : Refused → ℕ
+status_of Missing = 404
+status_of Unavailable = 503
+
+abbrev pub letter_with : (code : Bytes) → Question
+letter_with code =
+  record { statement = statement (select_text letter_table letter_columns ++ condition (ascii "code") 1) [ Some code ]; limit = 1 }
+
+-- A letter goes only to its reader, and only if it is the one that they asked for. Whoever else asks learns no more than that there is
+-- none for them.
+abbrev pub first_for : (code reader : Bytes) → List Letter → Result Letter Refused
+first_for _ _ [] = Err Missing
+first_for code reader (letter ∷ _) = cond (list_eq eqb letter.code code && list_eq eqb letter.reader reader) (Ok letter) (Err Missing)
+
+-- A code that the database can't take, such as one with a zero byte, is that of no letter.
+abbrev pub letter_for : (code reader : Bytes) → Told → Result Letter Refused
+letter_for code reader (Ok (Table rows, _)) =
+  elim (typed letter_columns letter_read rows.columns rows.rows) [ Ok letters ↦ first_for code reader letters | Err _ ↦ Err Unavailable ]
+letter_for _ _ (Ok _) = Err Unavailable
+letter_for _ _ (Err (Failed NotSent)) = Err Missing
+letter_for _ _ (Err _) = Err Unavailable
+
+-- @req REQ-WEB-004, REQ-WEB-008, REQ-WEB-011, REQ-DB-003
+-- `GET /letters/{code}` asks for the letter with this code, and then gives it to `who` if it is theirs.
+abbrev pub asks_letter : (who_and_code : Bytes × Bytes) → List (Question × Told) → Question → Type 0
+asks_letter (_, code) turns question = (turns ≡ []) × (question ≡ letter_with code)
+
+abbrev pub gives_letter : (who_and_code : Bytes × Bytes) → List (Question × Told) → Result Letter Refused → Type 0
+gives_letter _ [] _ = ⊥
+gives_letter (who, code) (turn ∷ _) output = output ≡ letter_for code who turn.1
+
+abbrev pub authorization : Bytes
+authorization = ascii "authorization"
+
+-- @req REQ-WEB-010
+-- Who is signed in: the only `Authorization` is the first field, and has the key of one of two readers.
+abbrev pub reader_with : (key : Bytes) → Option Bytes
+reader_with key = cond (list_eq eqb key (ascii "Bearer a")) (Some (ascii "Aiko")) (cond (list_eq eqb key (ascii "Bearer b")) (Some (ascii "Ben")) None)
+
+abbrev pub signed_in : RequestHead → Option Bytes
+signed_in head =
+  elim head.fields [
+    | [] ↦ None
+    | field ∷ _ ↦ cond (bytes_equal (lower field.name) authorization && eqb (length (values_named authorization head.fields)) 1) (reader_with field.value) None
+  ]
+
+abbrev pub key_wanted : Bytes
+key_wanted = ascii "Bearer realm=\"letters\""
+
+abbrev pub letters_path : Pattern
+letters_path = [ literal (ascii "letters"), capture ]
+
+abbrev pub letter_exists : Letter → Type 0
+letter_exists letter = is_text letter.code × is_text letter.reader × is_text letter.text
+
+abbrev pub reads_letter : {Journal : Type 0} → (who : Bytes) → List Bytes → Moves Journal Question Told
+reads_letter =
+  async_protected_moves (λ captures _. exactly (path_argument text_in captures))
+    (result_exists (λ letter. is_written (letter_json letter) × letter_exists letter) (λ _. ⊤) status_of)
+    (result_reply (λ letter. json_reply (letter_json letter)) status_of) asks_letter gives_letter
+
+-- Whoever isn't signed in gets a 401. Whoever is may ask for any letter, and only the answer of the database tells whether it is theirs.
+abbrev pub table : {Journal : Type 0} → MovesTable Journal Question Told
+table =
+  [ ( record { method = get; pattern = letters_path }
+    , λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. reads_letter who (take (taken_count 1) captures)) ) ]
+
+abbrev pub letters : Dealings (Kept ⊤)
+letters = consulting (routes_moves table) unsaid
+
+abbrev pub for_database : Config → Database → Config
+for_database config database = record config { database = Some (socket_address database.server) }
+
+-- The server stopped, with the connections `left`, of which `ends` then says what was done.
+abbrev pub Stopped : Config → (port : ℕ) → Database → (ends : List Link → (before calls : List Exchange) → Type 0) → (before calls : List Exchange) → Type 0
+Stopped config port database ends before calls =
+  (between : List Exchange) × (left : List Link)
+    × Accounted (for_database config database) letters (opening (loopback port)) before between (tt, links_of database) (tt, left) done
+    × ends left between calls × OnlyAsides (socket_address database.server) between calls
+
+-- @req REQ-APP-002, REQ-APP-003
+-- It serves its clients, and takes leave of the database once it no longer can.
+abbrev pub Serves : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
+Serves config port database before calls =
+  ((last : Kept ⊤) × HasRun (for_database config database) letters (opening (loopback port)) before calls (tt, links_of database) last)
+    ⊎ Stopped config port database AreEnding before calls
+
+abbrev pub HasServed : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
+HasServed config port database = Stopped config port database HaveEnded
+
+-- The connections to the database take places that clients could have. The listener, epoll, the standard streams and a client need six more.
+abbrev pub has_room : Config → Database → Bool
+has_room config database = leb (database.connections + 6) config.places
+
+-- @req REQ-APP-002, REQ-APP-003
+-- What it may have done at any time, given what the environment says. It does nothing if a setting is wrong.
+abbrev pub Runs : Result Settings Fault → Result Database DatabaseFault → List Exchange → Type 0
+Runs (Ok settings) (Ok database) calls = cond (has_room settings.config database) (Serves settings.config settings.port database [] calls) (calls ≡ [])
+Runs _ _ calls = calls ≡ []
+
+-- @req REQ-APP-002, REQ-APP-003
+-- Status 1 is that of a server that could not listen, or no longer. Status 2 is that of a wrong setting.
+abbrev pub Ends : Result Settings Fault → Result Database DatabaseFault → (status : ℕ) → List Exchange → Type 0
+Ends (Ok settings) (Ok database) status calls =
+  cond (has_room settings.config database) ((status ≡ 1) × HasServed settings.config settings.port database [] calls) ((status ≡ 2) × (calls ≡ []))
+Ends _ _ status calls = (status ≡ 2) × (calls ≡ [])
