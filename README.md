@@ -13,7 +13,7 @@ Rill is under development and not ready for production, and Rattle itself is a r
 
 [`examples/`](examples) has small servers, and [`templates/service`](templates/service) one to start from. `examples/notice` uses access control, CORS, metrics and the OpenAPI document. None of these uses the log, until the server can write it to standard output.
 
-These are missing: an async runtime with more than one core, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
+One process uses one core, and several can [serve one port](docs/deployment.md#on-several-cores). These are missing: a general async runtime, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
 ## Documents
 
@@ -23,8 +23,13 @@ These are missing: an async runtime with more than one core, streamed bodies, TL
 | [Architecture](docs/architecture.md) | The theorem a Rill server carries, the layers, and the main design decisions |
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
 | [Rattle's known issues](docs/rattle-issues.md) | What each means for Rill, and which risks are still to be accepted |
+| [Taking in Rattle's fixes](docs/updating-rattle.md) | How a fix gets from Rattle to the servers built with Rill |
 | [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
 | [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
 | [Writing a handler](docs/handlers.md) | From a template to a verified server with a handler of your own |
 | [Running a server](docs/deployment.md) | Settings, a reverse proxy for TLS, and a supervisor |
+
+## License
+
+[Apache License 2.0](LICENSE), as Rattle.
