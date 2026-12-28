@@ -39,15 +39,16 @@ Read what changed in the pages that [rattle-issues.md](rattle-issues.md) names a
 
 For each fix, answer in the pull request, or in an issue if there is none yet:
 
-1. Can the mistake affect Rill? Look for what it needs, such as a feature of the language, in `packages/`, and in `examples/` and `templates/`, which people copy.
-2. If so, is a statement of Rill false, or only its proof in doubt? Try to write a program that shows the mistake with the pinned compiler.
+1. Can the mistake affect Rill or an application? Look for what it needs, such as a feature of the language, in `packages/`, `examples/` and `templates/`. If it isn't there, ask whether an application could have it: applications are built and checked with the same compiler, may use all of the language that `tools/rill verify` lets through, and we don't see their code.
+2. If so, is a statement of Rill or of an application false, or only its proof in doubt? Try to write a program that shows the mistake with the pinned compiler.
 3. Can a client of a server make use of it?
 
 | The mistake | What to do |
 |---|---|
 | A client can make use of it, or a statement about a released version is false | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. If we found it ourselves, ask Rattle's authors first how they want to be told, without the details in public. |
 | It can affect Rill, but nothing false is known | Take the fix in before the next release. |
-| It can't affect Rill | Take it in with the next update. |
+| It can affect applications only | Do the same, and say in the notes of that release what in an application's code is affected. Start at once if such code would be proved although it is wrong. |
+| It can affect neither | Take it in with the next update. |
 
 If in doubt between two rows, take the upper one. If the fix can't be taken in soon, such as because a proof no longer goes through, change Rill so that it doesn't need what is broken, or withdraw the claim in [trust-model.md](trust-model.md). Don't patch the submodule: its commit has to be one that Rattle published.
 
@@ -67,13 +68,13 @@ Plan a day for it: the bootstrap alone takes four to six hours on 12 cores.
 
 ## Passing it on
 
-A fix reaches a server only when its executable is built again. So if a released version is affected, make a new release of Rill as in [releasing.md](releasing.md), whose notes say what was wrong, which versions have it, and that applications have to be built again.
+A fix reaches a server only when its executable is built again. So if a released version, or an application that was built with one, can be affected, make a new release of Rill as in [releasing.md](releasing.md), whose notes say what was wrong, which versions have it, and that applications have to be built again.
 
 A repository made by `tools/rill new --repository` has Rill as a submodule, and gets Rattle and the hash of its compiler from there. Nothing tells its owner of a fix, so they have to watch Rill's releases. To take one in, they work in the root of their repository:
 
 1. Check the new release out in `rill/`, and then its Rattle with `git -C rill submodule update --init --recursive`. The first doesn't do the second.
 2. Install the compiler that it pins, with `rill/tools/ci/install-rattle.sh`.
-3. Remove from `user.bazelrc` each line with `override_module=rattle=`, which `tools/rill new` may have put there. It names the Rattle of another checkout, which has the mistake still.
+3. Add the line `common --override_module=rattle=` at the end of `user.bazelrc`. It takes back a line that `tools/rill new` may have put there, which names the Rattle of another checkout, with the mistake.
 4. Compare the files that started as copies of Rill's, as [development.md](development.md#in-a-repository-of-its-own) says.
 5. Run `rill/tools/rill verify`, and commit.
 6. Run `rill/tools/rill release NAME FOLDER`, and deploy the executable from that folder. It is built afresh, and comes with the evidence of what built it, which the one of `verify` doesn't.
