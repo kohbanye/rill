@@ -1,0 +1,413 @@
+-- @req REQ-RT-013, REQ-IO-006
+-- Examples of a server that a signal stops, with its listener at 3, epoll at 4, the signals at 5, clients at 6 and 8, and a connection to the database
+-- at 7. It has 20 seconds to stop. The histories begin where the server has just opened, and end where it has left. What may not be follows them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌, ◌≤◌, ◌<◌
+from Prim.Native.String use String
+from RattleGenerated.Prelude use None, Ok, Option, Some, inl, inr, refl
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from Rattle.rill_http.specs.BodyFraming use without_body
+from Rattle.rill_http.specs.Connection use
+  Answered, Converses, ConversesFrom, Reply, Request, answer, answered_next, answered_none, answers_and_goes_on, answers_last, default_body_limits, default_limits, waits_for_head
+from Rattle.rill_http.specs.Head use Field
+from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
+from Rattle.rill_http.specs.Turns use Begins
+from Rattle.rill_server.specs.Asides use IsAside
+from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, config, longest_wait, loopback, no_tasks, on, reads_clock
+from Rattle.rill_server.specs.Loop use
+  AreTasks, Comes_to, IsFirst, IsLeft, Matches, MayWait, Peer, PeerPermits, Permits, Server, Stage, Steps, about, accepts, arms, arms_any, aside, begun, event, event_once, fresh, holds_file, is_leaving, is_ready,
+  left, new_server, next, peer_at, reads_signal, serving, stepped, waits
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use subst, ◌≡◌
+
+-- "GET / HT"
+abbrev half : Bytes
+half = [ 71, 69, 84, 32, 47, 32, 72, 84 ]
+
+abbrev other_half : Bytes
+other_half = [ 84, 80, 47, 49, 46, 49, 13, 10, 72, 111, 115, 116, 58, 32, 97, 13, 10, 13, 10 ]
+
+abbrev get : Bytes
+get = half ++ other_half
+
+abbrev host_a : Field
+host_a = record { name = [ 72, 111, 115, 116 ]; value = [ 97 ] }
+
+abbrev get_request : Request
+get_request = record { head = record { method = [ 71, 69, 84 ]; target = [ 47 ]; major = 1; minor = 1; fields = [ host_a ] }; body = [] }
+
+abbrev no_content : Reply
+no_content = record { head = record { status = 204; reason = []; fields = [] }; body = [] }
+
+abbrev last_reply : Bytes
+last_reply = answer true get_request no_content
+
+abbrev open_reply : Bytes
+open_reply = answer false get_request no_content
+
+abbrev settings : Config
+settings =
+  record (config default_limits default_body_limits 60 60 300 5 9 (Some (loopback 5432))) { stops = Some (record { signals = 5; time = 20 }) }
+
+abbrev service : Service
+service = record { config = settings; replies = λ _ _ _ _ _ reply _. reply ≡ no_content; asks = true; tasks = no_tasks }
+
+abbrev made : String → List ℕ → (sent received : List Bytes) → ℤ → Exchange
+made name arguments sent received result =
+  record { request = record { name = name; arguments = arguments; sent = sent }; received = received; result = result }
+
+-- What the server takes for the time then: it counts from as early as a clock can go.
+abbrev at_second : ℕ → ℕ
+at_second seconds = (2 ^ 63 + seconds) * 10 ^ 9
+
+abbrev clock_at : (seconds : ℕ) → Exchange
+clock_at seconds = made "clock_gettime" [ 1 ] [] [ [ seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ] (pos 0)
+
+abbrev date_at : (seconds : ℕ) → Exchange
+date_at seconds = made "clock_gettime" [ 0 ] [] [ [ seconds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ] ] (pos 0)
+
+abbrev waits_for : (milliseconds : ℕ) → (events : Bytes) → (count : ℕ) → Exchange
+waits_for milliseconds events count = made "epoll_wait" [ 4, 64, milliseconds ] [] [ events ] (pos count)
+
+abbrev input_on : ℕ → Bytes
+input_on file = [ 1, 0, 0, 0, file, 0, 0, 0, 0, 0, 0, 0 ]
+
+abbrev reads_sigterm : Exchange
+reads_sigterm = made "read" [ 5, 128 ] [] [ 15 ∷ replicate 127 0 ] (pos 128)
+
+abbrev accepts_client : ℕ → Exchange
+accepts_client file = made "accept4" [ 3, 1, 526336 ] [ [ 128, 0, 0, 0 ] ] [] (pos file)
+
+abbrev watches_client : ℕ → Exchange
+watches_client file = made "epoll_ctl_add" [ 4, 1, file, 1 ] [ event 1 file ] [] (pos 0)
+
+abbrev awaits_room : ℕ → Exchange
+awaits_room file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event 4 file ] [] (pos 0)
+
+abbrev awaits_input : ℕ → Exchange
+awaits_input file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event 1 file ] [] (pos 0)
+
+abbrev awaits_nothing : ℕ → Exchange
+awaits_nothing file = made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event_once 0 file ] [] (pos 0)
+
+abbrev reads_from : (file : ℕ) → Bytes → Exchange
+reads_from file bytes = made "read" [ file, 16384 ] [] [ bytes ] (pos (length bytes))
+
+abbrev writes_to : (file : ℕ) → Bytes → ℤ → Exchange
+writes_to file bytes = made "write" [ file, length bytes ] [ bytes ] []
+
+abbrev shuts : ℕ → Exchange
+shuts file = made "shutdown" [ file, 1 ] [] [] (pos 0)
+
+abbrev closes : ℕ → Exchange
+closes file = made "close" [ file ] [] [] (pos 0)
+
+abbrev makes_a_socket : Exchange
+makes_a_socket = made "socket" [ 2, 524289, 0 ] [] [] (pos 7)
+
+abbrev server_of : (first second : Option Peer) → Server
+server_of first second =
+  record {
+    listener = 3; poller = 4; peers = [ None, None, None, None, None, None, first, None, second ]; now = None; time = None; ready = []; rests = false;
+    leaving = None
+  }
+
+abbrev free_server : Server
+free_server = server_of None None
+
+is_new : free_server ≡ new_server settings 3 4
+unfolding native.List.replicate
+is_new = refl
+
+abbrev opened : Stage
+opened = serving free_server
+
+-- Where these calls take the server. One that is none of its own is the application's, and leaves it where it is.
+abbrev after : (made : ℕ) → Stage → List Exchange → Stage
+after _ stage [] = stage
+after made stage (call ∷ rest) = elim (next settings made stage call) [ Some later ↦ after (suc made) later rest | None ↦ after (suc made) stage rest ]
+
+abbrev server_in : Stage → Server
+server_in (serving server) = server
+server_in _ = free_server
+
+abbrev client_in : (file : ℕ) → Stage → Peer
+client_in file stage = elim (peer_at (server_in stage) file) [ Some peer ↦ peer | None ↦ fresh 0 None ]
+
+abbrev History : List Exchange → Type 0
+History calls = Steps service opened [] calls left
+
+-- One request waits for the database.
+abbrev waiting_for : (connection start : ℕ) → Tasks
+waiting_for connection start = record no_tasks { waits_at = λ it. cond (eqb it connection) (Some start) None }
+
+abbrev waiting_both : (connection start other_connection other_start : ℕ) → Tasks
+waiting_both connection start other_connection other_start =
+  record no_tasks { waits_at = λ it. cond (eqb it connection) (Some start) (cond (eqb it other_connection) (Some other_start) None) }
+
+abbrev with_tasks : Tasks → Service
+with_tasks tasks = record service { tasks = tasks }
+
+never_arms : (poller file : ℕ) (call : Exchange) → is_named "epoll_ctl_add" call.request.name ≡ false → is_named "epoll_ctl_mod" call.request.name ≡ false
+    → (adds sends : Bool) → arms poller file adds sends call ≡ true → ⊥
+never_arms poller file call added changed true sends is = absurd (cc (rw added at is))
+never_arms poller file call added changed false sends is = absurd (cc (rw changed at is))
+
+mod _ (tasks : Tasks) (server : Server) (call : Exchange) (first : IsFirst settings server call)
+    (no_arm : (adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → ⊥) where
+  turns_to : reads_clock call ≡ false → waits server.poller call ≡ false → accepts server.listener call ≡ false → on "close" server.poller call ≡ false
+      → (peer : Peer) → peer_at server (about call) ≡ Some peer → PeerPermits (with_tasks tasks) server.leaving server.time server.poller (about call) peer call
+      → Permits (with_tasks tasks) (serving server) call
+  turns_to no_clock no_wait no_accept stays peer at permits =
+    (first, λ is. absurd (cc (is, no_clock)), λ is. absurd (cc (is, no_accept)), λ is. absurd (cc (is, no_wait)), λ is. absurd (cc (is, stays)),
+      λ adds sends is. absurd (no_arm adds sends is),
+      λ it is _.
+        let same_peer : peer ≡ it = cc only (at, is) in
+        subst (λ (p : Peer). PeerPermits (with_tasks tasks) server.leaving server.time server.poller (about call) p call) same_peer permits)
+
+  turns_elsewhere : (reads_clock call ≡ true → server.now ≡ None) → (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+      → (waits server.poller call ≡ true → MayWait (with_tasks tasks) server call)
+      → (on "close" server.poller call ≡ true → (connection : ℕ) → tasks.waits_at connection ≡ None)
+      → peer_at server (about call) ≡ None → Permits (with_tasks tasks) (serving server) call
+  turns_elsewhere clock accept wait ends at =
+    (first, clock, accept, wait, λ is _. ends is, λ adds sends is. absurd (no_arm adds sends is), λ it is _. absurd (cc (at, is)))
+
+never_changes : (server_poller events file : ℕ) → (adds sends : Bool) → arms 4 file adds sends (made "epoll_ctl_mod" [ 4, 3, file, 1 ] [ event events file ] [] (pos 0)) ≡ true → ⊥
+never_changes _ events file true true is = absurd (cc is)
+never_changes _ events file true false is = absurd (cc is)
+never_changes _ events file false true is = absurd (grind (is))
+never_changes _ events file false false is = absurd (grind (is))
+
+never_changes_add : (file : ℕ) → (adds sends : Bool) → arms 4 file adds sends (watches_client file) ≡ true → ⊥
+never_changes_add file true true is = absurd (cc is)
+never_changes_add file true false is = absurd (cc is)
+never_changes_add file false true is = absurd (cc is)
+never_changes_add file false false is = absurd (cc is)
+
+all_fine : (first second : Option Peer) (Fine : Peer → Type 0) → ((peer : Peer) → first ≡ Some peer → Fine peer) → ((peer : Peer) → second ≡ Some peer → Fine peer)
+    → (file : ℕ) (peer : Peer) → get_or [ None, None, None, None, None, None, first, None, second ] file None ≡ Some peer → Fine peer
+all_fine first second Fine one two zero peer is = absurd (cc is)
+all_fine first second Fine one two (suc zero) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc zero)) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc zero))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc zero)))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc zero))))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc zero)))))) peer is = one peer is
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc zero))))))) peer is = absurd (cc is)
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) peer is = two peer is
+all_fine first second Fine one two (suc (suc (suc (suc (suc (suc (suc (suc (suc file))))))))) peer is = absurd (cc is)
+
+nobody : (Fine : Peer → Type 0) (peer : Peer) → None ≡ Some peer → Fine peer
+nobody Fine peer is = absurd (cc is)
+
+only : (client : Peer) (Fine : Peer → Type 0) → Fine client → (peer : Peer) → Some client ≡ Some peer → Fine peer
+only client Fine fine peer is = let same : client ≡ peer = cc only (is) in subst Fine same fine
+
+abbrev Patient : Tasks → Server → Peer → Type 0
+Patient tasks server peer =
+  (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
+    × (IsLeft (with_tasks tasks) peer
+      ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false)
+        × cond peer.is_parting (peer.writes ≡ false) (Matches (with_tasks tasks) server.leaving peer peer.writes)))
+
+-- epoll reported the connection to the database, which is no matter of the server's own.
+only_the_database : (peers : List (Option Peer)) (is_leaving : Bool) (Left : Peer → Type 0) → get_or peers 7 None ≡ None → (file : ℕ) → holds_file [ 7 ] file ≡ true
+    → (is_leaving || not (eqb file 3) ≡ true) × ((peer : Peer) → get_or peers file None ≡ Some peer → Left peer)
+only_the_database peers is_leaving Left free file is =
+  let same : 7 ≡ file = grind (is) in
+  subst (λ file. (is_leaving || not (eqb file 3) ≡ true) × ((peer : Peer) → get_or peers file None ≡ Some peer → Left peer)) same
+    (either is_leaving, λ peer at. absurd (cc (free, at)))
+  where
+    either : (it : Bool) → it || true ≡ true
+    either true = refl
+    either false = refl
+
+asks : {calls : List Exchange} (tasks : Tasks) → ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ false) → AreTasks service tasks calls
+asks tasks none = (refl, loopback 5432, refl, λ file adds sends is. absurd (cc (is, none file adds sends)))
+
+get_begins : Begins default_limits default_body_limits get 0 get_request
+unfolding Rattle.rill_http.specs.Target.target_fits
+get_begins = (27, without_body, 0, parse_head_parses default_limits get, refl, refl)
+
+-- ---- What may be
+
+-- Nobody is connected.
+abbrev stops_at_once_calls : List Exchange
+stops_at_once_calls =
+  [
+    clock_at 0,
+    waits_for longest_wait (input_on 5) 1,
+    clock_at 1,
+    date_at 1,
+    reads_sigterm,
+    clock_at 1,
+    closes 3,
+    closes 4
+  ]
+
+abbrev stops_at_once_at : ℕ → Stage
+stops_at_once_at count = after 0 opened (take count stops_at_once_calls)
+
+abbrev stops_at_once_until : ℕ → Type 0
+stops_at_once_until count = Steps service opened [] (take count stops_at_once_calls) (stops_at_once_at count)
+
+pub stops_at_once : History stops_at_once_calls
+unfolding Rattle.rill_http.specs.Target.target_fits
+stops_at_once =
+  let to0 : stops_at_once_until 0 = begun in
+  let to1 : stops_at_once_until 1 =
+    stepped _ (stops_at_once_at 0) (stops_at_once_at 1) (clock_at 0) to0 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (stops_at_once_at 0)) (clock_at 0) refl (never_arms 4 1 (clock_at 0) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to2 : stops_at_once_until 2 =
+    stepped _ (stops_at_once_at 1) (stops_at_once_at 2) (waits_for longest_wait (input_on 5) 1) to1 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (stops_at_once_at 1)) (waits_for longest_wait (input_on 5) 1) refl (never_arms 4 4 (waits_for longest_wait (input_on 5) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 0, refl, tt, refl, (λ is. absurd (cc is)), (λ file is. absurd (cc is)),
+          all_fine None None (Patient no_tasks (server_in (stops_at_once_at 1))) (nobody (Patient no_tasks (server_in (stops_at_once_at 1)))) (nobody (Patient no_tasks (server_in (stops_at_once_at 1))))))
+        (λ is. absurd (cc is)) refl) in
+  let to3 : stops_at_once_until 3 =
+    stepped _ (stops_at_once_at 2) (stops_at_once_at 3) (clock_at 1) to2 refl no_tasks (inl refl) tt in
+  let to4 : stops_at_once_until 4 =
+    stepped _ (stops_at_once_at 3) (stops_at_once_at 4) (date_at 1) to3 refl no_tasks (inl refl) tt in
+  let to5 : stops_at_once_until 5 =
+    stepped _ (stops_at_once_at 4) (stops_at_once_at 5) (reads_sigterm) to4 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (stops_at_once_at 4)) (reads_sigterm) refl (never_arms 4 5 (reads_sigterm) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to6 : stops_at_once_until 6 =
+    stepped _ (stops_at_once_at 5) (stops_at_once_at 6) (clock_at 1) to5 refl no_tasks (inl refl) tt in
+  let to7 : stops_at_once_until 7 =
+    stepped _ (stops_at_once_at 6) (stops_at_once_at 7) (closes 3) to6 refl no_tasks (inl refl) tt in
+  let to8 : stops_at_once_until 8 =
+    stepped _ (stops_at_once_at 7) (stops_at_once_at 8) (closes 4) to7 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (stops_at_once_at 7)) (closes 4) refl (never_arms 4 4 (closes 4) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _ _. refl) refl) in
+  to8
+
+-- A client in the middle of a request sends the rest in time. Its reply says that the connection closes, and it ends its side.
+abbrev answers_half_a_request_calls : List Exchange
+answers_half_a_request_calls =
+  [
+    clock_at 0,
+    waits_for longest_wait (input_on 3) 1,
+    clock_at 0,
+    date_at 0,
+    accepts_client 6,
+    watches_client 6,
+    clock_at 0,
+    waits_for 60000 (input_on 6) 1,
+    clock_at 1,
+    date_at 1,
+    reads_from 6 half,
+    clock_at 1,
+    waits_for 60000 (input_on 5) 1,
+    clock_at 2,
+    date_at 2,
+    reads_sigterm,
+    clock_at 2,
+    closes 3,
+    clock_at 2,
+    waits_for 20000 (input_on 6) 1,
+    clock_at 3,
+    date_at 3,
+    reads_from 6 other_half,
+    writes_to 6 last_reply (pos (length last_reply)),
+    shuts 6,
+    clock_at 3,
+    waits_for 5000 (input_on 6) 1,
+    clock_at 4,
+    date_at 4,
+    reads_from 6 [],
+    closes 6,
+    closes 4
+  ]
+
+abbrev answers_half_a_request_at : ℕ → Stage
+answers_half_a_request_at count = after 0 opened (take count answers_half_a_request_calls)
+
+abbrev answers_half_a_request_until : ℕ → Type 0
+answers_half_a_request_until count = Steps service opened [] (take count answers_half_a_request_calls) (answers_half_a_request_at count)
+
+pub answers_half_a_request : History answers_half_a_request_calls
+unfolding Rattle.rill_http.specs.Target.target_fits
+answers_half_a_request =
+  let to0 : answers_half_a_request_until 0 = begun in
+  let to1 : answers_half_a_request_until 1 =
+    stepped _ (answers_half_a_request_at 0) (answers_half_a_request_at 1) (clock_at 0) to0 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 0)) (clock_at 0) refl (never_arms 4 1 (clock_at 0) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to2 : answers_half_a_request_until 2 =
+    stepped _ (answers_half_a_request_at 1) (answers_half_a_request_at 2) (waits_for longest_wait (input_on 3) 1) to1 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 1)) (waits_for longest_wait (input_on 3) 1) refl (never_arms 4 4 (waits_for longest_wait (input_on 3) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 0, refl, tt, refl, (λ is. absurd (cc is)), (λ file is. absurd (cc is)),
+          all_fine None None (Patient no_tasks (server_in (answers_half_a_request_at 1))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 1)))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 1))))))
+        (λ is. absurd (cc is)) refl) in
+  let to3 : answers_half_a_request_until 3 =
+    stepped _ (answers_half_a_request_at 2) (answers_half_a_request_at 3) (clock_at 0) to2 refl no_tasks (inl refl) tt in
+  let to4 : answers_half_a_request_until 4 =
+    stepped _ (answers_half_a_request_at 3) (answers_half_a_request_at 4) (date_at 0) to3 refl no_tasks (inl refl) tt in
+  let to5 : answers_half_a_request_until 5 =
+    stepped _ (answers_half_a_request_at 4) (answers_half_a_request_at 5) (accepts_client 6) to4 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 4)) (accepts_client 6) refl (never_arms 4 3 (accepts_client 6) refl refl) (λ is. absurd (cc is)) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to6 : answers_half_a_request_until 6 =
+    stepped _ (answers_half_a_request_at 5) (answers_half_a_request_at 6) (watches_client 6) to5 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 5)) (watches_client 6) refl (never_changes_add 6) refl refl refl refl (client_in 6 (answers_half_a_request_at 5)) refl (λ _. refl, (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))) in
+  let to7 : answers_half_a_request_until 7 =
+    stepped _ (answers_half_a_request_at 6) (answers_half_a_request_at 7) (clock_at 0) to6 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 6)) (clock_at 0) refl (never_arms 4 1 (clock_at 0) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to8 : answers_half_a_request_until 8 =
+    stepped _ (answers_half_a_request_at 7) (answers_half_a_request_at 8) (waits_for 60000 (input_on 6) 1) to7 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 7)) (waits_for 60000 (input_on 6) 1) refl (never_arms 4 4 (waits_for 60000 (input_on 6) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 0, refl, tt, refl, (λ is. absurd (cc is)), (λ file is. absurd (cc is)),
+          all_fine (Some (client_in 6 (answers_half_a_request_at 7))) None (Patient no_tasks (server_in (answers_half_a_request_at 7))) (only (client_in 6 (answers_half_a_request_at 7)) (Patient no_tasks (server_in (answers_half_a_request_at 7))) (refl, refl, inr (refl, refl, (tt, refl, waits_for_head [] (parse_head_parses default_limits []))))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 7))))))
+        (λ is. absurd (cc is)) refl) in
+  let to9 : answers_half_a_request_until 9 =
+    stepped _ (answers_half_a_request_at 8) (answers_half_a_request_at 9) (clock_at 1) to8 refl no_tasks (inl refl) tt in
+  let to10 : answers_half_a_request_until 10 =
+    stepped _ (answers_half_a_request_at 9) (answers_half_a_request_at 10) (date_at 1) to9 refl no_tasks (inl refl) tt in
+  let to11 : answers_half_a_request_until 11 =
+    stepped _ (answers_half_a_request_at 10) (answers_half_a_request_at 11) (reads_from 6 half) to10 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 10)) (reads_from 6 half) refl (never_arms 4 6 (reads_from 6 half) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 10)) refl ((λ is. absurd (cc is)), λ _. (tt, refl, refl, refl, refl, waits_for_head [] (parse_head_parses default_limits [])), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))) in
+  let to12 : answers_half_a_request_until 12 =
+    stepped _ (answers_half_a_request_at 11) (answers_half_a_request_at 12) (clock_at 1) to11 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 11)) (clock_at 1) refl (never_arms 4 1 (clock_at 1) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to13 : answers_half_a_request_until 13 =
+    stepped _ (answers_half_a_request_at 12) (answers_half_a_request_at 13) (waits_for 60000 (input_on 5) 1) to12 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 12)) (waits_for 60000 (input_on 5) 1) refl (never_arms 4 4 (waits_for 60000 (input_on 5) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 1, refl, tt, refl, (λ is. absurd (cc is)), (λ file is. absurd (cc is)),
+          all_fine (Some (client_in 6 (answers_half_a_request_at 12))) None (Patient no_tasks (server_in (answers_half_a_request_at 12))) (only (client_in 6 (answers_half_a_request_at 12)) (Patient no_tasks (server_in (answers_half_a_request_at 12))) (refl, refl, inr (refl, refl, (tt, refl, (waits_for_head half (parse_head_parses default_limits half)))))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 12))))))
+        (λ is. absurd (cc is)) refl) in
+  let to14 : answers_half_a_request_until 14 =
+    stepped _ (answers_half_a_request_at 13) (answers_half_a_request_at 14) (clock_at 2) to13 refl no_tasks (inl refl) tt in
+  let to15 : answers_half_a_request_until 15 =
+    stepped _ (answers_half_a_request_at 14) (answers_half_a_request_at 15) (date_at 2) to14 refl no_tasks (inl refl) tt in
+  let to16 : answers_half_a_request_until 16 =
+    stepped _ (answers_half_a_request_at 15) (answers_half_a_request_at 16) (reads_sigterm) to15 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 15)) (reads_sigterm) refl (never_arms 4 5 (reads_sigterm) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to17 : answers_half_a_request_until 17 =
+    stepped _ (answers_half_a_request_at 16) (answers_half_a_request_at 17) (clock_at 2) to16 refl no_tasks (inl refl) tt in
+  let to18 : answers_half_a_request_until 18 =
+    stepped _ (answers_half_a_request_at 17) (answers_half_a_request_at 18) (closes 3) to17 refl no_tasks (inl refl) tt in
+  let to19 : answers_half_a_request_until 19 =
+    stepped _ (answers_half_a_request_at 18) (answers_half_a_request_at 19) (clock_at 2) to18 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 18)) (clock_at 2) refl (never_arms 4 1 (clock_at 2) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to20 : answers_half_a_request_until 20 =
+    stepped _ (answers_half_a_request_at 19) (answers_half_a_request_at 20) (waits_for 20000 (input_on 6) 1) to19 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 19)) (waits_for 20000 (input_on 6) 1) refl (never_arms 4 4 (waits_for 20000 (input_on 6) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 2, refl, refl, refl, (λ _. inl refl), (λ file is. absurd (cc is)),
+          all_fine (Some (client_in 6 (answers_half_a_request_at 19))) None (Patient no_tasks (server_in (answers_half_a_request_at 19))) (only (client_in 6 (answers_half_a_request_at 19)) (Patient no_tasks (server_in (answers_half_a_request_at 19))) (refl, refl, inr (refl, refl, ((refl, refl), refl, (waits_for_head half (parse_head_parses default_limits half)))))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 19))))))
+        (λ is. absurd (cc is)) refl) in
+  let to21 : answers_half_a_request_until 21 =
+    stepped _ (answers_half_a_request_at 20) (answers_half_a_request_at 21) (clock_at 3) to20 refl no_tasks (inl refl) tt in
+  let to22 : answers_half_a_request_until 22 =
+    stepped _ (answers_half_a_request_at 21) (answers_half_a_request_at 22) (date_at 3) to21 refl no_tasks (inl refl) tt in
+  let to23 : answers_half_a_request_until 23 =
+    stepped _ (answers_half_a_request_at 22) (answers_half_a_request_at 23) (reads_from 6 other_half) to22 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 22)) (reads_from 6 other_half) refl (never_arms 4 6 (reads_from 6 other_half) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 22)) refl ((λ is. absurd (cc is)), λ _. ((refl, refl), refl, refl, refl, refl, (waits_for_head half (parse_head_parses default_limits half))), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))) in
+  let to24 : answers_half_a_request_until 24 =
+    stepped _ (answers_half_a_request_at 23) (answers_half_a_request_at 24) (writes_to 6 last_reply (pos (length last_reply))) to23 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 23)) (writes_to 6 last_reply (pos (length last_reply))) refl (never_arms 4 6 (writes_to 6 last_reply (pos (length last_reply))) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 23)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), λ _. (last_reply, refl, refl, inr (inr (refl, refl, refl, (last_reply, refl), inl (true, answers_last get get_request.head 27 without_body [] 0 (parse_head_parses default_limits get) refl refl true refl no_content (refl, refl, refl))))), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)))) in
+  let to25 : answers_half_a_request_until 25 =
+    stepped _ (answers_half_a_request_at 24) (answers_half_a_request_at 25) (shuts 6) to24 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 24)) (shuts 6) refl (never_arms 4 6 (shuts 6) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 24)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), (λ is. absurd (cc is)), λ _. (refl, inl (inr (inl (answers_last get get_request.head 27 without_body [] 0 (parse_head_parses default_limits get) refl refl true refl no_content (refl, refl, refl))))), (λ is. absurd (cc is)))) in
+  let to26 : answers_half_a_request_until 26 =
+    stepped _ (answers_half_a_request_at 25) (answers_half_a_request_at 26) (clock_at 3) to25 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 25)) (clock_at 3) refl (never_arms 4 1 (clock_at 3) refl refl) (λ _. refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) refl) in
+  let to27 : answers_half_a_request_until 27 =
+    stepped _ (answers_half_a_request_at 26) (answers_half_a_request_at 27) (waits_for 5000 (input_on 6) 1) to26 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 26)) (waits_for 5000 (input_on 6) 1) refl (never_arms 4 4 (waits_for 5000 (input_on 6) 1) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is))
+        (λ _. (at_second 3, refl, refl, refl, (λ _. inl refl), (λ file is. absurd (cc is)),
+          all_fine (Some (client_in 6 (answers_half_a_request_at 26))) None (Patient no_tasks (server_in (answers_half_a_request_at 26))) (only (client_in 6 (answers_half_a_request_at 26)) (Patient no_tasks (server_in (answers_half_a_request_at 26))) (refl, refl, inr (refl, refl, refl))) (nobody (Patient no_tasks (server_in (answers_half_a_request_at 26))))))
+        (λ is. absurd (cc is)) refl) in
+  let to28 : answers_half_a_request_until 28 =
+    stepped _ (answers_half_a_request_at 27) (answers_half_a_request_at 28) (clock_at 4) to27 refl no_tasks (inl refl) tt in
+  let to29 : answers_half_a_request_until 29 =
+    stepped _ (answers_half_a_request_at 28) (answers_half_a_request_at 29) (date_at 4) to28 refl no_tasks (inl refl) tt in
+  let to30 : answers_half_a_request_until 30 =
+    stepped _ (answers_half_a_request_at 29) (answers_half_a_request_at 30) (reads_from 6 []) to29 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 29)) (reads_from 6 []) refl (never_arms 4 6 (reads_from 6 []) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 29)) refl ((λ is. absurd (cc is)), λ _. (refl, refl, refl), refl, (λ is. absurd (cc is)), refl, (λ is. absurd (cc is)))) in
+  let to31 : answers_half_a_request_until 31 =
+    stepped _ (answers_half_a_request_at 30) (answers_half_a_request_at 31) (closes 6) to30 refl no_tasks (inl refl) (turns_to no_tasks (server_in (answers_half_a_request_at 30)) (closes 6) refl (never_arms 4 6 (closes 6) refl refl) refl refl refl refl (client_in 6 (answers_half_a_request_at 30)) refl ((λ is. absurd (cc is)), (λ is. absurd (cc is)), refl, (λ is. absurd (cc is)), refl, λ _. inl refl)) in
+  let to32 : answers_half_a_request_until 32 =
+    stepped _ (answers_half_a_request_at 31) (answers_half_a_request_at 32) (closes 4) to31 refl no_tasks (inl refl) (turns_elsewhere no_tasks (server_in (answers_half_a_request_at 31)) (closes 4) refl (never_arms 4 4 (closes 4) refl refl) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ is. absurd (cc is)) (λ _ _. refl) refl) in
+  to32
+
