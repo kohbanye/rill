@@ -1,10 +1,9 @@
 #!/bin/bash
-# trim-cache.sh begin|end [FOLDER]: `end` removes what was in the cache at `begin` and wasn't used since. Bazel renews the time of each entry
+# trim-cache.sh begin|end: `end` removes what was in the cache at `begin` and wasn't used since. Bazel renews the time of each entry
 # that it uses. Without this the cache grows with each run on main, up to the 10 GB that GitHub keeps for a repository.
 set -euo pipefail
-folder=${2:-/mnt/bazel}
-disk=$folder/disk
-begun=$folder/begun
+disk=/mnt/bazel/disk
+begun=/mnt/bazel/begun
 case "${1:-}" in
   begin)
     mkdir -p "$disk"
@@ -16,5 +15,5 @@ case "${1:-}" in
     find "$disk" -type f ! -newer "$begun" -delete
     du -sh "$disk"
     ;;
-  *) echo "usage: trim-cache.sh begin|end [FOLDER]" >&2; exit 2 ;;
+  *) echo "usage: trim-cache.sh begin|end" >&2; exit 2 ;;
 esac
