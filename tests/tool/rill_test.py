@@ -1060,15 +1060,16 @@ class NewApplicationTest(unittest.TestCase):
         steps, _ = self.script.steps_of(self.template)
         with mock.patch.object(self.script.subprocess, "run", return_value=mock.Mock(returncode=0)) as started:
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertTrue(self.script.run(steps, "."))
+                self.assertTrue(self.script.run(steps, Path(".")))
         commands = [call.args[0][-1] for call in started.call_args_list]
-        self.assertEqual(commands.count("rill/tools/rill verify"), 1)
+        lines = [line.strip() for command in commands for line in command.splitlines()]
+        self.assertEqual(lines.count("rill/tools/rill verify"), 1)
         self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
 
     def test_it_refuses_what_it_does_not_know(self):
         for old, new in (
             ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
-            ("${{ vars.VERIFY_ANYWAY }}", "'true'"),
+            ("${{ vars.VERIFY_ANYWAY }}", "'true'"), ("          VERIFY_ANYWAY: ", "            VERIFY_ANYWAY: "),
             ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
             ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
             ("run: rill/tools/rill verify", "run: >-\n          exit 1"), ("run: rill/tools/rill verify", "run: |-\n          exit 1"),
@@ -1084,6 +1085,21 @@ class NewApplicationTest(unittest.TestCase):
             with self.subTest(new), self.assertRaises(self.script.Unknown):
                 self.script.steps_of(self.template.replace(old, new))
 
+    def test_the_workspace_is_the_repository_of_the_application(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, GITHUB_WORKSPACE=str(ROOT)):
+                step = self.script.Step("compare", "", {}, '[ "$GITHUB_WORKSPACE" = "$(pwd -P)" ]')
+                self.assertTrue(self.script.run([step], Path(folder)))
+
+    def test_it_runs_on_a_runner_only(self):
+        environment = {name: value for name, value in os.environ.items() if name != "GITHUB_ACTIONS"}
+        with tempfile.TemporaryDirectory() as folder:
+            done = subprocess.run(
+                [ROOT / "tools/ci/new_application.py", folder], env=environment, stderr=subprocess.PIPE, encoding="utf-8",
+            )
+            self.assertEqual((done.returncode, os.listdir(folder)), (1, []))
+            self.assertIn("on a runner of GitHub only", done.stderr)
+
     def test_after_a_failure_only_the_steps_for_one_run(self):
         with tempfile.TemporaryDirectory() as folder:
             for failing, wanted in (("true", "a b\nd\n"), ("false", "a b\nc\n")):
@@ -1094,7 +1110,7 @@ class NewApplicationTest(unittest.TestCase):
                     ("third", "failure()", {}, "echo c >> said"), ("fourth", "", {}, "echo d >> said"),
                 )]
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(self.script.run(steps, folder), failing == "true")
+                    self.assertEqual(self.script.run(steps, Path(folder)), failing == "true")
                 self.assertEqual(file.read_text(), wanted)
 
 

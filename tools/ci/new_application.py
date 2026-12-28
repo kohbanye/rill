@@ -2,6 +2,7 @@
 """tools/ci/new_application.py FOLDER: makes an application in a repository of its own with `tools/rill new`, clones that with its
 submodules, as GitHub's checkout does, and runs the commands of the workflow that `tools/rill` wrote there. The steps that use an action
 are left out, and what they would have restored is missing, as in the first run on GitHub. The commit of this checkout has to be on GitHub.
+It runs on a runner of GitHub only.
 
 @req REQ-DX-003
 """
@@ -84,7 +85,7 @@ def steps_of(workflow):
         if not {"name", "run"} <= set(keys) <= {"name", "run", "if", "env"}:
             raise Unknown("the keys {} of a step".format(", ".join(keys)))
         environment = dict(line.split(": ", 1) for line in keys.get("env", "").splitlines())
-        if not all(map(is_plain, environment.values())):
+        if not all(re.fullmatch(r"\w+", name) and is_plain(value) for name, value in environment.items()):
             raise Unknown("the environment {}".format(environment))
         for name, value in environment.items():
             environment[name] = EXPRESSIONS.get(value, value)
@@ -105,7 +106,8 @@ def run(steps, folder):
     for step in steps:
         if has_failed if step.condition == FAILED else not has_failed and CONDITIONS[step.condition]:
             print("::group::{}".format(step.name), flush=True)
-            done = subprocess.run(["bash", "-e", "-c", step.command], cwd=folder, env=dict(os.environ, **step.environment))
+            environment = dict(os.environ, GITHUB_WORKSPACE=str(folder.resolve()), **step.environment)
+            done = subprocess.run(["bash", "-e", "-c", step.command], cwd=folder, env=environment)
             print("::endgroup::", flush=True)
             if done.returncode:
                 print("::error::The step `{}` failed with status {}".format(step.name, done.returncode), flush=True)
@@ -128,4 +130,6 @@ def main(folder):
 if __name__ == "__main__":
     if len(sys.argv) != 2:
         sys.exit("usage: new_application.py FOLDER")
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        sys.exit("the workflow changes what is outside of the folder, such as /mnt/bazel, so this runs on a runner of GitHub only")
     sys.exit(main(sys.argv[1]))
