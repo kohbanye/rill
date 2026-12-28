@@ -180,21 +180,30 @@ class WithoutDatabase(StopTest):
         """How a program ends that is sent SIGTERM at its start. `subprocess` would return only once the program has replaced the child."""
         with socket.create_server(("127.0.0.1", 0)) as probe:
             port = probe.getsockname()[1]
+        ready, told = os.pipe()
+        unblocked = signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
         handler = signal.signal(signal.SIGTERM, signal.SIG_DFL)
         process = os.fork()
         if process == 0:
             try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)
+                os.write(told, b".")
                 os.execve(CONFIGURED, [str(CONFIGURED)], {"RILL_PORT": str(port)})
             finally:
                 os._exit(127)
-        signal.signal(signal.SIGTERM, handler)
         try:
+            signal.signal(signal.SIGTERM, handler)
+            signal.pthread_sigmask(signal.SIG_SETMASK, unblocked)
+            os.read(ready, 1)
             before_signal(process)
             os.kill(process, signal.SIGTERM)
             wait_until(lambda: os.waitid(os.P_PID, process, os.WEXITED | os.WNOHANG | os.WNOWAIT), "the end")
         finally:
-            os.kill(process, signal.SIGKILL)
-            status = os.waitpid(process, 0)[1]
+            with uninterrupted():
+                os.close(ready)
+                os.close(told)
+                os.kill(process, signal.SIGKILL)
+                status = os.waitpid(process, 0)[1]
         return os.waitstatus_to_exitcode(status)
 
     @staticmethod
