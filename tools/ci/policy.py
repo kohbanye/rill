@@ -549,7 +549,7 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
     if not any(requirement in trace_script().cited_in(line)[0] for line in lines if line.lstrip().startswith("--")):
         return False
-    declared = r"^(?:pub )?{0}(?: \{{\w+\}})?\s*:\s|^  pub {0}\s*:\s[^=]*\n  {0}\s".format(re.escape(name))
+    declared = r"^(?:pub )?{0}(?: \{{\w+\}})?\s*:\s|^( +)pub {0}\s*:\s[^\n]*\n(?:\1 [^\n]*\n)*\1{0}\s".format(re.escape(name))
     return bool(re.search(declared, code_of(ROOT / path), re.M))
 
 

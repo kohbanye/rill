@@ -229,6 +229,9 @@ class PolicyTest(unittest.TestCase):
         for declared, count in (("pub refused {𝓁}", 0), ("  refused", 1), ("  pub refused", 1)):
             lemma.write_text("-- @" + "req REQ-IO-001\n" + declared + " : 1 < 2\n" + ("" if count else "refused = omega\n"), encoding="utf-8")
             self.assertEqual(len(list(policy.lemma_problems())), count)
+        nested = "mod _ (a : ℕ) where\n  mod _ where\n    -- @" + "req REQ-IO-001\n    pub refused : Holds (record it { a = a })\n      → 1 < 2\n    refused _ = omega\n"
+        lemma.write_text(nested, encoding="utf-8")
+        self.assertEqual(list(policy.lemma_problems()), [])
         lemma.write_text("mutual\n  -- @" + "req REQ-IO-002 (here), REQ-IO-001\n  pub refused : 1 < 2\n  refused = omega\n", encoding="utf-8")
         self.assertEqual(list(policy.lemma_problems()), [])
         for left_out in ("left_out_allowed", "unproved_allowed"):
