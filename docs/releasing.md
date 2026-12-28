@@ -28,7 +28,7 @@ Before the tag:
 - [ ] `python3 tools/ci/trace.py --strict` passes.
 - [ ] CI is green on the commit of `main` that gets the tag.
 - [ ] `measure.py --targets` has met all targets on that commit, on the machine that [development.md](development.md) names (REQ-NFR-001).
-- [ ] `soak.py` has run for 8 hours on that commit, once for each server; see [development.md](development.md).
+- [ ] `soak.py` has run for 8 hours on that commit, past midnight UTC, once for each server, with the servers, PostgreSQL and its data on a local disk; see [development.md](development.md).
 - [ ] CI has tried the nginx and systemd settings of [deployment.md](deployment.md) with `examples/configured` on that commit: a request over TLS is answered, and the program starts again after `kill -9` (REQ-HTTP-015, REQ-NFR-003). The versions of nginx and systemd are those of the runner.
 - [ ] Two rehearsals of the commit gave the same executables, or the difference is explained.
 - [ ] The requirements with the methods "Review" and "Operations" are met.
@@ -38,3 +38,7 @@ After the tag, before the draft is published:
 - [ ] The tag still names the commit that was built, and `build-info.txt` names it too, and the commit and hash of the pinned compiler.
 - [ ] Every file in `verdicts/` that ends in `.axioms` begins with `none` (REQ-VER-004). Rattle writes such a list only for a program whose rule lists axioms, and `evidence.py` writes `none` for the others.
 - [ ] The check in [deployment.md](deployment.md) passes for an executable of the draft (REQ-VER-011).
+
+After the release:
+
+- [ ] `tests/load/baseline` names its commit, so that later ones are compared with its speed.

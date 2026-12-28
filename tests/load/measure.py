@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures the throughput and latency of the servers in one checkout of this repository, or in two to compare them. In each,
+"""Measures the throughput and latency of the servers in one checkout of this repository, or in up to three to compare them. In each,
 build //tests/live/echo_server and //examples/notes first. docs/development.md says how to read the results.
 
 @req REQ-NFR-001
@@ -33,6 +33,10 @@ MOSTLY = 0.98
 MOST_DRIFT = 0.05
 ENOUGH_REPEATS = 5
 NOTE = "x" * 100
+
+# As a hook of Git has them, they would have each command here and in load_test.py use the repository of the hook.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
+    os.environ.pop(name, None)
 
 Case = namedtuple("Case", "name exchange connections rows", defaults=(None,))
 Cores = namedtuple("Cores", "server generator database")
@@ -161,12 +165,14 @@ class Bench:
         """The runs of each server. They take turns, and turns at being first, so that a slow spell of the machine meets all."""
         results = {name: [] for name in servers}
         for turn in range(self.options.repeats):
-            for name in list(servers)[:: -1 if turn % 2 else 1]:
+            first = turn % len(servers)
+            for name in [*servers][first:] + [*servers][:first]:
                 results[name].append(self.run(name, servers[name], case, rate))
         for name, runs in results.items():
             print(row(name, case, rate, runs), flush=True)
-        if len(servers) == 2:
-            print(comparison(rate, *results.values()), flush=True)
+        *others, newest = results
+        for name in others:
+            print("  {} against {}: {}".format(newest, name, comparison(rate, results[name], results[newest])), flush=True)
         return {name: statistics.median(run["per_second"] for run in runs) for name, runs in results.items()}
 
     def measure(self, servers, case, reference=None):
@@ -231,14 +237,14 @@ def row(name, case, rate, runs):
 def comparison(rate, first, second):
     """Calls the servers different only if there are enough runs, and none of the one is within the range of the other's."""
     if any(run["unsent"] for run in first + second):
-        return "  second against first: not compared"
+        return "not compared"
     parts = []
     for key in ("p50", "p99") if rate else ("per_second",):
         before, after = [run[key] for run in first], [run[key] for run in second]
         is_apart = len(first) >= ENOUGH_REPEATS and (max(before) < min(after) or max(after) < min(before))
         change = statistics.median(after) / max(statistics.median(before), 0.1) - 1
         parts.append("{} {:+.1%} {}".format(key, change, "(differs)" if is_apart else "(no difference shown)"))
-    return "  second against first: " + ", ".join(parts)
+    return ", ".join(parts)
 
 
 def named(checkouts):
@@ -278,7 +284,7 @@ def measure_notes(bench, checkouts, cases):
 
 def parsed(arguments):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("checkouts", nargs="*", default=[ROOT], help="one or two checkouts, by default this one")
+    parser.add_argument("checkouts", nargs="*", default=[ROOT], help="up to three checkouts, by default this one")
     parser.add_argument("--seconds", type=float, default=3, help="the length of a run, after a warm-up of {} s".format(WARM_UP))
     parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
     parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
@@ -287,10 +293,10 @@ def parsed(arguments):
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
     parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
-    if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 60:
-        parser.error("it takes one or two checkouts, and at least one run, of up to a minute")
-    if options.targets and len(options.checkouts) == 2:
-        parser.error("--targets takes one checkout, since two are measured at the rate of the slower one")
+    if len(options.checkouts) > 3 or options.repeats < 1 or not 0 < options.seconds <= 60:
+        parser.error("it takes up to three checkouts, and at least one run, of up to a minute")
+    if options.targets and len(options.checkouts) > 1:
+        parser.error("--targets takes one checkout, since several are measured at the rate of the slowest one")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
     if options.targets or options.with_target:

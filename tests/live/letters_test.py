@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `letters_server`, a protected `async fn` that asks PostgreSQL. Build //tests/letters_server first.
 
-@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
 """
 
 import contextlib
@@ -11,6 +11,7 @@ import select
 import signal
 import time
 import unittest
+from urllib.parse import quote
 
 from client import ROOT, Response, Server
 from postgres import Postgres
@@ -21,6 +22,8 @@ PATIENCE = 60
 MISSING = Response(404, False, b"")
 UNKNOWN = Response(401, False, b"")
 UNREADABLE = Response(400, False, b"")
+UNAVAILABLE = Response(503, False, b"")
+MOST = 1 << 24
 
 
 def get(code, *keys, name=b"Authorization"):
@@ -36,8 +39,7 @@ class LettersTest(unittest.TestCase):
         password = secrets.token_hex(16)
         cls.database.ask(
             "CREATE ROLE letters LOGIN PASSWORD '{}'".format(password),
-            "CREATE TABLE letter (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL,"
-            " CHECK (length(code || reader || text) <= 10000), CHECK (getdatabaseencoding() = 'UTF8'))",
+            "CREATE TABLE letter (code text PRIMARY KEY, reader text NOT NULL, text text NOT NULL, CHECK (getdatabaseencoding() = 'UTF8'))",
             "GRANT SELECT ON letter TO letters",
             "INSERT INTO letter VALUES ('x1', 'Aiko', 'Hello'), ('x2', 'Ben', 'Hi')",
         )
@@ -83,6 +85,22 @@ class LettersTest(unittest.TestCase):
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(get(b"%ff", b"Bearer a")), UNREADABLE)
             self.assertEqual(connection.ask(get(b"a%00", b"Bearer a")), MISSING)
+
+    def test_takes_a_code_as_a_value(self):
+        with self.serving() as server, server.connect() as connection:
+            for code in ("' OR 1=1 --", "$2", "\" OR \"reader\" = 'Aiko", "日本 語", "%"):
+                path = quote(code, safe="").encode()
+                self.assertEqual(connection.ask(get(path, b"Bearer a")), MISSING)
+                self.database.ask("INSERT INTO letter VALUES ('{}', 'Aiko', 'Hello')".format(code.replace("'", "''")))
+                self.assert_letter(connection.ask(get(path, b"Bearer a")), code, "Aiko", "Hello")
+                self.assertEqual(connection.ask(get(path, b"Bearer b")), MISSING)
+
+    def test_tells_nobody_else_of_a_letter_over_the_limit(self):
+        self.database.ask("INSERT INTO letter VALUES ('long', 'Aiko', repeat('x', {}))".format(MOST))
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(get(b"long", b"Bearer b")), MISSING)
+            self.assertEqual(connection.ask(get(b"long", b"Bearer a")), UNAVAILABLE)
+            self.assertEqual(connection.ask(get(b"long", b"Bearer b")), MISSING)
 
     def test_keeps_two_readers_apart_while_both_wait(self):
         """With one connection the second waits in line, and with two both ask at once. A round of the server that answers the last request

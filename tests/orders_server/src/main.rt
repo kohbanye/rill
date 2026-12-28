@@ -1,0 +1,310 @@
+//! For tests, with keys that anyone can read here: orders in the table `purchase` of a PostgreSQL database, each made once, however often its
+//! request comes. `POST /orders` takes `{"item": "..."}` with an `Idempotency-Key`, and gives the order with its number. A request that comes
+//! again with the same key and item gets the same order, and with another item 422. If another request with its key is at work at that moment,
+//! be it the first one or one that is told the answer again, or rarely one with another key, it gets 409 whatever its item, and can be sent
+//! again. If it first has to wait for a connection to the database, it may come after that request and be told the order at once. An item with
+//! a zero byte, which can't be sent to the database, gets 422 too, and a request without a key, or with an empty one, 400. Each client has keys
+//! of its own. A 503 says that the order may have been made or not, and the client can send it again with its key. So it can after a 500,
+//! which the specification allows at any time.
+//!
+//! A client should send a new UUID for each order, in quotation marks: `Idempotency-Key: "8e03978e-40d5-43e8-bc93-6894a57f9324"`. Any string of
+//! RFC 9651 with 1 to 255 characters is taken, all of them printable ASCII, though section 5 of draft-ietf-httpapi-idempotency-key-header-09 advises
+//! to demand a format. Two more things differ from that draft. A refusal has neither a body nor a `Link`, where section 2.7 recommends a link to the
+//! documentation with 400 and 422, and a description of the problem or such a link with 409. And 409 comes in three cases that the draft doesn't
+//! have: for another item while the first request is at work, where 422 comes only later; while the answer is told to another request that came
+//! again; and for a key that PostgreSQL's hash takes for another one that is in use. That a request that comes again gets the first answer
+//! unchanged is this example's choice: the draft asks for one that fits what was done.
+//!
+//! The tables are made by `CREATE TABLE purchase (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, buyer text NOT NULL, item text NOT NULL,
+//! CHECK (getdatabaseencoding() = 'UTF8'))`, where the check makes sure that the item is stored as the client is told it, and by the statement for
+//! `rill_once` that `rill_db::Transaction::claim` names. Nothing deletes old keys. `Authorization` has to be the first field, and the only one of
+//! its name.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::{query, typed, QueryFailure};
+use rill_db::query::Answer;
+use rill_db::repeat::{claim, Claiming, Finishing, Hold, Key, Outcome, Step};
+use rill_db::once::Finished;
+use rill_db::session::socket_address;
+use rill_db::settings::Settings as Database;
+use rill_db::transaction::{Ending, Isolation};
+use rill_http::{count_named, is_named, Request, RequestHead};
+use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
+use rill_web::{Access, End, Failure, Header, IdempotencyKey, Json, Status};
+use rill_web::asking::{Guard, Route, Router};
+use rill_web::asynchronous::{Admitted, AsyncProtected, Policy, Replied, Start};
+
+ghost { from Rattle.rill_server.specs use Own, all_calls, environment, settings_in };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 6;
+
+/// @req REQ-CODEC-006
+#[derive(Drop, rill_codec::FromJson)]
+pub struct Order {
+    pub item: String,
+}
+
+/// @req REQ-CODEC-006
+#[derive(Drop, rill_codec::ToJson)]
+pub struct Made {
+    pub id: String,
+    pub item: String,
+}
+
+/// @req REQ-DB-003
+#[derive(Drop, rill_db::Row)]
+pub struct Bought {
+    pub buyer: String,
+    pub item: String,
+}
+
+/// @req REQ-DB-003
+#[derive(Drop, rill_db::Row)]
+pub struct Number {
+    pub id: String,
+}
+
+/// Adds an order, and tells its number.
+/// @req REQ-DB-002
+struct Buys;
+
+impl rill_db::Query for Buys {
+    type Arguments = Bought;
+
+    ghost text = { specs.buy_text };
+    ghost sound = { refl };
+
+    fn text() -> &'static str {
+        "INSERT INTO purchase (buyer, item) VALUES ($1, $2) RETURNING id::text AS id"
+    }
+}
+
+/// Why a client gets no order.
+#[derive(Drop)]
+pub enum Refused {
+    /// It can't tell two orders of a client apart.
+    EmptyKey,
+    /// Another request with this key is at work, or rarely one with a key that PostgreSQL's hash takes for the same. It can be sent again.
+    Busy,
+    /// The key was used for another item.
+    OtherItem,
+    /// The item can't be sent to the database, as it has a zero byte.
+    Unfit,
+    Unavailable,
+}
+
+impl Failure for Refused {
+    ghost status_of = { specs.status_of };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            Refused::EmptyKey => Status::bad_request(),
+            Refused::Busy => Status::conflict(),
+            Refused::OtherItem => Status::unprocessable_content(),
+            Refused::Unfit => Status::unprocessable_content(),
+            Refused::Unavailable => Status::service_unavailable(),
+        }
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-DB-007
+#[derive(Drop)]
+struct Once;
+
+impl Policy for Once {
+    type Input = Admitted<String, (Header<IdempotencyKey>, Json<Order>)>;
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Json<Made>, Refused>;
+
+    ghost asks = { specs.asks_order };
+    ghost gives = { specs.gives_order };
+}
+
+#[never_panics]
+async fn order(start: Start<Once>) -> Replied<Once> {
+    let (admitted, mut talk) = start.begin();
+    let (who, (Header(IdempotencyKey(chosen)), Json(Order { item }))) = admitted.open();
+    if chosen.is_empty() {
+        return talk.reply(Err(Refused::EmptyKey));
+    }
+    let key = Key { holder: who.clone(), action: String::from("POST /orders"), chosen };
+    let (mut statement, mut claiming) = claim(&key, item.clone(), Isolation::ReadCommitted);
+    let outcome = loop {
+        let told = talk.ask(asked(statement)).await;
+        match claiming.tell(heard(told)) {
+            Step::Asks(next, rest) => {
+                statement = next;
+                claiming = rest;
+            }
+            Step::Ends(outcome) => break outcome,
+        }
+    };
+    let hold = match outcome {
+        Outcome::Acts(hold) => hold,
+        other => return talk.reply(without_acting(other, item)),
+    };
+    let told = talk.ask(asked(query::<Buys>(Bought { buyer: who, item: item.clone() }))).await;
+    let id = match number_in(told) {
+        Ok(id) => id,
+        Err(reason) => {
+            let _ = talk.ask(asked(hold.abandon())).await;
+            return talk.reply(Err(reason));
+        }
+    };
+    let (mut statement, mut finishing) = hold.finish(id.clone());
+    let finished = loop {
+        let told = talk.ask(asked(statement)).await;
+        match finishing.tell(heard(told)) {
+            Step::Asks(next, rest) => {
+                statement = next;
+                finishing = rest;
+            }
+            Step::Ends(finished) => break finished,
+        }
+    };
+    talk.reply(if is_committed(&finished) { Ok(Json(Made { id, item })) } else { Err(Refused::Unavailable) })
+}
+
+#[never_panics]
+fn asked(statement: rill_db::Statement) -> Question
+    ensures { result ≡ specs.asked statement }
+{
+    Question { statement, limit: 0 }
+}
+
+#[never_panics]
+fn heard(told: Told) -> Result<(Answer, rill_db::Status), QueryFailure>
+    ensures { result ≡ specs.heard told }
+{
+    match told {
+        Ok(answer) => Ok(answer),
+        Err(AskFailure::Failed(reason)) => Err(reason),
+        Err(_) => Err(QueryFailure::Over),
+    }
+}
+
+#[never_panics]
+fn without_acting(outcome: Outcome, item: String) -> Result<Json<Made>, Refused>
+    ensures { result ≡ specs.without_acting outcome item }
+{
+    match outcome {
+        Outcome::Repeats(id) => Ok(Json(Made { id, item })),
+        Outcome::StillRuns => Err(Refused::Busy),
+        Outcome::Differs => Err(Refused::OtherItem),
+        _ => Err(Refused::Unavailable),
+    }
+}
+
+#[never_panics]
+fn number_in(told: Told) -> Result<String, Refused>
+    ensures { result ≡ specs.number_in told }
+{
+    match told {
+        Ok((Answer::Table(rows), rill_db::Status::Open)) => match typed::<Number>(rows.columns.as_slice(), rows.rows) {
+            Err(_) => Err(Refused::Unavailable),
+            Ok(numbers) => match numbers.into_iter().next() {
+                None => Err(Refused::Unavailable),
+                Some(number) => Ok(number.id),
+            },
+        },
+        Err(AskFailure::Failed(QueryFailure::NotSent)) => Err(Refused::Unfit),
+        _ => Err(Refused::Unavailable),
+    }
+}
+
+#[never_panics]
+fn is_committed(finished: &Finished) -> bool
+    ensures { result ≡ specs.is_committed finished.now }
+{
+    matches!(finished, Finished::Ended(Ending::Committed))
+}
+
+fn owned(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(text);
+    bytes
+}
+
+#[derive(Drop)]
+struct Keys;
+
+impl Access for Keys {
+    type Principal = String;
+    type Operation = ();
+
+    ghost authenticated = { λ _ head. specs.signed_in head };
+    ghost permits = { λ _ _ _ _ _. true };
+    ghost challenge = { λ _ _. specs.key_wanted };
+    ghost denial = { λ _ _ _. None };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<String> {
+        let (field, _) = head.fields.split_first()?;
+        if !is_named(field.name.as_slice(), b"authorization") || count_named(head.fields.as_slice(), b"authorization") != 1 {
+            return None;
+        }
+        let is_first = field.value.as_slice() == b"Bearer a";
+        if is_first {
+            return Some(String::from("Aiko"));
+        }
+        let is_second = field.value.as_slice() == b"Bearer b";
+        if is_second { Some(String::from("Ben")) } else { None }
+    }
+
+    fn permits(&self, who: &String, operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
+        true
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        owned(b"Bearer realm=\"orders\"")
+    }
+
+    fn denial(&self, who: &String, request: &Request) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[partial]
+#[never_panics]
+fn serve(mut config: Config, port: u16, database: &Database) -> u8
+    requires { (specs.is_config config ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 6 ≤ config.places) }
+    ensures { result ≡ 1 }
+    ensures io { specs.HasServed config port database.now io.old io.new }
+    always io { Own (specs.Serves config port database.now io.old) io.log }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let routes = Route::post(b"/orders", Guard::new(Keys, AsyncProtected::new((), |start| order(start))), End);
+    let code = run_asking(&config, &Router::new(routes), &mut (), &mut links, port);
+    Link::close_all(links);
+    code
+}
+
+/// @req REQ-APP-002, REQ-APP-003
+#[partial]
+#[never_panics]
+fn main() -> u8
+    ensures io {
+        specs.Exits (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment) result
+          (all_calls io.log)
+    }
+    always io {
+        Own (specs.Runs (settings_in this-call.inputs.environment 8080) (specs.database_in this-call.inputs.environment)) io.log
+    }
+{
+    let Settings { config, port } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    match Database::from_environment() {
+        Ok(database) if database.connections + OTHER_PLACES <= config.places as usize => serve(config, port, &database),
+        _ => 2,
+    }
+}

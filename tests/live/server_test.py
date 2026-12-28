@@ -8,16 +8,18 @@ they are no soak test, and one machine is client and server.
 """
 
 import calendar
+import contextlib
 import re
 import select
 import selectors
 import socket
 import struct
+import subprocess
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from client import DATE, GONE, BadResponse, Connection, Response, Server, first_response
+from client import CANNOT_LISTEN, DATE, GONE, PATIENCE, SERVER, BadResponse, Connection, Response, Server, first_response
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 DATED = b"Date: Sat, 26 Dec 2026 00:00:00 GMT\r\n"
@@ -45,6 +47,10 @@ def refused(status):
 
 
 GREETING = greeting(b"/")
+
+
+def dated_now():
+    return time.strftime("Date: {}\r\n".format(DATE), time.gmtime()).encode()
 
 
 class ServerTest(unittest.TestCase):
@@ -411,6 +417,48 @@ class WithDistinctTimes(ServerTest):
             self.assertLess(seconds, limit)
 
 
+class SeveralServers(unittest.TestCase):
+    """@req REQ-RT-002"""
+
+    def start(self, port=None, **settings):
+        server = Server(port=port, **settings)
+        self.addCleanup(server.stop)
+        return server
+
+    def ask_all(self, port, count, clients):
+        for number in range(count):
+            connection = clients.enter_context(Connection(port))
+            self.assertEqual(connection.ask(get(b"/%d" % number)), greeting(b"/%d" % number))
+
+    def test_share_the_clients_of_a_port(self):
+        first = self.start(REUSE_PORT=1)
+        others = [self.start(first.port, REUSE_PORT=1) for _ in range(3)]
+        idle = [server.sockets() for server in (first, *others)]
+        with contextlib.ExitStack() as clients:
+            self.ask_all(first.port, 200, clients)
+            taken = [server.sockets() - before for server, before in zip((first, *others), idle)]
+        self.assertEqual(sum(taken), 200)
+        self.assertGreater(min(taken), 0)
+        self.assertTrue(first.stop())
+        with contextlib.ExitStack() as clients:
+            self.ask_all(first.port, 200, clients)
+        for server in others:
+            self.assertTrue(server.stop())
+
+    def sharing(self, value):
+        return {} if value is None else {"REUSE_PORT": value}
+
+    def test_a_second_server_ends_unless_both_share(self):
+        for held, asked in ((None, None), (None, 1), (1, None), (0, 0), (0, 1), (1, 0)):
+            with self.subTest(held=held, asked=asked):
+                first = self.start(**self.sharing(held))
+                settings = {name: value for name, value in first.environment.items() if name != "RILL_REUSE_PORT"}
+                settings.update({"RILL_" + name: str(value) for name, value in self.sharing(asked).items()}, RILL_PORT=str(first.port))
+                second = subprocess.run([SERVER], env=settings, stdin=subprocess.DEVNULL, timeout=PATIENCE)
+                self.assertEqual(second.returncode, CANNOT_LISTEN)
+                self.assertTrue(first.ends_well())
+
+
 class StrictClient(unittest.TestCase):
     def test_refuses_malformed_responses(self):
         start = b"HTTP/1.1 200 OK\r\n" + DATED
@@ -435,7 +483,7 @@ class StrictClient(unittest.TestCase):
         self.assertEqual(first_response(whole + b"HTTP", b"GET"), (Response(200, False, b"ab"), len(whole)))
 
     def test_refuses_an_answer_before_its_request(self):
-        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED + b"\r\n"
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + dated_now() + b"\r\n"
         for is_read in (False, True):
             with self.subTest(is_read=is_read), socket.create_server(("127.0.0.1", 0)) as listener:
                 listener.settimeout(5)
@@ -460,7 +508,7 @@ class StrictClient(unittest.TestCase):
                 connection.sendall(answer)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
-        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + DATED
+        ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n" + dated_now()
         for pieces in ([b"a"], [b"a"] * 2, [b"a"] * 4):
             for answer, is_accepted in ((b"", False), (ok + b"\r\n", False), (ok + b"Connection: close\r\n\r\n", True)):
                 with self.subTest(pieces=len(pieces), answer=answer), socket.create_server(("127.0.0.1", 0)) as listener:

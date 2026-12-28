@@ -10,19 +10,22 @@ the server decides nothing, since it depends on the machine.
 import atexit
 import contextlib
 import io
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from collections import namedtuple
 from pathlib import Path
+from unittest import mock
 
 import measure
-import noise
+import speed
 from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
 
 from client import Server
@@ -45,6 +48,102 @@ def in_session(session):
         except OSError:
             continue
     return found
+
+
+class VersionsTest(unittest.TestCase):
+    """The scripts that build the servers of several commits and check them out, with a Bazel that only copies."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name, "rill")
+        scripts = ("tests/load/build-versions.sh", "tests/load/unpack-versions.sh")
+        texts = {name: (measure.ROOT / name).read_text() for name in scripts}
+        texts.update({"tools/ci/install-rattle.sh": '#!/bin/sh\n[ "$FAIL" != install ]\n', "tools/ci/configure-bazel.sh": "#!/bin/sh\n"})
+        texts["bin/bazel"] = """#!/bin/bash
+[ "$FAIL" != time ] || exit 124
+[ "$FAIL" != time-once ] || [ -e "$BUILDS.tried" ] || { touch "$BUILDS.tried"; exit 124; }
+[ "$FAIL" != build ] || exit 1
+echo "$(git rev-parse HEAD)" >> "$BUILDS"
+for server in tests/live/echo_server examples/notes; do
+  mkdir -p bazel-bin/$server
+  [ "$FAIL$server" = copytests/live/echo_server ] || git rev-parse HEAD > bazel-bin/$server/${server##*/}
+done
+"""
+        for name, text in texts.items():
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+            file.chmod(0o755)
+        self.git("init", "--quiet")
+        self.commits = [self.commit(text) for text in ("one", "two", "three")]
+        self.builds = Path(folder.name, "builds")
+
+    def git(self, *arguments):
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", *arguments], cwd=self.root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
+
+    def commit(self, text):
+        (self.root / "text").write_text(text)
+        self.git("add", "--all")
+        self.git("commit", "--quiet", "--message", text)
+        return self.git("rev-parse", "HEAD")
+
+    def build(self, *versions, baseline=None, fail=""):
+        (self.root / "tests/load/baseline").write_text((baseline or self.commits[0]) + "\n")
+        self.builds.write_text("")
+        subprocess.run("rm -rf versions && git worktree prune", shell=True, cwd=self.root, check=True)
+        environment = dict(os.environ, PATH="{}:{}".format(self.root / "bin", os.environ["PATH"]), FAIL=fail, BUILDS=str(self.builds), GIT_DIR="/none")
+        done = subprocess.run(["tests/load/build-versions.sh", "servers.tar.gz", *versions], cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+        return done.returncode, done.stdout, self.builds.read_text().split()
+
+    def test_each_version_is_measured_with_its_own_servers(self):
+        status, said, built = self.build("baseline", "HEAD^", "HEAD")
+        self.assertEqual((status, built), (0, self.commits), said)
+        self.assertEqual(self.build("baseline", "HEAD^", "HEAD")[2], [])
+        subprocess.run("rm -rf versions built && git worktree prune && GIT_DIR=/none tests/load/unpack-versions.sh servers.tar.gz", shell=True, cwd=self.root, check=True, capture_output=True)
+        for number, commit in enumerate(self.commits, 1):
+            folder = self.root / "versions" / str(number)
+            self.assertEqual(self.git("-C", str(folder), "rev-parse", "HEAD"), commit)
+            for server in (measure.ECHO, measure.NOTES):
+                self.assertEqual((folder / server).read_text().strip(), commit)
+
+    def test_a_restored_version_that_is_not_whole_is_built_again(self):
+        self.build("HEAD")
+        folder = self.root / "built" / self.commits[2]
+        for spoil in ((folder / measure.ECHO).unlink, lambda: (folder / measure.ECHO).write_text(""), (folder / "sha256").unlink, lambda: (folder / "sha256").write_text("")):
+            spoil()
+            self.assertEqual(self.build("HEAD")[::2], (0, [self.commits[2]]))
+
+    def test_a_failure_is_not_taken_for_a_version(self):
+        for fail in ("install", "build", "copy", "time"):
+            for version in ("HEAD", "baseline"):
+                with self.subTest(fail, version=version):
+                    status, said, _ = self.build(version, fail=fail)
+                    is_left_out = (fail, version) == ("time", "baseline")
+                    self.assertEqual("is left out" in said, is_left_out, said)
+                    if not is_left_out:
+                        self.assertNotEqual(status, 0, said)
+                    self.assertEqual([path.name for path in (self.root / "built").iterdir() if path.name not in ("order", "new")], [])
+
+    def test_a_script_that_cannot_tell_the_variables_of_a_hook_stops(self):
+        (self.root / "bin/git").write_text("#!/bin/sh\n[ \"$2\" != --local-env-vars ] || exit 128\necho git >> \"$BUILDS\"\n")
+        (self.root / "bin/git").chmod(0o755)
+        self.assertEqual(self.build("HEAD")[::2], (128, []))
+
+    def test_a_baseline_that_takes_too_long_may_be_the_commit_before(self):
+        status, said, built = self.build("baseline", "HEAD^", "HEAD", baseline=self.commits[1], fail="time-once")
+        self.assertEqual((status, built), (0, self.commits[1:]), said)
+        self.assertEqual((self.root / "built/order").read_text().split(), self.commits[1:])
+
+    def test_the_baseline_is_a_commit_of_the_branch_in_full(self):
+        self.git("tag", "--annotate", "--message=v1", "v1", self.commits[0])
+        self.git("switch", "--quiet", "--create", "other", self.commits[0])
+        other = self.commit("other")
+        self.git("switch", "--quiet", "--detach", self.commits[2])
+        for baseline in ("v1", self.git("rev-parse", "v1"), self.commits[0][:12], other, "HEAD"):
+            status, said, built = self.build("baseline", "HEAD", baseline=baseline)
+            self.assertEqual((status, built), (1, []), said)
+            self.assertIn("::error::tests/load/baseline", said)
 
 
 class LoadTest(unittest.TestCase):
@@ -201,21 +300,47 @@ class LoadTest(unittest.TestCase):
         options = measure.parsed(["--with-target", ".", "."])
         self.assertEqual({(case.name, case.connections) for case in options.echoes + options.notes}, set(measure.TARGETS))
 
-    def test_the_noise_is_the_change_between_two_runs_of_the_same(self):
-        def measured(first, second):
+    def test_the_last_version_is_compared_with_each_other_one(self):
+        def measured(*values):
+            """What each version serves at most. Of its three runs, one is far slower and one far faster."""
             runs = [dict(server="reference", case="echo, GET", connections=128, rate=0, per_second=1, p99=None)]
             for rate, factor in ((0, 1), (50, 7), (80, 2)):
-                for server, value in (("a#1", first), ("a#2", second)):
+                for server, value in zip("abc", values):
                     runs += [dict(server=server, case="echo, GET", connections=128, rate=rate, per_second=value * by, p99=rate and value * factor * by) for by in (1, 0.1, 9)]
-            return dict(runs=runs)
+            return dict(runs=runs, drift=0.01, steady=True, processor="x")
 
-        measurements = [measured(1000, 1100), measured(2000, 1600), measured(1000, 1000)]
+        def last_line(measurements, key, old):
+            return list(speed.table(speed.by_case(measurements, key, old), ""))[-1]
+
+        measurements = [measured(1000, 500, 1100), measured(2000, 1600, 1600), measured(1000, 1000, 1000)]
         for key, values in (("per_second", "1,000 to 2,000"), ("p99", "2,000 to 4,000")):
-            *_, line = noise.table(measurements, key, "")
-            self.assertEqual(line, "| echo, GET, 128 connections | 3 | 0 | {} | -10.0% to +5.0% | -20.0% |".format(values))
+            line = "| echo, GET, 128 connections | 3 | 0 | {} | +0.0% | -10.0% to +5.0% | -20.0% |".format(values)
+            self.assertEqual(last_line(measurements, key, "a"), line)
+        self.assertIn("| +0.0% | +0.0% to +60.0% | +120.0% |", last_line(measurements, "per_second", "b"))
         measurements[1]["runs"][-1]["p99"] = None
-        self.assertEqual(list(noise.table(measurements, "p99", ""))[-1], "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +2.5% to +7.5% | +10.0% |")
-        self.assertEqual(list(noise.table(measurements[1:2], "p99", ""))[-1], "| echo, GET, 128 connections | 1 | 1 | | | |")
+        line = "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +5.0% | +2.5% to +7.5% | +10.0% |"
+        self.assertEqual(last_line(measurements, "p99", "a"), line)
+        self.assertEqual(last_line(measurements[1:2], "p99", "a"), "| echo, GET, 128 connections | 1 | 1 | | | | |")
+
+        for values, warned in (((940, 940, 2000), 1), ((940, 2000, 2000), 0), ((950, 950, 950), 0), ((940, 100), 0), ((1000, 940, 1000, -100, -100), 0), ((940, 940, -940), 0)):
+            with self.subTest(values), tempfile.TemporaryDirectory() as folder:
+                files = [Path(folder, str(number)) for number in range(len(values))]
+                for file, value in zip(files, values):
+                    # A negative one is of a machine that wasn't steady.
+                    file.write_text(json.dumps(dict(measured(1000, 1, abs(value)), steady=value > 0)))
+                shown, warnings = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(warnings):
+                    speed.main(files)
+                self.assertEqual(shown.getvalue().count("**Slower:** echo, GET, 128 connections: -6.0%"), warned)
+                self.assertEqual(warnings.getvalue().count("::warning title=Slower than a::"), warned)
+
+    def test_versions_take_turns_at_being_first(self):
+        bench = measure.Bench(mock.Mock(repeats=3), None, None)
+        asked = []
+        bench.run = lambda name, *_: asked.append(name) or dict(per_second=1, p50=1, p99=1, unsent=0, busy=1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.rounds(dict(a=1, b=2, c=3), measure.ECHOES[0], 0)
+        self.assertEqual("".join(asked), "abcbcacab")
 
     def test_the_echo_server_answers_every_request(self):
         measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])

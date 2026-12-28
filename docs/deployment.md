@@ -119,3 +119,27 @@ WantedBy=multi-user.target
 - The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
 - A connection that Rill closes keeps its place until the client has ended its side, and for `RILL_LINGER_SECONDS` if the client never does. A server that takes many short connections from such clients needs more places: 200 of them a second fill 1000 places in 5 seconds. `Config::places` sets the number, or set `RILL_LINGER_SECONDS` to less. Closing in stages also costs time: on one core at full load, a server that answers one request per connection serves about a tenth fewer connections than one that closes at once. Clients that keep their connections don't pay for it.
 - Nothing limits the memory of all connections together, so set `MemoryMax`.
+
+## On several cores
+
+A Rill program uses one core. To use more, run several processes of it on one port, such as one for each core, each with `RILL_REUSE_PORT=1` (REQ-RT-002). The kernel then deals new connections out to them. nginx calls this `reuseport`, gunicorn `reuse_port` and Node.js `reusePort`. It is off by default: a second server on a taken port ends with status 1, and so does one that sets it if the first doesn't.
+
+For systemd, install the unit above as the template `/etc/systemd/system/configured@.service`, with this in `/etc/systemd/system/configured@.service.d/port.conf`:
+
+```systemd
+[Service]
+User=rill
+Environment=RILL_REUSE_PORT=1
+```
+
+Then `systemctl enable --now configured@1 configured@2` runs two processes.
+
+- The program has to read its settings from the environment, as `examples/configured` does with `Settings::from_environment`, or set `reuse_port` in its `Config`. `rill_server::run`, which a new application calls, takes neither: the first process then serves alone, and systemd starts the others again and again.
+- All processes on the port have to run as the same user, or Linux refuses the port to the later ones (`SO_REUSEPORT` in socket(7)). `User` names it here, so that it doesn't depend on the name that `DynamicUser` alone derives from that of the unit. That name is the same for all units of one template, so services that have to be kept apart need different users.
+- While the option is on, any program of that user can listen on the port too and take a part of the clients. So the user has to be the service's own.
+- systemd starts each process again if it ends. The processes know nothing of each other, and there is no parent process, as nginx and gunicorn have.
+- The processes share no memory. What an application keeps in its journal, such as a count, a session or a limit on requests, is that of one process, and the next request of a client may reach another. Keep what all have to know in the database.
+- Logs and metrics are those of one process. A request for `/metrics` reaches any of them, so its numbers are not those of the whole service.
+- Every limit is for each process, so what the machine and the database have to bear is that times the number of processes: the places for connections, `MemoryMax`, and `RILL_DB_CONNECTIONS`. PostgreSQL has to allow the connections of all processes together, and its `max_connections` is typically 100.
+- The kernel chooses a process by the addresses and ports of the connection, and not by how busy the process is. With few connections, such as those that a proxy keeps open, one process may get most of the work.
+- Clients that a process has not accepted yet when it ends are cut off, even if others still serve the port. With `net.ipv4.tcp_migrate_req` at 1, which is not the default, Linux tries to give them to another process. A client that a process has accepted always ends with that process.

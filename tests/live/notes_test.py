@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from client import ROOT, Response, Server
 from postgres import Postgres
@@ -94,6 +95,12 @@ class OddDatabase:
         with contextlib.suppress(OSError):
             if connection.recv(65536):
                 self.answer(connection)
+
+
+def processor_time(server):
+    """What the server has used so far, in ticks. Unlike the time that passes, it hardly depends on what else the machine does."""
+    fields = Path("/proc/{}/stat".format(server.process.pid)).read_text().rpartition(")")[2].split()
+    return int(fields[11]) + int(fields[12])
 
 
 class NotesTest(unittest.TestCase):
@@ -501,8 +508,15 @@ class NotesTest(unittest.TestCase):
         self.addCleanup(self.database.ask, "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         self.database.ask("SET scram_iterations = {}".format(MOST_ROUNDS), "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         with self.serving(PATIENCE) as server, server.connect() as asking, server.connect() as other:
+            before, count, most, deadline = processor_time(server), 0, 0, time.monotonic() + PATIENCE
             asking.send(LIST)
-            self.assertGreater(self.serve_until_answered(other, asking), 100)
+            while not select.select([asking.socket], [], [], 0)[0]:
+                self.assertLess(time.monotonic(), deadline)
+                started = processor_time(server)
+                self.assertEqual(other.ask(HEALTH).status, 200)
+                count, most = count + 1, max(most, processor_time(server) - started)
+            self.assertGreater(count, 100)
+            self.assertLess(most, (processor_time(server) - before) / 2)
             self.assertEqual(json.loads(asking.response().body), [])
         with self.serving(PATIENCE) as server, server.connect() as alone:
             self.assert_lists(alone, [])

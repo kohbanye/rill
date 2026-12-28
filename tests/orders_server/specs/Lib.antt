@@ -1,0 +1,247 @@
+-- @req REQ-DB-007
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, inl, inr, leb, length, take, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.orders_server.types use Bought, Busy, EmptyKey, Made, Number, Order, OtherItem, Refused, Unavailable, Unfit
+from Rattle.rill_codec.specs use default_limits, field_of, fields_of, is_text, text_of
+from Rattle.rill_codec.types use json-Json as Json, json-Member-list-back as members_back, make, Object, Text as Text_of
+from Rattle.rill_db.specs.Repeat use claiming, claiming_told, finishing_told, first_question
+from Rattle.rill_db.specs.Rows use column, not_null, text_read, typed
+pub from Rattle.rill_db.specs.Startup use settings_in as database_in
+from Rattle.rill_db.specs.Startup use Fault as DatabaseFault, Settings as Database
+from Rattle.rill_db.specs.Session use socket_address
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use begin_text, rollback_text, Told as Heard
+from Rattle.rill_db.types use
+  Acts, Asks, Committed, Differs, Ended, Ends, NotSent, Open, Over, ReadCommitted, Repeats, StillRuns, Table, Text, once-Finished as Finished,
+  repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold, repeat-Key as Key, repeat-Outcome as Outcome, repeat-Step as Step, row-Field as Field,
+  table-Statement as Statement
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Moves
+from Rattle.rill_http.specs.BodyFraming use bytes_equal, values_named
+from Rattle.rill_http.specs.Head use RequestHead
+pub from Rattle.rill_server.specs use is_config
+from Rattle.rill_server.specs use
+  Accounted, AreEnding, Config, Dealings, Fault, HasRun, HaveEnded, Kept, OnlyAsides, Settings, Told, consulting, done, links_of, loopback, opening, unsaid
+from Rattle.rill_server.types use Failed, link-Link as Link, link-Question as Question
+from Rattle.rill_spec.specs use ascii
+from Rattle.rill_spec.specs.Bytes use Bytes, lower
+from Rattle.rill_web.specs use
+  MovesTable, Pattern, ReadsJson, async_protected_moves, guarded_moves, header_argument, idempotency_key, is_written, json_reply, key_in, literal, result_exists,
+  result_reply, routes_moves, single_of, taken_count, then_reads
+from Rattle.std.specs.System.Io use Exchange
+
+abbrev pub item_from : List (Option Json) → Option Order
+item_from (item ∷ []) = elim (field_of text_of None item) [ None ↦ None | Some item_is ↦ Some (record { item = item_is }) ]
+item_from _ = None
+
+abbrev pub order_of : Json → Option Order
+order_of value = elim (fields_of [ ascii "item" ] value) [ None ↦ None | Some fields ↦ item_from fields ]
+
+abbrev pub made_json : Made → Json
+made_json made = Object (members_back [ make (ascii "id") (Text_of made.id), make (ascii "item") (Text_of made.item) ])
+
+abbrev pub bought_columns : List Field
+bought_columns = [ column (ascii "buyer") Text false, column (ascii "item") Text false ]
+
+abbrev pub bought_read : List (Option Bytes) → Option Bought
+bought_read (buyer ∷ item ∷ []) =
+  elim (not_null text_read buyer) [ None ↦ None | Some buyer_is ↦
+    elim (not_null text_read item) [ None ↦ None | Some item_is ↦ Some (record { buyer = buyer_is; item = item_is }) ] ]
+bought_read _ = None
+
+abbrev pub bought_written : Bought → List (Option Bytes)
+bought_written bought = [ Some bought.buyer, Some bought.item ]
+
+abbrev pub number_columns : List Field
+number_columns = [ column (ascii "id") Text false ]
+
+abbrev pub number_read : List (Option Bytes) → Option Number
+number_read (id ∷ []) = elim (not_null text_read id) [ None ↦ None | Some id_is ↦ Some (record { id = id_is }) ]
+number_read _ = None
+
+abbrev pub number_written : Number → List (Option Bytes)
+number_written number = [ Some number.id ]
+
+abbrev pub buy_text : Bytes
+buy_text = ascii "INSERT INTO purchase (buyer, item) VALUES ($1, $2) RETURNING id::text AS id"
+
+abbrev pub status_of : Refused → ℕ
+status_of EmptyKey = 400
+status_of Busy = 409
+status_of OtherItem = 422
+status_of Unfit = 422
+status_of Unavailable = 503
+
+-- Without a limit on the rows, as `claim` needs it.
+abbrev pub asked : Statement → Question
+asked wanted = record { statement = wanted; limit = 0 }
+
+-- What `claim` is told of a question that the server could not ask.
+abbrev pub heard : Told → Heard
+heard (Ok answer) = Ok answer
+heard (Err (Failed reason)) = Err reason
+heard (Err _) = Err Over
+
+abbrev pub first_number : List Number → Result Bytes Refused
+first_number [] = Err Unavailable
+first_number (number ∷ _) = Ok number.id
+
+abbrev pub number_in : Told → Result Bytes Refused
+number_in (Ok (Table rows, Open)) = elim (typed number_columns number_read rows.columns rows.rows) [ Ok numbers ↦ first_number numbers | Err _ ↦ Err Unavailable ]
+number_in (Ok _) = Err Unavailable
+number_in (Err (Failed NotSent)) = Err Unfit
+number_in (Err _) = Err Unavailable
+
+abbrev pub Next : Type 0
+Next = Question ⊎ Result Made Refused
+
+abbrev pub Turns : Type 0
+Turns = List (Question × Told)
+
+-- The questions of `claim`, one after the other, and `after` once it has come to an outcome.
+abbrev pub claimed : Step Claiming Outcome → Turns → (after : Outcome → Turns → Next) → Next
+claimed (Ends outcome) turns after = after outcome turns
+claimed (Asks wanted _) [] _ = inl (asked wanted)
+claimed (Asks _ claiming) ((_, told) ∷ more) after = claimed (claiming_told claiming (heard told)) more after
+
+abbrev pub finished : Step Finishing Finished → Turns → (after : Finished → Next) → Next
+finished (Ends end) _ after = after end
+finished (Asks wanted _) [] _ = inl (asked wanted)
+finished (Asks _ finishing) ((_, told) ∷ more) after = finished (finishing_told finishing (heard told)) more after
+
+abbrev pub is_committed : Finished → Bool
+is_committed (Ended Committed) = true
+is_committed _ = false
+
+-- A request that didn't act. The number that the first one stored is the answer to all with the same key and item.
+abbrev pub without_acting : Outcome → (item : Bytes) → Result Made Refused
+without_acting (Repeats id) item = Ok (record { id = id; item = item })
+without_acting StillRuns _ = Err Busy
+without_acting Differs _ = Err OtherItem
+without_acting _ _ = Err Unavailable
+
+abbrev pub buys : (who item : Bytes) → Question
+buys who item = asked (statement buy_text [ Some who, Some item ])
+
+-- It tells of the order only if the database says that the order and its key are committed.
+abbrev pub keeps : (item : Bytes) → Hold → (id : Bytes) → Turns → Next
+keeps item hold id turns =
+  finished (first_question hold id) turns (λ end. inr (cond (is_committed end) (Ok (record { id = id; item = item })) (Err Unavailable)))
+
+-- If the order can't be made, the key is given back, so that a later request can try again.
+abbrev pub gives_back : Refused → Turns → Next
+gives_back _ [] = inl (asked (statement rollback_text []))
+gives_back reason (_ ∷ _) = inr (Err reason)
+
+-- It holds the key, and makes the order in the same transaction.
+abbrev pub acts : (who item : Bytes) → Hold → Turns → Next
+acts who item _ [] = inl (buys who item)
+acts who item hold ((_, told) ∷ more) = elim (number_in told) [ Ok id ↦ keeps item hold id more | Err reason ↦ gives_back reason more ]
+
+abbrev pub goes_on : (who item : Bytes) → Outcome → Turns → Next
+goes_on who item (Acts hold) turns = acts who item hold turns
+goes_on _ item outcome _ = inr (without_acting outcome item)
+
+-- The key is one of this client, for this action. So nobody gets the order of another client who chose the same.
+abbrev pub key_for : (who chosen : Bytes) → Key
+key_for who chosen = record { holder = who; action = ascii "POST /orders"; chosen = chosen }
+
+abbrev pub first : (who chosen item : Bytes) → Step Claiming Outcome
+first who chosen item = Asks (statement (begin_text ReadCommitted) []) (claiming (key_for who chosen) item)
+
+abbrev pub order_next : Bytes × (Bytes × Order) → Turns → Next
+order_next (who, (chosen, order)) turns =
+  cond (eqb (length chosen) 0) (inr (Err EmptyKey)) (claimed (first who chosen order.item) turns (goes_on who order.item))
+
+-- @req REQ-WEB-008, REQ-WEB-011, REQ-DB-007
+-- An empty key can't tell two orders apart, so it is refused before anything is asked. Otherwise, `POST /orders` claims the key, makes the order if it is the first with it, and keeps the number of the order as the answer.
+abbrev pub asks_order : Bytes × (Bytes × Order) → Turns → Question → Type 0
+asks_order wanted turns question = order_next wanted turns ≡ inl question
+
+abbrev pub gives_order : Bytes × (Bytes × Order) → Turns → Result Made Refused → Type 0
+gives_order wanted turns output = order_next wanted turns ≡ inr output
+
+abbrev pub authorization : Bytes
+authorization = ascii "authorization"
+
+-- @req REQ-WEB-010
+-- Who is signed in: the only `Authorization` is the first field, and has the key of one of two clients.
+abbrev pub client_with : (key : Bytes) → Option Bytes
+client_with key = cond (list_eq eqb key (ascii "Bearer a")) (Some (ascii "Aiko")) (cond (list_eq eqb key (ascii "Bearer b")) (Some (ascii "Ben")) None)
+
+abbrev pub signed_in : RequestHead → Option Bytes
+signed_in head =
+  elim head.fields [
+    | [] ↦ None
+    | field ∷ _ ↦ cond (bytes_equal (lower field.name) authorization && eqb (length (values_named authorization head.fields)) 1) (client_with field.value) None
+  ]
+
+abbrev pub key_wanted : Bytes
+key_wanted = ascii "Bearer realm=\"orders\""
+
+abbrev pub orders_path : Pattern
+orders_path = [ literal (ascii "orders") ]
+
+abbrev pub post : Bytes
+post = ascii "POST"
+
+abbrev pub made_exists : Made → Type 0
+made_exists made = is_text made.id × is_text made.item
+
+-- The key from `Idempotency-Key`, which has to be there, and then the order from the body.
+abbrev pub ReadsOrder : Request → Result (Bytes × Order) Reply → Type 0
+ReadsOrder request =
+  then_reads (header_argument idempotency_key (single_of key_in None) request.head) (ReadsJson default_limits order_of request)
+
+abbrev pub orders_once : {Journal : Type 0} → (who : Bytes) → List Bytes → Moves Journal Question Told
+orders_once =
+  async_protected_moves (λ _ request. ReadsOrder request)
+    (result_exists (λ made. is_written (made_json made) × made_exists made) (λ _. ⊤) status_of)
+    (result_reply (λ made. json_reply (made_json made)) status_of) asks_order gives_order
+
+-- Whoever isn't signed in gets a 401, and whoever is may order.
+abbrev pub table : {Journal : Type 0} → MovesTable Journal Question Told
+table =
+  [ ( record { method = post; pattern = orders_path }
+    , λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. orders_once who (take (taken_count 0) captures)) ) ]
+
+abbrev pub orders : Dealings (Kept ⊤)
+orders = consulting (routes_moves table) unsaid
+
+abbrev pub for_database : Config → Database → Config
+for_database config database = record config { database = Some (socket_address database.server) }
+
+-- The server stopped, with the connections `left`, of which `ends` then says what was done.
+abbrev pub Stopped : Config → (port : ℕ) → Database → (ends : List Link → (before calls : List Exchange) → Type 0) → (before calls : List Exchange) → Type 0
+Stopped config port database ends before calls =
+  (between : List Exchange) × (left : List Link)
+    × Accounted (for_database config database) orders (opening (loopback port)) before between (tt, links_of database) (tt, left) done
+    × ends left between calls × OnlyAsides (socket_address database.server) between calls
+
+-- @req REQ-APP-002, REQ-APP-003
+-- It serves its clients, and takes leave of the database once it no longer can.
+abbrev pub Serves : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
+Serves config port database before calls =
+  ((last : Kept ⊤) × HasRun (for_database config database) orders (opening (loopback port)) before calls (tt, links_of database) last)
+    ⊎ Stopped config port database AreEnding before calls
+
+abbrev pub HasServed : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
+HasServed config port database = Stopped config port database HaveEnded
+
+-- The connections to the database take places that clients could have. The listener, epoll, the standard streams and a client need six more.
+abbrev pub has_room : Config → Database → Bool
+has_room config database = leb (database.connections + 6) config.places
+
+-- @req REQ-APP-002, REQ-APP-003
+-- What it may have done at any time, given what the environment says. It does nothing if a setting is wrong.
+abbrev pub Runs : Result Settings Fault → Result Database DatabaseFault → List Exchange → Type 0
+Runs (Ok settings) (Ok database) calls = cond (has_room settings.config database) (Serves settings.config settings.port database [] calls) (calls ≡ [])
+Runs _ _ calls = calls ≡ []
+
+-- @req REQ-APP-002, REQ-APP-003
+-- Status 1 is that of a server that could not listen, or no longer. Status 2 is that of a wrong setting.
+abbrev pub Exits : Result Settings Fault → Result Database DatabaseFault → (status : ℕ) → List Exchange → Type 0
+Exits (Ok settings) (Ok database) status calls =
+  cond (has_room settings.config database) ((status ≡ 1) × HasServed settings.config settings.port database [] calls) ((status ≡ 2) × (calls ≡ []))
+Exits _ _ status calls = (status ≡ 2) × (calls ≡ [])

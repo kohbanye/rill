@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
+
+@req REQ-DB-001, REQ-DB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-021
+"""
+
+import contextlib
+import json
+import secrets
+import select
+import signal
+import time
+import unittest
+
+from client import ROOT, Response, Server
+from postgres import Postgres
+from relay import Relay
+
+ORDERS = ROOT / "bazel-bin/tests/orders_server/orders_server"
+LOCKED = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'orders' AND wait_event_type = 'Lock'"
+PATIENCE = 60
+UNREADABLE = Response(400, False, b"")
+UNKNOWN = Response(401, False, b"")
+RUNS = Response(409, False, b"")
+UNFIT = Response(422, False, b"")
+UNAVAILABLE = Response(503, False, b"")
+
+
+def order(item, *keys, token=b"a"):
+    return post(json.dumps({"item": item}).encode(), *keys, token=token)
+
+
+def post(body, *keys, token=b"a"):
+    head = b"POST /orders HTTP/1.1\r\n"
+    if token:
+        head += b"Authorization: Bearer " + token + b"\r\n"
+    for key in keys:
+        head += b"Idempotency-Key: " + key + b"\r\n"
+    return head + b"Host: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+
+
+class OrdersTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.database = Postgres()
+        cls.addClassCleanup(cls.database.remove)
+        cls.password = secrets.token_hex(16)
+        cls.database.ask("CREATE ROLE orders LOGIN PASSWORD '{}'".format(cls.password))
+
+    def setUp(self):
+        self.database.ask(
+            "DROP TABLE IF EXISTS purchase, rill_once",
+            "CREATE TABLE purchase (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, buyer text NOT NULL, item text NOT NULL,"
+            " CHECK (getdatabaseencoding() = 'UTF8'))",
+            "CREATE TABLE rill_once (key bytea PRIMARY KEY, request bytea NOT NULL, answer bytea, made timestamptz NOT NULL DEFAULT now())",
+            "GRANT SELECT, INSERT ON purchase TO orders",
+            "GRANT SELECT, INSERT, UPDATE ON rill_once TO orders",
+        )
+
+    @contextlib.contextmanager
+    def serving(self, port=None, connections=8):
+        server = Server(
+            ORDERS, DB_PORT=port or self.database.port, DB_USER="orders", DB_DATABASE="postgres", DB_PASSWORD=self.password,
+            DB_WAIT_SECONDS=PATIENCE, DB_CONNECTIONS=connections,
+        )
+        try:
+            yield server
+            self.assertTrue(server.is_running())
+        finally:
+            server.stop()
+
+    def assert_made(self, response, item):
+        """Returns the number of the order."""
+        self.assertEqual((response.status, response.closes), (200, False))
+        made = json.loads(response.body)
+        self.assertEqual(made, {"id": made["id"], "item": item})
+        return made["id"]
+
+    def assert_kept(self, *orders):
+        kept = self.database.ask("SELECT coalesce(json_agg(json_build_array(id::text, buyer, item)), '[]') FROM purchase")
+        self.assertCountEqual(json.loads(kept), [list(order) for order in orders])
+
+    def wait_for_locks(self, count):
+        deadline = time.monotonic() + PATIENCE
+        while self.database.ask(LOCKED) != str(count):
+            self.assertLess(time.monotonic(), deadline)
+
+    def test_makes_an_order_once(self):
+        with self.serving() as server, server.connect() as connection:
+            first = connection.ask(order("tea", b'"k1"'))
+            number = self.assert_made(first, "tea")
+            self.assertEqual(connection.ask(order("tea", b'"k1"')), first)
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(order("tea", b'"k1"')), first)
+        self.assert_kept((number, "Aiko", "tea"))
+
+    def test_keeps_an_item_in_any_script(self):
+        item = "tea \u00a6 \u8336 \U0001f375"
+        with self.serving() as server, server.connect() as connection:
+            first = connection.ask(order(item, b'"k1"'))
+            number = self.assert_made(first, item)
+            self.assertEqual(connection.ask(order(item, b'"k1"')), first)
+        self.assert_kept((number, "Aiko", item))
+
+    def test_makes_an_order_for_each_key(self):
+        with self.serving() as server, server.connect() as connection:
+            numbers = [self.assert_made(connection.ask(order("tea", key)), "tea") for key in (b'"k1"', b'"k2"')]
+        self.assertEqual(len(set(numbers)), 2)
+        self.assert_kept(*((number, "Aiko", "tea") for number in numbers))
+
+    def test_keeps_the_keys_of_two_clients_apart(self):
+        with self.serving() as server, server.connect() as connection:
+            one = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+            other = self.assert_made(connection.ask(order("tea", b'"k1"', token=b"b")), "tea")
+        self.assert_kept((one, "Aiko", "tea"), (other, "Ben", "tea"))
+
+    def test_refuses_a_key_for_another_item(self):
+        with self.serving() as server, server.connect() as connection:
+            number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+            self.assertEqual(connection.ask(order("coffee", b'"k1"')), UNFIT)
+        self.assert_kept((number, "Aiko", "tea"))
+
+    def test_refuses_a_request_without_one_key(self):
+        with self.serving() as server, server.connect() as connection:
+            for keys in ((), (b"k1",), (b'"k1"', b'"k1"'), (b'""',), (b'"' + b"a" * 256 + b'"',)):
+                self.assertEqual(connection.ask(order("tea", *keys)), UNREADABLE)
+            self.assertEqual(connection.ask(order("tea", b'"k1"', token=None)), UNKNOWN)
+            self.assertEqual(connection.ask(order("tea", b'"k1"', token=b"c")), UNKNOWN)
+        self.assert_kept()
+
+    def test_refuses_a_body_that_is_no_order(self):
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(post(b'{"item": ', b'"k1"')), UNREADABLE)
+            for body in (b"{}", b'{"item": 42}', b'{"item": null}'):
+                self.assertEqual(connection.ask(post(body, b'"k1"')), UNFIT)
+            self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+
+    def test_makes_one_order_of_two_requests_at_once(self):
+        """The first waits for the table while it holds the key. The second is told so at once, and gets the order later."""
+        with self.serving() as server, server.connect() as first, server.connect() as second, server.connect() as other:
+            with self.database.holding("LOCK TABLE purchase"):
+                first.send(order("tea", b'"k1"'))
+                self.wait_for_locks(1)
+                self.assertEqual(second.ask(order("tea", b'"k1"')), RUNS)
+                other.send(order("tea", b'"k2"'))
+                self.wait_for_locks(2)
+                self.assertEqual(select.select([first.socket, other.socket], [], [], 0)[0], [])
+            made = first.response()
+            number = self.assert_made(made, "tea")
+            self.assertEqual(second.ask(order("tea", b'"k1"')), made)
+            another = self.assert_made(other.response(), "tea")
+        self.assert_kept((number, "Aiko", "tea"), (another, "Aiko", "tea"))
+
+    def test_makes_one_order_of_many_requests_at_once(self):
+        with self.serving() as server, contextlib.ExitStack() as opened:
+            connections = [opened.enter_context(server.connect()) for _ in range(8)]
+            for connection in connections:
+                connection.send(order("tea", b'"k1"'))
+            answers = [connection.response() for connection in connections]
+            made = connections[0].ask(order("tea", b'"k1"'))
+            number = self.assert_made(made, "tea")
+            for answer in answers:
+                self.assertIn(answer, (made, RUNS))
+            self.assertIn(made, answers)
+        self.assert_kept((number, "Aiko", "tea"))
+
+    def test_makes_an_order_once_though_the_end_of_its_commit_is_lost(self):
+        """The first request gets 503 whether the database got the `COMMIT` or not. Sent again, it gets the order that is there."""
+        for passes_on in (False, True):
+            with (
+                self.subTest(passes_on=passes_on), Relay(self.database.port, b"COMMIT\0", passes_on) as relay,
+                self.serving(port=relay.port) as server, server.connect() as connection,
+            ):
+                self.setUp()
+                self.assertEqual(connection.ask(order("tea", b'"k1"')), UNAVAILABLE)
+                self.assertTrue(relay.has_cut)
+                self.assertEqual(self.database.ask("SELECT count(*) FROM purchase"), "1" if passes_on else "0")
+                answer = connection.ask(order("tea", b'"k1"'))
+                deadline = time.monotonic() + PATIENCE
+                while answer == RUNS:
+                    self.assertLess(time.monotonic(), deadline)
+                    answer = connection.ask(order("tea", b'"k1"'))
+                self.assert_kept((self.assert_made(answer, "tea"), "Aiko", "tea"))
+
+    def test_gives_the_key_back_if_the_order_cannot_be_made(self):
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(order("a\0b", b'"k1"')), UNFIT)
+            number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+            self.database.ask("REVOKE INSERT ON purchase FROM orders")
+            self.assertEqual(connection.ask(order("tea", b'"k2"')), UNAVAILABLE)
+            self.database.ask("GRANT INSERT ON purchase TO orders")
+            other = self.assert_made(connection.ask(order("tea", b'"k2"')), "tea")
+        self.assert_kept((number, "Aiko", "tea"), (other, "Aiko", "tea"))
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    unittest.main()

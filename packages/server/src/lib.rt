@@ -32,6 +32,7 @@ const SOCK_NONBLOCK: u32 = 0x800;
 const SOCK_CLOEXEC: u32 = 0x80000;
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
+const SO_REUSEPORT: u32 = 15;
 const BACKLOG: u32 = 1024;
 const EPOLL_CLOEXEC: u32 = 0x80000;
 const EPOLL_CTL_ADD: u32 = 1;
@@ -75,6 +76,8 @@ const DATES_END: u128 = 253402300800;
 /// - `places` is how many connections the server can hold, at least 6 and at most 2^20. A connection takes the place that
 ///   its descriptor numbers, so other descriptors of the program take places as well. The server closes a connection at
 ///   once if there is no place for it. Keep it below the limit on descriptors (`ulimit -n`), so that there are some left.
+/// - `reuse_port` lets other processes of the same user, which set it too, listen on the same port. The kernel then deals the
+///   clients out to them by their addresses, whatever each has to do. Without it, a second server on a taken port can't listen.
 /// - `database` is the address of the database that the application may connect to while the server runs, as a
 ///   `struct sockaddr_in`. Without one it makes no calls of its own.
 /// @req REQ-APP-002, REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-021, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025
@@ -87,14 +90,15 @@ pub struct Config {
     pub body_time: u32,
     pub linger_time: u32,
     pub places: u32,
+    pub reuse_port: bool,
     pub database: Option<[u8; 16]>,
 }
 
 impl Model for Config {
     ghost Value = { specs.Config };
     ghost Config = {
-        λ limits body_limits max_wait head_time body_time linger_time places database.
-          specs.config limits body_limits max_wait head_time body_time linger_time places database
+        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database.
+          specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database
     };
 }
 
@@ -111,6 +115,7 @@ impl Config {
             body_time: 300,
             linger_time: 5,
             places: 1000,
+            reuse_port: false,
             database: None,
         }
     }
@@ -1383,22 +1388,46 @@ fn loopback(port: u16) -> [u8; 16]
     [2, 0, (port / 256) as u8, (port % 256) as u8, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
 }
 
-/// Sets `listener` up to listen on 127.0.0.1:`port`. Returns the descriptor of the epoll that watches it.
-fn listen_on(listener: u32, port: u16) -> Option<u32>
+/// Lets `listener` reuse its address, and share its port if `reuse_port` says so. Returns whether it could.
+/// @req REQ-RT-002
+fn prepare(listener: u32, reuse_port: bool) -> bool
     always io {
-        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served)
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) (address : List ℕ) → config.reuse_port ≡ reuse_port
+          → (stage : specs.Stage) × specs.Proceeds config [] served (specs.created address listener) io.old calls stage) io.log
+    }
+    ensures io {
+        (config : specs.Config) (served : List specs.Served) (address : List ℕ) → config.reuse_port ≡ reuse_port
+          → specs.Proceeds config [] served (specs.created address listener) io.old io.new (cond result (specs.reusing address listener) (specs.closing [ listener ]))
+    }
+{
+    let on = [1, 0, 0, 0];
+    if linux::setsockopt_reuseaddr(listener, SOL_SOCKET, SO_REUSEADDR, Some(&on), 4) != 0 {
+        return false;
+    }
+    if !reuse_port {
+        return true;
+    }
+    if linux::setsockopt_reuseport(listener, SOL_SOCKET, SO_REUSEPORT, Some(&on), 4) != 0 {
+        return false;
+    }
+    true
+}
+
+/// Sets `listener` up to listen on 127.0.0.1:`port`. Returns the descriptor of the epoll that watches it.
+fn listen_on(listener: u32, reuse_port: bool, port: u16) -> Option<u32>
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (served : List specs.Served) → config.reuse_port ≡ reuse_port
           → (stage : specs.Stage) × specs.Proceeds config [] served (specs.created (specs.loopback port) listener) io.old calls stage) io.log
     }
     ensures small { (poller : ℕ) → result ≡ Some poller → poller < 2 ^ 31 }
     ensures io {
-        (config : specs.Config) (served : List specs.Served)
+        (config : specs.Config) (served : List specs.Served) → config.reuse_port ≡ reuse_port
           → (result ≡ None → specs.Proceeds config [] served (specs.created (specs.loopback port) listener) io.old io.new (specs.closing [ listener ]))
             × ((poller : ℕ) → result ≡ Some poller
               → specs.Proceeds config [] served (specs.created (specs.loopback port) listener) io.old io.new (specs.polling listener poller))
     }
 {
-    let reuse = [1, 0, 0, 0];
-    if linux::setsockopt_reuseaddr(listener, SOL_SOCKET, SO_REUSEADDR, Some(&reuse), 4) != 0 {
+    if !prepare(listener, reuse_port) {
         return None;
     }
     if linux::bind(listener, Some(&loopback(port)), 16) != 0 {
@@ -1488,7 +1517,7 @@ fn listen_and_serve<J, H: Consult<J, Question, Told>>(config: &Config, handler: 
         return 1;
     }
     let listener = opened as u32;
-    let Some(poller) = listen_on(listener, port) else {
+    let Some(poller) = listen_on(listener, config.reuse_port, port) else {
         unsafe { linux::close(listener) };
         return 1;
     };
@@ -1548,9 +1577,9 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, database: _ } = Config::defaults();
+    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database: _ } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
-    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && places == 1000);
+    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && places == 1000 && !reuse_port);
 }

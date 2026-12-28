@@ -18,6 +18,10 @@ from client import uninterrupted
 
 PATIENCE = 60
 INSTALLED = Path("/usr/lib/postgresql")
+# What shows that the database itself stood still. The errors of statements are left out, since a busy test can cause millions.
+LOGGED = (
+    "log_line_prefix=%m [%p] ", "log_min_messages=log", "log_checkpoints=on", "log_lock_waits=on", "log_min_duration_statement=1000",
+)
 SOCKET_FOLDER = re.compile(r"/[\w./ -]{1,88}", re.ASCII)
 
 
@@ -33,6 +37,27 @@ def programs():
     if not versions:
         raise RuntimeError("there is no PostgreSQL; POSTGRES_BIN has to name the directory of initdb")
     return max(versions, key=lambda folder: float(folder.parent.name))
+
+
+class Session:
+    def __init__(self, process):
+        self.process = process
+
+    def ask(self, statement):
+        """What `psql` prints for it."""
+        watchdog = threading.Timer(PATIENCE, self.process.kill)
+        watchdog.start()
+        try:
+            self.process.stdin.write("{};\n\\echo done\n".format(statement))
+            self.process.stdin.flush()
+            lines = []
+            for line in self.process.stdout:
+                if line == "done\n":
+                    return "".join(lines).strip()
+                lines.append(line)
+        finally:
+            watchdog.cancel()
+        raise RuntimeError("{} failed".format(statement))
 
 
 class Postgres:
@@ -87,6 +112,7 @@ class Postgres:
                 [
                     self.programs / "postgres", "-D", self.folder / "data", "-p", str(self.port), "-c", "listen_addresses=127.0.0.1",
                     "-c", 'unix_socket_directories="{}"'.format(self.folder), "-c", "fsync=off",
+                    *(word for setting in LOGGED for word in ("-c", setting)),
                 ],
                 env=self.environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
@@ -97,8 +123,11 @@ class Postgres:
                 return
             except RuntimeError as error:
                 if self.process.poll() is not None or time.monotonic() > deadline:
-                    raise RuntimeError("{}\n{}".format(error, (self.folder / "log").read_text(errors="replace")[-2000:]))
+                    raise RuntimeError("{}\n{}".format(error, self.last_logged(2000)))
             time.sleep(0.05)
+
+    def last_logged(self, characters):
+        return (self.folder / "log").read_text(errors="replace")[-characters:]
 
     def stop(self):
         """Ends all sessions and the server, as an operator would who doesn't wait for them."""
@@ -134,25 +163,28 @@ class Postgres:
         return self.run(*self.psql(), given="".join(statement + ";\n" for statement in statements), **self.login).strip()
 
     @contextlib.contextmanager
-    def holding(self, statement):
-        """A transaction that has done the statement, and is rolled back at the end."""
+    def session(self):
+        """One of its owner that stays connected, so that a statement takes no time to start a program."""
         program, *arguments = self.psql()
-        session = subprocess.Popen(
+        process = subprocess.Popen(
             [self.programs / program, *arguments], env=dict(self.environment, **self.login), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, encoding="utf-8",
         )
-        watchdog = threading.Timer(PATIENCE, session.kill)
-        watchdog.start()
         try:
-            session.stdin.write("BEGIN;\n{};\n\\echo done\n".format(statement))
-            session.stdin.flush()
-            for line in session.stdout:
-                if line == "done\n":
-                    break
-            else:
-                raise RuntimeError("{} failed".format(statement))
-            watchdog.cancel()
-            yield
+            yield Session(process)
         finally:
-            watchdog.cancel()
-            session.communicate(timeout=PATIENCE)
+            with uninterrupted():
+                try:
+                    process.communicate(timeout=PATIENCE)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+
+    @contextlib.contextmanager
+    def holding(self, statement):
+        """A transaction that has done the statement, and is rolled back at the end."""
+        with self.session() as session:
+            session.ask("BEGIN")
+            session.ask(statement)
+            yield

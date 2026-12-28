@@ -63,7 +63,9 @@ While you work on the code, `tools/rill run NAME` builds the application in seco
 - A [larger runner](https://docs.github.com/en/actions/concepts/runners/larger-runners), which needs a plan for organizations, or a runner of your own that starts afresh for each job: pull requests run their code on it, and the next job would use what they leave in `/mnt/bazel`. Name it as `runs-on` in the workflow. The check doesn't see the limits of a container.
 - The variable `VERIFY_ANYWAY` of the repository, set to `true`, if the check is wrong about your runner.
 
-The first `verify` took 12 minutes on 4 processors of a server, and takes longer on GitHub. The workflow stops after 120 minutes: raise `timeout-minutes` if your applications need more. **No run of this workflow on GitHub has passed yet: on runners that are large enough, it is untested.**
+The first `verify` of the application that `new` makes took 12 minutes on 4 processors of a server, and [15 minutes on GitHub](https://github.com/kohbanye/rill/actions/runs/52270767378) on 2026-12-28. The workflow stops after 120 minutes: raise `timeout-minutes` if your applications need more.
+
+`.github/workflows/new-application.yml`, which somebody starts by hand, tries this workflow on GitHub (`tools/ci/new_application.py`). It makes an application with `tools/rill new` on a runner of Rill, clones its repository with all submodules, and runs the commands that it reads from the `verify.yml` there. **It leaves these untested:** the steps that use an action, so GitHub's own checkout, and the cache between two runs, which it restores and saves in none; what starts the workflow, pull requests among others; and the settings of a repository of its own, such as `VERIFY_ANYWAY`.
 
 Standard runners are free for public repositories. A private one [pays for each minute](https://docs.github.com/en/billing/concepts/product-billing/github-actions), rounded up for each job. In December 2026, GitHub Free included $12 a month, which is 2,000 minutes of the standard Linux runner at $0.006. A larger one with 4 processors cost $0.012, for public repositories too. GitHub also drops caches that weren't used for a week, and the next run then checks everything again.
 
@@ -91,6 +93,8 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | `ci.yml`, jobs `live`, `soak` and `load` | Pull requests and `main` | `tests/live` and `tests/load`, with the servers that `build` made |
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
+| `speed.yml` | `main`; by hand | Compares the speed of the servers with that of earlier commits, and only reports it; see [below](#throughput-and-latency) |
+| `new-application.yml` | By hand | The commands of the workflow of a new repository; see [above](#in-a-repository-of-its-own) |
 | `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.py`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 Only a run on `main` writes the Bazel cache. GitHub's server sometimes fails to deliver it, so each job that restores it and gets nothing tries once more. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.
@@ -98,13 +102,14 @@ Only a run on `main` writes the Bazel cache. GitHub's server sometimes fails to 
 `tests/live` starts `tests/live/echo_server` and talks to it over TCP. `server_test.py` tests what the proofs leave out, such as that slow clients don't hold up others. `full_test.py` takes all places of a server, and then all its descriptors, and tests what becomes of further clients. `unproved_test.py` tests `tools/build-unproved.sh`, also with `tests/unfinished`, whose proof fails on purpose and which `bazel build //...` therefore leaves out. `fuzz.py` sends random and damaged requests, and compares the answers with a parser of its own in Python. CI gives it another seed in each run; a failure prints the seed and the bytes. `notice_test.py` tests `examples/notice`, and compares its whole OpenAPI document with one that was checked against the schema of OpenAPI 3.2. If that document changes, check the new one too. `notes_test.py` tests `examples/notes` with a PostgreSQL server that it starts for itself in a temporary directory, on a free port of 127.0.0.1 and with new passwords. It looks for `initdb` on the path and in `/usr/lib/postgresql`, or in the directory that `POSTGRES_BIN` names. `deployment_test.py` runs `examples/configured` behind nginx and under systemd, with the settings that [deployment.md](deployment.md) shows. It leaves nginx out if there is none. The part for systemd installs a program and starts it as a service, so it runs only with `--as-root`, which is for a machine that is thrown away, as in CI. To run them:
 
 ```sh
-bazel build //tests/live/echo_server //tests/letters_server //examples/notes //examples/notice //examples/configured
+bazel build //tests/live/echo_server //tests/letters_server //tests/orders_server //examples/notes //examples/notice //examples/configured
 python3 tests/live/server_test.py
 python3 tests/live/full_test.py
 python3 tests/live/unproved_test.py
 python3 tests/live/notice_test.py
 python3 tests/live/notes_test.py
 python3 tests/live/letters_test.py
+python3 tests/live/orders_test.py
 python3 tests/live/deployment_test.py
 python3 tests/live/fuzz.py --seed 1 --streams 5000
 python3 tests/live/soak.py --minutes 3
@@ -112,14 +117,14 @@ python3 tests/live/soak.py --minutes 3
 
 `tests/outside` is a Bazel module of its own, with a program for each library of `packages/` that names no other one, so that Bazel brings only those below it (REQ-NFR-010). `tools/ci/outside.py` builds, checks and runs them, and fails unless each library has exactly one. `bazel build //...` in the root folder leaves it out.
 
-`soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. With `--notes` the server has 8 connections to the database. Then an insert may be refused with 503 if others ran at the same time, but its note must be in no list and not in the table, and the test fails if fewer than a tenth of the inserts succeed. It prints how many were refused. With `--connections 1` as well, none may be. CI runs it for 3 minutes for each server, and for 2 with one connection. Before a release, run it for 8 hours, once for each server:
+`soak.py` keeps a server busy with 16 clients that stay and others that come, leave early, stall or send what is malformed or too large. It fails if a reply is missing, wrong or out of order, if a client, old or new, waits longer than 1 s in each of three rounds of 10 s in a row, if the `Date` of a reply is more than 3 s before or after the time in which it was made, if descriptors stay open once all clients have left, or if the most memory that it held after a round of the last quarter is 4 MiB above that of the first quarter. It compares a reply's status, its body and whether it closes the connection, but no other field, such as `Content-Type`. With `--notes` the server has 8 connections to the database. Then an insert may be refused with 503 if others ran at the same time, but its note must be in no list and not in the table, and the test fails if fewer than a tenth of the inserts succeed while the server has the database. It prints how many were refused. With `--connections 1` as well, none may be. Once a minute the database ends all connections of the server, and in the middle of the run it restarts, each time while notes wait to be added. From then until the server lists and adds notes again, for which it has 10 s from when the database is back, each request may be refused with 503. A note refused then may be in the table even so, and if it is, later lists must have it. `soak_test.py` tests these rules without a server. CI runs it for 3 minutes for each server, and for 2 with one connection. Before a release, run it for 8 hours, once for each server:
 
 ```sh
 python3 tests/live/soak.py --minutes 480
 python3 tests/live/soak.py --minutes 480 --notes
 ```
 
-It prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
+The 8 hours should go past midnight UTC, where the date changes: the last line has the first and the last `Date`. It also prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
 `trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both. It also fails if a v1 proof requirement that a `.rt` or `.antt` file cites has no wrong version in `tools/ci/wrong_versions.json`, unless `without_wrong_version` in `tools/ci/policy.json` gives a reason, and on a reason that isn't needed (REQ-VER-009).
 
@@ -188,7 +193,7 @@ To read the results:
 - `reference.c` answers as the echo server does, but trusts its client and proves nothing. What it does is about the most that the generator can measure. A server that comes close to it may be faster than the figure.
 - `busy` is the share of the time that the server's thread was on a processor. Well below 100% at the most, the server waited for something else, such as the generator or the database.
 - The script measures the reference before and after. If that changed by more than 5%, it fails: the machine was not steady, so measure again.
-- With two checkouts, their runs take turns. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
+- With two or three checkouts, their runs take turns, and the last one is compared with each other one. `differs` means that all runs of one were above all of the other, which also happens now and then by chance, or because the same code lies elsewhere in memory. Compare a checkout with itself (`measure.py . .`) to see how large such differences are, and take only larger ones for the effect of a change.
 
 These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the server and another one of it for the generator:
 
@@ -200,8 +205,28 @@ These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the s
 
 `python3 tests/load/measure.py --targets` measures these cases alone, for one checkout, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing. They are measured before each release ([releasing.md](releasing.md)).
 
+`tests/load/processes.py` measures how the throughput grows with the number of processes that serve one port (REQ-NFR-002, REQ-RT-002): one, two and four of them, each on a core of its own, for the echo server and for `examples/notes` with 10 rows. It needs nine cores that nothing else uses:
+
+```sh
+python3 tests/load/processes.py
+```
+
+Four generators ask at once, each on a core of its own over 64 connections. The figures are the medians of five runs, with the lowest and the highest in brackets, and how many times that of one process each median is. The kernel deals the connections out by their addresses and ports, so some processes get more of them than others, and four processes may give less than four times as much. The script measures the reference before and after on each of the four cores, and fails if one of these figures changed by more than 5%.
+
 Measure from a local disk: put the programs, and PostgreSQL with its data, on one. Linux may drop parts of a running program from memory and read them again, and a server whose program is on a network file system then stands still until that answers.
 
 CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
 
-GitHub's runners can't check the targets, but they may be able to show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). Before CI does that here, it has to be known how much two measurements of the same program differ there. `.github/workflows/noise.yml`, which somebody starts by hand on `main`, compares the commit with itself on 20 runners, in the cases that have targets, and shows the differences in its summary (`tests/load/noise.py`). It says nothing of whether Rill is fast enough, and no pull request waits for it.
+GitHub's runners can't check the targets, but they can show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). `.github/workflows/speed.yml` does it here for each push to `main`, on 5 runners, in the cases that have targets. It compares the new commit with the one before it, and with the one that `tests/load/baseline` names, since small losses add up. Its summary (`tests/load/speed.py`) shows the median of the changes. It warns if a server answers over 5% fewer requests in a second, but doesn't fail, and no pull request waits for it.
+
+All servers are verified builds. The workflow keeps those of each push in GitHub's cache, which drops what isn't used for a week. A baseline that is no longer there is built again, unless its proofs take over 30 minutes; then the comparison goes on without it and says so.
+
+Started by hand, the workflow compares a commit with itself on 20 runners, which shows how large differences without a cause are. On [2026-12-28](https://github.com/kohbanye/rill/actions/runs/52262913321), with 6 models of processor among the runners:
+
+| Case | Requests in a second | Largest change on a runner | 99th percentile: largest change on a runner |
+|---|---|---|---|
+| Echo server, short reply, 128 connections | 90,135 to 170,886 | 3.4% | 92% |
+| Echo server, 64 KiB there and back, 16 connections | 15,178 to 22,203 | 3.1% | 399% |
+| `examples/notes`, 10 rows of the database, 16 connections | 16,616 to 39,766 | 4.0% | 63% |
+
+So the figures of two runners can't be compared, and the 99th percentile there says little of a change. It is shown, but only the machine named above judges it. One day sets no limit either, so nothing fails by these figures yet.

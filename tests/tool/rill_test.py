@@ -4,13 +4,17 @@
 @req REQ-DX-003, REQ-DX-005, REQ-VER-010
 """
 
+import contextlib
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -18,6 +22,10 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+# As a hook of Git has them, they would have each command here change the repository of the hook.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
+    os.environ.pop(name, None)
+
 BAZEL = """#!/usr/bin/env python3
 import json, os, shutil, sys
 from pathlib import Path
@@ -52,7 +60,7 @@ for part, says, status in json.loads((here / "answers").read_text()):
             if (here / "locks").exists():
                 Path("MODULE.bazel.lock").write_text("new")
             if (here / "moves").exists():
-                os.system("git -C '{}' -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty --message b".format((here / "moves").read_text()))
+                os.system("git -C '{}' -c core.hooksPath=/dev/null -c user.name=a -c user.email=a@example.com commit --quiet --allow-empty --message b".format((here / "moves").read_text()))
             if (here / "keep").exists():
                 shutil.copy("apps/shop/src/main.rt", here / "kept")
             (here / "settings").write_text("{}{}".format(list(map(str, Path().glob("user.bazelrc"))), os.environ.get("BAZELRC")))
@@ -97,7 +105,7 @@ class ToolTest(unittest.TestCase):
         self.answer()
 
     def git(self, folder, *arguments):
-        done = subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
+        done = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", "-C", folder, *arguments], check=True, capture_output=True, encoding="utf-8")
         return done.stdout.strip()
 
     def commit(self, folder):
@@ -957,6 +965,37 @@ class RepositoryTest(ToolTest):
         self.assertTrue((self.root / ".git").is_dir())
         self.assertEqual(self.git(self.of_rill, "symbolic-ref", "HEAD"), head)
 
+    def test_no_test_or_script_changes_the_repository_of_a_hook(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "file").write_text("")
+        self.commit(other)
+        variables = dict(GIT_DIR=other / ".git", GIT_WORK_TREE=other, GIT_INDEX_FILE=other / ".git/index", GIT_OBJECT_DIRECTORY=other / ".git/objects")
+        before = {path: path.is_file() and path.read_bytes() for path in other.rglob("*")}
+        make = "import sys; sys.path.insert(0, sys.argv[1]); import new_application as it; it.ROOT = it.Path(sys.argv[2]); it.make(sys.argv[3])"
+        for command in (
+            [sys.executable, ROOT / "tests/tool/rill_test.py", "RepositoryTest.test_makes_a_repository_with_this_commit_as_its_submodule"],
+            [sys.executable, ROOT / "tests/load/load_test.py", "VersionsTest.test_each_version_is_measured_with_its_own_servers"],
+            [self.tool, "new", "shop", "--repository", self.root],
+            [sys.executable, "-c", make, ROOT / "tools/ci", self.of_rill, self.root.parent / "made"],
+        ):
+            with self.subTest(command[:2]):
+                done = subprocess.run(command, env=dict(os.environ, **variables), capture_output=True, encoding="utf-8")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual({path: path.is_file() and path.read_bytes() for path in other.rglob("*")}, before)
+        self.assertEqual(self.git(self.root.parent / "made", "log", "--format=%s"), "A new application")
+
+    def test_the_commit_that_is_recorded_is_not_that_of_a_hook(self):
+        other = self.root.parent / "other"
+        other.mkdir()
+        (other / "file").write_text("")
+        self.assertNotEqual(self.commit(other), self.git(self.of_rill, "rev-parse", "HEAD"))
+        for folder, asks in (("tools/ci", "evidence.said('git', 'rev-parse', 'HEAD', at=it)"), ("tests/load", "measure.output_of('git', '-C', it, 'rev-parse', 'HEAD')")):
+            script = "import sys; sys.path.insert(0, sys.argv[1]); it = sys.argv[2]; import {}; print({})".format(asks.split(".")[0], asks)
+            with self.subTest(folder):
+                done = subprocess.run([sys.executable, "-c", script, ROOT / folder, self.of_rill], env=dict(os.environ, GIT_DIR=other / ".git"), capture_output=True, encoding="utf-8")
+                self.assertEqual((done.stdout.strip(), done.returncode), (self.git(self.of_rill, "rev-parse", "HEAD"), 0), done.stderr)
+
     def test_makes_no_repository_where_something_is(self):
         self.assertRefused(self.rill("new", "Shop", "--repository", self.root), "is no name")
         for folder in (self.of_rill / "own", self.of_rill.parent, self.root / "own"):
@@ -1030,6 +1069,93 @@ class RepositoryTest(ToolTest):
         self.commit(self.root / "rill")
         self.assertRefused(self.rill("release", "shop", self.output), "a release is of a commit")
         self.assertFalse(self.output.exists())
+
+
+class NewApplicationTest(unittest.TestCase):
+    """The script that runs the commands of a new repository's workflow, on Rill's own runner."""
+
+    def setUp(self):
+        with mock.patch.object(sys, "path", [str(ROOT / "tools/ci"), *sys.path]):
+            self.script = importlib.import_module("new_application")
+        self.template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
+
+    def test_it_runs_each_command_of_the_template_on_the_same_runner(self):
+        steps, left_out = self.script.steps_of(self.template)
+        self.assertEqual(len(steps) + len(left_out), len(re.findall(r"^      - ", self.template, re.M)))
+        self.assertEqual(len(steps), self.template.count("        run: "))
+        lines = [line.strip() for step in steps for line in step.command.splitlines()]
+        self.assertEqual([line for line in lines if line not in self.template], [])
+        self.assertIn("rill/tools/rill verify", lines)
+        own = (ROOT / ".github/workflows/new-application.yml").read_text(encoding="utf-8")
+        for key in ("runs-on", "timeout-minutes"):
+            pattern = r"^    {}: .*$".format(key)
+            self.assertEqual(re.findall(pattern, own, re.M), re.findall(pattern, self.template, re.M))
+
+    def test_it_verifies_once_if_nothing_fails(self):
+        steps, _ = self.script.steps_of(self.template)
+        with mock.patch.object(self.script.subprocess, "run", return_value=mock.Mock(returncode=0)) as started:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(self.script.run(steps, Path(".")))
+        commands = [call.args[0][-1] for call in started.call_args_list]
+        lines = [line.strip() for command in commands for line in command.splitlines()]
+        self.assertEqual([line for line in lines if "rill verify" in re.sub('"[^"]*"', "", line)], ["rill/tools/rill verify"])
+        self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
+
+    def test_it_refuses_what_it_does_not_know(self):
+        for old, new in (
+            ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
+            ("run: rill/tools/rill verify", 'run: echo BAZEL_JOBS=4 >> "$GITHUB_ENV"'),
+            ("${{ vars.VERIFY_ANYWAY }}", "'true'"), ("          VERIFY_ANYWAY: ", "            VERIFY_ANYWAY: "),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
+            ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
+            ("run: rill/tools/rill verify", "run: >-\n          exit 1"), ("run: rill/tools/rill verify", "run: |-\n          exit 1"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n          shop"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify # all"),
+            ("run: rill/tools/rill verify", "run: 'rill/tools/rill verify'"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify\n        run: true"),
+            ("    steps:\n", "    defaults:\n      run:\n        working-directory: rill\n    steps:\n"),
+            ("    steps:\n", "    if: false\n    steps:\n"), ("    steps:\n", "    env:\n      A: b\n    steps:\n"),
+            ("\njobs:\n", "\ndefaults:\n  run:\n    shell: sh\n\njobs:\n"), ("\njobs:\n", "\nenv:\n  A: b\n\njobs:\n"),
+        ):
+            self.assertIn(old, self.template)
+            with self.subTest(new), self.assertRaises(self.script.Unknown):
+                self.script.steps_of(self.template.replace(old, new))
+
+    def test_the_workspace_is_the_repository_of_the_application(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, GITHUB_WORKSPACE=str(ROOT)):
+                step = self.script.Step("compare", "", {}, '[ "$GITHUB_WORKSPACE" = "$(pwd -P)" ]')
+                self.assertTrue(self.script.run([step], Path(folder)))
+
+    def test_it_refuses_a_script_that_sets_the_environment_of_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            script = Path(folder, "script")
+            for name in ("GITHUB_ENV", "GITHUB_PATH"):
+                script.write_text('echo A=b >> "${}"\n'.format(name))
+                with self.subTest(name), self.assertRaisesRegex(self.script.Unknown, "the step `set`"):
+                    self.script.run([self.script.Step("set", "", {}, "bash script")], Path(folder))
+
+    def test_it_runs_on_a_runner_only(self):
+        environment = {name: value for name, value in os.environ.items() if name != "GITHUB_ACTIONS"}
+        with tempfile.TemporaryDirectory() as folder:
+            done = subprocess.run(
+                [ROOT / "tools/ci/new_application.py", folder], env=environment, stderr=subprocess.PIPE, encoding="utf-8",
+            )
+            self.assertEqual((done.returncode, os.listdir(folder)), (1, []))
+            self.assertIn("on a runner of GitHub only", done.stderr)
+
+    def test_after_a_failure_only_the_steps_for_one_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for failing, wanted in (("true", "a b\nd\n"), ("false", "a b\nc\n")):
+                file = Path(folder, "said")
+                file.write_text("")
+                steps = [self.script.Step(*step) for step in (
+                    ("first", "", {"WORD": "a b"}, 'echo "$WORD" >> said'), ("second", "", {}, failing + "\ntrue"),
+                    ("third", "failure()", {}, "echo c >> said"), ("fourth", "", {}, "echo d >> said"),
+                )]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.script.run(steps, Path(folder)), failing == "true")
+                self.assertEqual(file.read_text(), wanted)
 
 
 class RunTest(ToolTest):

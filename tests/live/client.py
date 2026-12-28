@@ -1,8 +1,10 @@
 """A process of a server, by default `tests/live/echo_server`, and a client that sends it any bytes and reads its responses
 strictly."""
 
+import calendar
 import contextlib
 import errno
+import functools
 import os
 import re
 import select
@@ -21,6 +23,7 @@ SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
 CANNOT_LISTEN = 1
 PATIENCE = 60
 LONGEST_CONNECTION = 180
+MOST_WRONG_SECONDS = 3
 MOST_UNREAD = 1 << 24
 GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
 STATUS_LINE = re.compile(rb"HTTP/1\.1 (\d{3}) [\t \x21-\x7e]*")
@@ -55,11 +58,26 @@ class Reset(BadResponse):
     """The server may leave input unread after a response that closes, and only then may a reset follow."""
 
 
+DATED = re.compile(rb"\r\ndate:[\t ]*([^\r]*?)[\t ]*\r", re.I)
+
+
 def is_date(value):
     try:
         return datetime.strptime(value, DATE).strftime(DATE) == value
     except ValueError:
         return False
+
+
+@functools.lru_cache(maxsize=16)
+def seconds_of(date):
+    return calendar.timegm(time.strptime(date, DATE))
+
+
+def check_date(date, since, until):
+    """Refuses the Date of a reply that was made between the two times, unless it says so, give or take `MOST_WRONG_SECONDS`."""
+    if not since - MOST_WRONG_SECONDS <= seconds_of(date) <= until + MOST_WRONG_SECONDS:
+        came = time.strftime(DATE, time.gmtime(until))
+        raise BadResponse("dated {}, but it was made in the last {:.1f} s before {}".format(date, until - since, came))
 
 
 def first_response(written, method):
@@ -105,6 +123,7 @@ class Connection:
         self.received = bytearray()
         self.deadline = time.monotonic() + LONGEST_CONNECTION
         self.was_reset = False
+        self.opened, self.date = time.time(), None
 
     def __enter__(self):
         return self
@@ -120,6 +139,10 @@ class Connection:
         while True:
             found = first_response(self.received, method)
             if found:
+                dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n") + 2)
+                if dated:
+                    self.date = dated[1].decode()
+                    check_date(self.date, self.opened, time.time())
                 del self.received[: found[1]]
                 return found[0]
             if len(self.received) > MOST_UNREAD or time.monotonic() > self.deadline:
@@ -189,8 +212,9 @@ class Connection:
 
 
 class Server:
-    def __init__(self, program=SERVER, **settings):
+    def __init__(self, program=SERVER, port=None, **settings):
         self.program = program
+        self.wanted_port = port
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
         self.environment.update({"RILL_" + name: str(value) for name, value in settings.items()})
         for _ in range(5):
@@ -199,9 +223,12 @@ class Server:
         raise RuntimeError("the server can't listen, status {}".format(CANNOT_LISTEN))
 
     def starts(self):
-        """Starts the server on a port that was free, which another process may take first."""
-        with socket.create_server(("127.0.0.1", 0)) as probe:
-            self.port = probe.getsockname()[1]
+        """Starts the server on the port that was asked for, or on one that was free, which another process may take first."""
+        if self.wanted_port:
+            self.port = self.wanted_port
+        else:
+            with socket.create_server(("127.0.0.1", 0)) as probe:
+                self.port = probe.getsockname()[1]
         self.process = subprocess.Popen([self.program], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + PATIENCE
         try:
@@ -236,6 +263,10 @@ class Server:
             return any(os.readlink(file) in listening for file in Path("/proc", str(self.process.pid), "fd").iterdir())
         except (FileNotFoundError, PermissionError):
             return False
+
+    def sockets(self):
+        """How many sockets the server has, with the one that listens."""
+        return sum(os.readlink(file).startswith("socket:") for file in Path("/proc", str(self.process.pid), "fd").iterdir())
 
     def waiting_sockets(self):
         """The descriptors of the server's sockets whose calls wait."""
