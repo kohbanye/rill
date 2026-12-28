@@ -24,6 +24,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from client import PATIENCE, ROOT, CleansUp, Server, is_date, uninterrupted
 
@@ -35,6 +36,7 @@ LARGEST_BODY = 2 << 20
 KILLS = 7
 AS_ROOT = "--as-root"
 THROWAWAY = "--on-a-throwaway-machine"
+REFUSAL = "{} changes the machine with sudo. Outside CI it needs {} too.".format(AS_ROOT, THROWAWAY)
 WRONG_SETTING = 2
 SYSTEM = Path("/run/systemd/system")
 INSTALLED = Path("/usr/local/bin")
@@ -177,8 +179,14 @@ class BehindNginx(CleansUp):
         self.assertEqual(self.ask()[0], 502)
 
 
+def may_be_root():
+    return AS_ROOT in sys.argv and (THROWAWAY in sys.argv or os.environ.get("GITHUB_ACTIONS") == "true")
+
+
 def sudo(*command, **options):
     """In a session of its own, so that Ctrl-C reaches only the test, which waits for the command and then cleans up."""
+    if not may_be_root():
+        raise PermissionError(REFUSAL)
     with uninterrupted():
         return subprocess.run(
             ["sudo", "-n", *map(str, command)],
@@ -186,7 +194,7 @@ def sudo(*command, **options):
         ).stdout
 
 
-@unittest.skipUnless(AS_ROOT in sys.argv, "needs " + AS_ROOT)
+@unittest.skipUnless(may_be_root(), "needs " + AS_ROOT)
 class UnderSystemd(CleansUp):
     def setUp(self):
         self.name = "rill-test-" + secrets.token_hex(4)
@@ -295,23 +303,25 @@ class UnderSystemd(CleansUp):
         )
 
 
-def is_refused(arguments, environment):
-    return AS_ROOT in arguments and THROWAWAY not in arguments and environment.get("GITHUB_ACTIONS") != "true"
-
-
 class Refuses(unittest.TestCase):
-    def test_to_be_root_outside_ci(self):
-        in_ci = {"GITHUB_ACTIONS": "true"}
-        self.assertTrue(is_refused([AS_ROOT], {}))
-        self.assertTrue(is_refused([AS_ROOT], {"GITHUB_ACTIONS": "false"}))
-        self.assertFalse(is_refused([AS_ROOT], in_ci))
-        self.assertFalse(is_refused([AS_ROOT, THROWAWAY], {}))
-        self.assertFalse(is_refused([], {}))
+    def test_sudo_outside_ci(self):
+        in_ci, elsewhere = {"GITHUB_ACTIONS": "true"}, {"GITHUB_ACTIONS": ""}
+        for arguments, environment, may in (
+            ([AS_ROOT], elsewhere, False), ([THROWAWAY], elsewhere, False), ([], in_ci, False),
+            ([AS_ROOT], in_ci, True), ([AS_ROOT, THROWAWAY], elsewhere, True),
+        ):
+            with self.subTest(arguments=arguments, environment=environment), mock.patch.object(sys, "argv", arguments), \
+                    mock.patch.dict(os.environ, environment), mock.patch.object(subprocess, "run") as run:
+                if may:
+                    sudo("true")
+                else:
+                    self.assertRaises(PermissionError, sudo, "true")
+                self.assertEqual(run.called, may)
 
 
 if __name__ == "__main__":
-    if is_refused(sys.argv, os.environ):
-        sys.exit("{} changes the machine with sudo. Outside CI it needs {} too.".format(AS_ROOT, THROWAWAY))
+    if AS_ROOT in sys.argv and not may_be_root():
+        sys.exit(REFUSAL)
     for number in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) != signal.SIG_IGN:
             signal.signal(number, signal.default_int_handler)
