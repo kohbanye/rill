@@ -9,6 +9,8 @@ use rill_db::transaction::{Isolation, begin, commit, has_begun};
 use rill_server::{Config, Link, Question, Told, run_asking};
 use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
+use rill_web::between::{beside_with, no_wish};
+use rill_web::channel::{Channel, Wish, Word as Said};
 use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
 
@@ -471,6 +473,212 @@ pub async fn does_alike(start: Start<Several>) -> Replied<Several>
     })
 }
 
+/// Commits with each number as the limit, and sends it. Gives how many the channel took.
+#[derive(Drop)]
+pub struct Produces;
+
+impl Policy for Produces {
+    type Input = Vec<u32>;
+    type Question = Result<Question, Wish<u32>>;
+    type Told = Result<Told, Said<u32>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_commit_or_wish };
+}
+
+pub async fn produces(start: Start<Produces>) -> Replied<Produces>
+    canceled { ⊤ }
+{
+    let (numbers, mut talk) = start.begin();
+    let mut taken = 0;
+    for number in numbers {
+        let _ = talk.ask(Ok(commit_of(number))).await;
+        if let Err(Said::Done) = talk.ask(Err(Wish::Send(number))).await {
+            if taken < 1000 {
+                taken += 1;
+            }
+        }
+    }
+    talk.reply(taken)
+}
+
+#[partial]
+fn give_up_wish(talk: &mut Talk<Produces>, wish: Wish<u32>)
+    requires { talk.old.0.1 ≡ None }
+{
+    let _ = poll_once(talk.ask(Err(wish)));
+}
+
+/// Sends a number and doesn't wait until it is sent.
+#[partial]
+pub async fn sends_and_gives_up(start: Start<Produces>) -> Replied<Produces>
+    canceled { ⊤ }
+{
+    let (_, mut talk) = start.begin();
+    give_up_wish(&mut talk, Wish::Send(5));
+    loop {
+        pending::<()>().await;
+    }
+}
+
+/// Receives until nothing more comes, or it has as many as its input says, and commits with 9 as the limit after each.
+#[derive(Drop)]
+pub struct Consumes;
+
+impl Policy for Consumes {
+    type Input = usize;
+    type Question = Result<Question, Wish<u32>>;
+    type Told = Result<Told, Said<u32>>;
+    type Output = Vec<u32>;
+
+    ghost asks = { specs.asks_commit_or_wish };
+}
+
+#[partial]
+pub async fn consumes(start: Start<Consumes>) -> Replied<Consumes>
+    canceled { ⊤ }
+{
+    let (most, mut talk) = start.begin();
+    let mut items = Vec::new();
+    loop {
+        if items.len() >= most {
+            break;
+        }
+        let Err(Said::Item(item)) = talk.ask(Err(Wish::Receive)).await else {
+            break;
+        };
+        items.push(item);
+        let _ = talk.ask(Ok(commit_of(9))).await;
+    }
+    talk.reply(items)
+}
+
+/// Sends to itself and receives it, as often as its input says, and commits with 9 as the limit then.
+#[derive(Drop)]
+pub struct Mutters;
+
+impl Policy for Mutters {
+    type Input = u32;
+    type Question = Result<Question, Wish<u32>>;
+    type Told = Result<Told, Said<u32>>;
+    type Output = ();
+
+    ghost asks = { specs.asks_commit_or_wish };
+}
+
+pub async fn mutters(start: Start<Mutters>) -> Replied<Mutters>
+    canceled { ⊤ }
+{
+    let (times, mut talk) = start.begin();
+    for time in 0..times {
+        let _ = talk.ask(Err(Wish::Send(time))).await;
+        let _ = talk.ask(Err(Wish::Receive)).await;
+    }
+    let _ = talk.ask(Ok(commit_of(9))).await;
+    talk.reply(())
+}
+
+fn first_three() -> Vec<u32> {
+    let mut numbers = Vec::new();
+    numbers.push(1);
+    numbers.push(2);
+    numbers.push(3);
+    numbers
+}
+
+fn yes_or_no(is_so: bool) -> Vec<u8> {
+    if is_so { b"1".to_vec() } else { b"0".to_vec() }
+}
+
+/// @req REQ-RT-007, REQ-RT-009, REQ-RT-012
+#[partial]
+pub async fn pipes(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| produces(start)), first_three());
+    let second = task(part(|start| consumes(start)), 9);
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((3, items)) if items.as_slice() == [1, 2, 3])))
+}
+
+/// @req REQ-RT-007
+#[partial]
+pub async fn stops_early(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| produces(start)), first_three());
+    let second = task(part(|start| consumes(start)), 1);
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((_, items)) if items.as_slice() == [1])))
+}
+
+/// Whatever is sent comes back, in both orders of the tasks.
+/// @req REQ-RT-007
+#[partial]
+pub async fn sends_too_late(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| produces(start)), first_three());
+    let second = task(part(|start| consumes(start)), 0);
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    let first = task(part(|start| consumes(start)), 0);
+    let second = task(part(|start| produces(start)), first_three());
+    let other = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((0, _))) && matches!(other, Ok((_, 0)))))
+}
+
+/// What was given up is sent once all the same.
+/// @req REQ-RT-007, REQ-RT-008
+#[partial]
+pub async fn gives_up_a_wish(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| sends_and_gives_up(start)), Vec::new());
+    let second = task(part(|start| consumes(start)), 9);
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// @req REQ-RT-007
+#[partial]
+pub async fn waits_for_each_other(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| consumes(start)), 9);
+    let second = task(part(|start| consumes(start)), 9);
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// @req REQ-RT-007
+#[partial]
+pub async fn beside_one_without_wish(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| produces(start)), first_three());
+    let second = task(part(|start| no_wish(start)), task(part(|start| commits_twice(start)), 7));
+    let given = beside_with(&mut talk, Channel::new(3), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((2, 7)))))
+}
+
+/// @req REQ-RT-005, REQ-RT-007
+#[partial]
+pub async fn asks_beside_one_that_mutters(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| mutters(start)), 20);
+    let second = task(part(|start| no_wish(start)), task(part(|start| commits_twice(start)), 7));
+    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    talk.reply(yes_or_no(given.is_ok()))
+}
+
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
@@ -534,6 +742,62 @@ pub fn consult_alike(database: &mut Database) -> Option<Reply>
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| does_alike(start))), End));
     consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_pipes(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| pipes(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_stops_early(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| stops_early(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_sends_too_late(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| sends_too_late(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_gives_up_a_wish(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| gives_up_a_wish(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_waits_for_each_other(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| waits_for_each_other(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_beside_one_without_wish(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| beside_one_without_wish(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_asks_beside_one_that_mutters(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| asks_beside_one_that_mutters(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
 }
 
 /// Also says of each part whether it was dropped.
@@ -718,6 +982,88 @@ fn gives_each_part_its_own_answer_to_the_same_question()
     let reply = consult_alike(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [1, 1]);
+}
+
+/// @req REQ-RT-007, REQ-RT-009, REQ-RT-012
+#[test]
+#[partial]
+fn pipes_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_pipes(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 9, 2, 9, 3, 9]);
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn stops_early_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_stops_early(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn sends_too_late_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_sends_too_late(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+}
+
+/// @req REQ-RT-007, REQ-RT-008
+#[test]
+#[partial]
+fn gives_up_a_wish_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_gives_up_a_wish(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [9]);
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn waits_for_each_other_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_waits_for_each_other(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(database.asked.is_empty());
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn beside_one_without_wish_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_beside_one_without_wish(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 7, 2, 7, 3]);
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn asks_beside_one_that_mutters_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_asks_beside_one_that_mutters(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [7, 7, 9]);
 }
 
 /// @req REQ-RT-011
