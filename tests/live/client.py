@@ -212,8 +212,9 @@ class Connection:
 
 
 class Server:
-    def __init__(self, program=SERVER, **settings):
+    def __init__(self, program=SERVER, port=None, **settings):
         self.program = program
+        self.wanted_port = port
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
         self.environment.update({"RILL_" + name: str(value) for name, value in settings.items()})
         for _ in range(5):
@@ -222,9 +223,12 @@ class Server:
         raise RuntimeError("the server can't listen, status {}".format(CANNOT_LISTEN))
 
     def starts(self):
-        """Starts the server on a port that was free, which another process may take first."""
-        with socket.create_server(("127.0.0.1", 0)) as probe:
-            self.port = probe.getsockname()[1]
+        """Starts the server on the port that was asked for, or on one that was free, which another process may take first."""
+        if self.wanted_port:
+            self.port = self.wanted_port
+        else:
+            with socket.create_server(("127.0.0.1", 0)) as probe:
+                self.port = probe.getsockname()[1]
         self.process = subprocess.Popen([self.program], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + PATIENCE
         try:
@@ -259,6 +263,10 @@ class Server:
             return any(os.readlink(file) in listening for file in Path("/proc", str(self.process.pid), "fd").iterdir())
         except (FileNotFoundError, PermissionError):
             return False
+
+    def sockets(self):
+        """How many sockets the server has, with the one that listens."""
+        return sum(os.readlink(file).startswith("socket:") for file in Path("/proc", str(self.process.pid), "fd").iterdir())
 
     def waiting_sockets(self):
         """The descriptors of the server's sockets whose calls wait."""
