@@ -68,4 +68,4 @@ There has been no release yet.
 - `release.yml` is written to build without caches, because Rattle lists stale caches as a known hole. For a pushed tag it attests how the executables of `examples/` were built, and drafts a release with them, their SHA-256, the build's log, their axioms and the commits that built them. A person publishes the draft. See [releasing.md](releasing.md).
 - [deployment.md](deployment.md) says how to check an executable against that evidence. This can't be tried before the first release.
 - CI's cache is written only by builds on `main`.
-- Rattle is pinned in `third_party/rattle`. [rattle-issues.md](rattle-issues.md) lists its known issues with what each means for Rill. None of those risks has been accepted yet (REQ-REL-001).
+- Rattle is pinned in `third_party/rattle`. [rattle-issues.md](rattle-issues.md) lists its known issues with what each means for Rill. None of those risks has been accepted yet (REQ-REL-001). [updating-rattle.md](updating-rattle.md) says how its fixes are taken in (REQ-REL-002).
