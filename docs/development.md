@@ -156,7 +156,7 @@ An open goal of a contract counts as evidence that the contract refuses the vers
   - `lemma`, the name of a proof that rules it out, such as `packages/server/proofs/Undated.antt, refuses-an-undated-reply`. `policy.py` checks that a build proves it. Prefer this.
   - Values that the error prints, with which a goal fails. Someone has to have read that the program can really come to them, as a tactic also prints impossible ones if it misses a fact.
   - An error of the compiler that is about what the sentence says.
-- `uncounted`: that nothing shows it so far. The version is tried all the same, but `trace.py` doesn't count it for its requirement, and lists it. Say it too where a goal of a contract is open, if the program does the same as before, such as one that leaves out a step for ghost state.
+- `uncounted`: that nothing shows it so far. The version is tried all the same, but `trace.py` doesn't count it for its requirement, and lists it. Say it too where a goal of a contract is open, if the program does the same as before, such as one that leaves out a step for ghost state, or if the goal is about something else than the entry says.
 
 Leaving out the hand-written proof as well shows nothing by itself: the goal can stay open for the right version too.
 

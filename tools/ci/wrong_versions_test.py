@@ -224,7 +224,8 @@ class Label(unittest.TestCase):
         for refusal in (self.of_contract, *of_contracts, both, self.in_proof + "\n" + self.of_contract, self.in_source + "\n" + self.of_contract):
             self.assertIsNone(self.flaw(refusal))
             self.assertIsNone(self.flaw(refusal, uncounted=True))
-            for label in ({"case": "A case."}, {"lemma": self.lemma}):
+            self.assertIsNone(self.flaw(refusal, case="A case.", lemma=self.lemma))
+            for label in ({"case": "A case."}, {"lemma": self.lemma}, {"uncounted": True, "case": "A case.", "lemma": self.lemma}):
                 self.assertIsNotNone(self.flaw(refusal, **label))
 
     def test_holds_a_case_that_can_be_seen(self):

@@ -511,11 +511,20 @@ def in_figures(text):
     return "$<{}>".format(text.encode().hex())
 
 
+def is_left_to_bazel(folder):
+    """Whether `bazel build //...` looks into this folder of the repository."""
+    ignored = ROOT / ".bazelignore"
+    lines = ignored.read_text(encoding="utf-8").split() if ignored.is_file() else []
+    return not any((folder + "/").startswith(line.rstrip("/") + "/") for line in lines)
+
+
 def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
     module = re.fullmatch(r"((?:packages|examples|tests)(?:/\w+)+)/(proofs|lemmas)/(\w+)\.antt", path)
-    if not module or any(module[1] in POLICY[left_out] for left_out in ("left_out_allowed", "unproved_allowed")) or not (ROOT / path).is_file():
+    if not module or not (ROOT / path).is_file() or not is_left_to_bazel(module[1]):
+        return False
+    if any(module[1] in POLICY[left_out] for left_out in ("left_out_allowed", "unproved_allowed")):
         return False
     build_files = [ROOT / module[1] / name for name in BUILD_FILES if (ROOT / module[1] / name).is_file()]
     if not any(crates_of(build_file, tested=False) for build_file in build_files if not is_ignored(build_file)):
@@ -527,7 +536,7 @@ def is_stated(lemma, requirement="REQ-VER-008"):
     if ROOT / path != parent and not (parent.is_file() and re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M)):
         return False
     cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*{}\b".format(requirement), (ROOT / path).read_text(encoding="utf-8"))
-    return bool(cites and re.search(r"^(?:pub )?{}\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
+    return bool(cites and re.search(r"^(?:(?: {{2}})?pub )?{}(?: \{{\w+\}})?\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
 
 
 def says_always(code, place):
