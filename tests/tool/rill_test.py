@@ -1063,7 +1063,7 @@ class NewApplicationTest(unittest.TestCase):
                 self.assertTrue(self.script.run(steps, Path(".")))
         commands = [call.args[0][-1] for call in started.call_args_list]
         lines = [line.strip() for command in commands for line in command.splitlines()]
-        self.assertEqual([line for line in lines if "rill verify" in line and "echo" not in line], ["rill/tools/rill verify"])
+        self.assertEqual([line for line in lines if "rill verify" in re.sub('"[^"]*"', "", line)], ["rill/tools/rill verify"])
         self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
 
     def test_it_refuses_what_it_does_not_know(self):
@@ -1091,6 +1091,14 @@ class NewApplicationTest(unittest.TestCase):
             with mock.patch.dict(os.environ, GITHUB_WORKSPACE=str(ROOT)):
                 step = self.script.Step("compare", "", {}, '[ "$GITHUB_WORKSPACE" = "$(pwd -P)" ]')
                 self.assertTrue(self.script.run([step], Path(folder)))
+
+    def test_it_refuses_a_script_that_sets_the_environment_of_later_steps(self):
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()):
+            script = Path(folder, "script")
+            for name in ("GITHUB_ENV", "GITHUB_PATH"):
+                script.write_text('echo A=b >> "${}"\n'.format(name))
+                with self.subTest(name), self.assertRaisesRegex(self.script.Unknown, "the step `set`"):
+                    self.script.run([self.script.Step("set", "", {}, "bash script")], Path(folder))
 
     def test_it_runs_on_a_runner_only(self):
         environment = {name: value for name, value in os.environ.items() if name != "GITHUB_ACTIONS"}

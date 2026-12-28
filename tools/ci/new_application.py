@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import namedtuple
 from pathlib import Path
 
@@ -108,8 +109,12 @@ def run(steps, folder):
     for step in steps:
         if has_failed if step.condition == FAILED else not has_failed and CONDITIONS[step.condition]:
             print("::group::{}".format(step.name), flush=True)
-            environment = dict(os.environ, GITHUB_WORKSPACE=str(folder.resolve()), **step.environment)
-            done = subprocess.run(["bash", "-e", "-c", step.command], cwd=folder, env=environment)
+            with tempfile.NamedTemporaryFile() as for_later:
+                files = dict.fromkeys(("GITHUB_ENV", "GITHUB_PATH"), for_later.name)
+                environment = dict(os.environ, GITHUB_WORKSPACE=str(folder.resolve()), **files, **step.environment)
+                done = subprocess.run(["bash", "-e", "-c", step.command], cwd=folder, env=environment)
+                if Path(for_later.name).stat().st_size:
+                    raise Unknown("the step `{}`, which sets what later steps have in their environment".format(step.name))
             print("::endgroup::", flush=True)
             if done.returncode:
                 print("::error::The step `{}` failed with status {}".format(step.name, done.returncode), flush=True)
