@@ -1,4 +1,4 @@
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Prim.Native.String use String
 pub from Rattle.std.specs.System.Io use Own, all_calls
 from Rattle.std.specs.System.Io use Exchange
@@ -18,8 +18,10 @@ pub from Rattle.std.specs.System.Time use answer as clock_answer
 from Rattle.std.specs.System.Fs.Control use clock
 from Rattle.std.specs.System.Linux use Appends
 from Rattle.rill_http.specs.Connection use
-  BodyLimits, PlacedReplies, Replies, Reply, Request, anywhere, default_body_limits, default_limits, refuse
+  BodyLimits, PlacedReplies, Replies, Reply, Request, dated_reply, default_body_limits, default_limits, is_framed, refuse
+from Rattle.rill_http.specs.Date use Time, date_bound, is_among
 from Rattle.rill_http.specs.Refusing use timed_out
+from Rattle.rill_http.specs.Turns use Spans
 
 abbrev pub same : List ℕ → List ℕ → Bool
 same [] [] = true
@@ -50,6 +52,9 @@ on name file call = is_named name call.request.name && eqb (first call.request.a
 abbrev pub ReadsClock : (before after : List Exchange) → Type 0
 ReadsClock = Appends (clock true)
 
+abbrev pub ReadsWallClock : (before after : List Exchange) → Type 0
+ReadsWallClock = Appends (clock false)
+
 -- What a server says of the clock, with the error that the call gave.
 abbrev pub as_answer : Exchange → Option ℕ → Result ℕ ℕ
 as_answer _ (Some now) = Ok now
@@ -57,6 +62,21 @@ as_answer call None = Err (elim call.result [ pos _ ↦ 0 | negsuc errno ↦ suc
 
 abbrev pub reads_clock : Exchange → Bool
 reads_clock call = is_named "clock_gettime" call.request.name && same call.request.arguments [ 1 ]
+
+-- The system's real-time clock, which `CLOCK_REALTIME` names.
+abbrev pub reads_wall_clock : Exchange → Bool
+reads_wall_clock call = is_named "clock_gettime" call.request.name && same call.request.arguments [ 0 ]
+
+-- @req REQ-HTTP-020
+-- The seconds since 1970 that the clock gave, if they are of the years to 9999. Its earliest time is 2 ^ 63 seconds before 1970.
+abbrev pub wall_time : Exchange → Time
+wall_time call =
+  elim (clock_answer call) [
+    Ok now ↦
+      let seconds = now / 10 ^ 9 in
+      cond (leb (2 ^ 63) seconds && ltb (seconds - 2 ^ 63) date_bound) (Some (seconds - 2 ^ 63)) None
+  | Err _ ↦ None
+  ]
 
 -- A number below 2 ^ 32 as a 64-bit field.
 abbrev pub long : ℕ → Bytes
@@ -150,18 +170,38 @@ no_tasks = record { waits_at = λ _. None; may_arm_at = λ _ _ _. false; questio
 -- What a server does: it takes requests up to the limits of `config`, and answers each request of the connection opened
 -- at call `connection` with a reply that `replies` allows. `asks` says whether the application may use the database of `config`
 -- in between.
+-- One reading of the real-time clock, and how much of a connection's input the server had when it read the clock again, or has now.
+pub record Reading : Type 0 where
+  pub time : Time
+  pub seen : ℕ
+
+-- The readings but for those after which the server read the clock again before it had `count` bytes.
+abbrev pub times_with : (count : ℕ) → List Reading → List Time
+times_with _ [] = []
+times_with count (reading ∷ earlier) = cond (leb count reading.seen) (reading.time ∷ times_with count earlier) (times_with count earlier)
+
 pub record Service : Type 1 where
   pub config : Config
-  pub replies : (connection : ℕ) → PlacedReplies
+  -- `readings` is what the real-time clock said while the connection was open.
+  pub replies : (connection : ℕ) → (input : Bytes) → (readings : List Reading) → PlacedReplies
   pub asks : Bool
   -- What there is to do now for the requests that wait for the database.
   pub tasks : Tasks
 
+-- @req REQ-HTTP-020
+-- The replies that `allowed` says, each with the date of a reading no older than the last one before the server had read the whole
+-- request. `Accounted` tells which one it is.
+abbrev pub dated_by : Config → Replies → (input : Bytes) → (readings : List Reading) → PlacedReplies
+dated_by config allowed input readings start request reply =
+  (given : Reply) × (time : Time) × (end : ℕ) × allowed request given × (is_framed given ≡ true)
+    × Spans config.limits config.body_limits input start request end × is_among time (times_with end readings)
+    × (reply ≡ dated_reply time given)
+
 -- A service whose replies do not depend on where a request comes from, and that answers each at once.
 abbrev pub service_of : Config → Replies → Service
-service_of config replies = record { config = config; replies = λ _. anywhere replies; asks = true; tasks = no_tasks }
+service_of config replies = record { config = config; replies = λ _. dated_by config replies; asks = true; tasks = no_tasks }
 
--- The application gives just the reply that `respond` says.
+-- The application gives just the reply that `respond` says. It is sent with a date.
 abbrev pub only : (Request → Reply) → Replies
 only respond request reply = reply ≡ respond request
 
@@ -169,5 +209,5 @@ abbrev pub by_default : Replies → Service
 by_default = service_of default_config
 
 -- @req REQ-HTTP-024
-abbrev pub timeout_answer : Bytes
-timeout_answer = refuse timed_out
+abbrev pub timeout_answer : Time → Bytes
+timeout_answer time = refuse time timed_out

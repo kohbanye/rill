@@ -1,3 +1,11 @@
+use core::marker::Model;
+
+use crate::accept::is_named;
+use crate::machine::Field;
+use crate::response::{ResponseHead, owned};
+
+ghost { from Rattle.rill_spec.specs.Bytes use decimal_from };
+
 fn is_leap(year: u64) -> bool
     ensures { result ≡ specs.is_leap year }
 {
@@ -175,6 +183,211 @@ pub fn imf_fixdate(seconds: u64) -> Option<Vec<u8>>
     Some(out)
 }
 
+/// One reading of a clock that tells the time of day, and how a `Date` writes it. Made once, it dates many responses.
+/// @req REQ-HTTP-020
+#[derive(Drop)]
+pub struct Moment {
+    seconds: Option<u64>,
+    written: Option<Vec<u8>>,
+    ghost right: { written ≡ specs.date_at seconds },
+}
+
+impl Model for Moment {
+    ghost Value = { specs.Time };
+    ghost Moment = { λ seconds _. seconds };
+}
+
+impl Moment {
+    /// `seconds` are those since 1970 in UTC, or `None` if the clock can't be read.
+    /// @req REQ-HTTP-020
+    pub fn new(seconds: Option<u64>) -> Moment
+        ensures { result ≡ seconds }
+    {
+        let written = match seconds {
+            None => None,
+            Some(seconds) => imf_fixdate(seconds),
+        };
+        Moment { seconds, written }
+    }
+
+    /// What a server without a clock knows.
+    /// @req REQ-HTTP-020
+    pub fn unknown() -> Moment
+        ensures { result ≡ None }
+    {
+        Moment { seconds: None, written: None }
+    }
+
+    fn date(&self) -> &Option<Vec<u8>>
+        ensures { result.now ≡ specs.date_at self.now }
+    {
+        &self.written
+    }
+}
+
+fn with_digit(number: u64, text: &[u8], at: usize) -> u64
+    requires { number < 2 ^ 32 }
+    ensures { result ≡ decimal_from number (take 1 (drop at text.now)) }
+    ensures bound { result ≤ number * 10 + 207 }
+{
+    match text.get(at) {
+        None => number,
+        Some(digit) => number * 10 + digit.saturating_sub(48) as u64,
+    }
+}
+
+fn two_digits_at(text: &[u8], at: usize) -> u64
+    requires { at < 2 ^ 32 }
+    ensures { result ≡ specs.number_at at 2 text.now }
+    ensures bound { result ≤ 2277 }
+{
+    with_digit(with_digit(0, text, at), text, at + 1)
+}
+
+fn four_digits_at(text: &[u8], at: usize) -> u64
+    requires { at < 2 ^ 32 }
+    ensures { result ≡ specs.number_at at 4 text.now }
+    ensures bound { result ≤ 229977 }
+{
+    let first = with_digit(0, text, at);
+    let second = with_digit(first, text, at + 1);
+    let third = with_digit(second, text, at + 2);
+    with_digit(third, text, at + 3)
+}
+
+fn month_named(name: &[u8]) -> u64
+    ensures { result ≡ specs.index_of name.now specs.month_names }
+    ensures bound { result ≤ 12 }
+{
+    if name == b"Jan" {
+        0
+    } else if name == b"Feb" {
+        1
+    } else if name == b"Mar" {
+        2
+    } else if name == b"Apr" {
+        3
+    } else if name == b"May" {
+        4
+    } else if name == b"Jun" {
+        5
+    } else if name == b"Jul" {
+        6
+    } else if name == b"Aug" {
+        7
+    } else if name == b"Sep" {
+        8
+    } else if name == b"Oct" {
+        9
+    } else if name == b"Nov" {
+        10
+    } else if name == b"Dec" {
+        11
+    } else {
+        12
+    }
+}
+
+fn days_before(month: u64, year: u64) -> u64
+    requires { month ≤ 12 }
+    ensures { result ≡ specs.sum (take month (specs.month_lengths year)) }
+    ensures bound { result ≤ 366 }
+{
+    let february = if is_leap(year) { 29 } else { 28 };
+    match month {
+        0 => 0,
+        1 => 31,
+        2 => 31 + february,
+        3 => 62 + february,
+        4 => 92 + february,
+        5 => 123 + february,
+        6 => 153 + february,
+        7 => 184 + february,
+        8 => 215 + february,
+        9 => 245 + february,
+        10 => 276 + february,
+        11 => 306 + february,
+        _ => 337 + february,
+    }
+}
+
+fn days_since_1970(year: u64) -> u64
+    requires { year ≤ 229977 }
+    ensures { result ≡ specs.days_in_years (year - 1970) 1970 }
+    ensures bound { result ≤ 366 * 229977 }
+{
+    let mut days: u64 = 0;
+    let mut current: u64 = 1970;
+    while current < year {
+        days += days_in_year(current);
+        current += 1;
+    }
+    days
+}
+
+fn slice_at(text: &[u8], at: usize, count: usize) -> &[u8]
+    ensures { result.now ≡ take count (drop at text.now) }
+{
+    if text.len() <= at {
+        return b"";
+    }
+    let rest = &text[at..];
+    if rest.len() <= count { rest } else { &rest[..count] }
+}
+
+fn seconds_in(date: &[u8]) -> u64
+    ensures { result ≡ specs.seconds_in date.now }
+{
+    let year = four_digits_at(date, 12);
+    let month = month_named(slice_at(date, 8, 3));
+    let days = days_since_1970(year) + days_before(month, year) + two_digits_at(date, 5).saturating_sub(1);
+    days * 86400 + two_digits_at(date, 17) * 3600 + two_digits_at(date, 20) * 60 + two_digits_at(date, 23)
+}
+
+fn is_fixdate(value: &[u8]) -> bool
+    ensures { result ≡ specs.is_fixdate value.now }
+{
+    if 9999 < four_digits_at(value, 12) {
+        return false;
+    }
+    match imf_fixdate(seconds_in(value)) {
+        None => false,
+        Some(written) => written.as_slice() == value,
+    }
+}
+
+fn has_right_date(fields: &[Field]) -> bool
+    ensures { result ≡ specs.has_right_date fields.now }
+{
+    for field in fields {
+        if is_named(field.name.as_slice(), b"date") {
+            return is_fixdate(field.value.as_slice());
+        }
+    }
+    false
+}
+
+/// The head as it is sent. A `Date` that is one stays, and any other makes way for that of `moment`.
+/// @req REQ-HTTP-020
+pub fn dated(moment: &Moment, head: ResponseHead) -> ResponseHead
+    ensures { result ≡ specs.dated moment.now head }
+{
+    if has_right_date(head.fields.as_slice()) {
+        return head;
+    }
+    let ResponseHead { status, reason, fields } = head;
+    let mut kept = Vec::new();
+    if let Some(date) = moment.date() {
+        kept.push(Field { name: owned(b"Date"), value: owned(date.as_slice()) });
+    }
+    for field in fields {
+        if !is_named(field.name.as_slice(), b"date") {
+            kept.push(field);
+        }
+    }
+    ResponseHead { status, reason, fields: kept }
+}
+
 #[test]
 fn writes_imf_fixdates()
     panics_only_if { ⊤ }
@@ -192,4 +405,44 @@ fn writes_imf_fixdates()
         Some(date) => assert!(date.as_slice() == b"Fri, 31 Dec 9999 23:59:59 GMT"),
     }
     assert!(imf_fixdate(253402300800).is_none());
+}
+
+#[cfg(test)]
+fn head_with(name: &[u8], value: &[u8]) -> ResponseHead
+    requires { specs.is_response_head (specs.response_head 200 [] [ record { name = name.now; value = value.now } ]) ≡ true }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(name), value: owned(value) });
+    ResponseHead { status: 200, reason: Vec::new(), fields }
+}
+
+/// @req REQ-HTTP-020
+#[test]
+fn tells_a_date_from_what_is_none()
+    panics_only_if { ⊤ }
+{
+    assert!(is_fixdate(b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    assert!(is_fixdate(b"Tue, 29 Feb 2000 00:00:00 GMT"));
+    assert!(!is_fixdate(b"Mon, 06 Nov 1994 08:49:37 GMT"));
+    assert!(!is_fixdate(b"Wed, 29 Feb 2100 00:00:00 GMT"));
+    assert!(!is_fixdate(b"Sat, 31 Dec 2016 23:59:60 GMT"));
+    assert!(!is_fixdate(b"Sunday, 06-Nov-94 08:49:37 GMT"));
+    assert!(!is_fixdate(b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"));
+    assert!(!is_fixdate(b""));
+}
+
+/// @req REQ-HTTP-020
+#[test]
+fn gives_each_head_one_date()
+    panics_only_if { ⊤ }
+{
+    let now = Moment::new(Some(784111777));
+    let head = dated(&now, head_with(b"Vary", b"Accept"));
+    assert!(head.fields.len() == 2 && head.fields[0].value.as_slice() == b"Sun, 06 Nov 1994 08:49:37 GMT");
+    let head = dated(&now, head_with(b"date", b"yesterday"));
+    assert!(head.fields.len() == 1 && head.fields[0].value.as_slice() == b"Sun, 06 Nov 1994 08:49:37 GMT");
+    let head = dated(&now, head_with(b"Date", b"Tue, 29 Feb 2000 00:00:00 GMT"));
+    assert!(head.fields.len() == 1 && head.fields[0].value.as_slice() == b"Tue, 29 Feb 2000 00:00:00 GMT");
+    assert!(dated(&Moment::unknown(), head_with(b"Vary", b"Accept")).fields.len() == 1);
+    assert!(dated(&Moment::unknown(), head_with(b"Date", b"yesterday")).fields.len() == 0);
 }

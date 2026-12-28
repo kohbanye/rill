@@ -83,6 +83,8 @@ def first_response(written, method):
     if b"date" in named and not is_date(named[b"date"][0].decode()):
         raise BadResponse("malformed Date {!r}".format(lines))
     status, size, stated = int(status[1]), end + 4, named.get(b"content-length", [None])[0]
+    if (b"date" in named) != (status != 100):
+        raise BadResponse("a Date that is missing, or on an interim response {!r}".format(lines))
     is_empty = status in (100, 204)
     if status not in (100, 200, 204) and not 400 <= status <= 599:
         raise BadResponse("unexpected status {}".format(status))
