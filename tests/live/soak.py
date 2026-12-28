@@ -6,11 +6,10 @@ The load comes in rounds. After each one all clients leave, and the server is co
 not depend on the machine. It is one client process beside the server, so this says nothing of thousands of clients or of a
 network.
 
-@req REQ-REL-003
+@req REQ-REL-003, REQ-HTTP-020
 """
 
 import argparse
-import calendar
 import contextlib
 import json
 import math
@@ -25,7 +24,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from client import DATE, PATIENCE, ROOT, BadResponse, Response, Server
+from client import PATIENCE, ROOT, BadResponse, Response, Server, check_date
 from postgres import Postgres
 
 ROUND_SECONDS = 10
@@ -43,7 +42,6 @@ DATABASE_CONNECTIONS = 8
 LEAST_SHARE_ADDED = 0.1
 ROUNDS_BETWEEN_LOSSES = 6
 SECONDS_TO_RECOVER = 10
-MOST_WRONG_SECONDS = 3
 LATE = 1
 MOST_LATE_ROUNDS = 3
 LARGEST_BODY = 1 << 21
@@ -114,7 +112,16 @@ class Echo:
     def end_turn(self):
         pass
 
-    def lose_database(self, number, rounds):
+    def lose_database(self, is_restart):
+        pass
+
+    def is_losing(self):
+        return False
+
+    def begin_turn(self):
+        pass
+
+    def all_have_asked(self):
         pass
 
     def end(self):
@@ -142,9 +149,9 @@ class Notes:
     def __init__(self, source, connections):
         self.source = source
         self.connections = connections
-        self.asked = self.added = self.refused = self.lost = self.losses = 0
+        self.asked = self.added = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
-        self.is_lost, self.loss, self.was_refused, self.recovers_by = False, None, False, None
+        self.is_lost, self.was_refused, self.loss, self.leaves_at = False, False, None, None
 
     @contextlib.contextmanager
     def serving(self):
@@ -168,38 +175,59 @@ class Notes:
         finally:
             self.database.remove()
 
-    def lose_database(self, number, rounds):
-        """Has the database leave the server, soon after the round has begun, unless too few rounds are left to recover in."""
-        is_restart = number == rounds // 2
-        if (is_restart or number % ROUNDS_BETWEEN_LOSSES == 0) and number < rounds - 1:
-            if self.loss:
-                raise Failure("the server hasn't recovered since the last loss of the database")
-            self.losses += 1
-            self.loss = self.other.submit(self.leave, is_restart)
+    def lose_database(self, is_restart):
+        """Has the database leave the server in a second or so, while notes are being added."""
+        self.is_restart, self.leaves_at = is_restart, time.monotonic() + 1
 
-    def leave(self, is_restart):
-        time.sleep(1)
-        self.is_lost = True
-        if is_restart:
+    def is_losing(self):
+        return self.leaves_at is not None
+
+    def begin_turn(self):
+        self.turn_began = time.monotonic()
+
+    def all_have_asked(self):
+        if self.is_lost and not self.loss:
+            self.losses += 1
+            self.interrupted += len(self.sent)
+            self.loss = self.other.submit(self.leave)
+
+    def leave(self):
+        """Returns when the database could be used again."""
+        if self.is_restart:
             self.database.stop()
             self.database.start()
-        elif self.database.ask("SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'notes'") == "0":
-            raise Failure("the server had no connection to the database")
+        else:
+            for session in self.sessions:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(session, signal.SIGTERM)
+            deadline = time.monotonic() + PATIENCE
+            while any(Path("/proc", str(session)).exists() for session in self.sessions):
+                if time.monotonic() > deadline:
+                    raise Failure("a session of the database doesn't end")
+                time.sleep(0.001)
+        return time.monotonic()
+
+    def prepare_loss(self):
+        """Empties the table, so that notes can be added until the database leaves, which it does once all clients have asked again."""
+        self.sessions = [int(line) for line in self.database.ask("SELECT pid FROM pg_stat_activity WHERE usename = 'notes'").split()]
+        if not self.sessions:
+            raise Failure("the server has no connection to the database")
+        self.empty()
+        self.is_lost = True
 
     def recover(self):
-        """Ends the time in which any request may be refused with the first turn after the loss in which no list was."""
-        if self.loss and self.loss.done():
-            self.loss.result()
-            self.recovers_by = self.recovers_by or time.monotonic() + SECONDS_TO_RECOVER
-            if self.lists and not self.was_refused:
-                self.is_lost, self.loss, self.recovers_by = False, None, None
-            elif time.monotonic() > self.recovers_by:
-                raise Failure("no turn without a refusal in {} s since the database came back".format(SECONDS_TO_RECOVER))
-        self.was_refused = False
+        """Ends the time in which any request may be refused with the first turn that began after the loss and in which no list was."""
+        if not self.loss.done():
+            return
+        came_back = self.loss.result()
+        if time.monotonic() > came_back + SECONDS_TO_RECOVER:
+            raise Failure("no turn without a refusal within {} s after the database came back".format(SECONDS_TO_RECOVER))
+        if self.turn_began > came_back and self.lists and not self.was_refused:
+            self.is_lost, self.loss, self.leaves_at = False, None, None
 
     def requests(self):
         self.asked += 1
-        if self.source.randrange(4) or len(self.kept | self.unsure | self.sent) >= MOST_NOTES:
+        if self.source.randrange(2 if self.is_lost else 4) or len(self.kept | self.unsure | self.sent) >= MOST_NOTES:
             return [(get(b"/notes"), None)]
         text = "{} {}".format(self.asked, "x" * self.source.randrange(900))
         self.sent.add(text)
@@ -242,22 +270,27 @@ class Notes:
             raise Failure("two lists of a turn each have a note that the other doesn't")
         if any(listed & self.unadded for listed in lists):
             raise Failure("a list has a note that the server refused to add")
-        self.recover()
-        self.kept |= self.sent - self.unadded - self.unsure
-        self.sent, self.unadded, self.lists = set(), set(), []
-        if len(self.kept | self.unsure) > MOST_NOTES - CLIENTS and not self.loss:
+        if self.loss:
+            self.recover()
+        seen = self.unsure & lists[-1] if lists else set()
+        self.unsure -= seen
+        self.kept |= self.sent - self.unadded - self.unsure | seen
+        self.sent, self.unadded, self.lists, self.was_refused = set(), set(), [], False
+        if self.is_losing() and not self.is_lost and time.monotonic() > self.leaves_at:
+            self.prepare_loss()
+        elif len(self.kept | self.unsure) > MOST_NOTES - CLIENTS and not self.is_lost:
             self.empty()
 
     def end(self):
-        if self.loss:
-            raise Failure("the server hasn't recovered since the last loss of the database")
         self.empty()
+        if self.losses and not self.interrupted:
+            raise Failure("no note was being added whenever the database left")
         if self.added < LEAST_SHARE_ADDED * (self.added + self.refused):
             raise Failure("only {} notes were added, and {} were refused".format(self.added, self.refused))
 
     def __str__(self):
-        text = "{} requests answered, {} notes added, {} refused, {} more requests refused while the database was lost, {} times"
-        return text.format(self.asked, self.added, self.refused, self.lost, self.losses)
+        text = "{} requests answered, {} notes added, {} refused, database lost {} times while {} notes were being added, {} more requests refused then"
+        return text.format(self.asked, self.added, self.refused, self.losses, self.interrupted, self.lost)
 
     def empty(self):
         """Nothing that was answered with 204 may be missing in the table, and nothing else may be there but what was refused while the
@@ -314,17 +347,14 @@ class Times:
 
 
 class Dates:
-    """Whether the Date of each reply is the time between its request and now, give or take `MOST_WRONG_SECONDS`."""
+    """The first and the last Date of the replies of the clients that stay."""
 
     def __init__(self):
-        self.first = self.last = self.seconds = None
+        self.first = self.last = None
 
     def check(self, date, passed):
-        if date != self.last:
-            self.first, self.last, self.seconds = self.first or date, date, calendar.timegm(time.strptime(date, DATE))
-        now = time.time()
-        if not now - passed - MOST_WRONG_SECONDS <= self.seconds <= now + MOST_WRONG_SECONDS:
-            raise Failure("a reply is dated {}, {:.1f} s before it came".format(date, now - self.seconds))
+        check_date(date, time.time() - passed)
+        self.first, self.last = self.first or date, date
 
     def __str__(self):
         return "dated from {} to {}".format(self.first, self.last)
@@ -366,6 +396,7 @@ def visit(server, load, source):
 def turn(connections, load, times, dates):
     """Every client asks before the first one reads. Returns how long the slowest reply took."""
     asked, longest, ready = {}, 0, select.poll()
+    load.begin_turn()
     for connection in connections:
         requests = load.requests()
         connection.refuse_early_answers()
@@ -373,6 +404,7 @@ def turn(connections, load, times, dates):
         connection.send(b"".join(request for request, _ in requests))
         asked[connection.socket.fileno()] = connection, started, [wanted for _, wanted in requests]
         ready.register(connection.socket, select.POLLIN)
+    load.all_have_asked()
     while asked:
         came = ready.poll(1000 * PATIENCE)
         if not came:
@@ -439,7 +471,7 @@ def round_of(server, load, source, times, dates):
     try:
         for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1])):
             connection.send(start)
-        while time.monotonic() < began + ROUND_SECONDS:
+        while time.monotonic() < began + ROUND_SECONDS or load.is_losing():
             longest = max(longest, turn(connections, load, times, dates))
             answered = select.select([connection.socket for connection in stalled], [], [], 0)[0]
             if answered and time.monotonic() < began + STALL_SECONDS:
@@ -456,9 +488,11 @@ def round_of(server, load, source, times, dates):
             check_ended(connection)
         if not unread.is_stalled():
             raise Failure("the client that reads nothing no longer holds up a reply")
+        refused_by = max(refused_by, time.monotonic() + 1)
         for connection in stalled:
             connection.socket.settimeout(max(0.1, refused_by - time.monotonic()))
             check(connection.rest(most=1), [refused(408)])
+            check_date(connection.date, time.time() - (time.monotonic() - began - STALL_SECONDS))
         if time.monotonic() > refused_by:
             raise Failure("a stalled request was refused more than {} s late".format(SECONDS_TO_REFUSE))
     finally:
@@ -496,7 +530,8 @@ def soak(server, load, source, rounds, times, dates):
         check_ended(connection)
     (_, before), memory, late = descriptors(server, load.database_port), [], 0
     for number in range(1, rounds + 1):
-        load.lose_database(number, rounds)
+        if number % ROUNDS_BETWEEN_LOSSES == 0 or number == rounds // 2:
+            load.lose_database(is_restart=number == rounds // 2)
         longest = round_of(server, load, source, times, dates)
         opened = wait_for_descriptors(server, load, before)
         memory.append(resident(server))
