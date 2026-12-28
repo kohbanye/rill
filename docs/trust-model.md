@@ -58,7 +58,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 ## Guarding against weak proofs
 
 - Library crates default to `#![never_panics]` or `#![total]`. A panicking stub would otherwise satisfy any `ensures`.
-- `tools/ci/wrong_versions.py` checks that deliberately wrong implementations fail verification. Not every requirement has one yet.
+- `tools/ci/wrong_versions.py` checks that deliberately wrong implementations fail verification. Some requirements have none that counts yet: `without_wrong_version` in `tools/ci/policy.json` lists them, and `trace.py` the versions that only a hand-written proof refuses, which shows little.
 - `tools/ci/policy.py` fails if a `BUILD.bazel` of this repository lists an axiom or skips a proof that `tools/ci/policy.json` doesn't allow. It reads declarations, not verdicts, and doesn't look at Rattle's own libraries.
 - The maintainer approves each change to a requirement or a specification before it is merged. No setting of the repository enforces it.
 - Specifications and contracts are reviewed for forms that mislead, with the `spec-review` skill. Rattle refuses a few of them, and Rill has no tool of its own for the rest.

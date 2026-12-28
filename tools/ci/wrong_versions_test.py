@@ -191,6 +191,40 @@ class Flaw(unittest.TestCase):
         self.assertIn("0 times", self.flaw(right="class " + "Absent"))
 
 
+class Label(unittest.TestCase):
+    in_proof = "error: the two types differ\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n"
+    in_source = "error: not in scope\npackages/a/src/lib.rt, one + 1, column 2\n|\n"
+    goal = "error: `one` has goals that its tactic doesn't prove\npackages/a/src/lib.rt, one + 0, column 1\n"
+    lemma = "packages/server/proofs/Undated.antt: refuses-an-undated-reply"
+
+    def flaw(self, refusal, **label):
+        return wrong_versions.label_flaw(label, refusal)
+
+    def test_is_wanted_if_proofs_alone_refuse(self):
+        self.assertIsNotNone(self.flaw(self.in_proof))
+        self.assertIsNotNone(self.flaw(self.in_proof + "\n" + self.in_proof))
+        self.assertIsNotNone(self.flaw(self.in_proof, case=" "))
+        self.assertIsNotNone(self.flaw(self.in_proof, case="A case.", proof_only=True))
+        self.assertIsNone(self.flaw(self.in_proof, case="A case."))
+        self.assertIsNone(self.flaw(self.in_proof, proof_only=True))
+
+    def test_is_refused_if_more_does(self):
+        for refusal in (self.in_source, self.goal, self.in_proof + "\n" + self.goal, self.in_proof + "\n" + self.in_source):
+            self.assertIsNone(self.flaw(refusal))
+            self.assertIsNotNone(self.flaw(refusal, proof_only=True))
+            self.assertIsNotNone(self.flaw(refusal, case="A case."))
+
+    def test_names_a_lemma_that_exists(self):
+        self.assertIsNone(self.flaw(self.in_proof, case="A case.", lemma=self.lemma))
+        self.assertIsNotNone(self.flaw(self.in_proof, case="A case.", lemma=self.lemma[:-1]))
+        self.assertIsNotNone(self.flaw(self.in_proof, proof_only=True, lemma=self.lemma))
+
+    def test_fits_what_is_recorded(self):
+        refusals = wrong_versions.read_refusals(wrong_versions.REFUSALS.read_text(encoding="utf-8"))
+        for version in json.loads(wrong_versions.VERSIONS.read_text(encoding="utf-8")):
+            self.assertIsNone(wrong_versions.label_flaw(version, refusals[version["is"]]), version["is"])
+
+
 class Overlay(unittest.TestCase):
     def test_changes_the_copy_alone(self):
         with tempfile.TemporaryDirectory() as folder:

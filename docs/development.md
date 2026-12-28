@@ -126,7 +126,7 @@ python3 tests/live/soak.py --minutes 480 --notes
 
 The 8 hours should go past midnight UTC, where the date changes: the last line has the first and the last `Date`. It also prints how long replies took, but sets no targets for latency or throughput. The client is one process on the same machine, so the test says nothing of thousands of clients, of a network, or of how fast the server can be. A leak shows only once it is that large, so a slow one needs a long run.
 
-`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both. It also fails if a v1 proof requirement that a `.rt` or `.antt` file cites has no wrong version in `tools/ci/wrong_versions.json`, unless `without_wrong_version` in `tools/ci/policy.json` gives a reason, and on a reason that isn't needed (REQ-VER-009).
+`trace.py` fails on malformed or duplicate requirement IDs and on `@req` tags that cite malformed or unknown ones. It reports v1 proof requirements that no `.rt` or `.antt` file cites yet, whether in a specification, a proof or a test, and those that `tools/ci/partial.json` lists as stated only in part, with what is missing. With `--strict` it fails on both. It also fails if a v1 proof requirement that a `.rt` or `.antt` file cites has no wrong version in `tools/ci/wrong_versions.json` that counts, unless `without_wrong_version` in `tools/ci/policy.json` gives a reason, and on a reason that isn't needed (REQ-VER-009).
 
 `policy.py` fails on:
 
@@ -149,6 +149,13 @@ The 8 hours should go past midnight UTC, where the date changes: the last line h
 | A workflow whose token can do more than read, but for the jobs, permissions and conditions in `may_write` of `tools/ci/policy.json`; or one written in more of YAML than `policy.py` can read | REQ-VER-010 |
 
 `wrong_versions.py` tries the proofs on each wrong version of `tools/ci/wrong_versions.json` (REQ-VER-009). It changes a copy, not the source. It fails if a wrong version is accepted, or if the errors that refuse it are not those of `tools/ci/refusals.txt`. That file holds them whole, but for the facts known at an open goal, and with lines counted from the start of their declaration. Arguments pick versions, as in `tools/ci/wrong_versions.py packages/db`. After a change to a version, or to the code or proofs it meets, `--record` writes the errors found to the file: read them before committing, as each has to follow from what the version does wrong. Choose a version that changes what the code does and keeps its steps: a proof that names a step which is gone fails for that reason alone.
+
+An open goal of a contract counts as evidence that the contract refuses the version. If all errors are in hand-written proofs, they can also mean that only the proof would have to be written anew. Then the entry says one of these:
+
+- `case`: what the wrong program does, and the specification refuses, in one sentence. The error prints values with which the goal fails, and someone has read that the program can really come to them: a tactic also prints impossible ones if it misses a fact. Or `lemma` names a proof that the specification refuses the case, such as `packages/server/proofs/Undated.antt: refuses-an-undated-reply`. Prefer a lemma.
+- `proof_only`: that neither is there. The version is tried all the same, but `trace.py` doesn't count it for its requirement, and lists it.
+
+Leaving out the hand-written proof as well shows nothing by itself: the goal can stay open for the right version too.
 
 ### The pinned compiler
 

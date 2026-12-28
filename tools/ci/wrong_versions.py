@@ -31,6 +31,7 @@ ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
+REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
@@ -119,6 +120,28 @@ def refusal_in(status, output, folder):
     return "\n".join(sorted(reason_in(error, folder) for error in errors))
 
 
+def is_from_proofs_alone(refusal):
+    """Whether every error is in a hand-written proof. Such a proof can also fail because it has to be written anew."""
+    errors = ERROR.split(refusal)[1:]
+    places = [REFUSED_AT.search(error) for error in errors]
+    return not any(map(OPEN_GOALS.match, errors)) and all(place and "/proofs/" in place.group(1) for place in places)
+
+
+def label_flaw(version, refusal):
+    """Why the version doesn't say what its refusal shows, or None if it does."""
+    case, proof_only = (version.get("case") or "").strip(), version.get("proof_only", False)
+    if not is_from_proofs_alone(refusal):
+        return "needs neither `case` nor `proof_only`: more than a proof refuses it" if case or proof_only else None
+    if proof_only not in (True, False) or bool(case) == proof_only:
+        return "is refused in proofs alone: it needs either a `case` that the specification refuses, or `proof_only`"
+    if "lemma" not in version:
+        return None
+    source, name = version["lemma"].split(": ")
+    if not case or not re.search(r"^pub {} :".format(re.escape(name)), (ROOT / source).read_text(encoding="utf-8"), re.M):
+        return "names a lemma that isn't in {}, or has no case for it".format(source)
+    return None
+
+
 def flaw_of(version, requirements):
     if version["requirement"] not in requirements:
         return "cites {}, which does not exist".format(version["requirement"])
@@ -200,7 +223,7 @@ def main(arguments):
             status, output, refusal = trial(version["source"], wrong)
             if records and refusal is not None:
                 refusals[version["is"]] = refusal
-            problem = judge(status, output, refusal, refusals.get(version["is"]))
+            problem = judge(status, output, refusal, refusals.get(version["is"])) or label_flaw(version, refusal)
         failed = failed or problem is not None
         print("{}: {}: {}".format(version["source"], version["is"], problem or "refused"), flush=True)
     if records:
