@@ -47,7 +47,7 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 
 | ID | Question | Proposal |
 |---|---|---|
-| D1 | License | Apache-2.0, as Rattle |
+| D1 | License | Decided: [Apache-2.0](../LICENSE), as Rattle |
 | D2 | Databases | PostgreSQL only, in Rattle |
 | D3 | TLS | Reverse proxy in v1 |
 | D4 | Application specification language | AnTT with templates; design a DSL in Phase 5 from real examples |
