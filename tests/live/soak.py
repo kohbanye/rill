@@ -220,10 +220,10 @@ class Notes:
                 end_sessions(owner, adding[:surely])
                 self.held.close()
                 end_sessions(owner, adding[surely:] + others)
-        if self.is_restart:
-            self.database.stop()
-            self.held.close()
-            self.database.start()
+                return time.monotonic()
+        self.database.stop()
+        self.held.close()
+        self.database.start()
         return time.monotonic()
 
     def sessions(self, owner):

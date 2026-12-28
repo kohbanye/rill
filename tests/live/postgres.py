@@ -173,7 +173,12 @@ class Postgres:
         try:
             yield Session(process)
         finally:
-            process.communicate(timeout=PATIENCE)
+            try:
+                process.communicate(timeout=PATIENCE)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
 
     @contextlib.contextmanager
     def holding(self, statement):
