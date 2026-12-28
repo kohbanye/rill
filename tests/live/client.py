@@ -55,6 +55,9 @@ class Reset(BadResponse):
     """The server may leave input unread after a response that closes, and only then may a reset follow."""
 
 
+DATED = re.compile(rb"\r\ndate: *([^\r]*)", re.I)
+
+
 def is_date(value):
     try:
         return datetime.strptime(value, DATE).strftime(DATE) == value
@@ -105,6 +108,7 @@ class Connection:
         self.received = bytearray()
         self.deadline = time.monotonic() + LONGEST_CONNECTION
         self.was_reset = False
+        self.date = None
 
     def __enter__(self):
         return self
@@ -120,6 +124,8 @@ class Connection:
         while True:
             found = first_response(self.received, method)
             if found:
+                dated = DATED.search(self.received, 0, self.received.find(b"\r\n\r\n"))
+                self.date = dated[1].decode() if dated else None
                 del self.received[: found[1]]
                 return found[0]
             if len(self.received) > MOST_UNREAD or time.monotonic() > self.deadline:

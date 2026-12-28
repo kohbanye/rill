@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keeps a server busy for minutes or hours, and fails if a reply is wrong or late, or if descriptors or memory grow.
+"""Keeps a server busy for minutes or hours, and fails if a reply is wrong, wrongly dated or late, or if descriptors or memory grow.
 Build //tests/live/echo_server first, or //examples/notes for `--notes`, which needs PostgreSQL.
 
 The load comes in rounds. After each one all clients leave, and the server is compared with itself: what it holds then does
@@ -10,6 +10,7 @@ network.
 """
 
 import argparse
+import calendar
 import contextlib
 import json
 import math
@@ -21,15 +22,17 @@ import signal
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from client import PATIENCE, ROOT, BadResponse, Response, Server
+from client import DATE, PATIENCE, ROOT, BadResponse, Response, Server
 from postgres import Postgres
 
 ROUND_SECONDS = 10
 WARM_UP = 2
 LEAST_ROUNDS = WARM_UP + 8
 CLIENTS = 16
+MOST_NOTES = 100 - CLIENTS
 SECONDS_BETWEEN_VISITS = 0.01
 STALL_SECONDS = 8
 SECONDS_TO_REFUSE = 10
@@ -38,6 +41,9 @@ SETTINGS = dict(HEAD_SECONDS=STALL_SECONDS, BODY_SECONDS=STALL_SECONDS, MAX_WAIT
 SECONDS_TO_LEAVE = 10
 DATABASE_CONNECTIONS = 8
 LEAST_SHARE_ADDED = 0.1
+ROUNDS_BETWEEN_LOSSES = 6
+SECONDS_TO_RECOVER = 10
+MOST_WRONG_SECONDS = 3
 LATE = 1
 MOST_LATE_ROUNDS = 3
 LARGEST_BODY = 1 << 21
@@ -108,6 +114,9 @@ class Echo:
     def end_turn(self):
         pass
 
+    def lose_database(self, number, rounds):
+        pass
+
     def end(self):
         pass
 
@@ -120,7 +129,10 @@ class Notes:
     made first, so the other has all that is in it.
 
     With several connections, the database may refuse to add a note while others are added. Then the note is in no list. One that is
-    added alone is never refused, nor is any with one connection."""
+    added alone is never refused, nor is any with one connection.
+
+    Now and then the database ends all connections of the server, and once it restarts. Until the server has recovered, any request
+    may be refused, and a note that was refused then may be in the table even so."""
 
     large = post(b"/large", bytes(LARGEST_BODY)), Response(404, False, b"")
     unread = get(b"/health") * 2000
@@ -130,8 +142,9 @@ class Notes:
     def __init__(self, source, connections):
         self.source = source
         self.connections = connections
-        self.asked = self.added = self.refused = 0
-        self.kept, self.sent, self.unadded, self.lists = set(), set(), set(), []
+        self.asked = self.added = self.refused = self.lost = self.losses = 0
+        self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
+        self.is_lost, self.loss, self.was_refused, self.recovers_by = False, None, False, None
 
     @contextlib.contextmanager
     def serving(self):
@@ -148,15 +161,45 @@ class Notes:
                 DB_PASSWORD=password, DB_CONNECTIONS=self.connections, **SETTINGS,
             )
             try:
-                yield server
+                with ThreadPoolExecutor(1) as self.other:
+                    yield server
             finally:
                 server.stop()
         finally:
             self.database.remove()
 
+    def lose_database(self, number, rounds):
+        """Has the database leave the server, soon after the round has begun, unless too few rounds are left to recover in."""
+        is_restart = number == rounds // 2
+        if (is_restart or number % ROUNDS_BETWEEN_LOSSES == 0) and number < rounds - 1:
+            if self.loss:
+                raise Failure("the server hasn't recovered since the last loss of the database")
+            self.losses += 1
+            self.loss = self.other.submit(self.leave, is_restart)
+
+    def leave(self, is_restart):
+        time.sleep(1)
+        self.is_lost = True
+        if is_restart:
+            self.database.stop()
+            self.database.start()
+        elif self.database.ask("SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'notes'") == "0":
+            raise Failure("the server had no connection to the database")
+
+    def recover(self):
+        """Ends the time in which any request may be refused with the first turn after the loss in which no list was."""
+        if self.loss and self.loss.done():
+            self.loss.result()
+            self.recovers_by = self.recovers_by or time.monotonic() + SECONDS_TO_RECOVER
+            if self.lists and not self.was_refused:
+                self.is_lost, self.loss, self.recovers_by = False, None, None
+            elif time.monotonic() > self.recovers_by:
+                raise Failure("no turn without a refusal in {} s since the database came back".format(SECONDS_TO_RECOVER))
+        self.was_refused = False
+
     def requests(self):
         self.asked += 1
-        if self.source.randrange(4):
+        if self.source.randrange(4) or len(self.kept | self.unsure | self.sent) >= MOST_NOTES:
             return [(get(b"/notes"), None)]
         text = "{} {}".format(self.asked, "x" * self.source.randrange(900))
         self.sent.add(text)
@@ -165,6 +208,10 @@ class Notes:
     def is_right(self, response, wanted):
         if wanted is not None:
             return self.is_right_for_new(response, wanted)
+        if self.is_lost and response == Response(503, False, b""):
+            self.lost += 1
+            self.was_refused = True
+            return True
         if (response.status, response.closes) != (200, False):
             return False
         try:
@@ -175,11 +222,15 @@ class Notes:
             return False
         listed = {text for ((_, text),) in notes}
         self.lists.append(listed)
-        return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent
+        return len(listed) == len(notes) and self.kept <= listed <= self.kept | self.sent | self.unsure
 
     def is_right_for_new(self, response, text):
         if response == Response(204, False, b""):
             self.added += 1
+            return True
+        if self.is_lost and response == Response(503, False, b""):
+            self.lost += 1
+            self.unsure.add(text)
             return True
         self.refused += 1
         self.unadded.add(text)
@@ -191,25 +242,31 @@ class Notes:
             raise Failure("two lists of a turn each have a note that the other doesn't")
         if any(listed & self.unadded for listed in lists):
             raise Failure("a list has a note that the server refused to add")
-        self.kept |= self.sent - self.unadded
+        self.recover()
+        self.kept |= self.sent - self.unadded - self.unsure
         self.sent, self.unadded, self.lists = set(), set(), []
-        if len(self.kept) > 100 - 2 * CLIENTS:
+        if len(self.kept | self.unsure) > MOST_NOTES - CLIENTS and not self.loss:
             self.empty()
 
     def end(self):
+        if self.loss:
+            raise Failure("the server hasn't recovered since the last loss of the database")
         self.empty()
         if self.added < LEAST_SHARE_ADDED * (self.added + self.refused):
             raise Failure("only {} notes were added, and {} were refused".format(self.added, self.refused))
 
     def __str__(self):
-        return "{} requests answered, {} notes added, {} refused".format(self.asked, self.added, self.refused)
+        text = "{} requests answered, {} notes added, {} refused, {} more requests refused while the database was lost, {} times"
+        return text.format(self.asked, self.added, self.refused, self.lost, self.losses)
 
     def empty(self):
-        """Nothing that was answered with 204 may be missing in the table, and nothing else may be there. The table is empty afterwards."""
+        """Nothing that was answered with 204 may be missing in the table, and nothing else may be there but what was refused while the
+        database was lost. The table is empty afterwards."""
         gone = self.database.ask("WITH gone AS (DELETE FROM note RETURNING text) SELECT coalesce(json_agg(text), '[]') FROM gone")
-        if sorted(json.loads(gone)) != sorted(self.kept):
-            raise Failure("{} notes in the table, and {} were added".format(len(json.loads(gone)), len(self.kept)))
-        self.kept = set()
+        gone = json.loads(gone)
+        if len(set(gone)) != len(gone) or not self.kept <= set(gone) <= self.kept | self.unsure:
+            raise Failure("{} notes in the table, and {} were added".format(len(gone), len(self.kept)))
+        self.kept, self.unsure = set(), set()
 
 
 def descriptors(server, database_port):
@@ -256,6 +313,23 @@ class Times:
         return ", ".join("{} {:.2f} ms".format(name, 1000 * seconds) for name, seconds in parts)
 
 
+class Dates:
+    """Whether the Date of each reply is the time between its request and now, give or take `MOST_WRONG_SECONDS`."""
+
+    def __init__(self):
+        self.first = self.last = self.seconds = None
+
+    def check(self, date, passed):
+        if date != self.last:
+            self.first, self.last, self.seconds = self.first or date, date, calendar.timegm(time.strptime(date, DATE))
+        now = time.time()
+        if not now - passed - MOST_WRONG_SECONDS <= self.seconds <= now + MOST_WRONG_SECONDS:
+            raise Failure("a reply is dated {}, {:.1f} s before it came".format(date, now - self.seconds))
+
+    def __str__(self):
+        return "dated from {} to {}".format(self.first, self.last)
+
+
 def check(found, wanted):
     if found != wanted:
         raise Failure("{} instead of {}".format(str(found)[:300], str(wanted)[:300]))
@@ -289,7 +363,7 @@ def visit(server, load, source):
     return kind not in (3, 5)
 
 
-def turn(connections, load, times):
+def turn(connections, load, times, dates):
     """Every client asks before the first one reads. Returns how long the slowest reply took."""
     asked, longest, ready = {}, 0, select.poll()
     for connection in connections:
@@ -310,6 +384,7 @@ def turn(connections, load, times):
                 passed = time.monotonic() - started
                 if response is None or not load.is_right(response, wanted):
                     raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
+                dates.check(connection.date, passed)
                 times.add(passed)
                 longest = max(longest, passed)
                 if not connection.received:
@@ -353,7 +428,7 @@ class Unread:
         return self.server.unsent_to(self.connection) > 0 and waits_to_write(self.server)
 
 
-def round_of(server, load, source, times):
+def round_of(server, load, source, times, dates):
     """Clients that stay, some that visit and some that stall. Returns how long the slowest reply took."""
     unread = Unread(server, load.unread)
     began = time.monotonic()
@@ -365,7 +440,7 @@ def round_of(server, load, source, times):
         for connection, start in zip(stalled, (b"GET / HT", post(b"/", b"12345")[:-1])):
             connection.send(start)
         while time.monotonic() < began + ROUND_SECONDS:
-            longest = max(longest, turn(connections, load, times))
+            longest = max(longest, turn(connections, load, times, dates))
             answered = select.select([connection.socket for connection in stalled], [], [], 0)[0]
             if answered and time.monotonic() < began + STALL_SECONDS:
                 raise Failure("a stalled request was refused early")
@@ -415,13 +490,14 @@ def check_growth(memory):
         raise Failure("memory grew from {} to {} KiB".format(before, after))
 
 
-def soak(server, load, source, rounds, times):
+def soak(server, load, source, rounds, times, dates):
     with server.connect() as connection:
         check(connection.ask(get(b"/notes")), load.first)
         check_ended(connection)
     (_, before), memory, late = descriptors(server, load.database_port), [], 0
     for number in range(1, rounds + 1):
-        longest = round_of(server, load, source, times)
+        load.lose_database(number, rounds)
+        longest = round_of(server, load, source, times, dates)
         opened = wait_for_descriptors(server, load, before)
         memory.append(resident(server))
         if memory[-1] - memory[0] > FAR_TOO_MUCH:
@@ -449,17 +525,17 @@ def main():
     if rounds < LEAST_ROUNDS:
         parser.error("at least {:.1f} minutes".format(LEAST_ROUNDS * ROUND_SECONDS / 60))
     source = random.Random(arguments.seed)
-    load, times = Notes(source, arguments.connections) if arguments.notes else Echo(source), Times()
+    load, times, dates = Notes(source, arguments.connections) if arguments.notes else Echo(source), Times(), Dates()
     with load.serving() as server:
         try:
-            soak(server, load, source, rounds, times)
+            soak(server, load, source, rounds, times, dates)
             if not server.is_running():
                 raise Failure("the server ended")
         except (Failure, OSError, BadResponse) as error:
             state = "" if server.is_running() else ", and the server has ended"
             print("seed {}, after {} requests: {!r}{}".format(arguments.seed, load.asked, error, state))
             return 1
-    print("seed {}: {}, {}".format(arguments.seed, load, times))
+    print("seed {}: {}, {}, {}".format(arguments.seed, load, times, dates))
     return 0
 
 

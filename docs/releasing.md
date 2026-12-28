@@ -28,7 +28,7 @@ Before the tag:
 - [ ] `python3 tools/ci/trace.py --strict` passes.
 - [ ] CI is green on the commit of `main` that gets the tag.
 - [ ] `measure.py --targets` has met all targets on that commit, on the machine that [development.md](development.md) names (REQ-NFR-001).
-- [ ] `soak.py` has run for 8 hours on that commit, once for each server; see [development.md](development.md).
+- [ ] `soak.py` has run for 8 hours on that commit, past midnight UTC, once for each server; see [development.md](development.md).
 - [ ] CI has tried the nginx and systemd settings of [deployment.md](deployment.md) with `examples/configured` on that commit: a request over TLS is answered, and the program starts again after `kill -9` (REQ-HTTP-015, REQ-NFR-003). The versions of nginx and systemd are those of the runner.
 - [ ] Two rehearsals of the commit gave the same executables, or the difference is explained.
 - [ ] The requirements with the methods "Review" and "Operations" are met.
