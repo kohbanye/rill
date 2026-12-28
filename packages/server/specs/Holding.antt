@@ -10,23 +10,25 @@ from Rattle.rill_http.specs.Parsing use Limits
 from Rattle.rill_http.specs.Dechunking use fresh as fresh_decoder
 from Rattle.rill_server.specs.Accounts use
   Accounted, Dealings, Ends_with, Errand, Finished_ones, IsAwake, SaysAll, Served, ServedBelow, Waiting_ones, entered, file_of_question, for_entrance, for_question,
-  from_served, has_waited_since, poller_of, rules_of, served_of, tended, waiting_at
+  from_served, has_waited_since, links_among, poller_of, rules_of, served_of, tended, waiting_at, Done, Place
 from Rattle.rill_server.specs.Asides use HasOwn
 from Rattle.rill_server.specs.Answering use Kept, NeverWaits, Rooted, consulting
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_server.types use link-Link as Link, link-Question as Question
+from RattleGuarantees.Calls use is_named
 from Rattle.rill_spec.specs.Descriptors use GivesNew
-from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneTold, Spare, Trials, asks_on, no_trials, opens, rests, spares_of
+from Rattle.rill_server.specs.Consulting use Rules, Caller, Consults, NoneTold, Spare, Trials, asks_on, no_trials, opens, rests, spares_of
 from Rattle.rill_db.specs.Opening use is_working
 from Rattle.rill_server.specs.Tending use Tended
 from Rattle.rill_http.specs.Date use Time
-from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first_reading, is_empty, no_tasks, reads_clock
+from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first, first_reading, is_empty, no_tasks, reads_clock, reads_wall_clock
 from Rattle.rill_http.specs.Awaiting use begins
 from Rattle.rill_server.specs.Loop use
-  holds_file, IsDismissed, Leaving, minding, hearing, shutting,
+  is_stage_leaving, is_stop_signal, holds_file, IsDismissed, Leaving, minding, hearing, shutting,
   IsDone, MayWrite, Peer, Permits, Server, Stage, all_read_time, bound, created, dating, in_farewell, is_leaving, is_ready, listening, next, number_from, opening, pausing, peer_at, polling, resuming, reusing, sharing, serving, times_of, turning_away, waits, waking
 from Rattle.rill_server.types use Connection as ConnectionWith
+from Rattle.rill_server.specs.Logging use Log, Tells, log_at, new_log
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 from native.Bool use eqb, leb, ltb
@@ -261,12 +263,35 @@ is_starting (listening _) = true
 is_starting (polling _ _) = true
 is_starting _ = false
 
--- The call neither reads the clock nor waits. No request waits before the server serves, nor once it stops, and
+-- @req REQ-NFR-004
+-- After such a call the server may have another line, or it is about to write some.
+abbrev pub is_loud : Exchange → Bool
+is_loud call =
+  is_named "poll" call.request.name || is_named "epoll_wait" call.request.name || is_named "accept4" call.request.name || is_named "signalfd4" call.request.name
+    || reads_wall_clock call
+
+abbrev pub HasPeer : Stage → (file : ℕ) → Type 0
+HasPeer stage file = (server : Server) × (peer : Peer) × (server_in stage ≡ Some server) × (peer_at server file ≡ Some peer)
+
+-- The call changes nothing of the server's lines. Of the signals only the first one does.
+abbrev pub IsSoft : Stage → Exchange → Type 0
+IsSoft stage call =
+  (is_loud call ≡ false) × (is_named "write" call.request.name ≡ true → HasPeer stage (first call.request.arguments))
+    × (is_named "read" call.request.name ≡ true → HasPeer stage (first call.request.arguments) ⊎ (is_stop_signal call ≡ false) ⊎ (is_stage_leaving stage ≡ true))
+
+-- The call neither reads the clock nor waits, and leaves the lines alone. No request waits before the server serves, nor once it stops, and
 -- a run of calls that began while it served ends when it stops.
 abbrev pub IsAmongClients : Config → Waiting_ones → List Served → (start stage : Stage) → Exchange → Type 0
 IsAmongClients config callers served start stage call =
   (reads_clock call || waits (poller_of stage) call ≡ false) × (server_in stage ≡ None → (callers ≡ []) × (server_in start ≡ None))
-    × (Ends_with stage call → server_in stage ≡ None) × SaysAll config served stage call
+    × (Ends_with stage call → server_in stage ≡ None) × SaysAll config served stage call × IsSoft stage call
+
+-- @req REQ-NFR-004
+-- One such call that may change the lines.
+abbrev pub Takes_notice : Config → Waiting_ones → List Served → (stage later : Stage) → (before after : List Exchange) → Exchange → Type 0
+Takes_notice config callers served stage later before after call =
+  (before ++ [ call ] ≡ after) × (next config (length before) stage call ≡ Some later) × Permits (own_service config callers served) stage call
+    × (reads_clock call || waits (poller_of stage) call ≡ false) × (Ends_with stage call → server_in stage ≡ None) × SaysAll config served stage call
 
 -- Calls of the server on its own sockets, during which no request goes on.
 pub data Proceeds (config : Config) (callers : Waiting_ones) (served : List Served) (start : Stage) (before : List Exchange)
@@ -358,11 +383,56 @@ abbrev pub AreNumbered : (made : ℕ) → Waiting_ones → Type 0
 AreNumbered _ [] = ⊤
 AreNumbered made (caller ∷ rest) = (caller.talk.place.accepted_at ≤ made) × AreNumbered made rest
 
+-- @req REQ-NFR-004
+-- What the lines of the server go by: its port, the time it has to stop, and the calls until it had a number for the file. Until `marked` it kept to its lines, and `log` is what the
+-- program knows of the log since then. No call after them has changed that.
+pub record Telling : Type 0 where
+  pub port : ℕ
+  pub time : ℕ
+  pub taken : List Exchange
+  pub marked : List Exchange
+  pub log : Log
+
+abbrev pub IsTold : Config → Telling → (calls : List Exchange) → Stage → Exchange → Type 0
+IsTold config telling calls stage call =
+  elim config.lines [ None ↦ ⊤ | Some _ ↦ length telling.marked ≤ length calls → IsSoft stage call ]
+
+-- The rules of the account, where each call of the server is known to leave its lines alone too.
+abbrev pub told_rules : Config → Telling → (links : List Link) → Rules Place Done Stage
+told_rules config telling links = record (rules_of config links) {
+  Calls = λ callers finished free trials calls stage call later. (rules_of config links).Calls callers finished free trials calls stage call later × IsTold config telling calls stage call
+}
+
+-- What stays of the log during such calls. The rest follows from where the server is.
+abbrev pub quiet_log : Log → Log
+quiet_log log =
+  record log { lines = record log.lines { has_room = false }; clients = []; is_waking = false; signals = 0; until = None; is_up = false }
+
+abbrev pub source_of : Config → Option ℕ
+source_of config = elim config.stops [ None ↦ None | Some stops ↦ Some stops.signals ]
+
+abbrev pub HasMarked : Config → Telling → (before calls : List Exchange) → Type 0
+HasMarked config telling before calls =
+  elim config.lines [
+    None ↦ ⊤
+  | Some file ↦
+      let log = log_at file telling.port telling.time telling.taken in
+      ((since : List Exchange) × (telling.marked ++ since ≡ calls)) × ((more : List Exchange) × (before ++ more ≡ telling.marked)) × (length telling.taken ≤ length before)
+        × (log before ≡ record new_log { source = source_of config }) × (telling.log.source ≡ source_of config)
+        × (GivesNew telling.marked → Tells file telling.port telling.time telling.taken telling.marked × ((log telling.marked).lines.has_room ≡ false)
+          × (quiet_log (log telling.marked) ≡ telling.log))
+  ]
+
+-- It has just asked for room, and there is some. So the next call writes.
+abbrev pub HasTold : Config → Telling → (calls : List Exchange) → Type 0
+HasTold config telling calls = elim config.lines [ None ↦ ⊤ | Some file ↦ Tells file telling.port telling.time telling.taken calls ]
+
 -- Where an account began.
 pub record Origin (Kept : Type 0) : Type 0 where
   pub start : Stage
   pub before : List Exchange
   pub first : Kept
+  pub telling : Telling
 
 -- The connections that no request has, and what came of the attempts to open them.
 abbrev pub Idle : Type 0
@@ -375,9 +445,10 @@ pub record Stands {Journal Waiting : Type 0} (config : Config) (moves : Moves Jo
   pub finished : Finished_ones
   pub same_served : served_of finished ≡ served
   pub rooted : Rooted config origin.start origin.first
-  pub runs : Consults moves waits origin.first.1 (rules_of config origin.first.1) origin.first.0 origin.before origin.start callers finished last.0
+  pub runs : Consults moves waits origin.first.1 (told_rules config origin.telling origin.first.1) origin.first.0 origin.before origin.start callers finished last.0
     last.1.0 last.1.1 calls stage
   pub signalled : HasOwn config origin.before
+  pub marked : HasMarked config origin.telling origin.before calls
   pub none_told : NoneTold callers
   pub alone : origin.first.1 ≡ [] → callers ≡ []
   pub quiet : origin.first.1 ≡ [] → NeverWaits waits
@@ -488,7 +559,10 @@ HasRun config acts start before calls first last = (stage : Stage) × Accounted 
 abbrev pub IsRunning : {Journal Waiting : Type 0} → Config → Moves Journal Question Told → Awaits Question Told Waiting → Origin (Kept Journal)
   → (calls : List Exchange) → Type 0
 IsRunning {Journal} config moves waits origin calls =
-  (last : Kept Journal) × HasRun config (consulting moves waits) origin.start origin.before calls origin.first last
+  (last : Kept Journal) × ((stage : Stage) × ((callers : Waiting_ones) × (finished : Finished_ones) × ((free : List Spare) × (trials : Trials) × (links_among free ≡ last.1)
+    × (marked : List Exchange) × (log : Log)
+    × (HasMarked config (record origin.telling { marked = marked; log = log }) origin.before calls ⊎ HasTold config origin.telling calls)
+    × Consults moves waits origin.first.1 (told_rules config (record origin.telling { marked = marked; log = log }) origin.first.1) origin.first.0 origin.before origin.start callers finished last.0 free trials calls stage)))
 
 -- The program may go on with a connection while it can hear or answer its client.
 abbrev pub IsUsable : Config → Connection → Type 0
