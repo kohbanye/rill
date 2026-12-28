@@ -48,14 +48,14 @@ While you work on the code, `tools/rill run NAME` builds the application in seco
 
 ### In a repository of its own
 
-`tools/rill new NAME --repository FOLDER` makes a Git repository in a new folder, with the application in `apps/`, and Rill as the submodule `rill`, at the commit that is checked out here. Commit its files yourself, after the first `verify`, which makes `MODULE.bazel.lock`. There, `rill/tools/rill` works on the `apps/` of that repository, with the same commands:
+`tools/rill new NAME --repository FOLDER` makes a Git repository in a new folder, with the application in `apps/`, and Rill as the submodule `rill`, at the commit that is checked out here. Commit its files yourself, after the first `verify`. There, `rill/tools/rill` works on the `apps/` of that repository, with the same commands:
 
 - `verify` checks the application, and what it uses of Rill, by the same rules. `packages/` of that repository may hold libraries of its own, for which only the rule on layers doesn't hold, since `tools/ci/policy.json` lists those of Rill.
 - `release` clones that repository and its Rill, and records the commits of both.
 
-`verify` runs only the tests in `apps/`, and says so if other folders of that repository have some.
+`verify` runs only the tests that have their `rattle_test` in `apps/`, and names the other packages of that repository that have some.
 
-`.github/workflows/verify.yml` of the new repository runs `verify` on GitHub, for each pull request and each push to its first branch. It installs the compiler that its Rill pins, so nothing is bootstrapped there. It also fails if the commit lacks a file that Bazel makes, such as `MODULE.bazel.lock`. Its token can only read. Only pushes write its cache, which a run without one, such as the first, has to do without: that one checks the proofs of what the application uses of Rill, too. Its actions are pinned to commits, and nobody but you updates them. `tools/rill` writes the file only once, so compare it with `templates/repository` when you take a newer Rill.
+`.github/workflows/verify.yml` of the new repository runs `verify` on GitHub, for each pull request and each push to its first branch. It installs the compiler that its Rill pins, so nothing is bootstrapped there. It also fails, and says what to do, if the commit lacks what Bazel makes or changes. That is `MODULE.bazel.lock`, after a change of the dependencies: `verify` in your checkout brings it up to date. Its token can only read. Only pushes write its cache, which a run without one, such as the first, has to do without: that one checks the proofs of what the application uses of Rill, too. Its actions are pinned to commits, and nobody but you updates them. `tools/rill` writes the file only once, so compare it with `templates/repository` when you take a newer Rill.
 
 The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and add the line `common --override_module=rattle=` at the end of `user.bazelrc`, which takes back what is named before. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
 

@@ -133,6 +133,21 @@ class VerifyTest(unittest.TestCase):
         self.assertIn("`quote` has goals", broken.stdout)
         self.assertIn(NAME + " is NOT verified: the build refused it", broken.stdout)
 
+    def test_a_new_repository_has_the_lock_that_bazel_would_make(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        repository = Path(folder.name, "own")
+        made = rill("new", NAME, "--repository", repository)
+        self.assertEqual(made.returncode, 0, made.stdout)
+        self.addCleanup(subprocess.run, ["bazel", "shutdown"], cwd=repository)
+        lock = repository / "MODULE.bazel.lock"
+        written = lock.read_text(encoding="utf-8")
+        for is_there in (True, False):
+            if not is_there:
+                lock.unlink()
+            subprocess.run(["bazel", "build", "--nobuild", "//apps/{}/...".format(NAME)], cwd=repository, check=True)
+            self.assertEqual(lock.read_text(encoding="utf-8"), written)
+
 
 if __name__ == "__main__":
     unittest.main()
