@@ -28,7 +28,7 @@ Any other change is breaking, such as removing or renaming a definition. So is o
 
 What breaks the API follows [Cargo's page on compatibility](https://doc.rust-lang.org/cargo/reference/semver.html) as far as it is about libraries. For settings and commands the rule is Rill's own: what a document describes goes on working as described. As on Cargo's page, a new name counts as compatible though it can clash with one that an application has.
 
-For functions, compatible means compatible for those who call them and rely on what the contract promises. It doesn't cover a statement that needs a contract to promise no more than it does, such as that a pause of 45 seconds would be allowed. Such a statement can be made of a function that is passed as a value, whose clauses are `Fn.pre` and `Fn.post` there. Any stronger `ensures` can make one false, so an application that has one has to look at it again after each change of the contract.
+For functions, compatible means compatible for those who call them as the old `requires` allows and rely on what the contract promises of such a call. It covers no other statement about a function. One is what the `ensures` says of arguments that the old `requires` refuses, another that a pause of 45 seconds would be allowed. Such statements can be made of a function that is passed as a value, whose clauses are `Fn.pre` and `Fn.post` there, each for itself. A compatible change can make one false, so an application that has one has to look at it again after each change of the contract.
 
 Compatible is said of statements, not of proofs. A proof that unfolds a definition, or that a tactic found, may need repair after a compatible change. The release notes say which definitions changed.
 
