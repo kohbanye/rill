@@ -165,8 +165,8 @@ static bool has_reply(uint32_t index) {
 }
 
 int main(int count, char **arguments) {
-    if (count != 9)
-        fail("load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP SERVER");
+    if (count != 9 && count != 10)
+        fail("load PORT REQUEST BODY CONNECTIONS RATE SECONDS WARMUP SERVER [START]");
     request = contents(arguments[2]);
     body = contents(arguments[3]);
     places = strtoul(arguments[4], NULL, 10);
@@ -182,9 +182,13 @@ int main(int count, char **arguments) {
 
     static struct epoll_event events[MOST_EVENTS];
     struct numbers latencies = {0}, lateness = {0};
-    uint64_t start = clock_now(), asked = 0, replies = 0, on_time = 0, unsent = 0;
+    uint64_t start = count == 10 ? strtoull(arguments[9], NULL, 10) : clock_now(), asked = 0, replies = 0, on_time = 0, unsent = 0;
     uint64_t began = 0, ended = 0, busy = 0;
     bool was_held = false;
+    if (clock_now() > start && count == 10)
+        fail("the connections took until after the start");
+    while (clock_now() < start)
+        ;
     while (true) {
         uint64_t now = clock_now() - start;
         if (!began && now >= begin) {
