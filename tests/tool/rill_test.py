@@ -7,6 +7,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -82,7 +83,7 @@ class ToolTest(unittest.TestCase):
         for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
-        shutil.copytree(ROOT / "templates/service", self.root / "templates/service")
+        shutil.copytree(ROOT / "templates", self.root / "templates")
         (self.programs / "bazel").write_text(BAZEL)
         (self.programs / "bazel").chmod(0o755)
         (self.programs / "overrides").write_text("{}")
@@ -759,8 +760,35 @@ class RepositoryTest(ToolTest):
         self.assertIn('path = "rill/third_party/rattle/rattle",', module)
         self.git(self.root, "add", "--all")
         self.assertEqual(set(self.git(self.root, "ls-files").split("\n")), {
-            "MODULE.bazel", ".bazelrc", ".bazelversion", ".bazelignore", ".gitignore", ".gitmodules", "rill",
+            "MODULE.bazel", ".bazelrc", ".bazelversion", ".bazelignore", ".gitignore", ".gitmodules", ".github/workflows/verify.yml", "rill",
             *(path.relative_to(self.root).as_posix() for path in application.rglob("*") if path.is_file())})
+
+    def test_makes_a_workflow_for_the_first_branch(self):
+        template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
+        settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch"}
+        for branch in ("main", "its/first"):
+            with mock.patch.dict(os.environ, settings, GIT_CONFIG_VALUE_0=branch):
+                folder = self.root.parent / branch.replace("/", "-")
+                self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
+            made = (folder / ".github/workflows/verify.yml").read_text(encoding="utf-8")
+            self.assertEqual(made, template.replace('branches: ["main"]', 'branches: ["{}"]'.format(branch)))
+            self.assertIn('    branches: ["{}"]\n'.format(branch), made)
+        programs = re.findall(r"run: rill/(\S+)", template)
+        self.assertIn("        run: rill/tools/rill verify\n", template)
+        self.assertEqual([program for program in programs if not os.access(ROOT / program, os.X_OK)], [])
+
+    def test_says_which_tests_it_did_not_run(self):
+        self.make()
+        library = self.root / "packages/orders/src/lib.rt"
+        library.parent.mkdir(parents=True)
+        library.write_text("#![never_panics]\n// #[test]\n")
+        self.assertNotIn("NOT run", self.rill("verify", "shop").stdout)
+        with library.open("a") as source:
+            source.write("#[test]\nfn a() {}\n")
+        done = self.rill("verify", "shop")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("The tests in packages/ were NOT run", done.stdout)
+        self.assertNotIn("The tests in rill/", done.stdout)
 
     def test_names_the_rattle_whose_compiler_is_built(self):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"

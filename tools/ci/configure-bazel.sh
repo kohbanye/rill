@@ -1,12 +1,16 @@
 #!/bin/bash
-# Puts the output and the caches of Bazel on the large disk of a runner of GitHub.
+# configure-bazel.sh [REPOSITORY [FOLDER]]: has Bazel keep the output and the caches of this repository, by default the one of this
+# script, in this folder, by default on the large disk of a runner of GitHub.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
-sudo mkdir -p /mnt/bazel
-sudo chown "$USER" /mnt/bazel
-cat > user.bazelrc <<'RC'
-startup --output_user_root=/mnt/bazel/root
-build --jobs=4
-build --disk_cache=/mnt/bazel/disk
-build --repository_cache=/mnt/bazel/repos
+repository=${1:-$(dirname "$0")/../..}
+folder=${2:-/mnt/bazel}
+if [ ! -w "$folder" ]; then
+  sudo mkdir -p "$folder"
+  sudo chown "$USER" "$folder"
+fi
+cat > "$repository/user.bazelrc" <<RC
+startup --output_user_root=$folder/root
+build --jobs=$(nproc)
+build --disk_cache=$folder/disk
+build --repository_cache=$folder/repos
 RC

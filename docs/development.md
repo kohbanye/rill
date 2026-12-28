@@ -53,6 +53,10 @@ While you work on the code, `tools/rill run NAME` builds the application in seco
 - `verify` checks the application, and what it uses of Rill, by the same rules. `packages/` of that repository may hold libraries of its own, for which only the rule on layers doesn't hold, since `tools/ci/policy.json` lists those of Rill.
 - `release` clones that repository and its Rill, and records the commits of both.
 
+`verify` runs only the tests in `apps/`, and says so if other folders of that repository have some.
+
+`.github/workflows/verify.yml` of the new repository runs `verify` on GitHub, for each pull request and each push to its first branch. It installs the compiler that its Rill pins, so nothing is bootstrapped there. It also fails if the commit lacks a file that Bazel makes, such as `MODULE.bazel.lock`. Its token can only read. Only pushes write its cache, which a run without one, such as the first, has to do without: that one checks the proofs of what the application uses of Rill, too. Its actions are pinned to commits, and nobody but you updates them. `tools/rill` writes the file only once, so compare it with `templates/repository` when you take a newer Rill.
+
 The new repository gets a copy of your `user.bazelrc`, which Git ignores. If the compiler is built in this checkout, that file names it, so keep this checkout. To do without it, run `git submodule update --init --recursive`, build the compiler in `rill/third_party/rattle/rattle` as in [Setup](#setup), and add the line `common --override_module=rattle=` at the end of `user.bazelrc`, which takes back what is named before. Whoever clones the repository gets Rill from GitHub, which has to have the commit. To take a newer Rill, check it out in `rill/`, and compare its `MODULE.bazel`, `.bazelrc` and `.bazelversion` with yours, which started as copies.
 
 ## Building without proofs
@@ -138,7 +142,7 @@ GitHub's runners cannot bootstrap Rattle, so CI uses a compiler built once on a 
 2. Upload `build/rattle` as the asset `rattle` of a release named `rattle-<first 12 digits of the commit>`.
 3. Put its SHA-256 in `tools/ci/rattle-toolchain.env`, in a reviewed pull request.
 
-`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Without a pinned hash it installs none, and CI fails, since nothing can be built. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
+`tools/ci/install-rattle.sh` checks the submodule's commit and the hash before installing it. Without a pinned hash it installs none, and CI fails, since nothing can be built. It needs no token, since repositories made by `tools/rill new --repository` run it too. **Never delete such a release, or its tag or asset, once a published commit names it**: that commit, and every repository that has it as its submodule, could no longer be built in CI. That compiler is part of the trusted base, so moving the submodule means rebuilding and re-pinning it.
 
 ### Caches
 
