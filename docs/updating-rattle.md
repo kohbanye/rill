@@ -45,7 +45,7 @@ If the mistake isn't public yet, whoever found it, judge it in private: write no
 
 | The mistake | What to do |
 |---|---|
-| A client can make use of it, or a statement about a released version is false | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. |
+| A client can make use of it, or a statement of Rill is false, released or not | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. |
 | It can affect Rill, but nothing false is known | Take the fix in before the next release. |
 | It can affect applications only | Do the same, and say in the notes of that release what in an application's code is affected. Start at once if such code would be proved although it is wrong. |
 | It can affect neither | Take it in with the next update. |
