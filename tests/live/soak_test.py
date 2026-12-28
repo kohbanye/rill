@@ -229,15 +229,25 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(done, [[1, 3], "unlocked", [4, 2]])
         self.assertEqual(self.notes.interrupted, 2)
 
-    def test_the_session_that_ends_the_others_is_closed_after_the_recovery(self):
+    def test_the_session_that_ends_the_others_is_closed_only_between_rounds(self):
         close = self.notes.database.session.return_value.__exit__
         self.lose()
         self.loss.set_result(self.now)
-        self.turn([], UNAVAILABLE)
-        close.assert_not_called()
         self.turn([], ADDED)
         self.assertFalse(self.notes.is_losing())
+        close.assert_not_called()
+        self.notes.lose_database(is_restart=False)
         close.assert_called_once()
+
+    def test_all_is_cleaned_up_even_if_the_lock_is_not_released(self):
+        with mock.patch.object(soak, "Postgres") as started, mock.patch.object(soak, "Server") as server:
+            started.return_value.port = 1
+            with self.assertRaisesRegex(RuntimeError, "hangs"), self.notes.serving():
+                self.notes.lose_database(is_restart=False)
+                self.notes.held.callback(mock.Mock(side_effect=RuntimeError("hangs")))
+            server.return_value.stop.assert_called_once()
+            started.return_value.session.return_value.__exit__.assert_called_once()
+            started.return_value.remove.assert_called_once()
 
     def test_a_run_with_fewer_losses_than_were_due_fails(self):
         self.lose()

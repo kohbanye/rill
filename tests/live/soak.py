@@ -161,9 +161,11 @@ class Notes:
 
     @contextlib.contextmanager
     def serving(self):
-        self.database = Postgres()
-        self.database_port = int(self.database.port)
-        try:
+        with contextlib.ExitStack() as ends:
+            self.database = Postgres()
+            for end in (self.database.remove, self.asking.close, self.held.close):
+                ends.callback(end)
+            self.database_port = int(self.database.port)
             password = secrets.token_hex(16)
             self.database.ask(
                 "CREATE ROLE notes LOGIN PASSWORD '{}'".format(password), "CREATE TABLE note (text text NOT NULL)",
@@ -173,21 +175,18 @@ class Notes:
                 ROOT / "bazel-bin/examples/notes/notes", DB_PORT=self.database.port, DB_USER="notes", DB_DATABASE="postgres",
                 DB_PASSWORD=password, DB_CONNECTIONS=self.connections, **SETTINGS,
             )
-            try:
-                with ThreadPoolExecutor(1) as self.other:
-                    yield server
-            finally:
-                server.stop()
-        finally:
-            self.held.close()
-            self.asking.close()
-            self.database.remove()
+            ends.callback(server.stop)
+            with ThreadPoolExecutor(1) as self.other:
+                yield server
 
     def last_logged(self):
         return "\nThe database logged at last:\n" + self.database.last_logged(20000)
 
     def lose_database(self, is_restart):
-        """Has the database leave the server in a second or so."""
+        """Has the database leave the server in a second or so. No client is there now, so none waits while the session that ended the
+        others the last time is closed."""
+        self.asking.close()
+        self.owner = self.asking.enter_context(self.database.session())
         self.is_restart, self.leaves_at = is_restart, time.monotonic() + 1
 
     def is_losing(self):
@@ -201,10 +200,8 @@ class Notes:
                 self.settle()
 
     def prepare_loss(self):
-        """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again. The session that
-        ends the others stays open until the server has recovered, so that the time to close it is not taken for the server's."""
+        """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again."""
         self.empty()
-        self.owner = self.asking.enter_context(self.database.session())
         self.held.enter_context(self.database.holding("LOCK TABLE note IN SHARE MODE"))
         self.is_lost = True
 
@@ -250,7 +247,6 @@ class Notes:
             raise Failure("not all is served again within {} s after the database came back".format(SECONDS_TO_RECOVER))
         if self.is_after_loss and self.lists and self.was_added and not self.was_refused:
             self.is_lost, self.loss, self.leaves_at = False, None, None
-            self.asking.close()
 
     def requests(self):
         self.asked += 1
