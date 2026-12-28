@@ -10,19 +10,22 @@ the server decides nothing, since it depends on the machine.
 import atexit
 import contextlib
 import io
+import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from collections import namedtuple
 from pathlib import Path
+from unittest import mock
 
 import measure
-import noise
+import speed
 from generator import Exchange, Generator, LoadFailure, echo, end_on_signals
 
 from client import Server
@@ -201,21 +204,46 @@ class LoadTest(unittest.TestCase):
         options = measure.parsed(["--with-target", ".", "."])
         self.assertEqual({(case.name, case.connections) for case in options.echoes + options.notes}, set(measure.TARGETS))
 
-    def test_the_noise_is_the_change_between_two_runs_of_the_same(self):
-        def measured(first, second):
+    def test_the_last_version_is_compared_with_each_other_one(self):
+        def measured(*values):
+            """What each version serves at most. Of its three runs, one is far slower and one far faster."""
             runs = [dict(server="reference", case="echo, GET", connections=128, rate=0, per_second=1, p99=None)]
             for rate, factor in ((0, 1), (50, 7), (80, 2)):
-                for server, value in (("a#1", first), ("a#2", second)):
+                for server, value in zip("abc", values):
                     runs += [dict(server=server, case="echo, GET", connections=128, rate=rate, per_second=value * by, p99=rate and value * factor * by) for by in (1, 0.1, 9)]
-            return dict(runs=runs)
+            return dict(runs=runs, drift=0.01, processor="x")
 
-        measurements = [measured(1000, 1100), measured(2000, 1600), measured(1000, 1000)]
+        def last_line(measurements, key, old):
+            return list(speed.table(speed.by_case(measurements, key, old), ""))[-1]
+
+        measurements = [measured(1000, 500, 1100), measured(2000, 1600, 1600), measured(1000, 1000, 1000)]
         for key, values in (("per_second", "1,000 to 2,000"), ("p99", "2,000 to 4,000")):
-            *_, line = noise.table(measurements, key, "")
-            self.assertEqual(line, "| echo, GET, 128 connections | 3 | 0 | {} | -10.0% to +5.0% | -20.0% |".format(values))
+            line = "| echo, GET, 128 connections | 3 | 0 | {} | +0.0% | -10.0% to +5.0% | -20.0% |".format(values)
+            self.assertEqual(last_line(measurements, key, "a"), line)
+        self.assertIn("| +0.0% | +0.0% to +60.0% | +120.0% |", last_line(measurements, "per_second", "b"))
         measurements[1]["runs"][-1]["p99"] = None
-        self.assertEqual(list(noise.table(measurements, "p99", ""))[-1], "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +2.5% to +7.5% | +10.0% |")
-        self.assertEqual(list(noise.table(measurements[1:2], "p99", ""))[-1], "| echo, GET, 128 connections | 1 | 1 | | | |")
+        line = "| echo, GET, 128 connections | 3 | 1 | 2,000 to 2,000 | +5.0% | +2.5% to +7.5% | +10.0% |"
+        self.assertEqual(last_line(measurements, "p99", "a"), line)
+        self.assertEqual(last_line(measurements[1:2], "p99", "a"), "| echo, GET, 128 connections | 1 | 1 | | | |")
+
+        for values, warned in (((940, 940, 2000), 1), ((940, 2000, 2000), 0), ((960, 960, 100), 0), ((940, 100), 0)):
+            with self.subTest(values), tempfile.TemporaryDirectory() as folder:
+                files = [Path(folder, str(number)) for number in range(len(values))]
+                for file, value in zip(files, values):
+                    file.write_text(json.dumps(measured(1000, 1, value)))
+                shown, warnings = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(shown), contextlib.redirect_stderr(warnings):
+                    speed.main(files)
+                self.assertEqual(shown.getvalue().count("**Slower:** echo, GET, 128 connections: -6.0%"), warned)
+                self.assertEqual(warnings.getvalue().count("::warning title=Slower than a::"), warned)
+
+    def test_versions_take_turns_at_being_first(self):
+        bench = measure.Bench(mock.Mock(repeats=3), None, None)
+        asked = []
+        bench.run = lambda name, *_: asked.append(name) or dict(per_second=1, p50=1, p99=1, unsent=0, busy=1)
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.rounds(dict(a=1, b=2, c=3), measure.ECHOES[0], 0)
+        self.assertEqual("".join(asked), "abcbcacab")
 
     def test_the_echo_server_answers_every_request(self):
         measure.main(["--only=echo", "--seconds=1", "--repeats=1", "--cores", EVERYWHERE, EVERYWHERE, EVERYWHERE])
