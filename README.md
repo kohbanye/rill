@@ -23,6 +23,7 @@ One process uses one core, and several can [serve one port](docs/deployment.md#o
 | [Architecture](docs/architecture.md) | The theorem a Rill server carries, the layers, and the main design decisions |
 | [Trust model](docs/trust-model.md) | What is proved, reviewed, trusted and assumed |
 | [Rattle's known issues](docs/rattle-issues.md) | What each means for Rill, and which risks are still to be accepted |
+| [Taking in Rattle's fixes](docs/updating-rattle.md) | How a fix gets from Rattle to the servers built with Rill |
 | [Roadmap](docs/roadmap.md) | Phases, what each has so far, and the open questions of Phase 0 |
 | [Development](docs/development.md) | The specification-first workflow, setup and CI |
 | [Releasing](docs/releasing.md) | The rehearsal, the checklist and the evidence of a release |
