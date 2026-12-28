@@ -6,6 +6,7 @@
 
 import json
 import random
+import socket
 import time
 import unittest
 from concurrent.futures import Future
@@ -117,11 +118,35 @@ class NotesTest(unittest.TestCase):
 
     def test_a_note_that_was_refused_but_is_in_the_table_has_to_be_listed(self):
         text = self.lose(stored=[0])
-        self.assertTrue(self.is_right_list([]))
+        self.notes.begin_turn()
         self.loss.set_result(self.now)
-        self.turn([])
+        self.assertTrue(self.is_right_list([]))
+        self.notes.end_turn()
         self.assertFalse(self.is_right_list([]))
         self.assertTrue(self.is_right_list([text]))
+
+    def test_the_first_turn_after_a_loss_already_has_to_list_it(self):
+        text = self.lose(stored=[0])
+        self.loss.set_result(self.now)
+        self.now += 1
+        self.notes.begin_turn()
+        self.assertFalse(self.is_right_list([]))
+        self.assertTrue(self.is_right_list([text]))
+
+    def test_the_time_to_read_the_table_is_not_the_servers(self):
+        self.lose()
+        self.loss.set_result(self.now)
+        self.now += 0.01
+        self.notes.begin_turn()
+        settle = self.notes.settle
+
+        def settle_slowly():
+            self.now += 5
+            settle()
+
+        self.notes.settle = settle_slowly
+        self.turn([], ADDED, passed=soak.SECONDS_TO_RECOVER - 1)
+        self.assertFalse(self.notes.is_losing())
 
     def test_a_note_that_was_refused_and_is_not_in_the_table_may_not_be_listed(self):
         text = self.lose()
@@ -180,6 +205,14 @@ class DateTest(unittest.TestCase):
         for seconds in (0, 985, 1006, 90000):
             with self.assertRaises(client.BadResponse):
                 client.check_date(dated(seconds), 990, 1000)
+
+    def test_a_date_may_have_spaces_around_it(self):
+        ours, theirs = socket.socketpair()
+        with ours, theirs, mock.patch.object(client.socket, "create_connection", return_value=ours):
+            with mock.patch.object(ours.__class__, "setsockopt", create=True):
+                connection = client.Connection(0)
+            theirs.sendall("HTTP/1.1 204 No Content\r\nDate:\t {} \t\r\n\r\n".format(dated(time.time())).encode())
+            self.assertEqual(connection.response(), ADDED)
 
 
 if __name__ == "__main__":

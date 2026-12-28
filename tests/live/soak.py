@@ -189,6 +189,8 @@ class Notes:
         return self.leaves_at is not None
 
     def begin_turn(self):
+        if self.unsure and self.loss and self.loss.done():
+            self.settle()
         self.turn_began = time.monotonic()
 
     def prepare_loss(self):
@@ -231,11 +233,11 @@ class Notes:
             if time.monotonic() > deadline:
                 raise Failure("no note waits to be added")
 
-    def recover(self):
+    def recover(self, turn_ended):
         """Ends the time in which any request may be refused with the first turn that began after the loss, in which a note was added
         and no list was refused."""
         came_back = self.loss.result()
-        if time.monotonic() > came_back + SECONDS_TO_RECOVER:
+        if turn_ended > came_back + SECONDS_TO_RECOVER:
             raise Failure("not all is served again within {} s after the database came back".format(SECONDS_TO_RECOVER))
         if self.turn_began > came_back and self.lists and self.was_added and not self.was_refused:
             self.is_lost, self.loss, self.leaves_at = False, None, None
@@ -283,7 +285,7 @@ class Notes:
         return response == Response(503, False, b"") and self.connections > 1 and len(self.sent) > 1
 
     def end_turn(self):
-        lists = sorted(self.lists, key=len)
+        turn_ended, lists = time.monotonic(), sorted(self.lists, key=len)
         if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
             raise Failure("two lists of a turn each have a note that the other doesn't")
         if any(listed & self.unadded for listed in lists):
@@ -294,7 +296,7 @@ class Notes:
         is_back = self.loss and self.loss.done()
         if is_back:
             self.settle()
-            self.recover()
+            self.recover(turn_ended)
         self.sent, self.unadded, self.lists, self.was_added, self.was_refused = set(), set(), [], False, False
         if self.is_losing() and not self.is_lost and time.monotonic() > self.leaves_at:
             self.prepare_loss()
