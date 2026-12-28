@@ -133,7 +133,7 @@ When it gets SIGTERM or SIGINT, the server closes its listener and the connectio
 - A client that has sent a part of a request may send the rest, as with Go. uvicorn closes that connection.
 - A handler that computes for long can delay the end beyond the limit, since the server has one thread and doesn't interrupt it.
 - The status is 0, where uvicorn ends by the signal that it got.
-- Replies made before the signal are still sent, without `Connection: close`. A client that sent several requests at once can send those without a reply again to another server (RFC 9112 §9.6).
+- Replies made before the signal are still sent, without `Connection: close`. What a client sent after the request whose reply says `Connection: close` was not acted on, so it can send that again to another server (RFC 9112 §9.6). A request that got no reply for another reason, such as that the time was up, may have been carried out or not. Only one that is safe to repeat should be sent again (RFC 9110 §9.2.2).
 - A request that has reached the machine, but that the server has not read, gets no answer: its connection is closed. A client or proxy has to be ready for that, as when any idle connection is closed.
 - Status 0 doesn't say that every request was answered, nor that a client got its last reply. That the server comes to an end at all is not proved; see [trust-model.md](trust-model.md).
 - A signal that comes before the program has asked for the signals ends it as it ends any program. It has served nobody then.

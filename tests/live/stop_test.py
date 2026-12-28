@@ -179,12 +179,14 @@ class WithoutDatabase(StopTest):
         """How a program ends that is sent SIGTERM at its start. `subprocess` would return only once the program has replaced the child."""
         with socket.create_server(("127.0.0.1", 0)) as probe:
             port = probe.getsockname()[1]
+        handler = signal.signal(signal.SIGTERM, signal.SIG_DFL)
         process = os.fork()
         if process == 0:
             try:
                 os.execve(CONFIGURED, [str(CONFIGURED)], {"RILL_PORT": str(port)})
             finally:
                 os._exit(127)
+        signal.signal(signal.SIGTERM, handler)
         try:
             before_signal(process)
             os.kill(process, signal.SIGTERM)
@@ -281,4 +283,5 @@ class WithDatabase(StopTest):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     unittest.main()
