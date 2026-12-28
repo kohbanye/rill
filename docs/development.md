@@ -198,8 +198,10 @@ These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the s
 | Echo server, 64 KiB there and back, 16 connections | 15,000 | |
 | `examples/notes`, 10 rows of the database, 16 connections | 18,000 | 0.1 ms |
 
-`python3 tests/load/measure.py --targets` measures these cases alone, for one checkout, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing.
+`python3 tests/load/measure.py --targets` measures these cases alone, for one checkout, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing. They are measured before each release ([releasing.md](releasing.md)).
 
 Measure from a local disk: put the programs, and PostgreSQL with its data, on one. Linux may drop parts of a running program from memory and read them again, and a server whose program is on a network file system then stands still until that answers.
 
 CI runs `load_test.py`, which tests the generator: among others, that the latencies show it when the server is stopped for a tenth of a second now and then. It also runs `measure.py` briefly on the echo server. It fails on wrong and missing replies, but never on how fast the server was, since the machines of CI differ.
+
+GitHub's runners can't check the targets, but they may be able to show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). Before CI does that here, it has to be known how much two measurements of the same program differ there. `.github/workflows/noise.yml`, which somebody starts by hand on `main`, compares the commit with itself on 20 runners, in the cases that have targets, and shows the differences in its summary (`tests/load/noise.py`). It says nothing of whether Rill is fast enough, and no pull request waits for it.

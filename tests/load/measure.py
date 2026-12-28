@@ -283,6 +283,7 @@ def parsed(arguments):
     parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
     parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
     parser.add_argument("--targets", action="store_true", help="only cases with a target, of one checkout, and fail if one is missed")
+    parser.add_argument("--with-target", action="store_true", help="only cases with a target, whether it is met or not")
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
     parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
@@ -292,10 +293,10 @@ def parsed(arguments):
         parser.error("--targets takes one checkout, since two are measured at the rate of the slower one")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
-    if options.targets:
+    if options.targets or options.with_target:
         options.echoes, options.notes = ([case for case in cases if (case.name, case.connections) in TARGETS] for cases in (options.echoes, options.notes))
     if not options.echoes and not options.notes:
-        parser.error("no case {}has {!r} in its name".format("with a target " if options.targets else "", options.only))
+        parser.error("no case {}has {!r} in its name".format("with a target " if options.targets or options.with_target else "", options.only))
     return options
 
 
