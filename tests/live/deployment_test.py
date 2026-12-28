@@ -10,7 +10,6 @@ thrown away, as in CI. Without it, the tests of systemd are left out, and those 
 
 import contextlib
 import http.client
-import os
 import re
 import secrets
 import shutil
@@ -266,12 +265,16 @@ class UnderSystemd(CleansUp):
         self.assertEqual(self.state("MemoryMax"), str(1 << 30))
 
     def test_stops_in_order(self):
-        """@req REQ-RT-013, REQ-IO-006"""
+        """systemd may forget how a unit ended as soon as it has stopped (systemd.unit(5)), so the unit writes it down itself.
+        @req REQ-RT-013, REQ-IO-006"""
+        extra, ended = SYSTEM / (self.name + ".service.d"), Path("/run", self.name + ".ended")
+        self.addCleanup(sudo, "rm", "-rf", extra, ended)
+        sudo("mkdir", "-p", extra)
+        sudo("tee", extra / "ended.conf", input="[Service]\nExecStopPost=+/bin/sh -c 'echo $$EXIT_CODE $$EXIT_STATUS > {}'\n".format(ended))
         self.start(self.port)
         wait_until(lambda: answers_hello(self.port), "an answer")
         sudo("systemctl", "stop", self.name)
-        exited = str(os.CLD_EXITED)
-        self.assertEqual([self.state(name) for name in ("ActiveState", "ExecMainCode", "ExecMainStatus")], ["inactive", exited, "0"])
+        self.assertEqual(sudo("cat", ended), "exited 0\n")
 
     def test_shares_a_port_between_processes(self):
         """@req REQ-RT-002"""
