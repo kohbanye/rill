@@ -18,6 +18,7 @@ import random
 import secrets
 import select
 import signal
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -156,7 +157,7 @@ class Notes:
         self.asked = self.added = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
         self.is_lost, self.was_added, self.was_refused, self.loss, self.leaves_at = False, False, False, None, None
-        self.held = contextlib.ExitStack()
+        self.held, self.asking = contextlib.ExitStack(), 0
 
     @contextlib.contextmanager
     def serving(self):
@@ -205,7 +206,7 @@ class Notes:
     def all_have_asked(self):
         if self.is_lost and not self.loss:
             self.losses += 1
-            self.settling = 0
+            self.asking = 0
             self.loss = self.other.submit(self.leave)
 
     def leave(self):
@@ -241,7 +242,7 @@ class Notes:
         """Ends the time in which any request may be refused with the first turn that began after the loss, in which a note was added
         and no list was refused."""
         came_back = self.loss.result()
-        if turn_ended - self.settling > came_back + SECONDS_TO_RECOVER:
+        if turn_ended > came_back + SECONDS_TO_RECOVER:
             raise Failure("not all is served again within {} s after the database came back".format(SECONDS_TO_RECOVER))
         if self.is_after_loss and self.lists and self.was_added and not self.was_refused:
             self.is_lost, self.loss, self.leaves_at = False, None, None
@@ -289,7 +290,7 @@ class Notes:
         return response == Response(503, False, b"") and self.connections > 1 and len(self.sent) > 1
 
     def end_turn(self):
-        turn_ended, lists = time.monotonic(), sorted(self.lists, key=len)
+        turn_ended, lists = time.monotonic() - self.asking, sorted(self.lists, key=len)
         if not all(earlier <= later for earlier, later in zip(lists, lists[1:])):
             raise Failure("two lists of a turn each have a note that the other doesn't")
         if any(listed & self.unadded for listed in lists):
@@ -323,18 +324,17 @@ class Notes:
 
     def table(self, notes):
         """Nothing that was answered with 204 may be missing in it, and nothing else may be there but what was refused while the database
-        was lost."""
+        was lost. The time that this takes, since the last loss, is not the server's."""
+        began = time.monotonic()
         texts = json.loads(self.database.ask("WITH found AS ({}) SELECT coalesce(json_agg(text), '[]') FROM found".format(notes)))
+        self.asking += time.monotonic() - began
         if len(set(texts)) != len(texts) or not self.kept <= set(texts) <= self.kept | self.unsure:
             raise Failure("{} notes in the table, and {} were added".format(len(texts), len(self.kept)))
         return set(texts)
 
     def settle(self):
-        """Once the sessions have ended, the table says which of the refused notes were added. All later lists must have those. The time
-        that this takes is not the server's."""
-        began = time.monotonic()
+        """Once the sessions have ended, the table says which of the refused notes were added. All later lists must have those."""
         self.kept, self.unsure = self.table("SELECT text FROM note"), set()
-        self.settling += time.monotonic() - began
 
     def empty(self):
         self.table("DELETE FROM note RETURNING text")
@@ -626,7 +626,7 @@ def main():
             soak(server, load, source, rounds, times, dates)
             if not server.is_running():
                 raise Failure("the server ended")
-        except (Failure, OSError, BadResponse) as error:
+        except (Failure, OSError, BadResponse, RuntimeError, subprocess.SubprocessError) as error:
             state = "" if server.is_running() else ", and the server has ended"
             print("seed {}, after {} requests: {!r}{}{}".format(arguments.seed, load.asked, error, state, load.last_logged()))
             return 1

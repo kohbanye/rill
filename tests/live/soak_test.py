@@ -9,6 +9,7 @@ import io
 import json
 import random
 import socket
+import subprocess
 import time
 import unittest
 from concurrent.futures import Future
@@ -161,8 +162,22 @@ class NotesTest(unittest.TestCase):
             self.turn([], None, passed=4)
             self.turn([], None, passed=4)
             self.assertTrue(self.notes.is_losing())
+            self.notes.empty()
             self.turn([], ADDED, passed=1)
         self.assertFalse(self.notes.is_losing())
+
+    def test_the_time_to_read_the_table_after_a_late_turn_does_not_excuse_it(self):
+        self.lose()
+        self.loss.set_result(self.now)
+        self.notes.begin_turn()
+        ask = self.notes.database.ask
+
+        def ask_slowly(statement):
+            self.now += 5
+            return ask(statement)
+
+        with mock.patch.object(self.notes.database, "ask", ask_slowly), self.assertRaisesRegex(soak.Failure, "within 10 s"):
+            self.turn([], ADDED, passed=12)
 
     def test_a_note_that_was_refused_and_is_not_in_the_table_may_not_be_listed(self):
         text = self.lose()
@@ -196,16 +211,19 @@ class NotesTest(unittest.TestCase):
 
 class MainTest(unittest.TestCase):
     def test_a_failure_shows_what_the_database_logged(self):
-        said, server = io.StringIO(), mock.Mock()
-        with mock.patch.multiple(soak, soak=mock.Mock(side_effect=soak.Failure("made up")), Server=mock.Mock(return_value=server)):
-            with mock.patch.object(soak, "Postgres") as postgres, mock.patch.object(soak.sys, "argv", ["soak.py", "--notes"]):
+        for error in (soak.Failure("made up"), RuntimeError("made up"), subprocess.TimeoutExpired("made up", 60)):
+            said = io.StringIO()
+            with (
+                self.subTest(error), mock.patch.multiple(soak, soak=mock.Mock(side_effect=error), Server=mock.Mock()),
+                mock.patch.object(soak, "Postgres") as postgres, mock.patch.object(soak.sys, "argv", ["soak.py", "--notes"]),
+                contextlib.redirect_stdout(said),
+            ):
                 database = postgres.return_value
                 database.port = 1
                 database.last_logged.side_effect = lambda _: self.assertFalse(database.remove.called) or "it stood still"
-                with contextlib.redirect_stdout(said):
-                    self.assertEqual(soak.main(), 1)
-        self.assertRegex(said.getvalue(), r"(?s)made up.*it stood still")
-        database.remove.assert_called_once()
+                self.assertEqual(soak.main(), 1)
+                self.assertRegex(said.getvalue(), r"(?s)made up.*it stood still")
+                database.remove.assert_called_once()
 
 
 def dated(seconds):
