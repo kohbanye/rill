@@ -13,5 +13,5 @@ if [ "${VERIFY_ANYWAY:-}" = true ]; then
   echo "::warning::This runner is too small, and may stop without a message. VERIFY_ANYWAY has it go on."
   exit 0
 fi
-echo "::error::This runner is too small: it has $memory GB of memory and $disk GB free on its disk, and this needs $memory_needed GB and $disk_needed GB. GitHub's standard runners have 16 GB of memory for a public repository, but only 8 GB for a private one. There, name a larger runner or one of your own as runs-on in this workflow. To go on all the same, set the variable VERIFY_ANYWAY of the repository to true."
+echo "::error::This runner is too small: it has $memory GB of memory and $disk GB free on its disk, and this needs $memory_needed GB and $disk_needed GB. GitHub's standard runners have 16 GB of memory for a public repository, but only 8 GB for a private one. There, name a larger runner or one of your own as runs-on in this workflow. To go on all the same, set the variable VERIFY_ANYWAY of the repository to true. rill/docs/development.md says more."
 exit 1
