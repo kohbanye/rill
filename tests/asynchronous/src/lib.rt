@@ -9,6 +9,7 @@ use rill_db::transaction::{Isolation, begin, commit, has_begun};
 use rill_server::{Config, Link, Question, Told, run_asking};
 use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
+use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
 
 use rill_db::query::{Answer, Rows};
@@ -16,7 +17,7 @@ use rill_db::Status;
 use rill_http::{Reply, Request, RequestHead, Source, consult};
 use std::cell::Cell;
 use std::future::{Future, pending};
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
 /// Begins a transaction, and commits it only if it began. The reply says whether it did.
 /// @req REQ-WEB-004, REQ-WEB-008
@@ -106,13 +107,13 @@ pub fn serve(config: &Config, links: Vec<Link>, port: u16) -> u8
 }
 
 #[partial]
-fn poll_once<F: Future<Output = Told> + Drop>(future: F)
+fn poll_once<F: Future + Drop>(future: F) -> Poll<F::Output>
     requires { specs.Waits_calmly F-Future F-Drop future }
     ensures { F-Future.reaches future future Poll.Pending → (now : F) × (last : _) × F-Future.reaches future now last × F-Drop.dropped now }
     panics_only_if { ⊥ }
 {
     let mut future = Box::pin(future);
-    let _ = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Asks, and doesn't wait for the answer: nothing is open afterwards, or this question.
@@ -122,7 +123,7 @@ pub fn give_up(talk: &mut Talk<Abandoned>, question: Question)
     requires { talk.old.0.1 ≡ None }
     ensures { (talk.new.0.1 ≡ None) ⊎ (talk.new.0.1 ≡ Some question) }
 {
-    poll_once(talk.ask(question));
+    let _ = poll_once(talk.ask(question));
 }
 
 #[partial]
@@ -232,7 +233,245 @@ pub async fn passes_on_a_reply(start: Start<Abandoned>, kept: &Kept) -> Replied<
     }
 }
 
-/// A database that keeps the questions, and begins transactions or not.
+/// Begins a transaction, and says whether it began.
+#[derive(Drop)]
+pub struct Begins;
+
+impl Policy for Begins {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = bool;
+
+    ghost asks = { specs.asks_begins };
+    ghost gives = { specs.gives_begins };
+}
+
+pub async fn begins(start: Start<Begins>) -> Replied<Begins>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let told = talk.ask(plainly(begin(Isolation::Serializable))).await;
+    talk.reply(is_begun(&told))
+}
+
+/// Commits, with the input as the limit of the question, and gives it back.
+#[derive(Drop)]
+pub struct Commits;
+
+impl Policy for Commits {
+    type Input = u32;
+    type Question = Question;
+    type Told = Told;
+    type Output = u32;
+
+    ghost asks = { specs.asks_commits };
+    ghost gives = { specs.gives_commits };
+}
+
+fn commit_of(limit: u32) -> Question
+    ensures { result ≡ specs.commit_of limit }
+{
+    Question { statement: commit(), limit }
+}
+
+pub async fn commits_twice(start: Start<Commits>) -> Replied<Commits>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(commit_of(limit)).await;
+    let _ = talk.ask(commit_of(limit)).await;
+    talk.reply(limit)
+}
+
+/// Commits, with the input as the limit of the question, and says whether the answer is that of a `BEGIN`.
+#[derive(Drop)]
+pub struct Tells;
+
+impl Policy for Tells {
+    type Input = u32;
+    type Question = Question;
+    type Told = Told;
+    type Output = bool;
+
+    ghost asks = { specs.asks_commits };
+}
+
+pub async fn tells(start: Start<Tells>) -> Replied<Tells>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let told = talk.ask(commit_of(limit)).await;
+    talk.reply(is_begun(&told))
+}
+
+/// Does both beside each other. Its reply is `1` only if a transaction began.
+/// @req REQ-RT-005, REQ-RT-011
+#[derive(Drop)]
+pub struct Both;
+
+impl Policy for Both {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+
+    ghost asks = { specs.asks_both };
+    ghost gives = { specs.gives_both };
+}
+
+#[partial]
+pub async fn does_both(start: Start<Both>) -> Replied<Both>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| commits_twice(start)), 1);
+    let second = task(part(|start| begins(start)), ());
+    let is_begun = match beside(&mut talk, first, second).await {
+        Ok((_, is_begun)) => is_begun,
+        Err(_) => false,
+    };
+    talk.reply(if is_begun { b"1".to_vec() } else { b"0".to_vec() })
+}
+
+/// Commits several times beside each other, in two ways, and gives what each part gave.
+/// @req REQ-RT-005, REQ-RT-011
+#[derive(Drop)]
+pub struct Several;
+
+impl Policy for Several {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+
+    ghost asks = { specs.asks_several };
+}
+
+#[partial]
+pub async fn does_several(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let one = part(|start| commits_twice(start));
+    let other = part(|start| commits_twice(start));
+    let mut parts = Vec::new();
+    parts.push((Either::First(one), 1));
+    parts.push((Either::Second(other), 2));
+    let mut tasks = Vec::new();
+    for (part, limit) in parts {
+        tasks.push(task(part, limit));
+    }
+    let given = all(&mut talk, tasks).await;
+    talk.reply(match given {
+        Ok(limits) if limits.as_slice() == [1, 2] => b"1".to_vec(),
+        _ => b"0".to_vec(),
+    })
+}
+
+/// Says when it is dropped.
+struct Leaving<'a> {
+    is_left: &'a Cell<bool>,
+}
+
+impl<'a> Drop for Leaving<'a> {
+    fn drop(&mut self) {
+        self.is_left.set(true);
+    }
+}
+
+pub async fn commits_until_left(start: Start<Commits>, is_left: &Cell<bool>) -> Replied<Commits>
+    canceled { ⊤ }
+{
+    let _leaving = Leaving { is_left };
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(commit_of(limit)).await;
+    talk.reply(limit)
+}
+
+/// Leaves both parts before they are over.
+/// @req REQ-RT-011
+#[partial]
+pub async fn leaves_both(start: Start<Several>, first_is_left: &Cell<bool>, second_is_left: &Cell<bool>) -> Replied<Several> {
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| commits_until_left(start, first_is_left)), 1);
+    let second = task(part(|start| commits_until_left(start, second_is_left)), 2);
+    let _ = poll_once(beside(&mut talk, first, second));
+    loop {
+        pending::<()>().await;
+    }
+}
+
+/// Leaves all parts before they are over.
+/// @req REQ-RT-011
+#[partial]
+pub async fn leaves_all(start: Start<Several>, first_is_left: &Cell<bool>, second_is_left: &Cell<bool>) -> Replied<Several> {
+    let ((), mut talk) = start.begin();
+    let one = part(|start| commits_until_left(start, first_is_left));
+    let other = part(|start| commits_until_left(start, second_is_left));
+    let mut parts = Vec::new();
+    parts.push((Either::First(one), 1));
+    parts.push((Either::Second(other), 2));
+    let mut tasks = Vec::new();
+    for (part, limit) in parts {
+        tasks.push(task(part, limit));
+    }
+    let _ = poll_once(all(&mut talk, tasks));
+    loop {
+        pending::<()>().await;
+    }
+}
+
+/// Commits once, and then waits for what nobody gives.
+pub async fn commits_and_waits(start: Start<Commits>) -> Replied<Commits>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(commit_of(limit)).await;
+    pending::<()>().await;
+    talk.reply(limit)
+}
+
+/// Goes on with one task after the other is stuck, in both kinds of scopes. Its reply is `1` if both scopes say that one was.
+/// @req REQ-RT-005
+#[partial]
+pub async fn goes_on_without_one(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let waits = part(|start| commits_and_waits(start));
+    let ends = part(|start| commits_twice(start));
+    let of_two = beside(&mut talk, task(waits, 1), task(ends, 2)).await;
+    let mut tasks = Vec::new();
+    let also_waits = part(|start| commits_and_waits(start));
+    let also_ends = part(|start| commits_twice(start));
+    let mut parts = Vec::new();
+    parts.push((Either::First(also_waits), 1));
+    parts.push((Either::Second(also_ends), 2));
+    for (part, limit) in parts {
+        tasks.push(task(part, limit));
+    }
+    let of_all = all(&mut talk, tasks).await;
+    talk.reply(if of_two.is_err() && of_all.is_err() { b"1".to_vec() } else { b"0".to_vec() })
+}
+
+/// Asks the same question twice beside each other. Its reply is `1` if the first task has the first answer.
+/// @req REQ-RT-005
+#[partial]
+pub async fn does_alike(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| tells(start)), 1);
+    let second = task(part(|start| tells(start)), 1);
+    let given = beside(&mut talk, first, second).await;
+    talk.reply(match given {
+        Ok((true, false)) => b"1".to_vec(),
+        _ => b"0".to_vec(),
+    })
+}
+
+/// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
     begins: bool,
@@ -243,8 +482,9 @@ impl Source<Question, Told> for Database {
     ghost tells = { λ _ _ _ _. ⊤ };
 
     fn tell(&mut self, question: Question) -> Told {
+        let is_begin = question.statement.text() == "BEGIN ISOLATION LEVEL SERIALIZABLE";
         self.asked.push(question);
-        let (tag, status) = if self.begins && self.asked.len() == 1 { (b"BEGIN".to_vec(), Status::Open) } else { (Vec::new(), Status::Idle) };
+        let (tag, status) = if self.begins && (is_begin || self.asked.len() == 1) { (b"BEGIN".to_vec(), Status::Open) } else { (Vec::new(), Status::Idle) };
         Ok((Answer::Table(Rows { columns: Vec::new(), rows: Vec::new(), tag, is_cut: false }), status))
     }
 }
@@ -262,6 +502,62 @@ pub fn consult_probe(database: &mut Database) -> Option<Reply>
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| probe(start))), End));
     consult(&router, &mut (), &request(), database, 3)
+}
+
+#[partial]
+pub fn consult_both(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| does_both(start))), End));
+    consult(&router, &mut (), &request(), database, 5)
+}
+
+#[partial]
+pub fn consult_several(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| does_several(start))), End));
+    consult(&router, &mut (), &request(), database, 5)
+}
+
+#[partial]
+pub fn consult_without_one(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| goes_on_without_one(start))), End));
+    consult(&router, &mut (), &request(), database, 9)
+}
+
+#[partial]
+pub fn consult_alike(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| does_alike(start))), End));
+    consult(&router, &mut (), &request(), database, 3)
+}
+
+/// Also says of each part whether it was dropped.
+#[partial]
+pub fn consult_leaving_both(database: &mut Database) -> (Option<Reply>, bool, bool)
+    panics_only_if { ⊤ }
+{
+    let first_is_left = Cell::new(false);
+    let second_is_left = Cell::new(false);
+    let handler = Asking(Async::new(|start| leaves_both(start, &first_is_left, &second_is_left)));
+    let reply = consult(&Router::new(Route::get(b"/", handler, End)), &mut (), &request(), database, 5);
+    (reply, first_is_left.get(), second_is_left.get())
+}
+
+/// Also says of each part whether it was dropped.
+#[partial]
+pub fn consult_leaving_all(database: &mut Database) -> (Option<Reply>, bool, bool)
+    panics_only_if { ⊤ }
+{
+    let first_is_left = Cell::new(false);
+    let second_is_left = Cell::new(false);
+    let handler = Asking(Async::new(|start| leaves_all(start, &first_is_left, &second_is_left)));
+    let reply = consult(&Router::new(Route::get(b"/", handler, End)), &mut (), &request(), database, 5);
+    (reply, first_is_left.get(), second_is_left.get())
 }
 
 #[partial]
@@ -349,6 +645,105 @@ fn commits_what_it_began()
     assert!(database.asked.len() == 2);
     assert!(database.asked[0].statement.text() == "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert!(database.asked[1].statement.text() == "COMMIT");
+}
+
+#[cfg(test)]
+fn limits_of(database: &Database) -> Vec<u32> {
+    let mut limits = Vec::new();
+    for question in &database.asked {
+        limits.push(question.limit);
+    }
+    limits
+}
+
+/// @req REQ-RT-005
+#[test]
+#[partial]
+fn says_that_the_part_did_not_begin()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: false, asked: Vec::new() };
+    let reply = consult_both(&mut database);
+    assert!(is_reply(&reply, 200, b"0"));
+    assert!(limits_of(&database).as_slice() == [1, 0, 1]);
+}
+
+/// @req REQ-RT-005, REQ-RT-011
+#[test]
+#[partial]
+fn asks_the_questions_of_both_in_turn()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_both(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 0, 1]);
+    assert!(database.asked.len() == 3);
+    assert!(database.asked[0].statement.text() == "COMMIT");
+    assert!(database.asked[1].statement.text() == "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    assert!(database.asked[2].statement.text() == "COMMIT");
+}
+
+/// @req REQ-RT-005, REQ-RT-011
+#[test]
+#[partial]
+fn gives_what_each_part_gave_in_their_order()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_several(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 1, 2]);
+}
+
+/// @req REQ-RT-005
+#[test]
+#[partial]
+fn goes_on_with_the_other_part_after_one_is_stuck()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_without_one(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 2, 1, 2, 2]);
+}
+
+/// @req REQ-RT-005
+#[test]
+#[partial]
+fn gives_each_part_its_own_answer_to_the_same_question()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_alike(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 1]);
+}
+
+/// @req REQ-RT-011
+#[test]
+#[partial]
+fn cancels_both_parts_with_their_scope()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let (reply, first_is_left, second_is_left) = consult_leaving_both(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 500));
+    assert!(database.asked.len() == 1);
+    assert!(first_is_left && second_is_left);
+}
+
+/// @req REQ-RT-011
+#[test]
+#[partial]
+fn cancels_all_parts_with_their_scope()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let (reply, first_is_left, second_is_left) = consult_leaving_all(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 500));
+    assert!(database.asked.len() == 1);
+    assert!(first_is_left && second_is_left);
 }
 
 /// @req REQ-WEB-004

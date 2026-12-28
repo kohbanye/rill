@@ -7,16 +7,28 @@ use std::task::{Context, Poll, Waker};
 ghost { from RattleDescriptions.Calls use ThisCall, panic };
 
 /// A handler that waits, whatever its future's type is. The impls never panic.
-pub trait Resumable: Drop {
+pub trait Resumable<level l>: Drop<l> {
+    /// What it may be when it waits again.
+    ghost comes_to: { (before after : Self) → Type l } = { λ _ _. Unit {l} };
+
+    /// It was over when it went on, and nothing of it is left.
+    ghost ends: { Self → Type l } = { λ _. Unit {l} };
+
     /// Goes on until the handler waits again. `None` if it is over.
-    fn go_on(self) -> Option<Self>;
+    fn go_on(self) -> Option<Self>
+        ensures waits { (after : Self) → result ≡ Some after → comes_to self after }
+        ensures over { result ≡ None → ends self };
 }
 
 /// A handler that can be called for each request. The impls never panic.
-pub trait Startable<P: Policy>: Drop {
-    type Running: Resumable;
+pub trait Startable<level l, P: Policy>: Drop<l> {
+    type Running: Resumable<l>;
 
-    fn start(&self, start: Start<P>) -> Self::Running;
+    /// What a call with this input may give, before it goes on for the first time.
+    ghost starts: { Self → P-Input → Self-Running → Type l } = { λ _ _ _. Unit {l} };
+
+    fn start(&self, start: Start<P>) -> Self::Running
+        ensures { starts self.now start result };
 }
 
 /// Names a handler's future, so that a type's invariant can speak of its drop.
@@ -39,6 +51,8 @@ pub struct Running<P, R: Runs<P>> {
 }
 
 impl<P, R: Runs<P>> Drop for Running<P, R> {
+    ghost dropped = { λ running. (it : R-Future) → running.future ≡ Some it → R-Future-Drop.dropped it };
+
     fn drop(&mut self)
         panics_only_if { ⊥ }
     {
@@ -49,13 +63,27 @@ impl<P, R: Runs<P>> Drop for Running<P, R> {
 }
 
 impl<P, R: Runs<P>> Resumable for Running<P, R> {
+    ghost comes_to = {
+        λ before after.
+            (was : R-Future) × (now : R-Future) × (before.future ≡ Some was) × (after.future ≡ Some now)
+              × ((start : R-Future) → R-Future-Future.reaches start was Poll.Pending → R-Future-Future.reaches start now Poll.Pending)
+    };
+
+    ghost ends = {
+        λ before. (was : R-Future) → before.future ≡ Some was
+          → (now : R-Future) × (output : _) × R-Future-Drop.dropped now × ((start : R-Future) → R-Future-Future.reaches start was Poll.Pending → R-Future-Future.reaches start now (Poll.Ready output))
+    };
+
     fn go_on(self) -> Option<Running<P, R>>
         panics_only_if { ⊥ }
     {
         let mut running = self;
         let mut future = running.future.take()?;
         match R::Future::poll(future.as_mut(), &mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(_) => None,
+            Poll::Ready(_) => {
+                drop(future);
+                None
+            }
             Poll::Pending => {
                 running.future = Some(future);
                 Some(running)
@@ -86,6 +114,7 @@ impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Calling<P, R, H
         requires callable { (input : P-Input) → H-Fn.pre handler input }
         requires calm { (this : ThisCall) (input : P-Input) → H-Fn.call-allows this (record { now = handler }) input panic → ⊥ }
         requires steady { (input : P-Input) (it : R-Future) → H-Fn.post handler input it → specs.Waits_calmly R-Future-Future R-Future-Drop it }
+        ensures { result.handler ≡ handler }
         total_if { ⊤ }
         panics_only_if { ⊥ }
     {
@@ -95,6 +124,8 @@ impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Calling<P, R, H
 
 impl<P: Policy, R: Runs<P>, H: Fn(Start<P>) -> R::Future + Copy> Startable<P> for Calling<P, R, H> {
     type Running = Running<P, R>;
+
+    ghost starts = { λ calling input running. (it : R-Future) × (running.future ≡ Some it) × H-Fn.post calling.handler input it };
 
     fn start(&self, start: Start<P>) -> Running<P, R>
         panics_only_if { ⊥ }

@@ -75,12 +75,12 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 | REQ-RT-002 | Uses every core: several processes of one program, such as one per core, can serve one port. Each has its own event loop, memory and connections, and the kernel deals new connections out to them. This is off unless it is configured, so that a second server on a taken port ends instead of taking a part of the clients. | Test | v1 |
 | REQ-RT-003 | A finished task is never polled, and no task is queued twice. | Proof | v1 |
 | REQ-RT-004 | A woken task that is neither finished nor running is in the run queue. | Proof | v1 |
-| REQ-RT-005 | A task's output reaches its join handle exactly once. | Proof | v1 |
+| REQ-RT-005 | A task's output reaches its join handle exactly once. Here that is said of a scope of tasks that is over: if no task failed, it has given one output for each task, in the order of the tasks, and each is one that the task's policy allows after what that task asked and was told. If a task failed, the scope gives that failure and no output. That a task or a scope ends is not claimed, as [Rattle can't state it](trust-model.md). | Proof | v1 |
 | REQ-RT-006 | Timers and timeouts; an expired operation is cancelled and its `canceled` clause holds. | Proof | v1 |
 | REQ-RT-007 | Asynchronous semaphore, notify, oneshot and bounded channels. | Proof | v1 |
 | REQ-RT-008 | Every asynchronous primitive states in its contract what cancelling it leaves behind. | Proof | v1 |
 | REQ-RT-009 | A channel delivers a duplicate-free subsequence of what was sent, in order. | Proof | v1 |
-| REQ-RT-010 | A spawned task must be joined, cancelled or explicitly detached; it cannot be dropped silently. | Proof | v1 |
+| REQ-RT-010 | A task belongs to a scope, or is left for later explicitly. A scope that is dropped cancels its tasks. | Proof | v1 |
 | REQ-RT-011 | Task scopes; cancelling a scope cancels its tasks. | Proof | v1 |
 | REQ-RT-012 | Bounded queues and semaphores limit accepted work (backpressure). | Proof | v1 |
 | REQ-RT-013 | On shutdown, no new work is accepted and in-flight work is given a deadline to finish. That it finishes in time is tested. | Proof | v1 |
