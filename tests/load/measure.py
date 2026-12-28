@@ -36,6 +36,7 @@ NOTE = "x" * 100
 
 Case = namedtuple("Case", "name exchange connections rows", defaults=(None,))
 Cores = namedtuple("Cores", "server generator database")
+Target = namedtuple("Target", "per_second p99", defaults=(None,))
 
 ECHOES = [Case("echo, GET", echo(0, b"GET"), connections) for connections in (1, 16, 128, 900)] + [
     Case("echo, POST {} B".format(size), echo(size), connections)
@@ -54,6 +55,13 @@ def listed(rows):
 NOTE_CASES = [Case("notes, no database", get(b"/health", b""), 128, 0)] + [
     Case("notes, {} rows".format(rows), get(b"/notes", listed(rows)), connections, rows) for rows in (0, 10, 100) for connections in (1, 16, 128)
 ]
+
+# By case and connections, for one core and the machine that docs/development.md names. `p99` is in us, at the last share of the most.
+TARGETS = {
+    ("echo, GET", 128): Target(100000, 100),
+    ("echo, POST 65536 B", 16): Target(15000),
+    ("notes, 10 rows", 16): Target(18000, 100),
+}
 
 
 def physical_cores():
@@ -173,6 +181,33 @@ class Bench:
         return self.rounds({"reference": reference}, ECHOES[2], 0)["reference"]
 
 
+def missed(target, runs):
+    """What the medians of a server's runs of one case miss of its target."""
+    most = statistics.median(run["per_second"] for run in runs if not run["rate"])
+    waits = [run["p99"] for run in runs if run["rate"] == max(run["rate"] for run in runs)]
+    if most < target.per_second:
+        yield "{}/s, where {}/s are the least".format(most, target.per_second)
+    if target.p99 and None in waits:
+        yield "it does not keep up"
+    elif target.p99 and statistics.median(waits) > target.p99:
+        yield "a p99 of {} us, where {} us are the most".format(statistics.median(waits), target.p99)
+
+
+def compare_with_targets(runs):
+    """Whether each server meets the target of each case that has one."""
+    groups = {}
+    for run in runs:
+        target = TARGETS.get((run["case"], run["connections"]))
+        if target and run["server"] != "reference":
+            groups.setdefault((run["server"], run["case"], run["connections"]), (target, []))[1].append(run)
+    is_met = True
+    for (server, case, connections), (target, of_case) in groups.items():
+        reasons = list(missed(target, of_case))
+        is_met = is_met and not reasons
+        print("{} {}, {} connections: {}".format(server, case, connections, "MISSES its target: " + ", ".join(reasons) if reasons else "meets its target"))
+    return is_met
+
+
 def spread(runs, key):
     values = [run[key] for run in runs]
     return "{:.0f} ({:.0f}-{:.0f})".format(statistics.median(values), min(values), max(values))
@@ -247,15 +282,20 @@ def parsed(arguments):
     parser.add_argument("--seconds", type=float, default=3, help="the length of a run, after a warm-up of {} s".format(WARM_UP))
     parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
     parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
+    parser.add_argument("--targets", action="store_true", help="only cases with a target, of one checkout, and fail if one is missed")
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
     parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
     if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 60:
         parser.error("it takes one or two checkouts, and at least one run, of up to a minute")
+    if options.targets and len(options.checkouts) == 2:
+        parser.error("--targets takes one checkout, since two are measured at the rate of the slower one")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
+    if options.targets:
+        options.echoes, options.notes = ([case for case in cases if (case.name, case.connections) in TARGETS] for cases in (options.echoes, options.notes))
     if not options.echoes and not options.notes:
-        parser.error("no case has {!r} in its name".format(options.only))
+        parser.error("no case {}has {!r} in its name".format("with a target " if options.targets else "", options.only))
     return options
 
 
@@ -281,7 +321,8 @@ def main(arguments=None):
         with options.output as file:
             json.dump(dict(under, runs=bench.runs), file, indent=1)
     print("the reference changed by {:+.1%} meanwhile{}".format(drift, "" if is_steady else ": the machine was not steady, so measure again"))
-    return 0 if is_steady else 1
+    is_met = not options.targets or compare_with_targets(bench.runs)
+    return 0 if is_steady and is_met else 1
 
 
 if __name__ == "__main__":
