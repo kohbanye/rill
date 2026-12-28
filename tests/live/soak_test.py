@@ -30,7 +30,7 @@ class Database:
     """The table alone."""
 
     def __init__(self):
-        self.rows, self.holding = [], mock.MagicMock()
+        self.rows, self.holding, self.session = [], mock.MagicMock(), mock.MagicMock()
 
     def ask(self, statement):
         rows = self.rows
@@ -222,17 +222,22 @@ class NotesTest(unittest.TestCase):
                 return "0"
             return "\n".join("{}|{}".format(*session) for session in there.items())
 
-        @contextlib.contextmanager
-        def session():
-            yield mock.Mock(ask=ask)
-            self.now += 5
-
-        self.notes.database.session = session
+        self.notes.owner = mock.Mock(ask=ask)
         self.notes.held.callback(done.append, "unlocked")
         self.notes.is_restart = False
-        self.assertEqual(self.notes.leave(), 1000)
+        self.notes.leave()
         self.assertEqual(done, [[1, 3], "unlocked", [4, 2]])
         self.assertEqual(self.notes.interrupted, 2)
+
+    def test_the_session_that_ends_the_others_is_closed_after_the_recovery(self):
+        close = self.notes.database.session.return_value.__exit__
+        self.lose()
+        self.loss.set_result(self.now)
+        self.turn([], UNAVAILABLE)
+        close.assert_not_called()
+        self.turn([], ADDED)
+        self.assertFalse(self.notes.is_losing())
+        close.assert_called_once()
 
     def test_a_run_with_fewer_losses_than_were_due_fails(self):
         self.lose()

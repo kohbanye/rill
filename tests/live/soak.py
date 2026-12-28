@@ -157,7 +157,7 @@ class Notes:
         self.asked = self.added = self.added_then = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
         self.is_lost, self.was_added, self.was_refused, self.loss, self.leaves_at = False, False, False, None, None
-        self.held = contextlib.ExitStack()
+        self.held, self.asking = contextlib.ExitStack(), contextlib.ExitStack()
 
     @contextlib.contextmanager
     def serving(self):
@@ -180,6 +180,7 @@ class Notes:
                 server.stop()
         finally:
             self.held.close()
+            self.asking.close()
             self.database.remove()
 
     def last_logged(self):
@@ -200,8 +201,10 @@ class Notes:
                 self.settle()
 
     def prepare_loss(self):
-        """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again."""
+        """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again. The session that
+        ends the others stays open until the server has recovered, so that the time to close it is not taken for the server's."""
         self.empty()
+        self.owner = self.asking.enter_context(self.database.session())
         self.held.enter_context(self.database.holding("LOCK TABLE note IN SHARE MODE"))
         self.is_lost = True
 
@@ -212,26 +215,26 @@ class Notes:
 
     def leave(self):
         """Ends the sessions of the server while notes wait to be added in them. Returns when the database could be used again."""
-        with self.database.session() as owner:
-            adding, others = self.sessions(owner)
-            surely = len(adding) if self.is_restart else (len(adding) + 1) // 2
+        adding, others = self.sessions()
+        if self.is_restart:
+            self.interrupted += len(adding)
+            self.database.stop()
+            self.held.close()
+            self.database.start()
+        else:
+            surely = (len(adding) + 1) // 2
             self.interrupted += surely
-            if not self.is_restart:
-                end_sessions(owner, adding[:surely])
-                self.held.close()
-                end_sessions(owner, adding[surely:] + others)
-                return time.monotonic()
-        self.database.stop()
-        self.held.close()
-        self.database.start()
+            end_sessions(self.owner, adding[:surely])
+            self.held.close()
+            end_sessions(self.owner, adding[surely:] + others)
         return time.monotonic()
 
-    def sessions(self, owner):
+    def sessions(self):
         """Those in which a note waits to be added, of which there is at least one, and the others."""
         deadline = time.monotonic() + PATIENCE
         while True:
             found = {True: [], False: []}
-            for line in owner.ask(SESSIONS).split():
+            for line in self.owner.ask(SESSIONS).split():
                 session, is_adding = line.split("|")
                 found[is_adding == "t"].append(int(session))
             if found[True]:
@@ -247,6 +250,7 @@ class Notes:
             raise Failure("not all is served again within {} s after the database came back".format(SECONDS_TO_RECOVER))
         if self.is_after_loss and self.lists and self.was_added and not self.was_refused:
             self.is_lost, self.loss, self.leaves_at = False, None, None
+            self.asking.close()
 
     def requests(self):
         self.asked += 1
