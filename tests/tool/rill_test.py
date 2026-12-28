@@ -799,6 +799,18 @@ class RepositoryTest(ToolTest):
         self.assertEqual(compare().returncode, 1)
         self.assertIn("MODULE.bazel.lock is not in the commit", compare().stdout)
 
+    def test_the_workflow_stops_at_once_on_a_runner_that_is_too_small(self):
+        for memory, disk, anyway, status in (
+            (12000000000, 25000000000, "", 0), (11999999999, 25000000000, "", 1), (12000000000, 24999999999, "", 1),
+            (8000000000, 9000000000, "false", 1), (8000000000, 9000000000, "true", 0),
+        ):
+            for name, printed in (("free", "       total used\\nMem: {} 5\\nSwap: 99000000000 0\\n".format(memory)), ("df", "Avail\\n {}\\n".format(disk))):
+                (self.programs / name).write_text('#!/bin/sh\nprintf "{}"\n'.format(printed))
+                (self.programs / name).chmod(0o755)
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), VERIFY_ANYWAY=anyway)
+            done = subprocess.run([ROOT / "tools/ci/enough-room.sh"], env=environment, capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, "::error::" in done.stdout, "::warning::" in done.stdout), (status, status == 1, anyway == "true"), done.stderr)
+
     def test_the_workflow_says_that_a_disk_may_be_full(self):
         for room, is_little in ((2999999999, True), (3000000000, False)):
             (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /\\n"\n'.format(room, room))
