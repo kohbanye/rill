@@ -159,10 +159,7 @@ class WithoutDatabase(StopTest):
         after one that ended in order a little earlier, so that they stay close to that moment on any machine."""
         seen, delay = Counter(), 0
         for _ in range(STARTS):
-            process = self.start_unblocked()
-            self.pause(delay)
-            os.kill(process, signal.SIGTERM)
-            status = self.status_of(process)
+            status = self.end_of_start(lambda _: self.pause(delay))
             seen[status] += 1
             delay = max(0, delay + (STEP if status else -STEP))
         self.assertEqual(set(seen), {0, -signal.SIGTERM}, seen)
@@ -170,15 +167,15 @@ class WithoutDatabase(StopTest):
     def test_reads_a_signal_that_came_once_it_blocks_them(self):
         """Once the signals are seen to be blocked, one that comes is read, however early in the start."""
         for count in range(STARTS):
-            process = self.start_unblocked()
-            wait_until(lambda: self.blocks(process), "the subscription")
-            self.pause(LONGEST_DELAY * count / STARTS)
-            os.kill(process, signal.SIGTERM)
-            self.assertEqual(self.status_of(process), 0)
+            def once_blocked(process):
+                wait_until(lambda: self.blocks(process), "the subscription")
+                self.pause(LONGEST_DELAY * count / STARTS)
+
+            self.assertEqual(self.end_of_start(once_blocked), 0)
 
     @staticmethod
-    def start_unblocked():
-        """Returns before the program has replaced the child, which `subprocess` would wait for."""
+    def end_of_start(before_signal):
+        """How a program ends that is sent SIGTERM at its start. `subprocess` would return only once the program has replaced the child."""
         with socket.create_server(("127.0.0.1", 0)) as probe:
             port = probe.getsockname()[1]
         process = os.fork()
@@ -187,20 +184,14 @@ class WithoutDatabase(StopTest):
                 os.execve(CONFIGURED, [str(CONFIGURED)], {"RILL_PORT": str(port)})
             finally:
                 os._exit(127)
-        return process
-
-    @staticmethod
-    def status_of(process):
-        deadline = time.monotonic() + PATIENCE
-        while True:
-            ended, status = os.waitpid(process, os.WNOHANG)
-            if ended:
-                return os.waitstatus_to_exitcode(status)
-            if time.monotonic() > deadline:
-                os.kill(process, signal.SIGKILL)
-                os.waitpid(process, 0)
-                raise AssertionError("still running after {} s".format(PATIENCE))
-            time.sleep(0.0002)
+        try:
+            before_signal(process)
+            os.kill(process, signal.SIGTERM)
+            wait_until(lambda: os.waitid(os.P_PID, process, os.WEXITED | os.WNOHANG | os.WNOWAIT), "the end")
+        finally:
+            os.kill(process, signal.SIGKILL)
+            status = os.waitpid(process, 0)[1]
+        return os.waitstatus_to_exitcode(status)
 
     @staticmethod
     def blocks(process):
