@@ -34,6 +34,10 @@ MOST_DRIFT = 0.05
 ENOUGH_REPEATS = 5
 NOTE = "x" * 100
 
+# As a hook of Git has them, they would have each command here and in load_test.py use the repository of the hook.
+for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
+    os.environ.pop(name, None)
+
 Case = namedtuple("Case", "name exchange connections rows", defaults=(None,))
 Cores = namedtuple("Cores", "server generator database")
 Target = namedtuple("Target", "per_second p99", defaults=(None,))

@@ -80,7 +80,7 @@ done
         self.builds = Path(folder.name, "builds")
 
     def git(self, *arguments):
-        return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@example.com", *arguments], cwd=self.root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
+        return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", *arguments], cwd=self.root, check=True, capture_output=True, encoding="utf-8").stdout.strip()
 
     def commit(self, text):
         (self.root / "text").write_text(text)
@@ -92,7 +92,7 @@ done
         (self.root / "tests/load/baseline").write_text((baseline or self.commits[0]) + "\n")
         self.builds.write_text("")
         subprocess.run("rm -rf versions && git worktree prune", shell=True, cwd=self.root, check=True)
-        environment = dict(os.environ, PATH="{}:{}".format(self.root / "bin", os.environ["PATH"]), FAIL=fail, BUILDS=str(self.builds))
+        environment = dict(os.environ, PATH="{}:{}".format(self.root / "bin", os.environ["PATH"]), FAIL=fail, BUILDS=str(self.builds), GIT_DIR="/none")
         done = subprocess.run(["tests/load/build-versions.sh", "servers.tar.gz", *versions], cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
         return done.returncode, done.stdout, self.builds.read_text().split()
 
@@ -100,7 +100,7 @@ done
         status, said, built = self.build("baseline", "HEAD^", "HEAD")
         self.assertEqual((status, built), (0, self.commits), said)
         self.assertEqual(self.build("baseline", "HEAD^", "HEAD")[2], [])
-        subprocess.run("rm -rf versions built && git worktree prune && tests/load/unpack-versions.sh servers.tar.gz", shell=True, cwd=self.root, check=True, capture_output=True)
+        subprocess.run("rm -rf versions built && git worktree prune && GIT_DIR=/none tests/load/unpack-versions.sh servers.tar.gz", shell=True, cwd=self.root, check=True, capture_output=True)
         for number, commit in enumerate(self.commits, 1):
             folder = self.root / "versions" / str(number)
             self.assertEqual(self.git("-C", str(folder), "rev-parse", "HEAD"), commit)
@@ -124,6 +124,11 @@ done
                     if not is_left_out:
                         self.assertNotEqual(status, 0, said)
                     self.assertEqual([path.name for path in (self.root / "built").iterdir() if path.name not in ("order", "new")], [])
+
+    def test_a_script_that_cannot_tell_the_variables_of_a_hook_stops(self):
+        (self.root / "bin/git").write_text("#!/bin/sh\n[ \"$2\" != --local-env-vars ] || exit 128\necho git >> \"$BUILDS\"\n")
+        (self.root / "bin/git").chmod(0o755)
+        self.assertEqual(self.build("HEAD")[::2], (128, []))
 
     def test_a_baseline_that_takes_too_long_may_be_the_commit_before(self):
         status, said, built = self.build("baseline", "HEAD^", "HEAD", baseline=self.commits[1], fail="time-once")
