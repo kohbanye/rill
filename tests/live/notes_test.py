@@ -4,7 +4,7 @@
 The proofs take the database at its word. These tests are of what it then does: that it knows the messages, keeps or rolls
 back what it is told, and can go away and come back.
 
-@req REQ-DB-001, REQ-DB-005, REQ-HTTP-025, REQ-WEB-004
+@req REQ-DB-001, REQ-DB-005, REQ-DB-006, REQ-HTTP-025, REQ-WEB-004
 """
 
 import contextlib
@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from client import ROOT, Response, Server
 from postgres import Postgres
+from relay import Relay
 
 NOTES = ROOT / "bazel-bin/examples/notes/notes"
 MOST_NOTES = 100
@@ -261,15 +262,24 @@ class NotesTest(unittest.TestCase):
                 self.assertEqual((len(listed), len(set(listed))), (MOST_NOTES, MOST_NOTES))
                 self.assertLessEqual(set(listed), set(self.kept()))
 
-    def test_rolls_back_when_there_is_no_room(self):
+    def test_commits_what_it_counted_when_there_is_no_room(self):
         self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(add("new")), FULL)
-            self.assert_ended_with("ROLLBACK")
+            self.assert_ended_with("COMMIT")
             self.assertEqual(self.kept(), ["old"] * MOST_NOTES)
             self.database.ask("DELETE FROM note")
             self.assertEqual(connection.ask(add("new")), ADDED)
         self.assertEqual(self.kept(), ["new"])
+
+    def test_tells_of_no_room_only_once_that_is_committed(self):
+        self.database.ask("INSERT INTO note SELECT 'old' FROM generate_series(1, {})".format(MOST_NOTES))
+        with (
+            Relay(self.database.port, b"COMMIT") as relay, self.serving(port=relay.port) as server, server.connect() as connection,
+        ):
+            self.assertEqual(connection.ask(add("new")), UNAVAILABLE)
+            self.assertTrue(relay.has_cut)
+        self.assertEqual(self.kept(), ["old"] * MOST_NOTES)
 
     def test_rolls_back_a_note_that_the_database_cannot_take(self):
         with self.serving() as server, server.connect() as connection:
