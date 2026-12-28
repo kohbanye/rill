@@ -65,11 +65,13 @@ class Generator:
     def __exit__(self, *_):
         self.temporary.cleanup()
 
-    def run(self, server, exchange, connections, rate, seconds, warm_up):
-        """What load.c measures. Times are in microseconds. A wrong or missing reply is a LoadFailure."""
+    def run(self, server, exchange, connections, rate, seconds, warm_up, start=None):
+        """What load.c measures, from `start` on if it is given, a reading of the monotonic clock in nanoseconds. Times are in microseconds. A wrong or missing reply is a LoadFailure."""
         for name, content in zip(("request", "body"), exchange):
             (self.folder / name).write_bytes(content)
         options = [server.port, self.folder / "request", self.folder / "body", connections, rate, seconds, warm_up, server.process.pid]
+        if start is not None:
+            options.append(start)
         with on_cores(self.cores):
             done = subprocess.run([self.folder / "load", *map(str, options)], capture_output=True, encoding="utf-8")
         if done.returncode != 0:
