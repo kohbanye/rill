@@ -209,6 +209,41 @@ class NotesTest(unittest.TestCase):
         with self.assertRaisesRegex(soak.Failure, "lost 1 times instead of 2"):
             self.notes.end(losses=2)
 
+    def test_notes_added_during_a_loss_do_not_make_up_for_those_refused_without_one(self):
+        self.notes.added, self.notes.refused = 5, 95
+        self.lose()
+        self.loss.set_result(self.now)
+        self.turn(*[ADDED] * 20)
+        self.turn([*self.notes.kept], *[ADDED] * 20)
+        self.assertEqual(self.notes.added, 45)
+        with self.assertRaisesRegex(soak.Failure, "only 5 notes were added, and 95 were refused"):
+            self.notes.end(losses=1)
+
+    def test_a_database_that_does_not_come_back_is_what_the_soak_reports(self):
+        for ends_in_turn in (True, False):
+            self.setUp()
+            self.lose()
+            unreachable = mock.patch.object(self.notes.database, "ask", side_effect=RuntimeError("no connection"))
+            with self.subTest(ends_in_turn), unreachable, self.assertRaisesRegex(RuntimeError, "not started"):
+                if ends_in_turn:
+                    self.notes.begin_turn()
+                self.loss.set_exception(RuntimeError("not started"))
+                if ends_in_turn:
+                    self.notes.end_turn()
+                else:
+                    self.notes.begin_turn()
+
+
+class TurnTest(unittest.TestCase):
+    def test_an_interim_response_is_reported_as_a_wrong_one(self):
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            theirs.send(b"x")
+            connection = mock.Mock(socket=ours, date=None, received=b"")
+            connection.response.return_value = soak.Response(100, False, b"")
+            with self.assertRaisesRegex(soak.Failure, "status=100"):
+                soak.turn([connection], soak.Echo(random.Random(1)), soak.Times(), soak.Dates())
+
 
 class MainTest(unittest.TestCase):
     def test_a_failure_shows_what_the_database_logged(self):

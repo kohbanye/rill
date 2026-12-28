@@ -154,7 +154,7 @@ class Notes:
     def __init__(self, source, connections):
         self.source = source
         self.connections = connections
-        self.asked = self.added = self.refused = self.lost = self.losses = self.interrupted = 0
+        self.asked = self.added = self.added_then = self.refused = self.lost = self.losses = self.interrupted = 0
         self.kept, self.sent, self.unadded, self.unsure, self.lists = set(), set(), set(), set(), []
         self.is_lost, self.was_added, self.was_refused, self.loss, self.leaves_at = False, False, False, None, None
         self.held = contextlib.ExitStack()
@@ -194,8 +194,10 @@ class Notes:
 
     def begin_turn(self):
         self.is_after_loss = self.loss is not None and self.loss.done()
-        if self.is_after_loss and self.unsure:
-            self.settle()
+        if self.is_after_loss:
+            self.loss.result()
+            if self.unsure:
+                self.settle()
 
     def prepare_loss(self):
         """Empties the table, and keeps notes waiting in it. The database leaves once all clients have asked again."""
@@ -278,6 +280,7 @@ class Notes:
     def is_right_for_new(self, response, text):
         if response == Response(204, False, b""):
             self.added += 1
+            self.added_then += self.is_lost
             self.was_added = True
             return True
         if self.is_lost and response == Response(503, False, b""):
@@ -299,6 +302,7 @@ class Notes:
         self.kept |= self.sent - self.unadded - self.unsure | seen
         is_back = self.loss and self.loss.done()
         if is_back:
+            self.loss.result()
             self.settle()
             self.recover(turn_ended)
         self.sent, self.unadded, self.lists, self.was_added, self.was_refused = set(), set(), [], False, False
@@ -311,8 +315,9 @@ class Notes:
         self.empty()
         if self.losses != losses:
             raise Failure("the database was lost {} times instead of {}".format(self.losses, losses))
-        if self.added < LEAST_SHARE_ADDED * (self.added + self.refused):
-            raise Failure("only {} notes were added, and {} were refused".format(self.added, self.refused))
+        added = self.added - self.added_then
+        if added < LEAST_SHARE_ADDED * (added + self.refused):
+            raise Failure("only {} notes were added, and {} were refused, while the database was there".format(added, self.refused))
 
     def __str__(self):
         text = (
@@ -464,9 +469,9 @@ def turn(connections, load, times, dates):
                 passed = time.monotonic() - started
                 if response is None:
                     raise Failure("the server closed a connection instead of answering")
-                dates.check(connection.date, asked_at)
                 if not load.is_right(response, wanted):
                     raise Failure("{} instead of {}".format(str(response)[:300], str(wanted)[:300]))
+                dates.check(connection.date, asked_at)
                 times.add(passed)
                 longest = max(longest, passed)
                 if not connection.received:
