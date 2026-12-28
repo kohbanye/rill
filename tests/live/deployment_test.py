@@ -205,13 +205,13 @@ class UnderSystemd(CleansUp):
         self.addCleanup(sudo, "rm", "-f", INSTALLED / self.name)
         sudo("install", "-m", "755", CONFIGURED, INSTALLED / self.name)
 
-    def start(self, port):
+    def write_unit(self, name, port, program):
         unit = replaced(
             shown("ini"),
-            ("ExecStart=/usr/local/bin/configured\n", "ExecStart={}\n".format(INSTALLED / self.name)),
+            ("ExecStart=/usr/local/bin/configured\n", "ExecStart={}\n".format(INSTALLED / program)),
             ("RILL_PORT=8080", "RILL_PORT={}".format(port)),
         )
-        file = SYSTEM / (self.name + ".service")
+        file = SYSTEM / (name + ".service")
         self.addCleanup(lambda: self.assertEqual([self.state("LoadState"), self.state("ActiveState")], ["not-found", "inactive"]))
         self.addCleanup(sudo, "systemctl", "daemon-reload")
         self.addCleanup(sudo, "rm", "-f", file)
@@ -220,6 +220,9 @@ class UnderSystemd(CleansUp):
         checked = subprocess.run(verify, capture_output=True, encoding="utf-8", timeout=PATIENCE)
         self.assertEqual((checked.returncode, self.name in checked.stderr), (0, False), checked.stderr)
         sudo("systemctl", "daemon-reload")
+
+    def start(self, port):
+        self.write_unit(self.name, port, self.name)
         self.addCleanup(self.stop)
         sudo("systemctl", "start", self.name)
 
@@ -228,8 +231,16 @@ class UnderSystemd(CleansUp):
         if self.state("ActiveState") == "failed":
             sudo("systemctl", "reset-failed", self.name)
 
-    def state(self, name):
-        return sudo("systemctl", "show", "--property", name, "--value", self.name).strip()
+    def state(self, name, unit=None):
+        return sudo("systemctl", "show", "--property", name, "--value", unit or self.name).strip()
+
+    def listens(self, unit):
+        """Whether the unit's process has a socket of its own that listens on the port."""
+        rows = [row.split() for row in Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]]
+        address = "0100007F:{:04X}".format(self.port)
+        listening = {"socket:[{}]".format(row[9]) for row in rows if (row[1], row[3]) == (address, "0A")}
+        process = self.state("MainPID", unit)
+        return process != "0" and any(name in sudo("ls", "-l", "/proc/{}/fd".format(process)) for name in listening)
 
     def test_starts_again_however_often_it_is_killed(self):
         self.start(self.port)
@@ -252,6 +263,27 @@ class UnderSystemd(CleansUp):
         self.assertEqual(sudo("readlink", process / "fd/2"), sudo("readlink", process / "fd/1"))
         self.assertRegex(sudo("cat", process / "limits"), r"Max open files +4096 +4096 ")
         self.assertEqual(self.state("MemoryMax"), str(1 << 30))
+
+    def test_shares_a_port_between_processes(self):
+        """@req REQ-RT-002"""
+        template, plain = self.name + "@", self.name
+        extra = SYSTEM / (template + ".service.d")
+        self.addCleanup(sudo, "rm", "-rf", extra)
+        sudo("mkdir", "-p", extra)
+        sudo("tee", extra / "port.conf", input=replaced(shown("systemd"), ("User=rill\n", "User={}\n".format(plain))))
+        self.name = template + "1"
+        self.write_unit(template, self.port, plain)
+        units = [template + number for number in "12"]
+        for unit in units:
+            self.addCleanup(sudo, "systemctl", "stop", unit)
+            sudo("systemctl", "start", unit)
+        wait_until(lambda: all(self.listens(unit) for unit in units), "a listener of each process")
+        self.assertEqual([self.state("NRestarts", unit) for unit in units], ["0", "0"])
+        for unit in units:
+            for _ in range(50):
+                self.assertTrue(answers_hello(self.port))
+            if unit == units[0]:
+                sudo("systemctl", "stop", unit)
 
     def test_stays_stopped_with_a_wrong_setting(self):
         self.start(0)

@@ -8,16 +8,18 @@ they are no soak test, and one machine is client and server.
 """
 
 import calendar
+import contextlib
 import re
 import select
 import selectors
 import socket
 import struct
+import subprocess
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from client import DATE, GONE, BadResponse, Connection, Response, Server, first_response
+from client import CANNOT_LISTEN, DATE, GONE, PATIENCE, SERVER, BadResponse, Connection, Response, Server, first_response
 
 GET = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 DATED = b"Date: Sat, 26 Dec 2026 00:00:00 GMT\r\n"
@@ -413,6 +415,48 @@ class WithDistinctTimes(ServerTest):
         ):
             self.assertGreaterEqual(seconds, least)
             self.assertLess(seconds, limit)
+
+
+class SeveralServers(unittest.TestCase):
+    """@req REQ-RT-002"""
+
+    def start(self, port=None, **settings):
+        server = Server(port=port, **settings)
+        self.addCleanup(server.stop)
+        return server
+
+    def ask_all(self, port, count, clients):
+        for number in range(count):
+            connection = clients.enter_context(Connection(port))
+            self.assertEqual(connection.ask(get(b"/%d" % number)), greeting(b"/%d" % number))
+
+    def test_share_the_clients_of_a_port(self):
+        first = self.start(REUSE_PORT=1)
+        others = [self.start(first.port, REUSE_PORT=1) for _ in range(3)]
+        idle = [server.sockets() for server in (first, *others)]
+        with contextlib.ExitStack() as clients:
+            self.ask_all(first.port, 200, clients)
+            taken = [server.sockets() - before for server, before in zip((first, *others), idle)]
+        self.assertEqual(sum(taken), 200)
+        self.assertGreater(min(taken), 0)
+        self.assertTrue(first.stop())
+        with contextlib.ExitStack() as clients:
+            self.ask_all(first.port, 200, clients)
+        for server in others:
+            self.assertTrue(server.stop())
+
+    def sharing(self, value):
+        return {} if value is None else {"REUSE_PORT": value}
+
+    def test_a_second_server_ends_unless_both_share(self):
+        for held, asked in ((None, None), (None, 1), (1, None), (0, 0), (0, 1), (1, 0)):
+            with self.subTest(held=held, asked=asked):
+                first = self.start(**self.sharing(held))
+                settings = {name: value for name, value in first.environment.items() if name != "RILL_REUSE_PORT"}
+                settings.update({"RILL_" + name: str(value) for name, value in self.sharing(asked).items()}, RILL_PORT=str(first.port))
+                second = subprocess.run([SERVER], env=settings, stdin=subprocess.DEVNULL, timeout=PATIENCE)
+                self.assertEqual(second.returncode, CANNOT_LISTEN)
+                self.assertTrue(first.ends_well())
 
 
 class StrictClient(unittest.TestCase):
