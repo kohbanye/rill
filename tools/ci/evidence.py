@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Collects what a release says about its executables: evidence.py OUTPUT_DIRECTORY BUILD_LOG release|rehearsal, after a build of all.
 
-@req REQ-VER-010
+@req REQ-VER-010, REQ-NFR-009
 """
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -94,7 +95,9 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    collect(output, build_log, kind, verdicts, {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **compiler})
+    versions = json.loads((ROOT / "specification-version.json").read_text(encoding="utf-8"))
+    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), "rill_specifications": versions["specifications"]}
+    collect(output, build_log, kind, verdicts, {**about, **compiler})
 
 
 if __name__ == "__main__":
