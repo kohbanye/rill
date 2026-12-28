@@ -58,13 +58,15 @@ pub record Peer : Type 0 where
   -- What the server tried to write and the client did not take. The server tries just that again before anything else, so that a
   -- response of which a part may be written already keeps its date.
   pub unsent : Bytes
+  -- The server has shut down writing. What still comes is thrown away and is no part of `input`, and `since` is the first reading after that.
+  pub is_parting : Bool
 
 abbrev pub fresh : (accepted_at : ℕ) → Time → Peer
 fresh accepted_at time =
   record {
     accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; is_watched = false;
     writes = false; is_unwatched = false; is_muted = false; is_spent = false; has_read = false; has_written = false; is_still = false;
-    is_over = false; farewell = None; readings = [ record { time = time; seen = 0 } ]; unsent = []
+    is_over = false; farewell = None; readings = [ record { time = time; seen = 0 } ]; unsent = []; is_parting = false
   }
 
 pub record Server : Type 0 where
@@ -126,19 +128,28 @@ stopping server = closing (open_from 0 server.peers ++ [ server.poller, server.l
 abbrev pub too_still : Config → Peer → (now : ℕ) → Bool
 too_still config peer now =
   let since = first_reading peer.still_since now in
-  not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
+  not peer.is_parting && not (leb since now && ltb now (since + config.max_wait * 10 ^ 9))
 
--- @req REQ-HTTP-023
--- At `now`, the time for the head or body that the server waits for is over. While it waits for room to write, only the
--- time without any bytes counts.
+-- @req REQ-HTTP-021
+-- When the client's time to end its side is over, if the server first read the clock at `since` after it shut down writing.
+abbrev pub parts_at : Config → (since : ℕ) → ℕ
+parts_at config since = since + config.linger_time * 10 ^ 9
+
+-- @req REQ-HTTP-021, REQ-HTTP-023
+-- At `now`, the time for the head or body that the server waits for is over, or that for the client to end its side. While the server waits for
+-- room to write, only the time without any bytes counts.
 abbrev pub too_long : Config → Peer → (now : ℕ) → Bool
-too_long config peer now = not peer.writes && not (is_between config peer.input (first_reading peer.since now) now)
+too_long config peer now =
+  let since = first_reading peer.since now in
+  cond peer.is_parting (not (leb since now && ltb now (parts_at config since)))
+    (not peer.writes && not (is_between config peer.input since now))
 
 -- How many milliseconds are left until the client's time is up, rounded up.
 abbrev pub patience : Config → Peer → (now : ℕ) → ℕ
 patience config peer now =
   let still = first_reading peer.still_since now + config.max_wait * 10 ^ 9 in
-  let latest = cond peer.writes still (min still (deadline config peer.input (first_reading peer.since now))) in
+  let since = first_reading peer.since now in
+  let latest = cond peer.is_parting (parts_at config since) (cond peer.writes still (min still (deadline config peer.input since))) in
   cond peer.is_muted longest_wait (cond (too_still config peer now || too_long config peer now) 0 ((latest - now + 999999) / 1000000))
 
 -- How long the server waits: until the first client's time is up, or as long as `epoll_wait` can.
@@ -192,6 +203,20 @@ after_read config peer received is_spent =
     still_since = cond (is_empty received) peer.still_since None; is_still = is_empty received && peer.is_still;
     readings = having_seen (length input) peer.readings
   }
+
+-- @req REQ-HTTP-021
+-- What comes once the server has shut down writing is no input, and gives the client no more time.
+abbrev pub after_discard : Peer → (is_spent : Bool) → Peer
+after_discard peer is_spent = record peer { is_spent = is_spent; has_read = true }
+
+-- `shutdown` for writing. If it fails, that is a call on the connection that failed.
+abbrev pub parts : (file : ℕ) → Exchange → Bool
+parts file = makes "shutdown" [ file, 1 ] []
+
+abbrev pub after_parting : Peer → (is_done : Bool) → Peer
+after_parting peer is_done =
+  cond is_done (record peer { is_parting = true; is_muted = false; since = None; still_since = None; is_still = false; is_over = false })
+    (record peer { is_spent = true })
 
 -- Bytes sent start the time again, so that the client is not charged for the time that an answer takes.
 abbrev pub after_write : Peer → (offered sent : Bytes) → (is_spent : Bool) → Peer
@@ -282,15 +307,17 @@ offered call = elim call.request.sent [ [] ↦ [] | bytes ∷ _ ↦ bytes ]
 
 abbrev pub peer_next : Config → Time → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
 peer_next config time poller file peer call =
-  cond (reads call) (Some (Some (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call))))
-    (cond (writes_some call)
+  cond (reads call)
+    (Some (Some (cond peer.is_parting (after_discard peer (is_zero call || fails call)) (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call)))))
+    (cond (not peer.is_parting && parts file call) (Some (Some (after_parting peer (is_zero call))))
+    (cond (not peer.is_parting && writes_some call)
       (Some (Some (after_write (in_farewell time peer) (offered call) (bytes_out file [ call ]) (is_zero call || fails call))))
       (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
         (cond (peer.is_watched && (peer.is_unwatched || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
           (cond (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
             (cond (peer.is_watched && not peer.is_muted && mutes poller file call)
               (Some (Some (muting peer (is_zero call))))
-              (cond (is_named "close" call.request.name) (Some None) None))))))
+              (cond (is_named "close" call.request.name) (Some None) None)))))))
 
 -- @req REQ-HTTP-020
 -- When the server may have refused a request: since it last read from the connection. The log of system calls doesn't tell more than that
@@ -330,6 +357,11 @@ is_begun config peer = begins (drop (awaits config.limits config.body_limits pee
 abbrev pub MayRead : Service → Peer → Type 0
 MayRead service peer = (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × Answered_all service peer
 
+-- @req REQ-HTTP-021
+-- After it has shut down writing, the server throws away what comes, with one read before it waits again.
+abbrev pub MayDiscard : Peer → Type 0
+MayDiscard peer = (peer.is_spent ≡ false) × (peer.has_read ≡ false)
+
 -- @req REQ-HTTP-024
 -- The server gives a client a 408 if its time is up while it sends a request, every one before which is answered.
 abbrev pub MayGiveUp : Service → Peer → Type 0
@@ -362,12 +394,17 @@ Matches service peer false = (peer.farewell ≡ None) × Answered_all service pe
 -- The conversation is over: the client ended its input, or a call on the connection failed; the server has said that it
 -- closes; it has written a 408; or the client's time is up while it leaves the server's bytes unread, or before
 -- it began another request.
-abbrev pub MayClose : Service → Peer → Type 0
-MayClose service peer =
+abbrev pub IsDone : Service → Peer → Type 0
+IsDone service peer =
   (peer.is_spent ≡ true)
     ⊎ Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output true
     ⊎ (peer.farewell ≡ Some [])
     ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
+
+-- @req REQ-HTTP-021
+-- The server shuts down writing. If the client has ended its side, or a call failed, it closes the connection instead.
+abbrev pub MayPart : Service → Peer → Type 0
+MayPart service peer = (peer.is_spent ≡ false) × IsDone service peer
 
 -- @req REQ-HTTP-025
 -- The client has all the responses to the requests before the one that waits for the database, and at most a `100 Continue` for that.
@@ -378,17 +415,34 @@ HasSentBefore service peer =
     × Answered service.config.limits service.config.body_limits (replies_to service peer) peer.input start written
     × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response))
 
--- What a call on the connection needs, besides `peer_next`. The server waits for room to write only once it has tried to
--- write.
-abbrev pub PeerPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
-PeerPermits service time poller file peer call =
+-- @req REQ-HTTP-021
+-- What a call needs on a connection on which the server has shut down writing (RFC 9112 §9.6). It is closed once the client has ended its side, a call
+-- on it has failed, or the time for that is over and the server has read once more since.
+abbrev pub PartingPermits : (poller file : ℕ) → Peer → Exchange → Type 0
+PartingPermits poller file peer call =
+  (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
+    × (reads call ≡ true → MayDiscard peer)
+    × (watches "epoll_ctl_mod" 3 poller file true call ≡ false)
+    × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → peer.is_spent ≡ false)
+    × (mutes poller file call ≡ false)
+    × (is_named "close" call.request.name ≡ true → (peer.is_spent ≡ true) ⊎ ((peer.is_over ≡ true) × (peer.has_read ≡ true)))
+
+-- What a call needs before that. The server waits for room to write only once it has tried to write. It closes a connection without more only if the
+-- client has ended its side, or a call on it has failed.
+abbrev pub TalkingPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
+TalkingPermits service time poller file peer call =
   (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
     × (reads call ≡ true → MayRead service peer)
     × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service time peer bytes)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service peer true)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service peer false)
     × (mutes poller file call ≡ true → (peer.is_spent ≡ false) × HasSentBefore service peer)
-    × (is_named "close" call.request.name ≡ true → MayClose service peer)
+    × (parts file call ≡ true → MayPart service peer)
+    × (is_named "close" call.request.name ≡ true → peer.is_spent ≡ true)
+
+-- What a call on the connection needs, besides `peer_next`.
+abbrev pub PeerPermits : Service → Time → (poller file : ℕ) → Peer → Exchange → Type 0
+PeerPermits service time poller file peer call = cond peer.is_parting (PartingPermits poller file peer call) (TalkingPermits service time poller file peer call)
 
 -- ---- All connections
 
@@ -542,7 +596,7 @@ IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
--- all whose time was up. Then each connection is watched for what the server waits for there, and the wait ends when the
+-- all whose time was up. So a connection that it may close is closed by then. Then each other one is watched for what the server waits for there, and the wait ends when the
 -- first client's time does, or the time for the first open question. So no client is waited for alone. A client whose request waits
 -- for the database is left alone meanwhile.
 abbrev pub MayWait : Service → Server → Exchange → Type 0
@@ -554,7 +608,7 @@ MayWait service server call =
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
       → (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
         × (IsLeft service peer
-          ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × Matches service peer peer.writes)))
+          ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches service peer peer.writes))))
 
 -- @req REQ-HTTP-025
 -- What a call needs, besides `next`. The server neither reads the clock twice in a row nor accepts twice before it waits
