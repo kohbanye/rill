@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `letters_server`, a protected `async fn` that asks PostgreSQL. Build //tests/letters_server first.
 
-@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
+@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-RT-005, REQ-RT-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
 """
 
 import contextlib
@@ -72,6 +72,19 @@ class LettersTest(unittest.TestCase):
             self.assert_letter(connection.ask(get(b"x2", b"Bearer b")), "x2", "Ben", "Hi")
             self.assertEqual(connection.ask(get(b"x1", b"Bearer b")), MISSING)
             self.assertEqual(connection.ask(get(b"x3", b"Bearer b")), MISSING)
+
+    def test_answers_both_of_two_tasks_that_ask(self):
+        """That a task which waits for an answer isn't passed off as `Stuck`, which would give 503, is only tested, and not proved."""
+        for connections in (1, 2):
+            with self.subTest(connections=connections), self.serving(connections) as server, server.connect() as connection:
+                self.database.ask("INSERT INTO letter VALUES ('x4', 'Aiko', 'Bye') ON CONFLICT DO NOTHING")
+                for one, other in (("x1", "x4"), ("x4", "x1"), ("x1", "x1")):
+                    response = connection.ask(get("{}/and/{}".format(one, other).encode(), b"Bearer a"))
+                    self.assertEqual((response.status, response.closes), (200, False))
+                    self.assertEqual([letter["code"] for letter in json.loads(response.body)], [one, other])
+                for pair in (b"x1/and/x2", b"x2/and/x1", b"x2/and/x3"):
+                    self.assertEqual(connection.ask(get(pair, b"Bearer a")), MISSING)
+                self.assertEqual(connection.ask(get(b"x1/and/x4")), UNKNOWN)
 
     def test_asks_nothing_for_a_client_that_is_not_signed_in(self):
         with self.serving() as server, server.connect() as connection:
