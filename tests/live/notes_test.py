@@ -508,9 +508,10 @@ class NotesTest(unittest.TestCase):
         self.addCleanup(self.database.ask, "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         self.database.ask("SET scram_iterations = {}".format(MOST_ROUNDS), "ALTER ROLE notes PASSWORD '{}'".format(self.password))
         with self.serving(PATIENCE) as server, server.connect() as asking, server.connect() as other:
-            before, count, most = processor_time(server), 0, 0
+            before, count, most, deadline = processor_time(server), 0, 0, time.monotonic() + PATIENCE
             asking.send(LIST)
             while not select.select([asking.socket], [], [], 0)[0]:
+                self.assertLess(time.monotonic(), deadline)
                 started = processor_time(server)
                 self.assertEqual(other.ask(HEALTH).status, 200)
                 count, most = count + 1, max(most, processor_time(server) - started)

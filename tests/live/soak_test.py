@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import random
+import re
 import socket
 import subprocess
 import time
@@ -203,6 +204,28 @@ class NotesTest(unittest.TestCase):
             self.notes.other.submit.assert_not_called()
             self.notes.all_have_asked()
             self.notes.other.submit.assert_called_once()
+
+    def test_half_of_the_waiting_notes_are_interrupted_before_they_can_be_added(self):
+        done, there = [], {1: "t", 2: "f", 3: "t", 4: "t"}
+
+        def ask(statement):
+            if "terminate" in statement:
+                ended = [int(number) for number in re.search("{(.*)}", statement)[1].split(",")]
+                done.append(ended)
+                for session in ended:
+                    del there[session]
+                return ""
+            if "count" in statement:
+                return "0"
+            return "\n".join("{}|{}".format(*session) for session in there.items())
+
+        self.notes.database.session = mock.MagicMock()
+        self.notes.database.session.return_value.__enter__.return_value.ask = ask
+        self.notes.held.callback(done.append, "unlocked")
+        self.notes.is_restart = False
+        self.notes.leave()
+        self.assertEqual(done, [[1, 3], "unlocked", [4, 2]])
+        self.assertEqual(self.notes.interrupted, 2)
 
     def test_a_run_with_fewer_losses_than_were_due_fails(self):
         self.lose()

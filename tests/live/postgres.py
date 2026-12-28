@@ -39,6 +39,27 @@ def programs():
     return max(versions, key=lambda folder: float(folder.parent.name))
 
 
+class Session:
+    def __init__(self, process):
+        self.process = process
+
+    def ask(self, statement):
+        """What `psql` prints for it."""
+        watchdog = threading.Timer(PATIENCE, self.process.kill)
+        watchdog.start()
+        try:
+            self.process.stdin.write("{};\n\\echo done\n".format(statement))
+            self.process.stdin.flush()
+            lines = []
+            for line in self.process.stdout:
+                if line == "done\n":
+                    return "".join(lines).strip()
+                lines.append(line)
+        finally:
+            watchdog.cancel()
+        raise RuntimeError("{} failed".format(statement))
+
+
 class Postgres:
     """It listens on 127.0.0.1, and takes passwords by SCRAM-SHA-256 only. They are made anew for each one, and given to
     programs in a way that other users can't see. Its owner asks it through a socket in its own directory, so never another
@@ -142,25 +163,22 @@ class Postgres:
         return self.run(*self.psql(), given="".join(statement + ";\n" for statement in statements), **self.login).strip()
 
     @contextlib.contextmanager
-    def holding(self, statement):
-        """A transaction that has done the statement, and is rolled back at the end."""
+    def session(self):
+        """One of its owner that stays connected, so that a statement takes no time to start a program."""
         program, *arguments = self.psql()
-        session = subprocess.Popen(
+        process = subprocess.Popen(
             [self.programs / program, *arguments], env=dict(self.environment, **self.login), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, encoding="utf-8",
         )
-        watchdog = threading.Timer(PATIENCE, session.kill)
-        watchdog.start()
         try:
-            session.stdin.write("BEGIN;\n{};\n\\echo done\n".format(statement))
-            session.stdin.flush()
-            for line in session.stdout:
-                if line == "done\n":
-                    break
-            else:
-                raise RuntimeError("{} failed".format(statement))
-            watchdog.cancel()
-            yield
+            yield Session(process)
         finally:
-            watchdog.cancel()
-            session.communicate(timeout=PATIENCE)
+            process.communicate(timeout=PATIENCE)
+
+    @contextlib.contextmanager
+    def holding(self, statement):
+        """A transaction that has done the statement, and is rolled back at the end."""
+        with self.session() as session:
+            session.ask("BEGIN")
+            session.ask(statement)
+            yield

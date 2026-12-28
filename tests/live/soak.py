@@ -212,26 +212,26 @@ class Notes:
 
     def leave(self):
         """Ends the sessions of the server while notes wait to be added in them. Returns when the database could be used again."""
-        adding, others = self.sessions()
+        with self.database.session() as owner:
+            adding, others = self.sessions(owner)
+            surely = len(adding) if self.is_restart else (len(adding) + 1) // 2
+            self.interrupted += surely
+            if not self.is_restart:
+                end_sessions(owner, adding[:surely])
+                self.held.close()
+                end_sessions(owner, adding[surely:] + others)
         if self.is_restart:
-            self.interrupted += len(adding)
             self.database.stop()
             self.held.close()
             self.database.start()
-        else:
-            surely = (len(adding) + 1) // 2
-            self.interrupted += surely
-            end_sessions(adding[:surely])
-            self.held.close()
-            end_sessions(adding[surely:] + others)
         return time.monotonic()
 
-    def sessions(self):
+    def sessions(self, owner):
         """Those in which a note waits to be added, of which there is at least one, and the others."""
         deadline = time.monotonic() + PATIENCE
         while True:
             found = {True: [], False: []}
-            for line in self.database.ask(SESSIONS).split():
+            for line in owner.ask(SESSIONS).split():
                 session, is_adding = line.split("|")
                 found[is_adding == "t"].append(int(session))
             if found[True]:
@@ -343,13 +343,12 @@ class Notes:
         self.kept, self.unsure = set(), set()
 
 
-def end_sessions(sessions):
+def end_sessions(owner, sessions):
     """Returns once they have ended."""
-    for session in sessions:
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(session, signal.SIGTERM)
+    these = "FROM pg_stat_activity WHERE usename = 'notes' AND pid = ANY ('{{{}}}')".format(",".join(map(str, sessions)))
+    owner.ask("SELECT pg_terminate_backend(pid) " + these)
     deadline = time.monotonic() + PATIENCE
-    while any(Path("/proc", str(session)).exists() for session in sessions):
+    while owner.ask("SELECT count(*) " + these) != "0":
         if time.monotonic() > deadline:
             raise Failure("a session of the database doesn't end")
         time.sleep(0.001)
