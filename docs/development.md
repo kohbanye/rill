@@ -63,7 +63,9 @@ While you work on the code, `tools/rill run NAME` builds the application in seco
 - A [larger runner](https://docs.github.com/en/actions/concepts/runners/larger-runners), which needs a plan for organizations, or a runner of your own that starts afresh for each job: pull requests run their code on it, and the next job would use what they leave in `/mnt/bazel`. Name it as `runs-on` in the workflow. The check doesn't see the limits of a container.
 - The variable `VERIFY_ANYWAY` of the repository, set to `true`, if the check is wrong about your runner.
 
-The first `verify` took 12 minutes on 4 processors of a server, and takes longer on GitHub. The workflow stops after 120 minutes: raise `timeout-minutes` if your applications need more. **No run of this workflow on GitHub has passed yet: on runners that are large enough, it is untested.**
+The first `verify` took 12 minutes on 4 processors of a server, and takes longer on GitHub. The workflow stops after 120 minutes: raise `timeout-minutes` if your applications need more.
+
+`.github/workflows/new-application.yml`, which somebody starts by hand, tries this workflow on GitHub (`tools/ci/new_application.py`). It makes an application with `tools/rill new` on a runner of Rill, clones its repository with all submodules, and runs the commands that it reads from the `verify.yml` there. **It leaves these untested:** the steps that use an action, so GitHub's own checkout, and the cache between two runs, which it restores and saves in none; what starts the workflow, pull requests among others; and the settings of a repository of its own, such as `VERIFY_ANYWAY`.
 
 Standard runners are free for public repositories. A private one [pays for each minute](https://docs.github.com/en/billing/concepts/product-billing/github-actions), rounded up for each job. In December 2026, GitHub Free included $12 a month, which is 2,000 minutes of the standard Linux runner at $0.006. A larger one with 4 processors cost $0.012, for public repositories too. GitHub also drops caches that weren't used for a week, and the next run then checks everything again.
 
@@ -92,6 +94,7 @@ While you work on proofs, `bazel run //packages/web:rill_web.dev` checks what yo
 | `ci.yml`, jobs `wrong-1` to `wrong-3` | Pull requests and `main` | A third each of `tools/ci/wrong_versions.py` |
 | `ci.yml`, job `verify` | Pull requests and `main` | Fails unless all others succeeded. Its name, `Verify (bazel build and test)`, is the one that the settings require |
 | `speed.yml` | `main`; by hand | Compares the speed of the servers with that of earlier commits, and only reports it; see [below](#throughput-and-latency) |
+| `new-application.yml` | By hand | The commands of the workflow of a new repository; see [above](#in-a-repository-of-its-own) |
 | `release.yml` | `v*` tags; by hand for a rehearsal | Uncached verified build and `tools/ci/evidence.py`. For a tag also an attestation and a draft of the release; see [releasing.md](releasing.md) |
 
 Only a run on `main` writes the Bazel cache. GitHub's server sometimes fails to deliver it, so each job that restores it and gets nothing tries once more. `tools/ci/trim-cache.sh` first removes what that run did not use, since the cache would otherwise grow up to the 10 GB that GitHub keeps for a repository.

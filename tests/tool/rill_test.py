@@ -4,13 +4,17 @@
 @req REQ-DX-003, REQ-DX-005, REQ-VER-010
 """
 
+import contextlib
 import hashlib
+import importlib
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1030,6 +1034,50 @@ class RepositoryTest(ToolTest):
         self.commit(self.root / "rill")
         self.assertRefused(self.rill("release", "shop", self.output), "a release is of a commit")
         self.assertFalse(self.output.exists())
+
+
+class NewApplicationTest(unittest.TestCase):
+    """The script that runs the commands of a new repository's workflow, on Rill's own runner."""
+
+    def setUp(self):
+        with mock.patch.object(sys, "path", [str(ROOT / "tools/ci"), *sys.path]):
+            self.script = importlib.import_module("new_application")
+        self.template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
+
+    def test_it_runs_each_command_of_the_template_on_the_same_runner(self):
+        steps, left_out = self.script.steps_of(self.template)
+        self.assertEqual(len(steps) + len(left_out), len(re.findall(r"^      - ", self.template, re.M)))
+        self.assertEqual(len(steps), self.template.count("        run: "))
+        lines = [line.strip() for step in steps for line in step.command.splitlines()]
+        self.assertEqual([line for line in lines if line not in self.template], [])
+        self.assertIn("rill/tools/rill verify", lines)
+        own = (ROOT / ".github/workflows/new-application.yml").read_text(encoding="utf-8")
+        for key in ("runs-on", "timeout-minutes"):
+            pattern = r"^    {}: .*$".format(key)
+            self.assertEqual(re.findall(pattern, own, re.M), re.findall(pattern, self.template, re.M))
+
+    def test_it_refuses_what_it_does_not_know(self):
+        for old, new in (
+            ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
+            ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
+            ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
+        ):
+            self.assertIn(old, self.template)
+            with self.subTest(new), self.assertRaises(self.script.Unknown):
+                self.script.steps_of(self.template.replace(old, new))
+
+    def test_after_a_failure_only_the_steps_for_one_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for failing, wanted in (("true", "a b\nd\n"), ("false", "a b\nc\n")):
+                file = Path(folder, "said")
+                file.write_text("")
+                steps = [self.script.Step(*step) for step in (
+                    ("first", "", {"WORD": "a b"}, 'echo "$WORD" >> said'), ("second", "", {}, failing + "\ntrue"),
+                    ("third", "failure()", {}, "echo c >> said"), ("fourth", "", {}, "echo d >> said"),
+                )]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(self.script.run(steps, folder), failing == "true")
+                self.assertEqual(file.read_text(), wanted)
 
 
 class RunTest(ToolTest):
