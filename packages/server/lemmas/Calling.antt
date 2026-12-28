@@ -1,20 +1,28 @@
 -- Where each kind of call on a connection takes the server, and what it needs.
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use None, Option, Some
+from RattleGenerated.Prelude use List, None, Option, Some
 from RattleGuarantees.Calls use is_named
 from Rattle.std.specs.Lemmas.Io use append_nothing
 from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, bytes_read, count_of
 from Rattle.std.specs.System.Linux use request
 from native.Bool use eqb, leb
-from native.List use length, set, take
+from native.List use get_or, length, set, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from Rattle.rill_server.specs.Conversations use Service, reads_clock, same, same_parts
+from Rattle.rill_server.specs.Conversations use Stops, Config, Service, reads_clock, same, same_parts
 from Rattle.rill_server.specs.Holding use IsFinished
 from Rattle.rill_server.specs.Lemmas.Turning use after_turn, after_watch, eqb-self
 from Rattle.rill_server.specs.Loop use
+  HasTime,
+  is_leaving,
+  takes_leave,
+  is_deserted,
+  is_ready,
+  IsFirst,
+  HasHeard,
+  reads_signal,
   HasSentBefore, Matches, MayDiscard, MayPart, MayRead, MayWrite, Peer, PartingPermits, PeerPermits, Permits, Server, TalkingPermits, about, accepts, after_discard, after_parting, after_read, after_write, arms, arms_any, event, event_once, fails, in_farewell, interest, is_zero, mutes, muting, next, offered,
   parts, peer_at, peer_next, reads, serving, waits, watches, watching, without, writes_some
 from Rattle.rill_spec.specs.Bytes use Bytes
@@ -49,40 +57,76 @@ none-armed poller file call none adds sends =
     by false false true _ never _ _ _ _ _ _ = absurd (cc never)
     by false false false true never _ _ _ _ _ _ = absurd (cc never)
 
-mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : peer_at server file ≡ Some peer) (call : Exchange) where
-  next-peer : (made : ℕ) (later : Option Peer) (keeps : Bool) → reads_clock call ≡ false → waits server.poller call ≡ false
+pub unsigned : (config : Config) (call : Exchange) → is_named "read" call.request.name ≡ false → reads_signal config call ≡ false
+unsigned config call other = by config.stops refl
+  where
+    by : (stops : Option Stops) → config.stops ≡ stops → reads_signal config call ≡ false
+    by None is = rw is refl
+    by (Some _) is = rw (is, other) refl
+
+pub stays-on : (server : Server) (call : Exchange) → is_named "close" call.request.name ≡ false → takes_leave server call ≡ false
+stays-on server call other = rw (other, and-false (is_leaving server)) (and-false (is_deserted server.peers))
+
+pub is-first : (config : Config) (server : Server) (call : Exchange) → HasHeard config server → reads_signal config call ≡ false → IsFirst config server call
+is-first config server call heard no_signal = by config.stops refl
+  where
+    by : (stops : Option Stops) → config.stops ≡ stops → IsFirst config server call
+    by None is = rw is tt
+    by (Some stops) is =
+      let quiet : is_ready server stops.signals ≡ false = rw is at heard in
+      let other = rw is at no_signal in
+      rw is (quiet ∙ sym other)
+
+pub somebody : (peers : List (Option Peer)) (file : ℕ) {peer : Peer} → get_or peers file None ≡ Some peer → is_deserted peers ≡ false
+somebody [] _ is = absurd (cc is)
+somebody (Some _ ∷ _) _ _ = refl
+somebody (None ∷ _) zero is = absurd (cc is)
+somebody (None ∷ rest) (suc file) is = somebody rest file is
+
+mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : peer_at server file ≡ Some peer) (heard : HasHeard service.config server) (call : Exchange) where
+  next-peer : (made : ℕ) (later : Option Peer) (keeps : Bool) → reads_signal service.config call ≡ false → reads_clock call ≡ false → waits server.poller call ≡ false
     → accepts server.listener call ≡ false → about call ≡ file → arms_any server.poller file call ≡ false → peer_next service.config server.time server.poller file peer call ≡ Some later
     → is_named "epoll_ctl_add" call.request.name || is_named "epoll_ctl_mod" call.request.name ≡ keeps
     → next service.config made (serving server) call
       ≡ Some (serving (record server {
           now = None; peers = set server.peers file later; ready = cond keeps server.ready (without server.ready file)
         }))
-  next-peer made later keeps no_clock no_wait no_accept is_about unarmed moved kept =
-      rw (no_clock, no_wait, no_accept, is_about, unarmed, here, moved, kept) refl
+  next-peer made later keeps no_signal no_clock no_wait no_accept is_about unarmed moved kept =
+      rw (no_signal, somebody server.peers file here, no_clock, no_wait, no_accept, and-false (not (is_leaving server)), is_about, unarmed, here, moved, kept) refl
 
-  permits-peer : reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
-    → arms_any server.poller file call ≡ false → PeerPermits service server.time server.poller file peer call → Permits service (serving server) call
-  permits-peer no_clock no_accept no_wait is_about unarmed may =
-    ( λ is. absurd (cc (is, no_clock)), λ is. absurd (cc (is, no_accept)), λ is. absurd (cc (is, no_wait)),
+  permits-peer : reads_signal service.config call ≡ false → reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
+    → arms_any server.poller file call ≡ false → PeerPermits service server.leaving server.time server.poller file peer call → Permits service (serving server) call
+  permits-peer no_signal no_clock no_accept no_wait is_about unarmed may =
+    ( is-first service.config server call heard no_signal, λ is. absurd (cc (is, no_clock)), λ is. absurd (cc (is, no_accept)), λ is. absurd (cc (is, no_wait)),
+      λ is. absurd (cc (rw (somebody server.peers file here) at is)),
       λ adds sends is. absurd (cc (rw is_about at is, none-armed server.poller file call unarmed adds sends)),
       λ other there _.
         let same_peer : peer ≡ other = cc (here, there, ap (peer_at server) is_about) in
-        subst (λ it. PeerPermits service server.time server.poller (about call) it call) same_peer
-          (subst (λ at. PeerPermits service server.time server.poller at peer call) (sym is_about) may) )
+        subst (λ it. PeerPermits service server.leaving server.time server.poller (about call) it call) same_peer
+          (subst (λ at. PeerPermits service server.leaving server.time server.poller at peer call) (sym is_about) may) )
 
-  talking-permits : peer.is_parting ≡ false → reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
-    → arms_any server.poller file call ≡ false → TalkingPermits service server.time server.poller file peer call → Permits service (serving server) call
-  talking-permits talks no_clock no_accept no_wait is_about unarmed may =
-    permits-peer no_clock no_accept no_wait is_about unarmed (rw talks may)
+  talking-permits : peer.is_parting ≡ false → reads_signal service.config call ≡ false → reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
+    → arms_any server.poller file call ≡ false → TalkingPermits service server.leaving server.time server.poller file peer call → Permits service (serving server) call
+  talking-permits talks no_signal no_clock no_accept no_wait is_about unarmed may =
+    permits-peer no_signal no_clock no_accept no_wait is_about unarmed (subst (λ parts. cond parts (PartingPermits server.leaving server.poller file peer call) (TalkingPermits service server.leaving server.time server.poller file peer call)) (sym talks) may)
 
-  parting-permits : peer.is_parting ≡ true → reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
-    → arms_any server.poller file call ≡ false → PartingPermits server.poller file peer call → Permits service (serving server) call
-  parting-permits parts no_clock no_accept no_wait is_about unarmed may =
-    permits-peer no_clock no_accept no_wait is_about unarmed (rw parts may)
+  parting-permits : peer.is_parting ≡ true → reads_signal service.config call ≡ false → reads_clock call ≡ false → accepts server.listener call ≡ false → waits server.poller call ≡ false → about call ≡ file
+    → arms_any server.poller file call ≡ false → PartingPermits server.leaving server.poller file peer call → Permits service (serving server) call
+  parting-permits parts no_signal no_clock no_accept no_wait is_about unarmed may =
+    permits-peer no_signal no_clock no_accept no_wait is_about unarmed (rw parts may)
 
   mod _ (size : ℕ) (named : call.request.name ≡ "read") (given : call.request.arguments ≡ [ file, size ]) (large : 16384 ≤ size) where
     big : leb 16384 size ≡ true
     big = grind (large)
+
+    large-read : (size : ℕ) → call.request.arguments ≡ [ file, size ] → 16384 ≤ size → reads_signal service.config call ≡ false
+    large-read size given large = by service.config.stops refl
+      where
+        by : (stops : Option Stops) → service.config.stops ≡ stops → reads_signal service.config call ≡ false
+        by None is = rw is refl
+        by (Some stops) is =
+          let other : eqb size 128 ≡ false = grind (large) in
+          rw (is, named, given, other) (and-false (eqb file stops.signals))
 
     is_read : reads call ≡ true
     is_read = rw (named, given, big) refl
@@ -95,7 +139,7 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
       pub reading-next : (made : ℕ) → next service.config made (serving server) call
         ≡ Some (serving (after_turn server file (Some (after_read service.config peer (bytes_read call) (is_zero call || fails call)))))
       reading-next made =
-          next-peer made (Some (after_read service.config peer (bytes_read call) (is_zero call || fails call))) false
+          next-peer made (Some (after_read service.config peer (bytes_read call) (is_zero call || fails call))) false (large-read size given large)
             (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
             (rw is_read
               (ap (λ is_parting. Some (Some (cond is_parting (after_discard peer (is_zero call || fails call))
@@ -103,9 +147,9 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
                 ∙ ap (λ bytes. Some (Some (after_read service.config peer bytes (is_zero call || fails call)))) (moved size large given)))
             (rw named refl)
 
-      pub reading-permits : MayRead service peer → Permits service (serving server) call
+      pub reading-permits : MayRead service server.leaving peer → Permits service (serving server) call
       reading-permits may =
-          talking-permits talks (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
+          talking-permits talks (large-read size given large) (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
             ( λ is. absurd (cc (rw named at is)), λ _. may, λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)),
               λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)) )
 
@@ -113,12 +157,12 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
       pub discarding-next : (made : ℕ) → next service.config made (serving server) call
         ≡ Some (serving (after_turn server file (Some (after_discard peer (is_zero call || fails call)))))
       discarding-next made =
-          next-peer made (Some (after_discard peer (is_zero call || fails call))) false
+          next-peer made (Some (after_discard peer (is_zero call || fails call))) false (large-read size given large)
             (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl) (rw (is_read, parts) refl) (rw named refl)
 
-      pub discarding-permits : MayDiscard peer → Permits service (serving server) call
+      pub discarding-permits : MayDiscard server.leaving peer → Permits service (serving server) call
       discarding-permits may =
-          parting-permits parts (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
+          parting-permits parts (large-read size given large) (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
             (λ is. absurd (cc (rw named at is)), λ _. may, rw named refl, λ is. absurd (cc (rw named at is)), rw named refl, λ is. absurd (cc (rw named at is)))
 
   mod _ (bytes : Bytes) (named : call.request.name ≡ "write") (given : call.request.arguments ≡ [ file, length bytes ])
@@ -147,9 +191,9 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
               ∙ ap (λ taken. Some (Some (after_write (in_farewell server.time peer) bytes taken (is_zero call || fails call)))) out))
           (rw named refl)
 
-    pub writing-permits : MayWrite service server.time peer bytes → Permits service (serving server) call
+    pub writing-permits : MayWrite service server.leaving server.time peer bytes → Permits service (serving server) call
     writing-permits may =
-        talking-permits talks (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
+        talking-permits talks (unsigned service.config call (rw named refl)) (rw named refl) (rw named refl) (rw named refl) (rw (named, given) refl) (rw named refl)
           ( λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)), λ _. (bytes, sent, may), λ is. absurd (cc (rw named at is)),
             λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)), λ is. absurd (cc (rw named at is)) )
 
@@ -175,11 +219,11 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
     pub changing-next : (made : ℕ) → next service.config made (serving server) call
       ≡ Some (serving (after_watch server file (Some (watching peer writes (is_zero call)))))
     changing-next made =
-        next-peer made (Some (watching peer writes (is_zero call))) true (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
+        next-peer made (Some (watching peer writes (is_zero call))) true (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
           (changed writes other asked) (rw asked refl)
 
     by : (writes : Bool) → call.request ≡ request "epoll_ctl_mod" [ server.poller, 3, file, 1 ] [ event (interest writes) file ]
-      → Matches service peer writes → (found : Bool) → watches "epoll_ctl_mod" 3 server.poller file found call ≡ true → Matches service peer found
+      → Matches service server.leaving peer writes → (found : Bool) → watches "epoll_ctl_mod" 3 server.poller file found call ≡ true → Matches service server.leaving peer found
     by true asked may true _ = may
     by false asked may false _ = may
     by true asked _ false is = absurd (cc (rw (asked, same-self [ server.poller, 3, file, 1 ]) at is))
@@ -190,9 +234,9 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
     tried-to true _ tried _ = tried refl
     tried-to false asked _ is = absurd (cc (rw (asked, same-self [ server.poller, 3, file, 1 ]) at is))
 
-    pub changing-permits : peer.is_parting ≡ false → peer.is_spent ≡ false → (writes ≡ true → peer.has_written ≡ true) → Matches service peer writes → Permits service (serving server) call
+    pub changing-permits : peer.is_parting ≡ false → peer.is_spent ≡ false → (writes ≡ true → peer.has_written ≡ true) → Matches service server.leaving peer writes → Permits service (serving server) call
     changing-permits talks unspent tried may =
-        talking-permits talks (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
+        talking-permits talks (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
           ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
             λ is. (unspent, tried-to writes asked tried is, by writes asked may true is), λ is. (unspent, by writes asked may false is),
             λ is. absurd (cc (rw (asked, same-self [ server.poller, 3, file, 1 ], once-apart (interest writes) 0 file) at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)) )
@@ -201,7 +245,7 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
     pub awaiting-permits : peer.is_parting ≡ true → peer.is_spent ≡ false → writes ≡ false → Permits service (serving server) call
     awaiting-permits parts unspent silent =
         let to_read : call.request ≡ request "epoll_ctl_mod" [ server.poller, 3, file, 1 ] [ event 1 file ] = rw silent at asked in
-        parting-permits parts (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
+        parting-permits parts (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) unarmed
           ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), rw (to_read, same-self [ server.poller, 3, file, 1 ]) refl,
             λ _. unspent, rw (to_read, same-self [ server.poller, 3, file, 1 ], once-apart 1 0 file) refl, λ is. absurd (cc (rw asked at is)) )
 
@@ -210,7 +254,7 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
     pub muting-next : (made : ℕ) → next service.config made (serving server) call
       ≡ Some (serving (after_watch server file (Some (muting peer (is_zero call)))))
     muting-next made =
-        next-peer made (Some (muting peer (is_zero call))) true (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 3, file, 1 ]) refl)
+        next-peer made (Some (muting peer (is_zero call))) true (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 3, file, 1 ]) refl)
           (by peer.is_unwatched refl peer.writes refl) (rw asked refl)
       where
         by : (unwatched : Bool) → peer.is_unwatched ≡ unwatched → (writes : Bool) → peer.writes ≡ writes
@@ -220,43 +264,43 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
         by false is true also = rw (is, also, watched, unmuted, talks, asked, apart-once 0 1 file, same-self [ server.poller, 3, file, 1 ], same-self (event_once 0 file)) refl
         by false is false also = rw (is, also, watched, unmuted, talks, asked, apart-once 0 4 file, same-self [ server.poller, 3, file, 1 ], same-self (event_once 0 file)) refl
 
-    pub muting-permits : peer.is_spent ≡ false → HasSentBefore service peer → Permits service (serving server) call
-    muting-permits unspent sent =
-        talking-permits talks (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 3, file, 1 ]) refl)
+    pub muting-permits : HasTime server.leaving → peer.is_spent ≡ false → HasSentBefore service peer → Permits service (serving server) call
+    muting-permits in_time unspent sent =
+        talking-permits talks (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 3, file, 1 ]) refl)
           ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
             λ is. absurd (cc (rw (asked, apart-once 0 4 file, same-self [ server.poller, 3, file, 1 ]) at is)),
             λ is. absurd (cc (rw (asked, apart-once 0 1 file, same-self [ server.poller, 3, file, 1 ]) at is)),
-            λ _. (unspent, sent), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)) )
+            λ _. (in_time, unspent, sent), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)) )
 
   mod _ (asked : call.request ≡ request "epoll_ctl_add" [ server.poller, 1, file, 1 ] [ event 1 file ]) (unwatched : peer.is_watched ≡ false) (talks : peer.is_parting ≡ false) where
     pub adding-next : (made : ℕ) → next service.config made (serving server) call
       ≡ Some (serving (after_watch server file (Some (watching peer false (is_zero call)))))
     adding-next made =
-        next-peer made (Some (watching peer false (is_zero call))) true (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 1, file, 1 ]) refl)
+        next-peer made (Some (watching peer false (is_zero call))) true (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 1, file, 1 ]) refl)
           (rw (unwatched, talks, asked, same-self [ server.poller, 1, file, 1 ], same-self (event 1 file)) refl) (rw asked refl)
 
     pub adding-permits : peer.is_spent ≡ false → Permits service (serving server) call
     adding-permits unspent =
-        talking-permits talks (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 1, file, 1 ]) refl)
+        talking-permits talks (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw (asked, same-self [ server.poller, 1, file, 1 ]) refl)
           ( λ _. unspent, λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
             λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)) )
 
   mod _ (asked : call.request ≡ request "shutdown" [ file, 1 ] []) (talks : peer.is_parting ≡ false) where
     pub parting-next : (made : ℕ) → next service.config made (serving server) call ≡ Some (serving (after_turn server file (Some (after_parting peer (is_zero call)))))
     parting-next made =
-        next-peer made (Some (after_parting peer (is_zero call))) false (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
+        next-peer made (Some (after_parting peer (is_zero call))) false (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
           (rw (talks, asked, eqb-self file) refl) (rw asked refl)
 
-    pub parts-permits : MayPart service peer → Permits service (serving server) call
+    pub parts-permits : MayPart service server.leaving peer → Permits service (serving server) call
     parts-permits may =
-        talking-permits talks (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
+        talking-permits talks (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
           ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
             λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ _. may, λ is. absurd (cc (rw asked at is)) )
 
   mod _ (asked : call.request ≡ request "close" [ file ] []) where
     pub closing-next : (made : ℕ) → next service.config made (serving server) call ≡ Some (serving (after_turn server file None))
     closing-next made =
-        next-peer made None false (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
+        next-peer made None false (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
           (by peer.is_watched refl) (rw asked refl)
       where
         by : (watched : Bool) → peer.is_watched ≡ watched
@@ -269,11 +313,11 @@ mod _ (service : Service) (server : Server) (file : ℕ) (peer : Peer) (here : p
       where
         by : (is_parting : Bool) → peer.is_parting ≡ is_parting → IsFinished peer → Permits service (serving server) call
         by true parts may =
-          parting-permits parts (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
+          parting-permits parts (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
             ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), rw asked refl, λ is. absurd (cc (rw asked at is)), rw asked refl,
-              λ _. elim may [ inl spent ↦ inl spent | inr (_, over, read) ↦ inr (over, read) ] )
+              λ _. elim may [ inl spent ↦ inl spent | inr (_, over, read) ↦ inr (inl (over, read)) ] )
         by false talks may =
-          talking-permits talks (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
+          talking-permits talks (unsigned service.config call (rw asked refl)) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl) (rw asked refl)
             ( λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
               λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)), λ is. absurd (cc (rw asked at is)),
-              λ _. elim may [ inl spent ↦ spent | inr (parts, _, _) ↦ absurd (cc (parts, talks)) ] )
+              λ _. elim may [ inl spent ↦ inl spent | inr (parts, _, _) ↦ absurd (cc (parts, talks)) ] )

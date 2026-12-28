@@ -20,7 +20,9 @@ from Rattle.rill_server.specs.Consulting use Caller, Consults, NoneTold, Spare, 
 from Rattle.rill_db.specs.Opening use is_working
 from Rattle.rill_server.specs.Tending use Tended
 from Rattle.rill_server.specs.Conversations use Config, Service, clock_answer, first_reading, is_empty, no_tasks, reads_clock
+from Rattle.rill_http.specs.Awaiting use begins
 from Rattle.rill_server.specs.Loop use
+  IsDismissed, Leaving, unblocking, minding, hearing, shutting,
   IsDone, MayWrite, Peer, Permits, Server, Stage, all_read_time, bound, created, dating, in_farewell, is_leaving, is_ready, listening, next, number_from, opening, pausing, peer_at, polling, resuming, reusing, serving, times_of, turning_away, waits, waking
 from Rattle.rill_server.types use Connection as ConnectionWith
 from Rattle.rill_spec.specs.Bytes use Bytes
@@ -223,6 +225,7 @@ pub record Changes (server after : Server) (file : ℕ) (later : Option Peer) : 
   pub same_rests : after.rests ≡ server.rests
   pub same_time : after.time ≡ server.time
   pub same_size : length after.peers ≡ length server.peers
+  pub same_leaving : after.leaving ≡ server.leaving
   pub others : (other : ℕ) → eqb other file ≡ false → peer_at after other ≡ peer_at server other
   pub here : peer_at after file ≡ later
   pub others_ready : (other : ℕ) → eqb other file ≡ false → is_ready after other ≡ is_ready server other
@@ -240,6 +243,10 @@ server_in (serving server) = Some server
 server_in (resuming server) = Some server
 server_in (pausing server) = Some server
 server_in (turning_away server _) = Some server
+server_in (unblocking server) = Some server
+server_in (minding server) = Some server
+server_in (hearing server) = Some server
+server_in (shutting server) = Some server
 server_in _ = None
 
 -- The server has yet to have epoll watch its listener.
@@ -402,10 +409,10 @@ MaySay config callers served server file peer connection =
       × MayWrite (own_service config callers served) server.leaving server.time peer connection.out)
 
 -- A call on the connection failed or the client has ended its side; or the server is done with the client.
-abbrev pub MayEnd : Config → Waiting_ones → List Served → Peer → Connection → Type 0
-MayEnd config callers served peer connection =
+abbrev pub MayEnd : Config → Waiting_ones → List Served → Option Leaving → Peer → Connection → Type 0
+MayEnd config callers served leaving peer connection =
   ((peer.is_spent ≡ true) × (connection.is_spent ≡ true))
-    ⊎ (IsDone (own_service config callers served) peer × Relates config callers served peer connection)
+    ⊎ ((IsDone (own_service config callers served) peer ⊎ IsDismissed (own_service config callers served) leaving peer) × Relates config callers served peer connection)
 
 -- @req REQ-HTTP-021
 -- The connection may be closed.
@@ -484,13 +491,14 @@ Left server after file peer goes_on may_go_on may_end =
 abbrev pub TurnsTo : Config → Server → (file : ℕ) → Peer → Type 0
 TurnsTo config server file peer = IsAwake config (serving server) × (peer_at server file ≡ Some peer)
 
-abbrev pub KeepsFiles : (server after : Server) → Type 0
-KeepsFiles server after = (after.listener ≡ server.listener) × (after.poller ≡ server.poller) × (after.now ≡ None) × (after.time ≡ server.time)
+abbrev pub KeepsFiles : Config → (server after : Server) → Type 0
+KeepsFiles config server after =
+  (after.listener ≡ server.listener) × (after.poller ≡ server.poller) × IsAwake config (serving after) × (after.time ≡ server.time) × (after.leaving ≡ server.leaving)
 
-abbrev pub SameFiles : (server after : Server) → Type 0
-SameFiles server after =
-  (after.listener ≡ server.listener) × (after.poller ≡ server.poller) × (after.now ≡ None) × (after.rests ≡ server.rests)
-    × (after.time ≡ server.time)
+abbrev pub SameFiles : Config → (server after : Server) → Type 0
+SameFiles config server after =
+  (after.listener ≡ server.listener) × (after.poller ≡ server.poller) × IsAwake config (serving after) × (after.rests ≡ server.rests)
+    × (after.time ≡ server.time) × (after.leaving ≡ server.leaving)
 
 -- The server has turned to all that epoll reported, but for its listener.
 abbrev pub TurnedToClients : Server → Type 0
@@ -499,13 +507,20 @@ TurnedToClients server = (file : ℕ) → is_ready server file ≡ true → is_l
 abbrev pub all_files : (listener poller : ℕ) → List (Option Connection) → List ℕ
 all_files listener poller places = open_files 0 places ++ [ poller, listener ]
 
--- No client's time is up.
-abbrev pub InTime : Option Connection → Type 0
-InTime place = (connection : Connection) → place ≡ Some connection → connection.is_still || connection.is_over ≡ false
+-- The client has all its replies and has begun no other request.
+abbrev pub is_idle : Connection → Bool
+is_idle connection = not (connection.is_parting || connection.is_muted || connection.writes || begins connection.buffer)
 
-abbrev pub AllInTime : List (Option Connection) → Type 0
-AllInTime places =
-  (file : ℕ) → InTime (get_or places file None)
+-- The server doesn't wait for this client any longer: its time is up, or the server has been told to stop and owes it nothing.
+abbrev pub is_overdue : (is_leaving : Bool) → Connection → Bool
+is_overdue leaves connection = connection.is_still || connection.is_over || (leaves && is_idle connection)
+
+abbrev pub InTime : (is_leaving : Bool) → Option Connection → Type 0
+InTime leaves place = (connection : Connection) → place ≡ Some connection → is_overdue leaves connection ≡ false
+
+abbrev pub AllInTime : (is_leaving : Bool) → List (Option Connection) → Type 0
+AllInTime leaves places =
+  (file : ℕ) → InTime leaves (get_or places file None)
 
 abbrev pub all_timed : Server → (now : ℕ) → Server
 all_timed server now = record server { now = Some now; peers = all_read_time now server.peers }
