@@ -1,0 +1,167 @@
+use crate::access::{is_uncached, Access};
+use crate::asking::{Protected, Turn};
+use crate::asynchronous::{Paused, Stuck, advance, go_on};
+use crate::describe::Description;
+use crate::extract::Extract;
+use crate::reply::{IntoReply, Status};
+use crate::running::{Calling, Of, Resumable, Startable};
+use crate::talk::{Policy, Replied, Start, talk};
+use rill_http::{Reply, Request, Step};
+use std::clone::ExactClone;
+use std::future::Future;
+use std::marker::{Model, PhantomData};
+
+ghost { from RattleDescriptions.Calls use ThisCall, panic };
+
+/// The input of a protected `async fn`: the principal that the access control admitted, and what was read from the request. Only
+/// `AsyncProtected` makes one, so such a handler can't stand on a route without access control.
+/// @req REQ-WEB-010, REQ-WEB-011
+#[derive(Drop)]
+pub struct Admitted<W, X> {
+    who: W,
+    read: X,
+}
+
+impl<W, X> Model for Admitted<W, X> {
+    ghost Value = { W × X };
+    ghost Admitted = { λ who read. (who, read) };
+}
+
+impl<W, X> Admitted<W, X> {
+    pub fn open(self) -> (W, X)
+        ensures { result ≡ self }
+    {
+        let Admitted { who, read } = self;
+        (who, read)
+    }
+}
+
+/// Takes an `async fn` for a protected handler that asks, as `Async` does for one that anybody may call. It goes into a `Secured` route or a
+/// `Guard` of `rill_web::asking`. If its input can't be read, a request gets the status of that refusal, with `no-store`.
+/// Other fields and a body stay only if the refusal itself has `Cache-Control: no-store`, spelled just so, and no field that some caches obey
+/// before it, such as `CDN-Cache-Control`. If they don't stay and `Status::new` doesn't take the status, as with 401, it becomes 400.
+///
+/// The principal is the one that was admitted when the request came: a permission that is taken back while a question is open doesn't stop it.
+/// @req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
+#[derive_where(Drop)]
+#[keyed_by(Access, Policy, IntoReply)]
+pub struct AsyncProtected<A: Access, X, P: Policy, S: Startable<P>>
+where
+    P::Output: IntoReply,
+{
+    operation: A::Operation,
+    handler: S,
+    of: PhantomData<(X, P)>,
+    ghost ready: { P-Output-IntoReply.ready },
+    ghost uncached: {
+        (input : P-Input) (turns : List (P-Question × P-Told)) (output : P-Output) → P-Output-IntoReply.exists output → P-Policy.gives input turns output
+        → specs.uncached (P-Output-IntoReply.reply_of output).head.fields ≡ true
+    },
+}
+
+impl<A: Access, X, P: Policy, F: Future<Output = Replied<P>> + Drop, H: Fn(Start<P>) -> F + Copy> AsyncProtected<A, X, P, Calling<P, Of<F>, H>>
+where
+    P::Output: IntoReply,
+{
+    /// As `Async::new`. Each output that the policy gives has to have `no-store`, as those of `Status`, `Json` and a `Failure` do.
+    pub fn new(operation: A::Operation, handler: H) -> AsyncProtected<A, X, P, Calling<P, Of<F>, H>>
+        requires callable { (input : P-Input) → H-Fn.pre handler input }
+        requires calm { (this : ThisCall) (input : P-Input) → H-Fn.call-allows this (record { now = handler }) input panic → ⊥ }
+        requires steady { (input : P-Input) (it : F) → H-Fn.post handler input it → specs.Waits_calmly F-Future F-Drop it }
+        requires ready { P-Output-IntoReply.ready }
+        requires uncached {
+            (input : P-Input) (turns : List (P-Question × P-Told)) (output : P-Output) → P-Output-IntoReply.exists output → P-Policy.gives input turns output
+            → specs.uncached (P-Output-IntoReply.reply_of output).head.fields ≡ true
+        }
+        ensures { result.operation ≡ operation }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        AsyncProtected { operation, handler: Calling::new(handler), of: PhantomData }
+    }
+}
+
+/// A protected handler that waits for the answer to its question. Only a protected handler goes on with it.
+#[derive_where(Drop)]
+#[keyed_by(Policy)]
+pub struct Attending<P: Policy, R: Resumable> {
+    paused: Paused<P, R>,
+}
+
+fn kept_private(rejection: Reply) -> Reply
+    requires { specs.client_error rejection ≡ true }
+    ensures { result ≡ specs.kept_private rejection }
+    ensures refuses { specs.client_error result ≡ true }
+    ensures uncached { specs.uncached result.head.fields ≡ true }
+{
+    if is_uncached(rejection.head.fields.as_slice()) {
+        return rejection;
+    }
+    match Status::new(rejection.head.status) {
+        Some(status) => status.into_reply(),
+        None => Status::bad_request().into_reply(),
+    }
+}
+
+impl<A: Access, X, P: Policy, S: Startable<P>> AsyncProtected<A, X, P, S>
+where
+    P::Output: IntoReply,
+{
+    fn attend(&self, turn: Turn<P::Question, Paused<P, S::Running>, Result<P::Output, Stuck>>) -> Step<P::Question, Attending<P, S::Running>>
+        ensures {
+            specs.Written (specs.result_exists P-Output-IntoReply.exists (λ _. ⊤) (λ _. 500)) (specs.result_reply P-Output-IntoReply.reply_of (λ _. 500))
+              (specs.attending (λ paused. record { paused = paused }) turn) result
+        }
+        ensures uncached {
+            (input : P-Input) (turns : List (P-Question × P-Told)) → specs.gives_only (P-Policy.gives input turns) turn → specs.gives_uncached result
+        }
+    {
+        let AsyncProtected { .. } = self;
+        match turn {
+            Turn::Poses(question, paused) => Step::Asks(question, Attending { paused }),
+            Turn::Gives(output) => Step::Replies(output.into_reply()),
+        }
+    }
+}
+
+impl<J, A: Access, X: Extract, P: Policy<Input = Admitted<A::Principal, X>>, S: Startable<P>> Protected<J, P::Question, P::Told> for AsyncProtected<A, X, P, S>
+where
+    A::Principal: Clone + ExactClone,
+    A::Operation: Clone + ExactClone,
+    P::Output: IntoReply,
+{
+    type Access = A;
+    type Waiting = Attending<P, S::Running>;
+
+    ghost operation = { λ handler. handler.operation };
+    ghost reads = { X-Extract.taken };
+    ghost tells = { X-Extract.tells 0 };
+    ghost moves = { λ _ _. specs.async_protected_moves X-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives };
+    ghost waits = { λ _ _. specs.async_protected_waits P-Question-Record.read P-Told-Record.read (λ attending. attending.paused.line) X-Extract.extracts };
+
+    fn reads() -> usize {
+        X::taken()
+    }
+
+    fn operation(&self) -> A::Operation {
+        self.operation.clone()
+    }
+
+    fn begin(&self, journal: &mut J, control: &A, who: &A::Principal, captures: &[Vec<u8>], request: &Request) -> Step<P::Question, Attending<P, S::Running>> {
+        match X::extract(captures, request) {
+            Err(rejection) => Step::Replies(kept_private(rejection)),
+            Ok(read) => {
+                let (line, start) = talk(Admitted { who: who.clone(), read });
+                self.attend(advance(self.handler.start(start), line))
+            }
+        }
+    }
+
+    fn resume(&self, journal: &mut J, control: &A, waiting: Attending<P, S::Running>, told: P::Told) -> Step<P::Question, Attending<P, S::Running>> {
+        self.attend(go_on(waiting.paused, told))
+    }
+
+    fn describe(out: &mut Description) {
+        X::describe(0, out);
+    }
+}

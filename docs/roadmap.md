@@ -7,7 +7,7 @@ Each phase delivers specifications, implementations, proofs and tests together, 
 | 0 | Requirements, architecture, trust model, CI, and the experiments below | All but some of the experiments |
 | 1 | `rill-io`, `rill-runtime` | Neither. `rill-server` has an event loop in one thread instead |
 | 2 | `rill-http` and the HTTP/1.1 protocol, then WebSocket | HTTP/1.1, with bodies that are read whole |
-| 3 | `rill-web`; HTTP/2 | `rill-web`. Its `async` handlers can ask questions, but have no journal and no access control yet |
+| 3 | `rill-web`; HTTP/2 | `rill-web`. Its `async` handlers can ask questions and stand behind an access control. They can't use the journal: such a handler is written in steps |
 | 4 | `rill-codec`, `rill-db` | Both |
 | 5 | Application specifications and proof generation support | Specifications of the examples |
 | 6 | Performance, security audit, production trials | Nothing |

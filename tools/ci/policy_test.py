@@ -403,6 +403,20 @@ class ReleaseTest(WorkflowTest):
         self.assertEqual(self.text.count("gh release create"), 1)
 
 
+class TemplateTest(WorkflowTest):
+    """The workflow that `tools/rill new --repository` copies follows the same rules."""
+
+    name = "templates/repository/.github/workflows/verify.yml"
+
+    def test_refuses_what_our_own_may_not_have(self):
+        for old, new in (
+            ("  contents: read\n", "  contents: write\n"), ("    runs-on: ubuntu-26.04\n", "    runs-on: ubuntu-latest\n"),
+            (re.search(r"actions/checkout@\w+", self.text)[0], "actions/checkout@v4"),
+        ):
+            self.assertEqual(self.problems_after(old, old), [])
+            self.assertNotEqual(self.problems_after(old, new), [], new)
+
+
 class ChecksTest(WorkflowTest):
     """What the workflow of pull requests has to run.
 
