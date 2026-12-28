@@ -92,6 +92,8 @@ def steps_of(workflow):
         for value in (keys["run"], *environment.values()):
             if "${{" in value:
                 raise Unknown("the expression in {}".format(value))
+        if re.search("GITHUB_(ENV|PATH)", keys["run"]):
+            raise Unknown("a command that sets what later steps have in their environment")
         if keys.get("if", "") not in {FAILED, *CONDITIONS}:
             raise Unknown("the condition {}".format(keys["if"]))
         found.append(Step(keys["name"], keys.get("if", ""), environment, keys["run"]))

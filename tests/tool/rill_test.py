@@ -1063,12 +1063,13 @@ class NewApplicationTest(unittest.TestCase):
                 self.assertTrue(self.script.run(steps, Path(".")))
         commands = [call.args[0][-1] for call in started.call_args_list]
         lines = [line.strip() for command in commands for line in command.splitlines()]
-        self.assertEqual(lines.count("rill/tools/rill verify"), 1)
+        self.assertEqual([line for line in lines if "rill verify" in line and "echo" not in line], ["rill/tools/rill verify"])
         self.assertEqual(commands, [step.command for step in steps if step.condition != self.script.FAILED])
 
     def test_it_refuses_what_it_does_not_know(self):
         for old, new in (
             ("if: failure()", "if: always()"), ("${{ vars.VERIFY_ANYWAY }}", "${{ secrets.TOKEN }}"),
+            ("run: rill/tools/rill verify", 'run: echo BAZEL_JOBS=4 >> "$GITHUB_ENV"'),
             ("${{ vars.VERIFY_ANYWAY }}", "'true'"), ("          VERIFY_ANYWAY: ", "            VERIFY_ANYWAY: "),
             ("run: rill/tools/rill verify", "run: rill/tools/rill verify ${{ github.sha }}"),
             ("        run: rill/tools/rill verify\n", "        shell: sh\n        run: rill/tools/rill verify\n"), ("        run: ", "        uses: "),
