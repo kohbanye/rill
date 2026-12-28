@@ -108,8 +108,8 @@ pub record Log : Type 0 where
   pub has_room : Bool
   -- Since the server last waited, there was no room.
   pub is_full : Bool
-  -- Nobody can read the lines any more. The server serves on, and writes none.
-  pub is_broken : Bool
+  -- The last attempt gave an error, as when nobody reads the pipe any more or the disk is full. The server keeps what is due, and tries again once it has another line.
+  pub is_failing : Bool
   -- What the real-time clock said last, which is when the server last woke.
   pub time : Time
   pub has_begun : Bool
@@ -130,9 +130,15 @@ pub record Log : Type 0 where
 abbrev pub new_log : Log
 new_log =
   record {
-    due = []; lost = 0; has_room = false; is_full = false; is_broken = false; time = None; has_begun = false; is_refusing = false;
+    due = []; lost = 0; has_room = false; is_full = false; is_failing = false; time = None; has_begun = false; is_refusing = false;
     clients = []; woke_with = 0; is_waking = false; source = None; signals = 0; until = None; is_up = false
   }
+
+-- Whenever a line is left out or something was written, the lines that were lost are told if there is room for that.
+abbrev pub with_missing : Log → Log
+with_missing log =
+  let missing = line log.time (lines_lost log.lost) in
+  cond (leb 1 log.lost && leb (length log.due + length missing) most_due) (record log { due = log.due ++ missing; lost = 0 }) log
 
 -- The lines for an event, after one for those that were lost right before it.
 abbrev pub lines_for : Event → Log → Bytes
@@ -141,16 +147,9 @@ lines_for event log = cond (leb 1 log.lost) (line log.time (lines_lost log.lost)
 -- A line is there as a whole or not at all.
 abbrev pub noted : Event → Log → Log
 noted event log =
-  cond log.is_broken log
-    (cond (leb (length log.due + length (lines_for event log)) most_due)
-      (record log { due = log.due ++ lines_for event log; lost = 0 })
-      (record log { lost = suc log.lost }))
-
--- Lines that were lost are told as soon as there is room, whether anything else happens or not.
-abbrev pub with_missing : Log → Log
-with_missing log =
-  let missing = line log.time (lines_lost log.lost) in
-  cond (leb 1 log.lost && leb (length log.due + length missing) most_due) (record log { due = log.due ++ missing; lost = 0 }) log
+  cond (leb (length log.due + length (lines_for event log)) most_due)
+    (record log { due = log.due ++ lines_for event log; lost = 0; is_failing = false })
+    (with_missing (record log { lost = suc log.lost; is_failing = false }))
 
 -- Where the last line ends in these bytes, or 0.
 abbrev pub last_end : (at found : ℕ) → Bytes → ℕ
@@ -165,8 +164,8 @@ batch log =
   let ends = last_end 0 0 part in
   cond (eqb ends 0) part (take ends part)
 
-abbrev pub broken : Log → Log
-broken log = record log { due = []; has_room = false; is_broken = true }
+abbrev pub failing : Log → Log
+failing log = record log { has_room = false; is_failing = true }
 
 -- ---- The calls for it
 
@@ -176,18 +175,18 @@ finds_room file call =
   let given = get_or call.received 0 [] in
   elim (given ++ drop (length given) (question_at file)) [ [ _, _, _, _, _, _, answer, more ] ↦ eqb answer 4 && eqb more 0 | _ ↦ false ]
 
--- No answer in time, or a signal, says nothing of the file. Any other answer but `POLLOUT` alone means that it is of no more use.
+-- No answer in time, or a signal, says nothing of the file. Any other answer but `POLLOUT` alone is an error.
 abbrev pub after_asking : (file : ℕ) → Exchange → Log → Log
 after_asking file call log =
   elim call.result [
-    pos (suc _) ↦ cond (finds_room file call) (record log { has_room = true }) (broken log)
+    pos (suc _) ↦ cond (finds_room file call) (record log { has_room = true }) (failing log)
   | pos _ ↦ record log { has_room = false; is_full = true }
-  | negsuc _ ↦ cond (fails call) (broken log) (record log { has_room = false; is_full = true })
+  | negsuc _ ↦ cond (fails call) (failing log) (record log { has_room = false; is_full = true })
   ]
 
 abbrev pub after_telling : Exchange → Log → Log
 after_telling call log =
-  cond (fails call) (broken log)
+  cond (fails call) (failing log)
     (elim call.result [
       pos (suc count) ↦ with_missing (record log { due = drop (suc count) log.due; has_room = false })
     | _ ↦ record log { has_room = false; is_full = true }
@@ -261,15 +260,15 @@ ending_of status log =
 
 -- ---- What the server may do
 
--- It asks for room only if it has something to write, doesn't wait for the answer, and asks no more before its next wait once there was none. It writes right after it was told
--- that there is room. It doesn't wait for its clients before it has written all, or found no room, and then it doesn't wait for long.
+-- It asks for room only if it has something to write, doesn't wait for the answer, and asks no more before its next wait once there was none, and no more before its next line after an error. It writes right after it was told
+-- that there is room. It doesn't wait for its clients before it has written all, had an error, or found no room, and then it doesn't wait for long.
 abbrev pub MayTell : (file : ℕ) → Log → Exchange → Type 0
 MayTell file log call =
-  (is_named "poll" call.request.name ≡ true → (asks_room file 0 call ≡ true) × (is_empty log.due || log.has_room || log.is_full ≡ false))
+  (is_named "poll" call.request.name ≡ true → (asks_room file 0 call ≡ true) × (is_empty log.due || log.has_room || log.is_full || log.is_failing ≡ false))
     × (on "write" file call ≡ true → (log.has_room ≡ true) × (call.request.sent ≡ [ batch log ]))
     × (log.has_room ≡ true → on "write" file call ≡ true)
     × (is_named "epoll_wait" call.request.name ≡ true → is_empty log.due ≡ false
-      → (log.is_full ≡ true) × elim call.request.arguments [ [ _, _, wait ] ↦ wait ≤ longest_delay | _ ↦ ⊥ ])
+      → (log.is_failing ≡ true) ⊎ ((log.is_full ≡ true) × elim call.request.arguments [ [ _, _, wait ] ↦ wait ≤ longest_delay | _ ↦ ⊥ ]))
 
 abbrev pub log_at : (file port time : ℕ) → (before calls : List Exchange) → Log
 log_at file port time before calls = log_since file port time new_log (drop (length before) calls)
@@ -297,7 +296,7 @@ flushed_by file call it =
   cond (reads_clock call)
     (elim (clock_answer call) [
       Ok now ↦ record it { since = Some (elim it.since [ Some since ↦ since | None ↦ now ]); now = Some now }
-    | Err _ ↦ record it { log = broken it.log }
+    | Err _ ↦ record it { log = failing it.log }
     ])
     (cond (is_named "poll" call.request.name) (record it { log = after_asking file call it.log; now = None })
       (record it { log = after_telling call it.log; now = None }))
@@ -312,7 +311,7 @@ time_left_at it =
 -- It reads the clock, asks for room, waits for it no longer than what is left of the time, which `poll` counts in milliseconds, and writes if there is some. Then it starts over.
 abbrev pub MayFlush : (file : ℕ) → Flush → Exchange → Type 0
 MayFlush file it call =
-  (is_empty it.log.due ≡ false)
+  (is_empty it.log.due || it.log.is_failing ≡ false)
     × (((reads_clock call ≡ true) × (it.now ≡ None) × (it.log.has_room ≡ false))
       ⊎ (((wait : ℕ) × (asks_room file wait call ≡ true) × (leb 1 wait ≡ true) × (wait * 10 ^ 6 ≤ time_left_at it))
       ⊎ ((it.log.has_room ≡ true) × (on "write" file call ≡ true) × (call.request.sent ≡ [ batch it.log ]))))
@@ -325,9 +324,9 @@ pub data Flushes (file : ℕ) (before : List Exchange) (first : Flush) : List Ex
 abbrev pub last_log : Log → Flush
 last_log log = record { log = log; since = None; now = None }
 
--- All is written, or nobody can read it, or the time is up.
+-- All is written, or there was an error, or the time is up.
 abbrev pub IsFlushed : Flush → Type 0
-IsFlushed it = (it.log.due ≡ []) ⊎ ((now : ℕ) × (it.now ≡ Some now) × (time_left_at it / 10 ^ 6 ≡ 0))
+IsFlushed it = (it.log.due ≡ []) ⊎ (it.log.is_failing ≡ true) ⊎ ((now : ℕ) × (it.now ≡ Some now) × (time_left_at it / 10 ^ 6 ≡ 0))
 
 -- ---- All of it
 
