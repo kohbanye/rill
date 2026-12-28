@@ -799,6 +799,29 @@ class RepositoryTest(ToolTest):
         self.assertEqual(compare().returncode, 1)
         self.assertIn("MODULE.bazel.lock is not in the commit", compare().stdout)
 
+    def test_gives_bazel_the_larger_disk_of_a_runner(self):
+        """With stand-ins for what changes disks."""
+        place, folder = self.root.parent, self.root.parent / "bazel"
+        script = ROOT / "tools/ci/configure-bazel.sh"
+        (self.programs / "sudo").write_text('#!/bin/sh\necho "$@" >> "{0}/asked"\ncase "$1" in "$REFUSED") exit 1 ;; mkdir) mkdir -p "{0}/bazel" ;; esac\n'.format(place))
+        for root, mounted, refused, last in (
+            (14, 60, "none", ["truncate --size=55G /mnt/bazel.btrfs", "mkfs.btrfs --quiet /mnt/bazel.btrfs", "mount -o loop,compress=zstd /mnt/bazel.btrfs {}".format(folder)]),
+            (60, 14, "none", ["truncate --size=55G /bazel.btrfs", "mkfs.btrfs --quiet /bazel.btrfs", "mount -o loop,compress=zstd /bazel.btrfs {}".format(folder)]),
+            (14, 60, "mkfs.btrfs", ["rm -f /mnt/bazel.btrfs", "mkdir -p /mnt/bazel.plain", "mount --bind /mnt/bazel.plain {}".format(folder)]),
+        ):
+            (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /mnt\\n"\n'.format(root, mounted))
+            for name in ("sudo", "df"):
+                (self.programs / name).chmod(0o755)
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), REFUSED=refused, USER="me")
+            done = subprocess.run([script, place, folder], env=environment, capture_output=True, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            asked = (place / "asked").read_text().splitlines()
+            self.assertEqual(asked[-4:], [*last, "chown me {}".format(folder)])
+            self.assertEqual("::warning::" in done.stdout, refused != "none")
+            self.assertIn("build --disk_cache={}/disk\n".format(folder), (place / "user.bazelrc").read_text())
+            (place / "asked").unlink()
+            folder.rmdir()
+
     def test_says_which_tests_it_did_not_run(self):
         self.make()
         library = self.root / "packages/orders/src/lib.rt"
@@ -824,6 +847,9 @@ class RepositoryTest(ToolTest):
         done = self.rill("verify", "shop")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertNotIn("NOT run", done.stdout)
+        with rules.open("a") as more:
+            more.write('rattle_binary(name = "counter")\n')
+        self.assertIn("Perhaps some tests in packages/orders were NOT run", self.rill("verify", "shop").stdout)
 
     def test_names_the_rattle_whose_compiler_is_built(self):
         compiler = self.of_rill / "third_party/rattle/rattle/build/rattle"
