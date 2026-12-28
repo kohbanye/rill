@@ -742,6 +742,22 @@ asks_for_room config call = elim config.lines [ None ↦ false | Some file ↦ a
 abbrev pub writes_lines : Config → Exchange → Bool
 writes_lines config call = elim config.lines [ None ↦ false | Some file ↦ on "write" file call && leb (get_or call.request.arguments 1 0) most_at_once ]
 
+-- The answer to a question for room, or to a write, that isn't an error: none in time, or a signal came first.
+abbrev pub gives_no_room : Exchange → Bool
+gives_no_room call = elim call.result [ pos count ↦ eqb count 0 | negsuc _ ↦ not (fails call) ]
+
+abbrev pub lacked_after : (file : ℕ) → Exchange → (lacked : Bool) → Bool
+lacked_after file call lacked =
+  cond (is_named "poll" call.request.name || on "write" file call) (gives_no_room call || lacked) (cond (is_named "epoll_wait" call.request.name) false lacked)
+
+abbrev pub lacked_since : (file : ℕ) → (lacked : Bool) → List Exchange → Bool
+lacked_since _ lacked [] = lacked
+lacked_since file lacked (call ∷ rest) = lacked_since file (lacked_after file call lacked) rest
+
+-- The server asked for room or wrote since it last waited, and there was none.
+abbrev pub lacks_room : (lines : Option ℕ) → List Exchange → Bool
+lacks_room lines calls = elim lines [ None ↦ false | Some file ↦ lacked_since file false calls ]
+
 -- Where a call takes a server that is serving, after it and others made `made` calls.
 abbrev pub serve_next : Config → (made : ℕ) → Server → Exchange → Option Stage
 serve_next config made server call =
@@ -785,10 +801,10 @@ HasMore service server = HasTime server.leaving × (is_leaving server ≡ true �
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
 -- all whose time was up. So a connection that it may close is closed by then. Then each other one is watched for what the server waits for there, and the wait ends when the
 -- first client's time does, or the time for the first open question. So no client is waited for alone. A client whose request waits
--- for the database is left alone meanwhile. While lines are yet to be written, the server `hurries`: it wakes as early as when it rests.
+-- for the database is left alone meanwhile. If lines are due that had no room, the server `hurries`: it wakes as early as when it rests.
 abbrev pub MayWait : Service → Server → Exchange → Type 0
 MayWait service server call =
-  (now : ℕ) × (hurries : Bool) × (hurries ≡ true → one_if service.config.lines ≡ 1) × (server.now ≡ Some now) × HasMore service server
+  (now : ℕ) × (hurries : Bool) × (hurries ≡ true → service.tasks.lacks_room ≡ true) × (server.now ≡ Some now) × HasMore service server
     × (call.request.arguments
       ≡ [ server.poller, 64, nap (server.rests || hurries) (min (left_of server.leaving now) (min (service.tasks.question_left now) (wait_for service.config now server.peers))) ])
     × ((file : ℕ) → is_ready server file ≡ true → (is_leaving server || not (eqb file server.listener) ≡ true)
@@ -903,7 +919,7 @@ IsInTime _ _ = ⊤
 -- As far as a server that has a database claims tasks, they are for sockets of that database.
 abbrev pub AreTasks : Service → Tasks → (calls : List Exchange) → Type 0
 AreTasks service tasks calls =
-  (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
+  (tasks.lacks_room ≡ lacks_room service.config.lines calls) × (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
 
 abbrev pub is_stage_leaving : Stage → Bool
@@ -926,7 +942,7 @@ pub data Steps (service : Service) (start : Stage) (before : List Exchange) : Li
   begun : Steps service start before before start
   stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
-    → (tasks : Tasks) → (tasks ≡ no_tasks) ⊎ AreTasks service tasks calls
+    → (tasks : Tasks) → (tasks ≡ record no_tasks { lacks_room = lacks_room service.config.lines calls }) ⊎ AreTasks service tasks calls
     → Permits (as_of (record service { tasks = tasks }) stage) stage call → Steps service start before (calls ++ [ call ]) later
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
     → Steps service start before calls stage → MayTurn service.config stage → IsInTime stage call → service.asks ≡ true → service.config.database ≡ Some address
