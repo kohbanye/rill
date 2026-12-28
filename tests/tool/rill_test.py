@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -766,7 +767,7 @@ class RepositoryTest(ToolTest):
     def test_makes_a_workflow_for_the_first_branch(self):
         template = (ROOT / "templates/repository/.github/workflows/verify.yml").read_text(encoding="utf-8")
         settings = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "init.defaultBranch"}
-        for branch, pattern in (("main", "main"), ("its/first", "its/first"), ("!a+b]!", r"\\!a\\+b\\]!")):
+        for branch, pattern in (("main", "main"), ("its/first", "its/first"), ("\U0001f680", "\U0001f680"), ("!a+b]!", r"\\!a\\+b\\]!")):
             with mock.patch.dict(os.environ, settings, GIT_CONFIG_VALUE_0=branch):
                 folder = self.root.parent / branch.replace("/", "-")
                 self.assertEqual(self.rill("new", "shop", "--repository", folder).returncode, 0)
@@ -799,28 +800,22 @@ class RepositoryTest(ToolTest):
         self.assertEqual(compare().returncode, 1)
         self.assertIn("MODULE.bazel.lock is not in the commit", compare().stdout)
 
-    def test_gives_bazel_the_larger_disk_of_a_runner(self):
-        """With stand-ins for what changes disks."""
-        place, folder = self.root.parent, self.root.parent / "bazel"
-        script = ROOT / "tools/ci/configure-bazel.sh"
-        (self.programs / "sudo").write_text('#!/bin/sh\necho "$@" >> "{0}/asked"\ncase "$1" in "$REFUSED") exit 1 ;; mkdir) mkdir -p "{0}/bazel" ;; esac\n'.format(place))
-        for root, mounted, refused, last in (
-            (14, 60, "none", ["truncate --size=55G /mnt/bazel.btrfs", "mkfs.btrfs --quiet /mnt/bazel.btrfs", "mount -o loop,compress=zstd /mnt/bazel.btrfs {}".format(folder)]),
-            (60, 14, "none", ["truncate --size=55G /bazel.btrfs", "mkfs.btrfs --quiet /bazel.btrfs", "mount -o loop,compress=zstd /bazel.btrfs {}".format(folder)]),
-            (14, 60, "mkfs.btrfs", ["rm -f /mnt/bazel.btrfs", "mkdir -p /mnt/bazel.plain", "mount --bind /mnt/bazel.plain {}".format(folder)]),
-        ):
-            (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /mnt\\n"\n'.format(root, mounted))
-            for name in ("sudo", "df"):
-                (self.programs / name).chmod(0o755)
-            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]), REFUSED=refused, USER="me")
-            done = subprocess.run([script, place, folder], env=environment, capture_output=True, encoding="utf-8")
-            self.assertEqual(done.returncode, 0, done.stderr)
-            asked = (place / "asked").read_text().splitlines()
-            self.assertEqual(asked[-4:], [*last, "chown me {}".format(folder)])
-            self.assertEqual("::warning::" in done.stdout, refused != "none")
-            self.assertIn("build --disk_cache={}/disk\n".format(folder), (place / "user.bazelrc").read_text())
-            (place / "asked").unlink()
-            folder.rmdir()
+    def test_the_workflow_says_that_a_disk_may_be_full(self):
+        for room, is_little in ((2999999999, True), (3000000000, False)):
+            (self.programs / "df").write_text('#!/bin/sh\nprintf "Avail Mounted on\\n {} /\\n {} /\\n"\n'.format(room, room))
+            (self.programs / "df").chmod(0o755)
+            environment = dict(os.environ, PATH="{}:{}".format(self.programs, os.environ["PATH"]))
+            done = subprocess.run([ROOT / "tools/ci/room-left.sh"], env=environment, capture_output=True, encoding="utf-8")
+            self.assertEqual((done.returncode, done.stdout.count("::error::The disk at / has less than 3 GB left")), (0, int(is_little)), done.stderr)
+
+    def test_configures_bazel_for_any_folder(self):
+        folder = self.root.parent / "the caches"
+        folder.mkdir()
+        done = subprocess.run([ROOT / "tools/ci/configure-bazel.sh", self.root.parent, folder], capture_output=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        words = [shlex.split(line) for line in (self.root.parent / "user.bazelrc").read_text().splitlines()]
+        self.assertIn(["startup", "--output_user_root={}/root".format(folder)], words)
+        self.assertIn(["build", "--disk_cache={}/disk".format(folder)], words)
 
     def test_says_which_tests_it_did_not_run(self):
         self.make()
@@ -832,6 +827,9 @@ class RepositoryTest(ToolTest):
         library.with_name("gone.rs").symlink_to("nowhere")
         library.with_name("other.rs").write_bytes(b"\xff")
         self.assertNotIn("NOT run", self.rill("verify", "shop").stdout)
+        library.with_name("closed.rs").touch(mode=0)
+        self.assertIn("The tests in packages/orders were NOT run", self.rill("verify", "shop").stdout)
+        library.with_name("closed.rs").unlink()
         with library.open("a") as source:
             source.write("#[test]\nfn a() {}\n")
         done = self.rill("verify", "shop")
