@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests what `tools/rill` does with files and with the answers of Bazel, for which a small script stands in here.
 
-@req REQ-DX-003, REQ-DX-005, REQ-VER-010
+@req REQ-DX-003, REQ-DX-005, REQ-NFR-009, REQ-VER-010
 """
 
 import contextlib
@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+SPECIFICATIONS = json.loads((ROOT / "specification-version.json").read_text(encoding="utf-8"))["specifications"]
 # As a hook of Git has them, they would have each command here change the repository of the hook.
 for name in subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE, encoding="utf-8").stdout.split():
     os.environ.pop(name, None)
@@ -88,7 +89,7 @@ class ToolTest(unittest.TestCase):
         self.tool = self.root / "tools/rill"
         self.programs = Path(folder.name, "programs")
         self.programs.mkdir()
-        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py"):
+        for path in ("tools/rill", "tools/ci/policy.py", "tools/ci/policy.json", "tools/ci/evidence.py", "specification-version.json"):
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(ROOT / path, self.root / path)
         shutil.copytree(ROOT / "templates", self.root / "templates")
@@ -503,7 +504,7 @@ class ReleaseTest(ToolTest):
                 self.assertEqual((self.output / "bin/shop").read_text(), "a program" if arguments else "a program of a clone")
                 self.assertTrue((self.output / "verdicts/shop.axioms").read_text().startswith("none"))
                 facts = (self.output / "build-info.txt").read_text().splitlines()
-                for fact in ("kind=" + kind, "rill_commit=" + self.head, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
+                for fact in ("kind=" + kind, "rill_commit=" + self.head, "rill_specifications=" + SPECIFICATIONS, "executables_here=//apps/shop:shop", "bazel_version=bazel 1", "tests_passed=none, since there are none"):
                     self.assertIn(fact, facts)
                 subprocess.run(["sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS"], cwd=self.output, check=True)
                 self.assertEqual(len((self.output / "SHA256SUMS").read_text().splitlines()), len(files) - 1)
@@ -675,6 +676,57 @@ class ReleaseTest(ToolTest):
         self.commit(self.root)
         self.assertRefused(self.rill("release", "shop", self.output), "the commit has user.bazelrc")
         self.assertNothingLeft()
+
+    def test_names_the_version_of_the_commit_that_it_names(self):
+        (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + """
+
+checked, homes = rattle, []
+
+
+def rattle(home, root=ROOT):
+    homes.append(home)
+    if sys.argv[1] == "release" and len(homes) == 2:
+        (ROOT / "specification-version.json").write_text('{"specifications": "7.7"}')
+        said("git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--all", "--message", "b")
+    return checked(home, root)
+""")
+        head = self.commit(self.root)
+        done = self.rill("release", "shop", self.output, "--rehearsal")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertNotEqual(self.git(self.root, "rev-parse", "HEAD"), head)
+        facts = (self.output / "build-info.txt").read_text().splitlines()
+        self.assertIn("rill_commit=" + head, facts)
+        self.assertIn("rill_specifications=" + SPECIFICATIONS, facts)
+
+    def test_reads_the_version_only_from_an_object_that_has_it_once(self):
+        for text, reason in (
+            ("[]", "needs `specifications`"),
+            ("null", "needs `specifications`"),
+            ('"1.2"', "needs `specifications`"),
+            ("{}", "needs `specifications`"),
+            ('{"specifications": "1.2", "specifications": "2.0"}', "has a name twice"),
+            ('{"specifications": null, "specifications": "2.0"}', "has a name twice"),
+            ("1.2.3", "Extra data"),
+        ):
+            with self.subTest(text):
+                (self.root / "specification-version.json").write_text(text)
+                self.commit(self.root)
+                self.assertRefused(self.rill("release", "shop", self.output, "--rehearsal"), reason)
+                self.assertNothingLeft()
+
+    def test_names_only_a_version_of_two_numbers(self):
+        for version, is_one in (("0.0", True), ("1.10", True), ("", False), ("1", False), ("1.2.3", False), ("v1.2", False), ("01.2", False), ("1.2\n", False), (1.10, False), (None, False)):
+            with self.subTest(version):
+                (self.root / "specification-version.json").write_text(json.dumps({"specifications": version}))
+                self.commit(self.root)
+                done = self.rill("release", "shop", self.output, "--rehearsal")
+                if is_one:
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("rill_specifications=" + version, (self.output / "build-info.txt").read_text().splitlines())
+                    shutil.rmtree(self.output)
+                else:
+                    self.assertRefused(done, "needs `specifications` as a text of two numbers")
+                    self.assertNothingLeft()
 
     def test_refuses_a_program_that_was_replaced_after_its_build(self):
         (self.root / "tools/ci/evidence.py").write_text((ROOT / "tools/ci/evidence.py").read_text() + "\n\nhere, collect_it = Path(__file__).parents[2], collect\n\n\ndef collect(output, log, kind, verdicts, *more):\n    next(iter(verdicts.values())).write_text(\"another\")\n    collect_it(output, log, kind, verdicts, *more)\n")
@@ -1050,6 +1102,7 @@ class RepositoryTest(ToolTest):
         facts = (self.output / "build-info.txt").read_text().splitlines()
         self.assertIn("application_commit=" + commit, facts)
         self.assertIn("rill_commit=" + self.git(self.of_rill, "rev-parse", "HEAD"), facts)
+        self.assertIn("rill_specifications=" + SPECIFICATIONS, facts)
         self.assertEqual((self.programs / "settings").read_text(), "[]None")
 
     def test_names_the_rill_that_it_built(self):
