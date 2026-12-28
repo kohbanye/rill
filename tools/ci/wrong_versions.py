@@ -32,6 +32,10 @@ NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
 OPEN_GOALS = re.compile(r"error: `[^`]+` has goals that ")
 KNOWN_FACT = re.compile(r"^ {6,}(?:[^\s:]+ : .*|\}|-- (?:no longer known: |as in the way before, ).*|\| in[lr] .+)\n", re.M)
 REFUSED_AT = re.compile(r"^(\S+\.(?:rt|antt)), ", re.M)
+HAND_WRITTEN = re.compile(r"/(?:proofs|lemmas)/")
+GOAL = re.compile(r"^ {4}goal ([^\s,]+)", re.M)
+OF_AN_INVARIANT = re.compile(r"-(?:init|preserved)(?:-\d+)?$")
+VALUES = "the goal fails"
 CRATE = re.compile(r"(.+?)/(?:src|specs|lemmas|proofs)/")
 POSITION = re.compile(r"(\d+):(\d+)")
 MENTIONED = re.compile(r"(?<= at )\d+:\d+\b(?:(?:–|, | and )\d+:\d+\b)*")
@@ -121,25 +125,29 @@ def refusal_in(status, output, folder):
 
 
 def is_from_proofs_alone(refusal):
-    """Whether every error is in a hand-written proof. Such a proof can also fail because it has to be written anew."""
-    errors = ERROR.split(refusal)[1:]
-    places = [REFUSED_AT.search(error) for error in errors]
-    return not any(map(OPEN_GOALS.match, errors)) and all(place and "/proofs/" in place.group(1) for place in places)
+    """Whether every error is in a hand-written proof, or an open goal about a loop's invariant, which is part of one. Such a proof can also
+    fail because it has to be written anew."""
+
+    def is_from_a_proof(error):
+        if OPEN_GOALS.match(error):
+            goals = GOAL.findall(error)
+            return bool(goals) and all(map(OF_AN_INVARIANT.search, goals))
+        place = REFUSED_AT.search(error)
+        return bool(place and HAND_WRITTEN.search(place.group(1)))
+
+    return all(map(is_from_a_proof, ERROR.split(refusal)[1:]))
 
 
 def label_flaw(version, refusal):
-    """Why the version doesn't say what its refusal shows, or None if it does."""
+    """Why the version doesn't say what its refusal shows, or None if it does. `policy.py` looks for the lemma."""
     case, proof_only = (version.get("case") or "").strip(), version.get("proof_only", False)
     if not is_from_proofs_alone(refusal):
-        return "needs neither `case` nor `proof_only`: more than a proof refuses it" if case or proof_only else None
+        return "needs no label: more than a proof refuses it" if case or proof_only or "lemma" in version else None
     if proof_only not in (True, False) or bool(case) == proof_only:
         return "is refused in proofs alone: it needs either a `case` that the specification refuses, or `proof_only`"
-    if "lemma" not in version:
-        return None
-    source, name = version["lemma"].split(": ")
-    if not case or not re.search(r"^pub {} :".format(re.escape(name)), (ROOT / source).read_text(encoding="utf-8"), re.M):
-        return "names a lemma that isn't in {}, or has no case for it".format(source)
-    return None
+    if "lemma" in version:
+        return None if case else "names a lemma without a `case`"
+    return "has a `case`, but neither a `lemma` nor values with which a goal fails" if case and VALUES not in refusal else None
 
 
 def flaw_of(version, requirements):

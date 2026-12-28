@@ -498,21 +498,29 @@ def clauses_of(code, place):
         place = end
 
 
+def lemma_problems():
+    """A wrong version may name a lemma that says why the specification refuses it. It says so only if a build proves it."""
+    here = "tools/ci/wrong_versions.json"
+    for version in json.loads((ROOT / here).read_text(encoding="utf-8")):
+        if "lemma" in version and not is_stated(version["lemma"], version["requirement"]):
+            yield "{}: there is no lemma {} in a file that cites {} (REQ-VER-009)".format(here, version["lemma"], version["requirement"])
+
+
 def in_figures(text):
     """A text in quotes as something in which no pattern for code finds anything."""
     return "$<{}>".format(text.encode().hex())
 
 
-def is_stated(lemma):
+def is_stated(lemma, requirement="REQ-VER-008"):
     """Whether this lemma is in a module of a package, which a build proves, and the module cites the requirement."""
     path, name = lemma.split(", ")
-    module = re.fullmatch(r"(packages/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
+    module = re.fullmatch(r"((?:packages|examples)/\w+)/(proofs|lemmas)/(\w+)\.antt", path)
     if not module or not (ROOT / path).is_file() or not is_package(ROOT / module[1]):
         return False
     parent = ROOT / module[1] / {"proofs": "proofs/Lib.antt", "lemmas": "specs/Lemmas.antt"}[module[2]]
     if not parent.is_file() or not re.search(r"^pub mod {}$".format(module[3]), code_of(parent), re.M):
         return False
-    cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*REQ-VER-008\b", (ROOT / path).read_text(encoding="utf-8"))
+    cites = re.search(r"--[^\n]*[@]req (?:REQ-\w+-\d+, )*{}\b".format(requirement), (ROOT / path).read_text(encoding="utf-8"))
     return bool(cites and re.search(r"^(?:pub )?{}\s*:\s".format(re.escape(name)), code_of(ROOT / path), re.M))
 
 
@@ -623,7 +631,7 @@ def test_problems(packages=None):
 def main():
     problems = [
         problem
-        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, precondition_problems, program_problems, layer_problems, job_problems)
+        for find in (link_problems, library_problems, test_problems, rule_problems, source_problems, query_problems, contract_problems, precondition_problems, lemma_problems, program_problems, layer_problems, job_problems)
         for problem in find()
     ]
 

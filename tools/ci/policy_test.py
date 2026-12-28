@@ -183,6 +183,26 @@ class PolicyTest(unittest.TestCase):
         for path in ("packages/low/tests/a/src/lib.rt", "packages/a.rs"):
             self.check(policy.contract_problems, path, passing=["pub fn a() {}"])
 
+    def test_finds_a_wrong_version_without_its_lemma(self):
+        lemma = self.root / "packages/low/proofs/A.antt"
+        lemma.parent.mkdir(parents=True)
+        (self.root / "packages/low/BUILD").write_text("", encoding="utf-8")
+        lemma.write_text("-- @req REQ-IO-001\npub refused : 1 < 2\n", encoding="utf-8")
+        versions = self.root / "tools/ci/wrong_versions.json"
+        versions.parent.mkdir(parents=True)
+
+        def count(mods, **version):
+            lemma.with_name("Lib.antt").write_text(mods, encoding="utf-8")
+            versions.write_text(json.dumps([dict({"requirement": "REQ-IO-001"}, **version)]), encoding="utf-8")
+            return len(list(policy.lemma_problems()))
+
+        named = "packages/low/proofs/A.antt, refused"
+        self.assertEqual(count("pub mod A\n"), 0)
+        self.assertEqual(count("pub mod A\n", lemma=named), 0)
+        self.assertEqual(count("-- pub mod A\n", lemma=named), 1)
+        self.assertEqual(count("pub mod A\n", lemma=named + "s"), 1)
+        self.assertEqual(count("pub mod A\n", lemma=named, requirement="REQ-IO-002"), 1)
+
     def test_finds_preconditions_without_a_lemma(self):
         lemma = self.root / "packages/low/proofs/A.antt"
         lemma.parent.mkdir(parents=True)

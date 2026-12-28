@@ -193,30 +193,34 @@ class Flaw(unittest.TestCase):
 
 class Label(unittest.TestCase):
     in_proof = "error: the two types differ\npackages/a/proofs/Lib.antt, one + 1, column 2\n|\n"
+    in_lemma = in_proof.replace("proofs", "lemmas")
     in_source = "error: not in scope\npackages/a/src/lib.rt, one + 1, column 2\n|\n"
-    goal = "error: `one` has goals that its tactic doesn't prove\npackages/a/src/lib.rt, one + 0, column 1\n"
-    lemma = "packages/server/proofs/Undated.antt: refuses-an-undated-reply"
+    goal = "error: `one` has goals that its tactic doesn't prove\npackages/a/src/lib.rt, one + 0, column 1\n    goal {}, line one + 1 : ⊥\n"
+    preserved, of_contract = goal.format("loop-pair-preserved"), goal.format("returns")
+    fails = in_proof + "      the goal fails, at `one` = 1\n"
+    lemma = "packages/a/proofs/A.antt, one"
 
     def flaw(self, refusal, **label):
         return wrong_versions.label_flaw(label, refusal)
 
     def test_is_wanted_if_proofs_alone_refuse(self):
-        self.assertIsNotNone(self.flaw(self.in_proof))
-        self.assertIsNotNone(self.flaw(self.in_proof + "\n" + self.in_proof))
-        self.assertIsNotNone(self.flaw(self.in_proof, case=" "))
-        self.assertIsNotNone(self.flaw(self.in_proof, case="A case.", proof_only=True))
-        self.assertIsNone(self.flaw(self.in_proof, case="A case."))
-        self.assertIsNone(self.flaw(self.in_proof, proof_only=True))
+        for refusal in (self.in_proof, self.in_lemma, self.preserved, self.fails, self.in_proof + "\n" + self.preserved):
+            self.assertIsNotNone(self.flaw(refusal))
+            self.assertIsNotNone(self.flaw(refusal, case=" "))
+            self.assertIsNotNone(self.flaw(refusal, case="A case.", proof_only=True))
+            self.assertIsNone(self.flaw(refusal, proof_only=True))
+            self.assertIsNone(self.flaw(refusal, case="A case.", lemma=self.lemma))
 
     def test_is_refused_if_more_does(self):
-        for refusal in (self.in_source, self.goal, self.in_proof + "\n" + self.goal, self.in_proof + "\n" + self.in_source):
+        both = self.of_contract + "    goal loop-pair-preserved, line one + 1 : ⊥\n"
+        for refusal in (self.in_source, self.of_contract, both, self.in_proof + "\n" + self.of_contract, self.in_proof + "\n" + self.in_source):
             self.assertIsNone(self.flaw(refusal))
-            self.assertIsNotNone(self.flaw(refusal, proof_only=True))
-            self.assertIsNotNone(self.flaw(refusal, case="A case."))
+            for label in ({"proof_only": True}, {"case": "A case."}, {"lemma": self.lemma}):
+                self.assertIsNotNone(self.flaw(refusal, **label))
 
-    def test_names_a_lemma_that_exists(self):
-        self.assertIsNone(self.flaw(self.in_proof, case="A case.", lemma=self.lemma))
-        self.assertIsNotNone(self.flaw(self.in_proof, case="A case.", lemma=self.lemma[:-1]))
+    def test_holds_a_case_that_can_be_seen(self):
+        self.assertIsNone(self.flaw(self.fails, case="A case."))
+        self.assertIsNotNone(self.flaw(self.in_proof, case="A case."))
         self.assertIsNotNone(self.flaw(self.in_proof, proof_only=True, lemma=self.lemma))
 
     def test_fits_what_is_recorded(self):
