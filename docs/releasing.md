@@ -25,6 +25,7 @@ To see whether a build gives the same executables again (REQ-NFR-008), rehearse 
 
 Before the tag:
 
+- [ ] Rattle's repository has no fix that Rill needs and doesn't have; see [updating-rattle.md](updating-rattle.md).
 - [ ] `python3 tools/ci/trace.py --strict` passes.
 - [ ] CI is green on the commit of `main` that gets the tag.
 - [ ] `measure.py --targets` has met all targets on that commit, on the machine that [development.md](development.md) names (REQ-NFR-001).
