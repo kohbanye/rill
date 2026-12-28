@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `letters_server`, a protected `async fn` that asks PostgreSQL. Build //tests/letters_server first.
 
-@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-DB-001, REQ-DB-003
+@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
 """
 
 import contextlib
