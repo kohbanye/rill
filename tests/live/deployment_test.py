@@ -3,13 +3,15 @@
 to listen on, the paths of the certificate and the name of the program differ. Build //examples/configured first.
 
 With `--as-root`, it also puts a program into /usr/local/bin and starts it as a service, with `sudo`. Use that only on a machine that is
-thrown away, as in CI. Without it, the tests of systemd are left out, and those of nginx too if there is none.
+thrown away, as in CI. Outside GitHub Actions it is refused unless `--on-a-throwaway-machine` is given too. Without `--as-root`, the
+tests of systemd are left out, and those of nginx too if there is none.
 
 @req REQ-HTTP-015, REQ-NFR-003
 """
 
 import contextlib
 import http.client
+import os
 import re
 import secrets
 import shutil
@@ -32,6 +34,7 @@ HELLO = b"Hello, world!\n"
 LARGEST_BODY = 2 << 20
 KILLS = 7
 AS_ROOT = "--as-root"
+THROWAWAY = "--on-a-throwaway-machine"
 WRONG_SETTING = 2
 SYSTEM = Path("/run/systemd/system")
 INSTALLED = Path("/usr/local/bin")
@@ -292,8 +295,24 @@ class UnderSystemd(CleansUp):
         )
 
 
+def is_refused(arguments, environment):
+    return AS_ROOT in arguments and THROWAWAY not in arguments and environment.get("GITHUB_ACTIONS") != "true"
+
+
+class Refuses(unittest.TestCase):
+    def test_to_be_root_outside_ci(self):
+        in_ci = {"GITHUB_ACTIONS": "true"}
+        self.assertTrue(is_refused([AS_ROOT], {}))
+        self.assertTrue(is_refused([AS_ROOT], {"GITHUB_ACTIONS": "false"}))
+        self.assertFalse(is_refused([AS_ROOT], in_ci))
+        self.assertFalse(is_refused([AS_ROOT, THROWAWAY], {}))
+        self.assertFalse(is_refused([], {}))
+
+
 if __name__ == "__main__":
+    if is_refused(sys.argv, os.environ):
+        sys.exit("{} changes the machine with sudo. Outside CI it needs {} too.".format(AS_ROOT, THROWAWAY))
     for number in (signal.SIGTERM, signal.SIGHUP):
         if signal.getsignal(number) != signal.SIG_IGN:
             signal.signal(number, signal.default_int_handler)
-    unittest.main(argv=[argument for argument in sys.argv if argument != AS_ROOT])
+    unittest.main(argv=[argument for argument in sys.argv if argument not in (AS_ROOT, THROWAWAY)])
