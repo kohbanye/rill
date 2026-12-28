@@ -208,7 +208,7 @@ CI runs `load_test.py`, which tests the generator: among others, that the latenc
 
 GitHub's runners can't check the targets, but they can show that a change made a server slower, if they measure both versions in turns on the same runner. Go measures [only against a baseline](https://go.dev/wiki/PerformanceMonitoring), and hyper measures [each push on GitHub's runners](https://github.com/hyperium/hyper/blob/master/.github/workflows/bench.yml). `.github/workflows/speed.yml` does it here for each push to `main`, on 5 runners, in the cases that have targets. It compares the new commit with the one before it, and with the one that `tests/load/baseline` names, since small losses add up. Its summary (`tests/load/speed.py`) shows the median of the changes. It warns if a server answers over 5% fewer requests in a second, but doesn't fail, and no pull request waits for it.
 
-The servers are built without proofs, all in the same way.
+All servers are verified builds. The workflow keeps those of each push in GitHub's cache, which drops what isn't used for a week. A baseline that is no longer there is built again, unless its proofs take over 30 minutes; then the comparison goes on without it and says so.
 
 Started by hand, the workflow compares a commit with itself on 20 runners, which shows how large differences without a cause are. On [2026-12-28](https://github.com/kohbanye/rill/actions/runs/52262913321), with 6 models of processor among the runners:
 
