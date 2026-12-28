@@ -23,6 +23,7 @@ SERVER = ROOT / "bazel-bin/tests/live/echo_server/echo_server"
 CANNOT_LISTEN = 1
 PATIENCE = 60
 LONGEST_CONNECTION = 180
+ESTABLISHED = "01"
 MOST_WRONG_SECONDS = 3
 MOST_UNREAD = 1 << 24
 GONE = (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN)
@@ -254,6 +255,18 @@ class Server:
                 return int(row[4].split(":")[0], 16)
         return 0
 
+    def held(self, port):
+        """How many bytes the kernel holds of what the server wrote to the client with this port, and of what that sent. None once
+        the server has ended the connection, or has lost it."""
+        queues = {}
+        for row in map(str.split, Path("/proc/net/tcp").read_text().splitlines()[1:]):
+            if row[3] == ESTABLISHED:
+                queues[tuple(int(address.split(":")[1], 16) for address in row[1:3])] = [int(size, 16) for size in row[4].split(":")]
+        if (self.port, port) not in queues or (port, self.port) not in queues:
+            return None
+        (unsent, unread), (unsent_input, unread_answers) = queues[self.port, port], queues[port, self.port]
+        return unsent + unread_answers, unsent_input + unread
+
     def listens(self):
         """Whether the socket that listens on the port is the server's own."""
         rows = [row.split() for row in Path("/proc/net/tcp").read_text().splitlines()[1:]]
@@ -266,7 +279,11 @@ class Server:
 
     def sockets(self):
         """How many sockets the server has, with the one that listens."""
-        return sum(os.readlink(file).startswith("socket:") for file in Path("/proc", str(self.process.pid), "fd").iterdir())
+        count = 0
+        for file in Path("/proc", str(self.process.pid), "fd").iterdir():
+            with contextlib.suppress(FileNotFoundError):
+                count += os.readlink(file).startswith("socket:")
+        return count
 
     def waiting_sockets(self):
         """The descriptors of the server's sockets whose calls wait."""
