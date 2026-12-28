@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Collects what a release says about its executables: evidence.py OUTPUT_DIRECTORY BUILD_LOG release|rehearsal, after a build of all.
 
-@req REQ-VER-010
+@req REQ-VER-010, REQ-NFR-009
 """
 
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,6 +73,21 @@ def rattle(home, root=ROOT):
     return {"rattle_commit": commit, "rattle_compiler_sha256": compiler}
 
 
+def without_repeats(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("specification-version.json has a name twice")
+    return dict(pairs)
+
+
+def specifications(commit, root=ROOT):
+    """The version of the specifications in this commit of Rill, whatever its checkout has by now."""
+    told = json.loads(said("git", "show", commit + ":specification-version.json", at=root), object_pairs_hook=without_repeats)
+    version = told.get("specifications") if isinstance(told, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
+        raise ValueError("specification-version.json needs `specifications` as a text of two numbers, such as \"1.2\", and has {!r}".format(version))
+    return {"rill_specifications": version}
+
+
 def main():
     if len(sys.argv) != 4 or sys.argv[3] not in ("release", "rehearsal"):
         sys.exit(__doc__.split(",")[0])
@@ -78,6 +95,8 @@ def main():
     try:
         # Before any query, which could put another one there than the build had.
         compiler = rattle(Path(said("bazel", "info", "output_base"), "external/rattle+").resolve())
+        commit = said("git", "rev-parse", "HEAD")
+        version = specifications(commit)
     except ValueError as reason:
         sys.exit("::error::{}".format(reason))
     if not said("git", "ls-files", "MODULE.bazel.lock"):
@@ -94,7 +113,8 @@ def main():
     for name, verdict in verdicts.items():
         if not verdict.is_file() or not verdict.stat().st_size:
             sys.exit("::error::examples/{} has no verified executable".format(name))
-    collect(output, build_log, kind, verdicts, {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": said("git", "rev-parse", "HEAD"), **compiler})
+    about = {"built_and_tested": "//...", "executables_here": "//examples/...", "rill_commit": commit, **version, **compiler}
+    collect(output, build_log, kind, verdicts, about)
 
 
 if __name__ == "__main__":
