@@ -186,11 +186,11 @@ def missed(target, runs):
     most = statistics.median(run["per_second"] for run in runs if not run["rate"])
     waits = [run["p99"] for run in runs if run["rate"] == max(run["rate"] for run in runs)]
     if most < target.per_second:
-        yield "{:.0f}/s, where {}/s are the least".format(most, target.per_second)
+        yield "{}/s, where {}/s are the least".format(most, target.per_second)
     if target.p99 and None in waits:
         yield "it does not keep up"
     elif target.p99 and statistics.median(waits) > target.p99:
-        yield "a p99 of {:.0f} us, where {} us are the most".format(statistics.median(waits), target.p99)
+        yield "a p99 of {} us, where {} us are the most".format(statistics.median(waits), target.p99)
 
 
 def compare_with_targets(runs):
@@ -282,12 +282,14 @@ def parsed(arguments):
     parser.add_argument("--seconds", type=float, default=3, help="the length of a run, after a warm-up of {} s".format(WARM_UP))
     parser.add_argument("--repeats", type=int, default=ENOUGH_REPEATS)
     parser.add_argument("--only", default="", metavar="TEXT", help="only cases with TEXT in their name, such as echo or '100 rows'")
-    parser.add_argument("--targets", action="store_true", help="only cases with a target, and fail if one is missed")
+    parser.add_argument("--targets", action="store_true", help="only cases with a target, of one checkout, and fail if one is missed")
     parser.add_argument("--cores", nargs=3, metavar=("SERVER", "GENERATOR", "DATABASE"), help="lists of processors, such as 2 4 8-11")
     parser.add_argument("--output", type=argparse.FileType("x"), help="a new file for the conditions and all runs, as JSON")
     options = parser.parse_args(arguments)
     if len(options.checkouts) > 2 or options.repeats < 1 or not 0 < options.seconds <= 60:
         parser.error("it takes one or two checkouts, and at least one run, of up to a minute")
+    if options.targets and len(options.checkouts) == 2:
+        parser.error("--targets takes one checkout, since two are measured at the rate of the slower one")
     options.echoes = [case for case in ECHOES if options.only in case.name]
     options.notes = [case for case in NOTE_CASES if options.only in case.name]
     if options.targets:

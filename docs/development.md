@@ -183,7 +183,7 @@ These are the targets of REQ-NFR-001, for one core of an AMD EPYC 9654 for the s
 | Echo server, 64 KiB there and back, 16 connections | 15,000 | |
 | `examples/notes`, 10 rows of the database, 16 connections | 18,000 | 0.1 ms |
 
-`python3 tests/load/measure.py --targets` measures these cases alone, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing.
+`python3 tests/load/measure.py --targets` measures these cases alone, for one checkout, and fails if a median misses its target. Find out why before you merge a change that does. On another machine the targets say nothing.
 
 Measure from a local disk: put the programs, and PostgreSQL with its data, on one. Linux may drop parts of a running program from memory and read them again, and a server whose program is on a network file system then stands still until that answers.
 
