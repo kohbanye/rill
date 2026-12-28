@@ -7,14 +7,15 @@ from RattleIntegers.Integer use negsuc, pos
 from Rattle.core.specs.Numbers.Decimal use of_natural
 from Rattle.rill_http.specs.Date use Time, four_digits, month_lengths, month_search, time_part, two_digits, year_and_day
 from Rattle.rill_server.specs.Accounts use Accounted, Dealings, Finished_ones, Runs, Waiting_ones
-from Rattle.rill_server.specs.Conversations use Config, clock_answer, is_empty, on, reads_clock, reads_wall_clock, telling_on, with_events, without_lines, wall_time
-from Rattle.rill_server.specs.Holding use server_in
+from Rattle.rill_server.specs.Asides use stop_signals, watching_signals
+from Rattle.rill_server.specs.Conversations use Config, ReadsWallClock, clock_answer, is_empty, loopback, on, reads_clock, reads_wall_clock, stopping_on, telling_on, wall_time, with_events, without_descriptor, without_lines
 from Rattle.rill_server.specs.Loop use
-  Comes_to, Server, Stage, asks_room, fails, is_broken, is_over, is_passing, is_stop_signal, most_at_once, open_from, reads_signal, takes_leave
+  Comes_to, Server, Stage, asks_room, dating, fails, is_broken, is_descriptor, is_over, is_passing, is_stop_signal, most_at_once, open_from, opening, question_at, reads_signal, serving, takes_leave
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_spec.specs.Descriptors use GivesNew
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.std.specs.System.Linux use Appends, request
+from Rattle.std.specs.System.Signals use IsSubscribing, Subscribes
 from native.Bool use eqb, leb
 from native.List use drop, get_or, length, take
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
@@ -138,20 +139,41 @@ noted event log =
       (record log { due = log.due ++ lines_for event log; lost = 0 })
       (record log { lost = suc log.lost }))
 
+-- Lines that were lost are told as soon as there is room, whether anything else happens or not.
+abbrev pub with_missing : Log → Log
+with_missing log =
+  let missing = line log.time (lines_lost log.lost) in
+  cond (leb 1 log.lost && leb (length log.due + length missing) most_due) (record log { due = log.due ++ missing; lost = 0 }) log
+
+-- Where the last line ends in these bytes, or 0.
+abbrev pub last_end : (at found : ℕ) → Bytes → ℕ
+last_end _ found [] = found
+last_end at found (byte ∷ rest) = last_end (suc at) (cond (eqb byte 10) (suc at) found) rest
+
+-- What the server writes at once: as many whole lines as there may be, so that no other program's come in the middle of one, or a part of a longer one. The kernel
+-- may take less. So if nobody reads any more, the last thing written can be a part of a line.
+abbrev pub batch : Log → Bytes
+batch log =
+  let part = take most_at_once log.due in
+  let ends = last_end 0 0 part in
+  cond (eqb ends 0) part (take ends part)
+
 abbrev pub broken : Log → Log
 broken log = record log { due = []; has_room = false; is_broken = true }
 
 -- ---- The calls for it
 
--- `POLLOUT` and nothing else.
-abbrev pub finds_room : Exchange → Bool
-finds_room call = elim (get_or call.received 0 []) [ [ _, _, _, _, _, _, answer, more ] ↦ eqb answer 4 && eqb more 0 | _ ↦ false ]
+-- The answer is `POLLOUT` and nothing else. What the kernel doesn't write stays as it was sent.
+abbrev pub finds_room : (file : ℕ) → Exchange → Bool
+finds_room file call =
+  let given = get_or call.received 0 [] in
+  elim (given ++ drop (length given) (question_at file)) [ [ _, _, _, _, _, _, answer, more ] ↦ eqb answer 4 && eqb more 0 | _ ↦ false ]
 
 -- No answer in time, or a signal, says nothing of the file. Any other answer but `POLLOUT` alone means that it is of no more use.
-abbrev pub after_asking : Exchange → Log → Log
-after_asking call log =
+abbrev pub after_asking : (file : ℕ) → Exchange → Log → Log
+after_asking file call log =
   elim call.result [
-    pos (suc _) ↦ cond (finds_room call) (record log { has_room = true }) (broken log)
+    pos (suc _) ↦ cond (finds_room file call) (record log { has_room = true }) (broken log)
   | pos _ ↦ record log { has_room = false; is_full = true }
   | negsuc _ ↦ cond (fails call) (broken log) (record log { has_room = false; is_full = true })
   ]
@@ -160,7 +182,7 @@ abbrev pub after_telling : Exchange → Log → Log
 after_telling call log =
   cond (fails call) (broken log)
     (elim call.result [
-      pos (suc count) ↦ record log { due = drop (suc count) log.due; has_room = false }
+      pos (suc count) ↦ with_missing (record log { due = drop (suc count) log.due; has_room = false })
     | _ ↦ record log { has_room = false; is_full = true }
     ])
 
@@ -186,7 +208,7 @@ after_signalling count log =
 -- `count` is what the server had when the call was made.
 abbrev pub log_after : Config → (file port : ℕ) → Count → Exchange → Log → Log
 log_after config file port count call log =
-  cond (is_named "poll" call.request.name) (after_asking call log)
+  cond (is_named "poll" call.request.name) (after_asking file call log)
   (cond (on "write" file call) (after_telling call log)
   (cond (is_named "epoll_wait" call.request.name) (record log { has_room = false; is_full = false })
   (cond (reads_wall_clock call) (announced port (record log { has_room = false; time = wall_time call }))
@@ -202,12 +224,13 @@ log_since config file port counts made log (call ∷ rest) =
 
 -- ---- What the server may do
 
--- It asks for room only if it has something to write, and doesn't wait for it. It writes only right after it was told that there is room. It doesn't wait for its clients
--- before it has written all, or found no room, and then it doesn't wait for long.
+-- It asks for room only if it has something to write, doesn't wait for the answer, and asks no more before its next wait once there was none. It writes right after it was told
+-- that there is room. It doesn't wait for its clients before it has written all, or found no room, and then it doesn't wait for long.
 abbrev pub MayTell : (file : ℕ) → Log → Exchange → Type 0
 MayTell file log call =
-  (is_named "poll" call.request.name ≡ true → (asks_room file 0 call ≡ true) × (is_empty log.due ≡ false))
-    × (on "write" file call ≡ true → (log.has_room ≡ true) × (call.request.sent ≡ [ take most_at_once log.due ]))
+  (is_named "poll" call.request.name ≡ true → (asks_room file 0 call ≡ true) × (is_empty log.due || log.has_room || log.is_full ≡ false))
+    × (on "write" file call ≡ true → (log.has_room ≡ true) × (call.request.sent ≡ [ batch log ]))
+    × (log.has_room ≡ true → on "write" file call ≡ true)
     × (is_named "epoll_wait" call.request.name ≡ true → is_empty log.due ≡ false
       → (log.is_full ≡ true) × elim call.request.arguments [ [ _, _, wait ] ↦ wait ≤ longest_delay | _ ↦ ⊥ ])
 
@@ -215,9 +238,9 @@ abbrev pub count_of : Server → Waiting_ones → Count
 count_of server callers = record { connections = length (open_from 0 server.peers); waiting = length callers }
 
 -- The server had this after `calls`.
-abbrev pub Had : {Kept : Type 0} → Config → Dealings Kept → (start : Stage) → (before : List Exchange) → (first : Kept) → Count → (calls : List Exchange) → Server → Type 0
-Had {Kept} config acts start before first count calls server =
-  (stage : Stage) × (server_in stage ≡ Some server) × (callers : Waiting_ones) × (finished : Finished_ones) × (last : Kept)
+abbrev pub Had : {Kept : Type 0} → Config → Dealings Kept → (start : Stage) → (before : List Exchange) → (first : Kept) → Count → (calls : List Exchange) → Stage → Server → Type 0
+Had {Kept} config acts start before first count calls stage server =
+  (callers : Waiting_ones) × (finished : Finished_ones) × (last : Kept)
     × Runs config acts start before first callers finished last calls stage × (count ≡ count_of server callers)
 
 -- The counts are right wherever a line has them.
@@ -225,7 +248,7 @@ abbrev pub AreCounted : {Kept : Type 0} → Config → Dealings Kept → (start 
 AreCounted config acts start before calls first counts =
   (earlier : List Exchange) (call : Exchange) (later : List Exchange) → earlier ++ (call ∷ later) ≡ calls → length before ≤ length earlier
     → reads_signal config call && is_stop_signal call ≡ true
-    → (server : Server) × Had config acts start before first (counts (length earlier)) earlier server
+    → (server : Server) × Had config acts start before first (counts (length earlier)) earlier (serving server) server
 
 -- The premise is for the number `file`: that the kernel gave it to no client and to no connection to the database.
 abbrev pub Tells : Config → (file port : ℕ) → (counts : ℕ → Count) → (before calls : List Exchange) → Type 0
@@ -235,21 +258,21 @@ Tells config file port counts before calls =
 
 -- ---- The end
 
--- `later` are the calls after the last time that the server woke.
-abbrev pub HasWoken : (earlier later : List Exchange) → Type 0
-HasWoken earlier later =
-  ((sooner : List Exchange) × (clock : Exchange) × (earlier ≡ sooner ++ [ clock ]) × (reads_wall_clock clock ≡ true))
+-- `clock` is the last reading of the real-time clock while the server served, which it makes each time that it wakes. `later` are the calls after it.
+abbrev pub HasWoken : (clock : Exchange) → (later : List Exchange) → Type 0
+HasWoken clock later =
+  (reads_wall_clock clock ≡ true)
     × ((some : List Exchange) (call : Exchange) (rest : List Exchange) → some ++ (call ∷ rest) ≡ later → reads_wall_clock call ≡ false)
 
--- Why the server has ended. What is left once its time is up is what it had when it last woke, since it closes all of that at once.
+-- Why the server has ended. What is left once its time is up is what it had when it last woke, before it let go of any of it.
 pub data Ends_for {Kept : Type 0} (config : Config) (acts : Dealings Kept) (start : Stage) (before calls : List Exchange) (first : Kept) (is_told_again : Bool)
     : (status : ℕ) → Ending → Type 0 where
   ends_in_order : (earlier later : List Exchange) (call : Exchange) (count : Count) (server : Server) → earlier ++ (call ∷ later) ≡ calls
-    → Had config acts start before first count earlier server → takes_leave server call ≡ true → is_over server ≡ false
+    → Had config acts start before first count earlier (serving server) server → takes_leave server call ≡ true → is_over server ≡ false
     → Ends_for config acts start before calls first is_told_again 0 all_done
-  ends_late : (earlier later : List Exchange) (count : Count) (server : Server) → earlier ++ later ≡ calls → HasWoken earlier later
-    → Had config acts start before first count earlier server
-    → (sooner rest : List Exchange) (after : Server) (there : Count) → sooner ++ rest ≡ calls → Had config acts start before first there sooner after
+  ends_late : (earlier later : List Exchange) (clock : Exchange) (count : Count) (server : Server) → earlier ++ (clock ∷ later) ≡ calls → HasWoken clock later
+    → Had config acts start before first count earlier (dating server) server
+    → (sooner rest : List Exchange) (after : Server) (there : Count) → sooner ++ rest ≡ calls → Had config acts start before first there sooner (serving after) after
     → is_over after ≡ true → Ends_for config acts start before calls first is_told_again 0 (cut_short is_told_again count)
   ends_failing : Ends_for config acts start before calls first is_told_again 1 cant_go_on
 
@@ -270,7 +293,7 @@ flushed_by file call it =
       Ok now ↦ record it { since = Some (elim it.since [ Some since ↦ since | None ↦ now ]); now = Some now }
     | Err _ ↦ record it { log = broken it.log }
     ])
-    (cond (is_named "poll" call.request.name) (record it { log = after_asking call it.log; now = None })
+    (cond (is_named "poll" call.request.name) (record it { log = after_asking file call it.log; now = None })
       (record it { log = after_telling call it.log; now = None }))
 
 abbrev pub time_left_at : Flush → ℕ
@@ -280,13 +303,13 @@ time_left_at it =
   | Some since ↦ elim it.now [ None ↦ 0 | Some now ↦ cond (leb since now) (since + last_wait - now) 0 ]
   ]
 
--- It asks for room right after it has read the clock, and waits no longer than what is left of the time, which `poll` counts in milliseconds.
+-- It reads the clock, asks for room, waits for it no longer than what is left of the time, which `poll` counts in milliseconds, and writes if there is some. Then it starts over.
 abbrev pub MayFlush : (file : ℕ) → Flush → Exchange → Type 0
 MayFlush file it call =
   (is_empty it.log.due ≡ false)
-    × ((reads_clock call ≡ true)
+    × (((reads_clock call ≡ true) × (it.now ≡ None) × (it.log.has_room ≡ false))
       ⊎ (((wait : ℕ) × (asks_room file wait call ≡ true) × (leb 1 wait ≡ true) × (wait * 10 ^ 6 ≤ time_left_at it))
-      ⊎ ((it.log.has_room ≡ true) × (on "write" file call ≡ true) × (call.request.sent ≡ [ take most_at_once it.log.due ]))))
+      ⊎ ((it.log.has_room ≡ true) × (on "write" file call ≡ true) × (call.request.sent ≡ [ batch it.log ]))))
 
 pub data Flushes (file : ℕ) (before : List Exchange) (first : Flush) : List Exchange → Flush → Type 0 where
   nothing_yet : Flushes file before first before first
@@ -312,25 +335,119 @@ is_own_number it = leb 3 it && leb it 2147483647
 abbrev pub GivesBack : (file : ℕ) → (before after : List Exchange) → Type 0
 GivesBack file = Appends (request "close" [ file ] [])
 
+-- The server serves and writes lines at `file`.
+abbrev pub Serves_telling : {Kept : Type 0} → Config → Dealings Kept → (file port : ℕ) → (counts : ℕ → Count) → (before calls : List Exchange) → (first last : Kept) → Stage → Type 0
+Serves_telling config acts file port counts before calls first last stage =
+  Accounted (telling_on file config) acts (opening (loopback port)) before calls first last stage
+    × Tells (telling_on file config) file port counts before calls × AreCounted (telling_on file config) acts (opening (loopback port)) before calls first counts
+
+abbrev pub log_at : Config → (file port : ℕ) → (counts : ℕ → Count) → (before calls : List Exchange) → Log
+log_at config file port counts before calls = log_since (telling_on file config) file port counts (length before) new_log (drop (length before) calls)
+
+-- It has ended with `status`, and since then has made the calls from `served` to `told` for its last lines.
+abbrev pub HasEnded_with : {Kept : Type 0} → Config → Dealings Kept → (file port : ℕ) → (counts : ℕ → Count) → (before served told : List Exchange) → (first : Kept) → (status : ℕ) → Flush → Type 0
+HasEnded_with config acts file port counts before served told first status it =
+  let log = log_at config file port counts before served in
+  (ending : Ending) × Ends_for (telling_on file config) acts (opening (loopback port)) before served first (leb 2 log.signals) status ending
+    × (dated : List Exchange) × (clock : ReadsWallClock served dated)
+    × Flushes file dated (last_log (noted (stopped ending) (record log { time = wall_time clock.call }))) told it
+
+abbrev pub HasNoError : {before after : List Exchange} → TakesError before after → Type 0
+HasNoError asked = (file : ℕ) → asked.call.result ≡ pos file → is_own_number file ≡ false
+
+abbrev pub Serves_silently : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first last : Kept) → (status : ℕ) → Type 0
+Serves_silently config acts port before calls first last status =
+  (stage : Stage) × Accounted (without_descriptor config) acts (opening (loopback port)) before calls first last stage × Comes_to status stage
+
 -- @req REQ-NFR-004
 -- What a server does that writes lines. Without a standard error it serves without them.
-abbrev pub Reports : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (start : Stage) → (before calls : List Exchange) → (first last : Kept) → (status : ℕ) → Type 0
-Reports config acts port start before calls first last status =
+abbrev pub Reports : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first last : Kept) → (status : ℕ) → Type 0
+Reports config acts port before calls first last status =
   (taken : List Exchange) × (asked : TakesError before taken)
     × (((file : ℕ) × (asked.call.result ≡ pos file) × (is_own_number file ≡ true) × (counts : ℕ → Count) × (served told : List Exchange) × (stage : Stage)
-        × Accounted (telling_on file config) acts start taken served first last stage × Comes_to status stage
-        × Tells (telling_on file config) file port counts taken served × AreCounted (telling_on file config) acts start taken served first counts
-        × (let log = log_since (telling_on file config) file port counts (length taken) new_log (drop (length taken) served) in
-          (ending : Ending) × Ends_for (telling_on file config) acts start taken served first (leb 2 log.signals) status ending
-            × (it : Flush) × Flushes file served (last_log (noted (stopped ending) log)) told it × IsFlushed it)
-        × GivesBack file told calls)
-      ⊎ (((file : ℕ) → asked.call.result ≡ pos file → is_own_number file ≡ false)
-        × (stage : Stage) × Accounted config acts start taken calls first last stage × Comes_to status stage))
+        × Serves_telling config acts file port counts taken served first last stage × Comes_to status stage
+        × (it : Flush) × HasEnded_with config acts file port counts taken served told first status it × IsFlushed it × GivesBack file told calls)
+      ⊎ (HasNoError asked × Serves_silently config acts port taken calls first last status))
 
 -- What a server does, whether it writes lines or not.
-abbrev pub Serves_all : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (start : Stage) → (before calls : List Exchange) → (first last : Kept) → (status : ℕ) → Type 0
-Serves_all config acts port start before calls first last status =
+abbrev pub Serves_all : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first last : Kept) → (status : ℕ) → Type 0
+Serves_all config acts port before calls first last status =
   elim config.level [
-    without_lines ↦ (stage : Stage) × Accounted config acts start before calls first last stage × Comes_to status stage
-  | with_events ↦ Reports config acts port start before calls first last status
+    without_lines ↦ Serves_silently config acts port before calls first last status
+  | with_events ↦ Reports config acts port before calls first last status
   ]
+
+-- What it has done until then.
+abbrev pub IsServing_silently : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsServing_silently {Kept} config acts port before calls first =
+  (last : Kept) × (stage : Stage) × Accounted (without_descriptor config) acts (opening (loopback port)) before calls first last stage
+
+abbrev pub IsReporting : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsReporting {Kept} config acts port before calls first =
+  TakesError before calls
+    ⊎ ((taken : List Exchange) × (asked : TakesError before taken)
+      × (((file : ℕ) × (asked.call.result ≡ pos file) × (is_own_number file ≡ true) × (counts : ℕ → Count) × (last : Kept) × (stage : Stage)
+          × (Serves_telling config acts file port counts taken calls first last stage
+            ⊎ ((served : List Exchange) × (status : ℕ) × Serves_telling config acts file port counts taken served first last stage × Comes_to status stage
+              × (ReadsWallClock served calls
+                ⊎ ((told : List Exchange) × (it : Flush) × HasEnded_with config acts file port counts taken served told first status it
+                  × ((calls ≡ told) ⊎ (IsFlushed it × GivesBack file told calls)))))))
+        ⊎ (HasNoError asked × IsServing_silently config acts port taken calls first)))
+
+abbrev pub IsServing_all : {Kept : Type 0} → Config → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsServing_all config acts port before calls first =
+  elim config.level [
+    without_lines ↦ IsServing_silently config acts port before calls first
+  | with_events ↦ IsReporting config acts port before calls first
+  ]
+
+-- ---- With signals
+
+-- @req REQ-IO-006, REQ-RT-013
+-- The server takes over signals that the program has blocked and has at `handed`: it closes that descriptor, and then makes `asked` for one of its own. A blocked
+-- signal stays pending until it is read, so one that comes in between is not lost (signalfd(2)). The number of its own descriptor is the call's result, while
+-- nothing would show that a number which the program hands over is the one at which the signals are.
+abbrev pub TakesOver : (handed : ℕ) → (before after : List Exchange) → (asked : Exchange) → Type 0
+TakesOver handed before after asked =
+  (closed : List Exchange) × Appends (request "close" [ handed ] []) before closed × (it : Appends watching_signals closed after) × (it.call ≡ asked)
+
+-- It closes its own descriptor whichever way it ended, and what that call gives changes nothing.
+abbrev pub GivesUp : (signals : ℕ) → (before after : List Exchange) → Type 0
+GivesUp signals before after = Appends (request "close" [ signals ] []) before after
+
+-- What a server that may be told to stop says of itself, and what it gives back.
+abbrev pub Serves_until_stopped : {Kept : Type 0} → Config → (handed time : ℕ) → Dealings Kept → (port : ℕ) → (before calls : List Exchange)
+  → (first last : Kept) → (status : ℕ) → Type 0
+Serves_until_stopped config handed time acts port before calls first last status =
+  ((signals : ℕ) × (taken : List Exchange) × (asked : Exchange) × TakesOver handed before taken asked × (asked.result ≡ pos signals)
+    × (served : List Exchange) × Serves_all (stopping_on signals time config) acts port taken served first last status
+    × GivesUp signals served calls)
+    ⊎ ((asked : Exchange) × TakesOver handed before calls asked × ((signals : ℕ) → asked.result ≡ pos signals → is_descriptor signals ≡ false) × (last ≡ first) × (status ≡ 1))
+
+-- What it has done until then.
+abbrev pub IsServing_until_stopped : {Kept : Type 0} → Config → (handed time : ℕ) → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsServing_until_stopped {Kept} config handed time acts port before calls first =
+  Appends (request "close" [ handed ] []) before calls
+    ⊎ (((asked : Exchange) × TakesOver handed before calls asked)
+    ⊎ ((signals : ℕ) × (taken : List Exchange) × (asked : Exchange) × TakesOver handed before taken asked × (asked.result ≡ pos signals)
+      × (IsServing_all (stopping_on signals time config) acts port taken calls first
+        ⊎ ((last : Kept) × (status : ℕ) × (served : List Exchange) × Serves_all (stopping_on signals time config) acts port taken served first last status × GivesUp signals served calls))))
+
+-- Without a call the standard library refuses to subscribe, since the program has started a thread before. Nothing here shows whether it had, so that has a
+-- status of its own, which differs from the 2 of a wrong setting too. After 1 there is always a call that failed.
+abbrev pub unsubscribed : (error : ℕ) → ℕ
+unsubscribed error = cond (eqb error 0) 3 1
+
+-- What a program says of itself that these signals may stop. Before anything else, it has the kernel keep both for a descriptor of its own, which its
+-- server takes over.
+abbrev pub Runs_until_stopped : {Kept : Type 0} → Config → (time : ℕ) → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first last : Kept)
+  → (status : ℕ) → Type 0
+Runs_until_stopped config time acts port before calls first last status =
+  ((handed : ℕ) × (asked : List Exchange) × Subscribes stop_signals before asked (Ok handed) × Serves_until_stopped config handed time acts port asked calls first last status)
+    ⊎ ((error : ℕ) × Subscribes stop_signals before calls (Err error) × (last ≡ first) × (status ≡ unsubscribed error))
+
+-- What it has done until then.
+abbrev pub IsRunning_until_stopped : {Kept : Type 0} → Config → (time : ℕ) → Dealings Kept → (port : ℕ) → (before calls : List Exchange) → (first : Kept) → Type 0
+IsRunning_until_stopped config time acts port before calls first =
+  IsSubscribing stop_signals before calls
+    ⊎ ((handed : ℕ) × (asked : List Exchange) × Subscribes stop_signals before asked (Ok handed) × IsServing_until_stopped config handed time acts port asked calls first)
