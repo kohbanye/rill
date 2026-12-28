@@ -1,12 +1,13 @@
 #!/bin/bash
-# Puts the output and the caches of Bazel on the large disk of a runner of GitHub.
+# configure-bazel.sh [REPOSITORY]: puts the output and the caches of Bazel for this repository, by default the one of this script, in
+# /mnt/bazel, on the large disk that some runners of GitHub have there.
 set -euo pipefail
-cd "$(dirname "$0")/../.."
+cd "${1:-$(dirname "$0")/../..}"
 sudo mkdir -p /mnt/bazel
 sudo chown "$USER" /mnt/bazel
-cat > user.bazelrc <<'RC'
+cat > user.bazelrc <<RC
 startup --output_user_root=/mnt/bazel/root
-build --jobs=4
+build --jobs=$(nproc)
 build --disk_cache=/mnt/bazel/disk
 build --repository_cache=/mnt/bazel/repos
 RC
