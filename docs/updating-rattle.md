@@ -45,10 +45,11 @@ If the mistake isn't public yet, whoever found it, judge it in private: write no
 
 | The mistake | What to do |
 |---|---|
-| A client can make use of it, or a statement of Rill is false, released or not | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. |
-| It can affect Rill, but nothing false is known | Take the fix in before the next release. |
-| It can affect applications only | Do the same, and say in the notes of that release what in an application's code is affected. Start at once if such code would be proved although it is wrong. |
+| A client can make use of it, or something false can be proved with it of Rill or of an application, released or not | Start at once. Until the fix is in, say in the notes of each release that has it what is wrong and how to avoid it. |
+| Otherwise, if it can affect Rill or an application | Take the fix in before the next release. |
 | It can affect neither | Take it in with the next update. |
+
+If applications can be affected, the notes of the release with the fix say what in their code is.
 
 If in doubt between two rows, take the upper one. If the fix can't be taken in soon, such as because a proof no longer goes through, change Rill so that it doesn't need what is broken, or withdraw the claim in [trust-model.md](trust-model.md). Don't patch the submodule: its commit has to be one that Rattle published.
 
