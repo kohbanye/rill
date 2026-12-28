@@ -627,13 +627,19 @@ resting server rests = record server { rests = rests }
 abbrev pub arising : Server → Stage
 arising server = cond server.rests (resuming server) (serving server)
 
--- Once the server's time is up, another signal has nothing more to tell.
-abbrev pub hushed : Config → Server → Server
-hushed config server =
-  elim config.stops [ None ↦ server | Some stops ↦ cond (is_over server) (record server { ready = without server.ready stops.signals }) server ]
+-- A server that is told to stop looks for another signal after every wait, whatever that reported: with many connections ready, epoll may leave the signals out
+-- for several waits. Once the server's time is up, another signal has nothing more to tell.
+abbrev pub listening_on : Config → Server → Server
+listening_on config server =
+  elim config.stops [
+    None ↦ server
+  | Some stops ↦
+      let others = without server.ready stops.signals in
+      cond (is_leaving server) (record server { ready = cond (is_over server) others (stops.signals ∷ others) }) server
+  ]
 
 abbrev pub all_awake : Config → Server → (now : ℕ) → Server
-all_awake config server now = hushed config (record server { peers = all_woken config now server.peers; leaving = leaving_at now server.leaving })
+all_awake config server now = listening_on config (record server { peers = all_woken config now server.peers; leaving = leaving_at now server.leaving })
 
 abbrev pub after_waking : Config → Server → Exchange → Stage
 after_waking config server call =
@@ -676,17 +682,22 @@ is_deserted [] = true
 is_deserted (None ∷ rest) = is_deserted rest
 is_deserted (Some _ ∷ _) = false
 
+abbrev pub unheard : Config → (ready : List ℕ) → List ℕ
+unheard config ready = elim config.stops [ None ↦ ready | Some stops ↦ without ready stops.signals ]
+
 -- @req REQ-IO-006, REQ-RT-013
--- What the server read where the signals come. They are still to be read if another signal interrupted the call. The second one has the same effect as if the server's time
--- were up. uvicorn does that only for a second SIGINT, and a process manager may send SIGTERM twice, which then cuts requests that had time left.
+-- What the server read where the signals come. It goes on until it finds none, so that two that came together both count. The second one has the same effect as if the
+-- server's time were up, and it looks for no more. uvicorn does that only for a second SIGINT, and a process manager may send SIGTERM twice, which then cuts requests that had time left.
 abbrev pub after_signal : Config → Server → Exchange → Stage
 after_signal config server call =
   let read = record server {
-    now = None;
-    ready = elim config.stops [ None ↦ server.ready | Some stops ↦ cond (is_interrupted call) server.ready (without server.ready stops.signals) ]
+    now = None; ready = cond (is_interrupted call || not (is_empty (bytes_read call))) server.ready (unheard config server.ready)
   } in
   cond (is_stop_signal call)
-    (elim server.leaving [ None ↦ hearing read | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true }) }) ])
+    (elim server.leaving [
+      None ↦ hearing read
+    | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true }); ready = unheard config server.ready })
+    ])
     (serving read)
 
 -- Its time runs from this reading.
@@ -757,12 +768,13 @@ MayWait service server call =
         × (IsLeft service peer
           ⊎ ((peer.is_unwatched ≡ false) × (peer.is_still || peer.is_over ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches service server.leaving peer peer.writes))))
 
--- The server has read all signals that the last wait reported.
+-- The server has read all signals that there were after the last wait.
 abbrev pub HasHeard : Config → Server → Type 0
 HasHeard config server = elim config.stops [ None ↦ ⊤ | Some stops ↦ is_ready server stops.signals ≡ false ]
 
 -- @req REQ-IO-006, REQ-RT-013
--- The server reads a signal as soon as a wait has reported it, before it accepts anyone or turns to a client, and reads there only then.
+-- The server reads a signal as soon as a wait has reported it, before it accepts anyone or turns to a client. It reads there only then, and after each wait once it is told to
+-- stop. The descriptor of the signals has to be one whose reads don't wait.
 abbrev pub IsFirst : Config → Server → Exchange → Type 0
 IsFirst config server call =
   elim config.stops [ None ↦ ⊤ | Some stops ↦ is_ready server stops.signals ≡ reads_signal config call ]
