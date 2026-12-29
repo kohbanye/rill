@@ -1,5 +1,5 @@
 -- @req REQ-HTTP-005, REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-019
--- @req REQ-HTTP-010 for bodies that are read whole; streaming them is not stated here.
+-- @req REQ-HTTP-010 for requests whose bodies are read whole; reading them in pieces is not stated here.
 from RattleGenerated.Prelude use Bool, Err, List, None, Ok, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.rill_spec.specs.Bytes use Bytes, all, between, lower
 from Rattle.rill_spec.specs.ListRule use list_elements, quoted_list_of
@@ -10,7 +10,8 @@ from Rattle.rill_http.specs.BodyFraming use Framing, bytes_equal, chunked, is_ht
 from Rattle.rill_http.specs.Requests use accept
 from Rattle.rill_http.specs.Dechunking use
   Decoder, Decodes, bad_chunks, chunks_too_large, dechunk, dechunked, malformed_chunks, more_chunks
-from Rattle.rill_http.specs.Response use ResponseHead, connection, fits_body, is_response_head, render_response
+from Rattle.rill_http.specs.Response use ResponseHead, connection, fits_body, is_response_head, joined, render_response
+from Rattle.rill_http.specs.Pieces use Opening, fits_whole, is_opening, is_short, written_so_far, written_whole
 from Rattle.rill_http.specs.Date use Time, dated
 from Rattle.rill_http.specs.Refusing use Refusal, oversized_body, refusal, unacceptable, unparsable, unreadable_body
 
@@ -111,31 +112,74 @@ interim limits head framing = cond (interim_sent limits head framing) continue_r
 abbrev pub Replies : Type 1
 Replies = Request → Reply → Type 0
 
+-- @req REQ-HTTP-010
+-- How a reply goes to the client.
+pub data Sending : Type 0 where
+  in_one : (reply : Reply) → Sending
+  -- The head went first, before all of the content was there, and it says that the connection closes if `says_close`. If the content `is_broken`, the
+  -- application has given it up after these pieces, and the server closes the connection instead of ending the content.
+  in_pieces : (says_close : Bool) (opening : Opening) (pieces : List Bytes) (is_broken : Bool) → Sending
+
+abbrev pub is_broken_off : Sending → Bool
+is_broken_off (in_one _) = false
+is_broken_off (in_pieces _ _ _ is_broken) = is_broken
+
 -- Which replies may be given to the request that starts at some byte of what the server reads on a connection. Two
 -- requests of one connection start at different bytes, so a contract can tell them apart even if they are equal. If the reply `is_last`, the server
 -- closes the connection after it, whatever the request says.
 abbrev pub PlacedReplies : Type 1
-PlacedReplies = (start : ℕ) → Request → Reply → (is_last : Bool) → Type 0
+PlacedReplies = (start : ℕ) → Request → Sending → (is_last : Bool) → Type 0
 
 -- The replies to requests that start in the input without its first `skipped` bytes.
 abbrev pub skipping : (skipped : ℕ) → PlacedReplies → PlacedReplies
 skipping skipped replies start = replies (skipped + start)
 
--- An application whose replies do not depend on where a request starts, on a server that closes no connection of its own accord.
+-- An application that gives each reply whole, whatever byte the request starts at, on a server that closes no connection of its own accord.
 abbrev pub anywhere : Replies → PlacedReplies
-anywhere replies _ request reply is_last = replies request reply × (is_last ≡ false)
+anywhere replies _ request sending is_last = (reply : Reply) × (sending ≡ in_one reply) × replies request reply × (is_last ≡ false)
 
 abbrev pub is_framed : Reply → Bool
 is_framed reply = is_response_head reply.head && fits_body reply.head reply.body
 
--- `reply` may be given to the request that starts at byte `start`. It has a body of bytes, and the server can frame it
--- as one response.
+abbrev pub are_bytes : List Bytes → Bool
+are_bytes pieces = all (between 0 255) (joined pieces)
+
+-- @req REQ-HTTP-003, REQ-HTTP-010
+-- The head can be sent before the content. The response to a HEAD request has no content (RFC 9110 §9.3.2), so it never goes in pieces.
+abbrev pub may_go_in_pieces : Request → Opening → (pieces : List Bytes) → Bool
+may_go_in_pieces request opening pieces = not (is_head_request request.head) && is_opening opening && are_bytes pieces
+
+-- More has to come after these pieces, and a client can tell so but for `to_the_end`.
+abbrev pub is_open_for : Request → Opening → (pieces : List Bytes) → Bool
+is_open_for request opening pieces = may_go_in_pieces request opening pieces && is_short opening.length pieces
+
+-- @req REQ-HTTP-003, REQ-HTTP-010
+-- The server can send it as one response. If it isn't broken off, the pieces are all that the head says.
+abbrev pub is_sendable : Request → Sending → Bool
+is_sendable _ (in_one reply) = is_framed reply && all (between 0 255) reply.body
+is_sendable request (in_pieces _ opening pieces true) = is_open_for request opening pieces
+is_sendable request (in_pieces _ opening pieces false) = may_go_in_pieces request opening pieces && fits_whole opening.length pieces
+
+-- The head says that the connection closes only if it does.
+abbrev pub is_true_of : Sending → (is_last : Bool) → Bool
+is_true_of (in_one _) _ = true
+is_true_of (in_pieces says_close _ _ _) is_last = not says_close || is_last
+
+-- `sending` may go to the request that starts at byte `start`.
 -- @req REQ-HTTP-003, REQ-HTTP-008
-abbrev pub Allowed : PlacedReplies → (start : ℕ) → Request → Reply → (is_last : Bool) → Type 0
-Allowed replies start request reply is_last = replies start request reply is_last × (is_framed reply ≡ true) × (all (between 0 255) reply.body ≡ true)
+abbrev pub Allowed : PlacedReplies → (start : ℕ) → Request → Sending → (is_last : Bool) → Type 0
+Allowed replies start request sending is_last = replies start request sending is_last × (is_sendable request sending ≡ true) × (is_true_of sending is_last ≡ true)
 
 abbrev pub answer : (is_closing : Bool) → Request → Reply → Bytes
 answer is_closing request reply = render_response is_closing (is_head_request request.head) reply.head reply.body
+
+-- @req REQ-HTTP-009, REQ-HTTP-010
+-- What the server writes. A head that goes before the content can't say yet that the server will be told to stop. The connection may close after it all the same (RFC 9112 §9.6).
+abbrev pub written_for : Request → Sending → (is_last : Bool) → Bytes
+written_for request (in_one reply) is_last = answer (closes_after request.head || is_last) request reply
+written_for request (in_pieces says_close opening pieces is_broken) _ =
+  cond is_broken (written_so_far (closes_after request.head || says_close) request.head opening pieces)
+    (written_whole (closes_after request.head || says_close) request.head opening pieces)
 
 -- @req REQ-HTTP-020
 abbrev pub dated_reply : Time → Reply → Reply
@@ -175,18 +219,18 @@ pub data ConversesFrom (limits : Limits) (body_limits : BodyLimits) (replies : P
     → ConversesFrom limits body_limits replies times start input (interim body_limits head framing ++ refuse time reason) true
   answers_last : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_read body used → (is_last : Bool) → closes_after head || is_last ≡ true
-    → (reply : Reply) → Allowed replies start (record { head = head; body = body }) reply is_last
+    → read_body body_limits framing (drop size input) ≡ body_read body used → (is_last : Bool) → (sending : Sending)
+    → closes_after head || is_last || is_broken_off sending ≡ true → Allowed replies start (record { head = head; body = body }) sending is_last
     → ConversesFrom limits body_limits replies times start input
-        (interim body_limits head framing ++ answer true (record { head = head; body = body }) reply) true
+        (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending is_last) true
   answers_and_goes_on : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
     (rest : Bytes) (closes : Bool)
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_read body used → closes_after head ≡ false
-    → (reply : Reply) → Allowed replies start (record { head = head; body = body }) reply false
+    → read_body body_limits framing (drop size input) ≡ body_read body used → (sending : Sending)
+    → closes_after head || is_broken_off sending ≡ false → Allowed replies start (record { head = head; body = body }) sending false
     → ConversesFrom limits body_limits replies times (start + (size + used)) (drop (size + used) input) rest closes
     → ConversesFrom limits body_limits replies times start input
-        (interim body_limits head framing ++ answer false (record { head = head; body = body }) reply ++ rest) closes
+        (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending false ++ rest) closes
 
 abbrev pub Converses : Limits → BodyLimits → PlacedReplies → Times → Bytes → Bytes → Bool → Type 0
 Converses limits body_limits replies times = ConversesFrom limits body_limits replies times 0
@@ -199,10 +243,35 @@ pub data Answered (limits : Limits) (body_limits : BodyLimits) (replies : Placed
     (body : Bytes) (used : ℕ)
     → Answered limits body_limits replies input consumed written
     → Parses limits (drop consumed input) (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size (drop consumed input)) ≡ body_read body used → closes_after head ≡ false
-    → (reply : Reply) → Allowed replies consumed (record { head = head; body = body }) reply false
+    → read_body body_limits framing (drop size (drop consumed input)) ≡ body_read body used → (sending : Sending)
+    → closes_after head || is_broken_off sending ≡ false → Allowed replies consumed (record { head = head; body = body }) sending false
     → Answered limits body_limits replies input (consumed + (size + used))
-        (written ++ (interim body_limits head framing ++ answer false (record { head = head; body = body }) reply))
+        (written ++ (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending false))
+
+-- Which responses may have begun for the request that starts at some byte, and which pieces of them the application has given.
+abbrev pub PlacedOpenings : Type 1
+PlacedOpenings = (start : ℕ) → Request → (says_close : Bool) → Opening → (pieces : List Bytes) → Type 0
+
+-- @req REQ-HTTP-010
+-- `output` is what there is to write for `input` while the response to the request at byte `start` has begun and has no end yet: the replies before it, its head, and
+-- the pieces so far. Nothing may come after it, whatever the client has sent.
+pub record Gives_on (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (openings : PlacedOpenings) (input : Bytes) (start : ℕ) (output : Bytes) : Type 0 where
+  pub before : Bytes
+  pub answered : Answered limits body_limits replies input start before
+  pub head : RequestHead
+  pub size : ℕ
+  pub framing : Framing
+  pub body : Bytes
+  pub used : ℕ
+  pub parses : Parses limits (drop start input) (complete head size)
+  pub accepted : accept head ≡ Ok framing
+  pub body_is : read_body body_limits framing (drop size (drop start input)) ≡ body_read body used
+  pub says_close : Bool
+  pub opening : Opening
+  pub pieces : List Bytes
+  pub has_begun : openings start (record { head = head; body = body }) says_close opening pieces
+  pub is_open : is_open_for (record { head = head; body = body }) opening pieces ≡ true
+  pub output_is : output ≡ before ++ (interim body_limits head framing ++ written_so_far (closes_after head || says_close) head opening pieces)
 
 -- Whether the server sends `100 Continue` for the first request of `input`.
 abbrev pub continues_first : Limits → BodyLimits → Bytes → Bool
