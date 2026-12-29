@@ -14,6 +14,16 @@ use std::marker::PhantomData;
 ghost { from native.List use get_elem? };
 ghost { from std.List use map };
 
+/// Where a task of a scope stands, for what the tasks share.
+#[derive(Drop)]
+pub enum Standing<W> {
+    /// It waits for the answer to this wish.
+    Wishes(W),
+    /// It isn't over and wishes nothing of this. It waits for the answer to a question of another kind.
+    Elsewhere,
+    Over,
+}
+
 /// What tasks share. Each task has a number, from 0, in the order in which the scope was given them.
 pub trait Between: Drop {
     type Wish: Record + Drop;
@@ -24,11 +34,11 @@ pub trait Between: Drop {
     /// It can't grant this task's wish as it is.
     ghost blocks: { Self → ℕ → Self-Wish → Type 0 };
 
-    /// It is told that this task is over.
-    ghost leaves: { Self → ℕ → Self → Type 0 };
+    /// It is told where this task stands.
+    ghost notes: { Self → ℕ → types.between-Standing Self-Wish → Self → Type 0 };
 
-    /// It was told that this task is over.
-    ghost knows: { Self → ℕ → Type 0 };
+    /// It was told that this task stands there.
+    ghost knows: { Self → ℕ → types.between-Standing Self-Wish → Type 0 };
 
     /// That this knows of no more tasks than there are, as it is at the start.
     ghost is_for: { Self → (tasks : ℕ) → Type 0 };
@@ -40,10 +50,12 @@ pub trait Between: Drop {
         ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old who wish word self.new }
         ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old who wish };
 
-    /// Is told that the task `who` is over, maybe more than once.
-    fn leave(&mut self, who: usize)
-        ensures { leaves self.old who self.new × knows self.new who }
-        ensures still { (other : ℕ) → knows self.old other → knows self.new other };
+    /// Is told where the task `who` stands. A scope says it of each task, in the order of their numbers, before it grants a wish or sends a question out.
+    /// To say again what is known changes nothing.
+    fn stands(&mut self, who: usize, standing: Standing<&Self::Wish>)
+        ensures noted { notes self.old who (specs.standing_in standing) self.new × knows self.new who (specs.standing_in standing) }
+        ensures again { knows self.old who (specs.standing_in standing) → self.new ≡ self.old }
+        ensures still { (other : ℕ) (there : _) → (other ≡ who → ⊥) → knows self.old other there → knows self.new other there };
 }
 
 fn note_question<P: Policy>(question: &P::Question)
@@ -70,7 +82,7 @@ fn look_at<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = 
     middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>,
 ) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
     ensures {
-        specs.Looks (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
+        specs.Looks (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows who)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           middle.old turn middle.new result.0 result.1
     }
@@ -94,20 +106,23 @@ fn look_at<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = 
     }
 }
 
-fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
-    middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other: usize, other_asks: bool,
-) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
-    ensures {
-        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
-          (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows other)
-          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
-          other_asks middle.old turn middle.new result.0 result.1
+fn tell<M: Between, Q, V, O>(middle: &mut M, who: usize, turn: &Turn<Result<Q, M::Wish>, V, O>)
+    ensures { specs.Is_noted (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) who (specs.standing_of turn.now) middle.old middle.new }
+{
+    middle.stands(who, match turn {
+        Turn::Poses(Err(wish), _) => Standing::Wishes(wish),
+        Turn::Poses(Ok(_), _) => Standing::Elsewhere,
+        Turn::Gives(_) => Standing::Over,
+    });
+}
+
+fn tell_of_both<M: Between, Q, V, O, W, N>(middle: &mut M, left: &Turn<Result<Q, M::Wish>, V, O>, right: &Turn<Result<Q, M::Wish>, W, N>)
+    ensures told {
+        specs.Is_told_of (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) [ specs.standing_of left.now, specs.standing_of right.now ] middle.old middle.new
     }
 {
-    if !other_asks {
-        middle.leave(other);
-    }
-    look_at(middle, who, turn)
+    tell(middle, 0, left);
+    tell(middle, 1, right);
 }
 
 fn still_asks<Q, V, O>(turn: &Turn<Q, V, O>) -> bool
@@ -122,8 +137,9 @@ fn asks_outside<Q, W, V, O>(turn: &Turn<Result<Q, W>, V, O>) -> bool
     matches!(turn, Turn::Poses(Ok(_), _))
 }
 
-/// Runs two tasks that share `middle` until both are over, and gives what both gave. `middle` is told that one is over before it grants
-/// another wish, and before the scope says that no task can go on. If no task can go on,
+/// Runs two tasks that share `middle` until both are over, and gives what both gave. Before each turn, and before the scope
+/// says that no task can go on, `middle` is told where both stand: what they wish, that they
+/// wait for something else, or that they are over. If no task can go on,
 /// since each that isn't over waits for what is shared, it drops them and is `Stuck`. A question to the handler's talk waits for at most two
 /// wishes and one question of the other task.
 ///
@@ -142,7 +158,7 @@ pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Q
 ) -> Result<(A::Output, B::Output), Stuck>
     requires silent { talk.old.0.1 ≡ None }
     requires allowed {
-        specs.Lets_linked (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Lets_linked (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
           first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
@@ -152,14 +168,14 @@ pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Q
     requires policy_of_second_fits_middle { specs.Lets_wish B-Policy.asks second.input.1 (M-Between.lets middle 1) }
     ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
     ensures over {
-        specs.Linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
           first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
     }
     canceled input { talk.new.1 ≡ talk.old.1 }
     canceled dropped {
-        specs.Linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
           first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1
@@ -170,12 +186,13 @@ pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Q
     let mut right = second.begun();
     let mut left_is_next = true;
     loop {
-        let right_asks = still_asks(&right);
-        let (next, left_moved) = meet(&mut middle, 0, left, 1, right_asks);
+        tell_of_both(&mut middle, &left, &right);
+        let (next, left_moved) = look_at(&mut middle, 0, left);
         left = next;
-        let left_asks = still_asks(&left);
-        let (next, right_moved) = meet(&mut middle, 1, right, 0, left_asks);
+        tell_of_both(&mut middle, &left, &right);
+        let (next, right_moved) = look_at(&mut middle, 1, right);
         right = next;
+        tell_of_both(&mut middle, &left, &right);
         note_turn::<A, _, _>(&left);
         note_turn::<B, _, _>(&right);
         if asks_outside(&left) && (left_is_next || !asks_outside(&right)) {
@@ -290,17 +307,14 @@ pub enum Found {
 
 #[partial]
 #[never_panics]
-fn tell_of_those_over<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Q, V, O>>)
+fn tell_of_all<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Result<Q, M::Wish>, V, O>>)
     ensures told {
-        specs.Is_told_of (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows) (map specs.is_over turns.now) middle.old middle.new
+        specs.Is_told_of (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) (map specs.standing_of turns.now) middle.old middle.new
     }
-    ensures known { (who : ℕ) → get_elem? (map specs.is_over turns.now) who ≡ Some true → M-Between.knows middle.new who }
 {
     let mut who = 0;
     while who < turns.len() {
-        if !still_asks(&turns[who]) {
-            middle.leave(who);
-        }
+        tell(middle, who, &turns[who]);
         who += 1;
     }
 }
@@ -315,7 +329,7 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
     requires { specs.Is_line_of (length turns.old) line.old }
     ensures line { specs.Is_line_of (length turns.old) line.new }
     ensures finds {
-        specs.Found_first (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Found_first (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           middle.old turns.old middle.new turns.new result
     }
@@ -355,7 +369,8 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
 /// end. So of several that wait for the same, the one that waited longest gets it, and a question goes out after at most one turn of each other task.
 /// This order is tested, and the contract doesn't promise any.
 ///
-/// `middle` is for as many tasks as there are, and it is told that a task is over before it grants another wish. The policy says in `asks` which
+/// `middle` is for as many tasks as there are, and before each turn it is told where every task stands, in the order of their numbers. As a
+/// turn changes that for one task only, `middle` learns of wishes in the order in which they are made, and of the first ones in the order of `tasks`. The policy says in `asks` which
 /// wishes a task may make, for its input, and `middle` has to allow them for that task, as for `beside_with`.
 /// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
 #[partial]
@@ -365,7 +380,7 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
 ) -> Result<Vec<A::Output>, Stuck>
     requires silent { talk.old.0.1 ≡ None }
     requires allowed {
-        specs.Lets_all_linked (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Lets_all_linked (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
     }
@@ -373,13 +388,13 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
     requires policy_fits_middle { (who : ℕ) (task : _) → get_elem? tasks who ≡ Some task → specs.Lets_wish A-Policy.asks task.input.1 (M-Between.lets middle who) }
     ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
     ensures over {
-        specs.All_linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.All_linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
     }
     canceled input { talk.new.1 ≡ talk.old.1 }
     canceled dropped {
-        specs.All_linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.All_linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1
     }
@@ -393,7 +408,7 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
         turns.push(tasks.remove(0).begun());
     }
     loop {
-        tell_of_those_over(&mut middle, &turns);
+        tell_of_all(&mut middle, &turns);
         match first_that_can(&mut middle, &mut turns, &mut line) {
             Found::Granted => {}
             Found::Asks(who) => {
