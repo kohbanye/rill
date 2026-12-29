@@ -265,7 +265,7 @@ If a status is named both with a media type and without one, as when a `Result` 
 The names are about the handler's output. Other replies of the route come under their status if it is named, and else under `default`: an argument that can't be read, an access control that refuses, or a layer that replaces the reply. For a handler in `Asking`:
 
 - If the database can't be reached, the handler is told so and replies with an output, so the status that it gives then is among the names, such as the 503 of `Refused` in `tests/letters_server`.
-- If an `async fn` ends without a reply or waits for something that never comes, the reply is a 500. `Async` has a `Result` with `Stuck` as its output, so the 500 is named too.
+- If an `async fn` ends without a reply, or waits while it has no open question that an answer could come to, the reply is a 500. With an open question it waits for the database, whose time limit is for silence and not for a whole answer (see rill-server in [architecture.md](architecture.md#rill-server)). `Async` has a `Result` with `Stuck` as its output, so the 500 is named too.
 - If the client has left, or the server's time to stop is up, nobody gets a reply, and the document says nothing of it.
 
 A reply to HEAD has no content, but its `Content-Type` is that of the output, so the operation of a route for HEAD names the media type too.
