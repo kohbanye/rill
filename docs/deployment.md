@@ -6,12 +6,14 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 |---|---|
 | Address | 127.0.0.1 only. Others reach it through a proxy in the same network namespace: on the same machine, or for a container, in one that shares its network. Publishing a container's port is not enough. |
 | Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
-| Database | `RILL_DB_CONNECTIONS` says how many connections the server may have, 8 if it is left out. With more than one, PostgreSQL may refuse transactions that get in each other's way, and `examples/notes` then answers 503. See [handlers.md](handlers.md#8-several-connections-to-the-database) for how often, and for when one connection is better. |
+| Database | `RILL_DB_CONNECTIONS` says how many connections the server may have, 8 if it is left out. With more than one, PostgreSQL may refuse transactions that get in each other's way, and `examples/notes` then answers 503. See [handlers.md](handlers.md#8-several-connections-to-the-database) for how often, and for when one connection is better. While all are in use, a request waits in line, for `RILL_LINE_SECONDS` at most, 30 by default. Then the client gets what the handler answers, which is 503 in the examples. |
 | Exit status | 0 if it was told to stop, and did. 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. 3 if it could not ask for the signals because the program had started a thread. No Rill example starts one. |
 | Signals | SIGTERM and SIGINT stop it in order; see [below](#stopping). |
 | Log | With `RILL_LOG=events`, a line of JSON on standard error for each event of the server, such as that it listens or was told to stop. Without it there are none. See [below](#the-servers-lines). |
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.
+
+For a client the two times add up: first the time of its request in line, then the time of the answers to its handler's questions. `RILL_LINE_SECONDS` limits the first only and doesn't bound the second.
 
 ## The machine
 

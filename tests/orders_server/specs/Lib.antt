@@ -2,7 +2,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
 from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, inl, inr, leb, length, take, true, ⊤, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.orders_server.types use Bought, Busy, EmptyKey, Made, Number, Order, OtherItem, Problem, Refused, Unavailable, Unfit
+from Rattle.orders_server.types use Bought, Busy, EmptyKey, Made, Number, Order, OtherItem, Problem, Refused, Unavailable, Unfit, Unmade
 from Rattle.rill_codec.specs use default_limits, encode, field_of, fields_of, is_text, natural_written, text_of
 from Rattle.rill_codec.types use json-Json as Json, json-Member-list-back as members_back, make, Object, Text as Text_of
 from Rattle.rill_db.specs.Repeat use claiming, claiming_told, finishing_told, first_question
@@ -13,7 +13,7 @@ from Rattle.rill_db.specs.Session use socket_address
 from Rattle.rill_db.specs.Tables use statement
 from Rattle.rill_db.specs.Transaction use begin_text, rollback_text, Told as Heard
 from Rattle.rill_db.types use
-  Acts, Asks, Committed, Differs, Ended, Ends, NotSent, Open, Over, ReadCommitted, Repeats, StillRuns, Table, Text, once-Finished as Finished,
+  Acts, Asks, Committed, Differs, Ended, Ends, Idle, NotSent, NotStored, Open, Over, ReadCommitted, Repeats, RolledBack, StillRuns, Table, Text, Unknown, once-Finished as Finished,
   repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold, repeat-Key as Key, repeat-Outcome as Outcome, repeat-Step as Step, row-Field as Field,
   table-Statement as Statement
 from Rattle.rill_http.specs.Connection use Reply, Request
@@ -70,6 +70,7 @@ status_of EmptyKey = 400
 status_of Busy = 409
 status_of OtherItem = 422
 status_of Unfit = 422
+status_of Unmade = 503
 status_of Unavailable = 503
 
 abbrev pub section_of : Refused → Bytes
@@ -77,6 +78,7 @@ section_of EmptyKey = ascii "empty-key"
 section_of Busy = ascii "busy"
 section_of OtherItem = ascii "other-item"
 section_of Unfit = ascii "unfit-item"
+section_of Unmade = ascii "no-order"
 section_of Unavailable = ascii "unknown-outcome"
 
 abbrev pub title_of : Refused → Bytes
@@ -84,6 +86,7 @@ title_of EmptyKey = ascii "The Idempotency-Key is empty"
 title_of Busy = ascii "Another request is at work"
 title_of OtherItem = ascii "The Idempotency-Key was used for another item"
 title_of Unfit = ascii "The item can't be stored"
+title_of Unmade = ascii "This request made no order"
 title_of Unavailable = ascii "It is not known whether the order was made"
 
 abbrev pub type_of : Refused → Bytes
@@ -120,14 +123,16 @@ heard (Err (Failed reason)) = Err reason
 heard (Err _) = Err Over
 
 abbrev pub first_number : List Number → Result Bytes Refused
-first_number [] = Err Unavailable
+first_number [] = Err Unmade
 first_number (number ∷ _) = Ok number.id
 
+-- Only an answer that says that the transaction isn't open any more leaves it unknown whether there is an order.
 abbrev pub number_in : Told → Result Bytes Refused
-number_in (Ok (Table rows, Open)) = elim (typed number_columns number_read rows.columns rows.rows) [ Ok numbers ↦ first_number numbers | Err _ ↦ Err Unavailable ]
-number_in (Ok _) = Err Unavailable
+number_in (Ok (Table rows, Open)) = elim (typed number_columns number_read rows.columns rows.rows) [ Ok numbers ↦ first_number numbers | Err _ ↦ Err Unmade ]
+number_in (Ok (_, Idle)) = Err Unavailable
+number_in (Ok _) = Err Unmade
 number_in (Err (Failed NotSent)) = Err Unfit
-number_in (Err _) = Err Unavailable
+number_in (Err _) = Err Unmade
 
 abbrev pub Next : Type 0
 Next = Question ⊎ Result Made Refused
@@ -150,12 +155,19 @@ abbrev pub is_committed : Finished → Bool
 is_committed (Ended Committed) = true
 is_committed _ = false
 
+-- Whether there is an order is unknown only if the database was asked to commit it. After `Over` it was not asked.
+abbrev pub uncommitted : Finished → Refused
+uncommitted (NotStored _) = Unmade
+uncommitted (Ended (RolledBack _)) = Unmade
+uncommitted (Ended (Unknown Over)) = Unmade
+uncommitted (Ended _) = Unavailable
+
 -- A request that didn't act. The number that the first one stored is the answer to all with the same key and item.
 abbrev pub without_acting : Outcome → (item : Bytes) → Result Made Refused
 without_acting (Repeats id) item = Ok (record { id = id; item = item })
 without_acting StillRuns _ = Err Busy
 without_acting Differs _ = Err OtherItem
-without_acting _ _ = Err Unavailable
+without_acting _ _ = Err Unmade
 
 abbrev pub buys : (who item : Bytes) → Question
 buys who item = asked (statement buy_text [ Some who, Some item ])
@@ -163,7 +175,7 @@ buys who item = asked (statement buy_text [ Some who, Some item ])
 -- It tells of the order only if the database says that the order and its key are committed.
 abbrev pub keeps : (item : Bytes) → Hold → (id : Bytes) → Turns → Next
 keeps item hold id turns =
-  finished (first_question hold id) turns (λ end. inr (cond (is_committed end) (Ok (record { id = id; item = item })) (Err Unavailable)))
+  finished (first_question hold id) turns (λ end. inr (cond (is_committed end) (Ok (record { id = id; item = item })) (Err (uncommitted end))))
 
 -- If the order can't be made, the key is given back, so that a later request can try again.
 abbrev pub gives_back : Refused → Turns → Next

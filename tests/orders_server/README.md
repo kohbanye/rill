@@ -40,8 +40,14 @@ Status 422. The item has a zero byte, which PostgreSQL can't store. Nothing was 
 
 Send another item, with the same key or a new one. With the same key it can be [Busy](#busy) for a moment. The same item is never taken.
 
+## No order
+
+Status 503. The database can't be reached, no connection to it came free in time, or it refused something before the order was to be kept. This request ordered nothing.
+
+Wait a moment, and send the same request again with the same `Idempotency-Key`. An earlier one with that key may have made the order, and then the client gets that.
+
 ## Unknown outcome
 
-Status 503. The database can't be reached, refused something or didn't answer in time. The order may have been made or not.
+Status 503. The database was asked to keep the order, and didn't say whether it did. The order may have been made or not.
 
 Wait a moment, and send the same request again **with the same `Idempotency-Key` and as the same client**. A new key, or another client, could make a second order.

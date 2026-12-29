@@ -17,7 +17,7 @@ from Rattle.rill_server.specs.Underway use
   CutsEntrance, Entrance, Entry, HearsEntrance, IsStartingToEnter, ListensOnce, Poses, SendsOnce, StartsEntering, TellsEntrance,
   WorksOnEntrance, cut_off, given_up, turned_away
 from Rattle.rill_server.types use
-  Answered, ClientLeft, Entered, Enters, NoDatabase, NotOpened, Waits, link-Link as Link, link-Question as Question,
+  Answered, ClientLeft, Entered, Enters, NoDatabase, NoneFree, NotOpened, Waits, link-Link as Link, link-Question as Question,
   underway-OpenQuestion as OpenQuestion, underway-Standing as Standing
 from Rattle.rill_spec.specs.Descriptors use GivesNew, closes
 from Rattle.rill_spec.specs.Bytes use all, between
@@ -26,7 +26,8 @@ from native.List use length
 
 -- How far a request is with the question that its handler asked last. It has the answer only for a moment: the handler goes on at once.
 pub data Turned : Type 0 where
-  in_line : Turned
+  -- `joined_at` is how many calls had been made when it got in line.
+  in_line : (joined_at : ℕ) → Turned
   -- `asked_at` is how many calls had been made when the question was posed.
   asks_on : (asked_at : ℕ) (open_one : OpenQuestion) → Turned
   is_told : (link : Option Link) (answer : Told) → Turned
@@ -109,10 +110,10 @@ count_opening (opens _ _ ∷ rest) = suc (count_opening rest)
 
 abbrev pub count_in_line : {Place : Type 0} → List (Caller Place) → ℕ
 count_in_line [] = 0
-count_in_line (caller ∷ rest) = elim caller.turned [ in_line ↦ suc (count_in_line rest) | _ ↦ count_in_line rest ]
+count_in_line (caller ∷ rest) = elim caller.turned [ in_line _ ↦ suc (count_in_line rest) | _ ↦ count_in_line rest ]
 
 abbrev pub is_in_line : Turned → Bool
-is_in_line in_line = true
+is_in_line (in_line _) = true
 is_in_line _ = false
 
 abbrev pub NoneInLine : {Place : Type 0} → List (Caller Place) → Type 0
@@ -172,7 +173,7 @@ abbrev pub leaves_link : Exchange → Link → Type 0
 leaves_link call link = (session : Session) → link.session ≡ Some session → touches session.file call ≡ false
 
 abbrev pub leaves_turned : Exchange → Turned → Type 0
-leaves_turned _ in_line = ⊤
+leaves_turned _ (in_line _) = ⊤
 leaves_turned call (asks_on _ open_one) = touches open_one.inquiry.session.file call ≡ false
 leaves_turned _ (is_told None _) = ⊤
 leaves_turned call (is_told (Some link) _) = leaves_link call link
@@ -193,7 +194,7 @@ IsWhole reply = (is_framed reply ≡ true) × (all (between 0 255) reply.body �
 
 -- What the link is after a request is let go without a reply.
 abbrev pub LetsGo : Turned → (cleared : Option Link) → (before after : List Exchange) → Type 0
-LetsGo in_line cleared before after = (cleared ≡ None) × (before ≡ after)
+LetsGo (in_line _) cleared before after = (cleared ≡ None) × (before ≡ after)
 LetsGo (asks_on _ open_one) cleared before after = ClearsIn (Some (given_up open_one)) cleared before after
 LetsGo (is_told _ _) _ _ _ = ⊥
 
@@ -232,6 +233,8 @@ pub record Rules (Place Done Stage : Type 0) : Type 1 where
   pub MayPose : Stage → Place → Type 0
   -- The connection of the request is closed.
   pub HasLeft : Stage → Place → Type 0
+  -- A request that got in line after `joined_at` calls has waited there for too long.
+  pub MayTurnAway : (calls : List Exchange) → Stage → List (Caller Place) → List Spare → Trials → (joined_at : ℕ) → Type 0
   -- The server stops, and lets go of the requests that wait.
   pub IsStopping : Stage → Type 0
   -- The server gives up a connection to the database that is not open yet, while these requests wait.
@@ -303,7 +306,7 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
       → rules.MayBegin callers finished stage place request
       → Asks_after moves waits request [] question between last
       → Consults first before start
-          (callers ++ [ record { talk = record { place = place; request = request; told = []; question = question }; turned = in_line } ]) finished last
+          (callers ++ [ record { talk = record { place = place; request = request; told = []; question = question }; turned = in_line (length calls) } ]) finished last
           free trials calls stage
     -- @req REQ-HTTP-025
     -- Another connection is begun for those in line. All that follows is done a step at a time, and who gets it is settled once it is open.
@@ -350,8 +353,8 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
     -- An attempt that failed when there was no other hope answers for all requests that are in line before the server waits again, so it is
     -- not made once for each, and all are told the same.
     is_refused : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free : List Spare)
-      (trials : Trials) (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (reason : OpenFailure)
-      → Consults first before start (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last free trials calls stage
+      (trials : Trials) (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (joined_at : ℕ) (reason : OpenFailure)
+      → Consults first before start (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) finished last free trials calls stage
       → NoneTold (earlier ++ later) → rules.MayAct stage → NoneInLine earlier → rules.MayPose stage talk.place → trials.refusal ≡ Some reason
       → Consults first before start (earlier ++ record { talk = talk; turned = is_told None (Err (NotOpened reason)) } ∷ later) finished last free
           trials calls stage
@@ -359,16 +362,16 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
     -- The first in line gets a connection that is free and open, and that the server has looked at or logged in on since it last waited,
     -- or that a request had since then. If a request had it, nothing is left on it to read.
     leaves_line : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free others : List Spare) (trials : Trials)
-      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (since : ℕ) (is_settled : Bool) (link : Link) (standing : Standing)
-      → Consults first before start (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last
+      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (joined_at : ℕ) (since : ℕ) (is_settled : Bool) (link : Link) (standing : Standing)
+      → Consults first before start (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) finished last
           (free ++ rests since is_settled link ∷ others) trials calls stage
       → NoneTold (earlier ++ later) → rules.MayAct stage → NoneInLine earlier → rules.is_fresh calls stage since ≡ true → is_spoilt is_settled link ≡ false
       → rules.MayPose stage talk.place → Poses link talk.question standing
       → Consults first before start (earlier ++ record { talk = talk; turned = turned_by (length calls) standing } ∷ later) finished last
           (free ++ others) trials calls stage
     has_nobody_to_ask : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free : List Spare) (trials : Trials)
-      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told)
-      → Consults first before start (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last free trials calls stage
+      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (joined_at : ℕ)
+      → Consults first before start (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) finished last free trials calls stage
       → NoneTold (earlier ++ later) → rules.MayAct stage → links ≡ []
       → Consults first before start (earlier ++ record { talk = talk; turned = is_told None (Err NoDatabase) } ∷ later) finished last free trials calls stage
     hears : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free : List Spare) (trials : Trials)
@@ -390,10 +393,20 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
     -- Nothing was asked of the database for the request yet, and nobody is there for the reply. The handler is told so, and goes on to the
     -- end without a connection.
     has_nobody_to_answer : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free : List Spare) (trials : Trials)
-      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told)
-      → Consults first before start (earlier ++ record { talk = talk; turned = in_line } ∷ later) finished last free trials calls stage
+      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (joined_at : ℕ)
+      → Consults first before start (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) finished last free trials calls stage
       → NoneTold (earlier ++ later) → rules.MayAct stage → rules.HasLeft stage talk.place
       → Consults first before start (earlier ++ record { talk = talk; turned = is_told None (Err ClientLeft) } ∷ later) finished last free trials calls
+          stage
+    -- @req REQ-HTTP-025
+    -- No connection came free for the request in time, wherever in line it is. Nothing was asked of the database for it. The handler is told so, and goes on to the end
+    -- without a connection.
+    is_turned_away : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (last : Journal) (free : List Spare) (trials : Trials)
+      (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (joined_at : ℕ)
+      → Consults first before start (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) finished last free trials calls stage
+      → NoneTold (earlier ++ later) → rules.MayAct stage → rules.MayPose stage talk.place
+      → rules.MayTurnAway calls stage (earlier ++ record { talk = talk; turned = in_line joined_at } ∷ later) free trials joined_at
+      → Consults first before start (earlier ++ record { talk = talk; turned = is_told None (Err NoneFree) } ∷ later) finished last free trials calls
           stage
     asks_more : (earlier later : List (Caller Place)) (finished : List (Finished Done Question Told)) (between last : Journal) (free : List Spare) (trials : Trials)
       (calls : List Exchange) (stage : Stage) (talk : Talk Place Question Told) (link : Option Link) (answer : Told) (question : Question)
