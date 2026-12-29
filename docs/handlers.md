@@ -159,7 +159,7 @@ If the names differ, take the proof out for a moment: the error then lists all t
 
   A path or a route that another function returns is known only as far as that function's `ensures` says, so there the goal can also mean that it says too little. `Route::new` takes any method and pattern, so there it can also mean that a pattern isn't valid, such as one with `Rest` before its end, or that the method is no token or is `CONNECT`.
 - **The build takes longer** the more routes a function adds, with or without that proof. A trial with `dev` took 20 seconds of processor time for 30 routes, 46 for 40 and 166 for 60. One of 100 routes was stopped after 400 seconds.
-- **In a `#[total]` function**, three routes to a handler with an error type of its own build. With four, goals such as `drop-value-ends` stay open. Build the router in a `#[partial]` function instead. That changes nothing for the handlers, which are checked by themselves: in a crate with `#![total]` they are still total.
+- **In a `#[total]` function**, three routes to a handler with an error type of its own build. With four, goals such as `drop-value-ends` stay open. Build the router in a `#[partial]` function instead. What is proved of each handler stays as it is.
 - **Don't write the type of the router in a signature**, such as `Route<(), With<Price>, Route<…>>`. With eight routes such a function doesn't build, not even a `#[partial]` one.
 
 ## 6. A wrong version
