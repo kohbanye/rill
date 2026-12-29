@@ -1100,15 +1100,15 @@ fn pause(poller: u32, listener: u32)
 }
 
 /// Accepts a connection, if there is one. Returns whether the server can go on. If a client is there but can't be accepted,
-/// the server rests: epoll does not watch the listener until the server has waited again.
+/// the server rests: epoll does not watch the listener until the server has waited again. `given` is what the kernel answered.
 /// @req REQ-HTTP-025, REQ-IO-004
-fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, is_resting: &mut bool) -> bool
+fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, is_resting: &mut bool, given: &mut isize) -> bool
     requires many { length places.old ≤ 2 ^ 20 }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
           → specs.is_config config ≡ true → specs.AreNumbered (length io.old) callers → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
           → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
-          → specs.Goes config callers served server io.old calls) io.log
+          → specs.GoesWelcoming config callers served server io.old calls) io.log
     }
     ensures sound { (config : specs.Config) → specs.is_config config ≡ true → specs.AllSound config places.old → specs.AllSound config places.new }
     ensures few { length places.new ≡ length places.old }
@@ -1118,18 +1118,19 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
           → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
           → (result ≡ true
               → (after : specs.Server)
-                × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
+                × specs.Welcomes config callers served server given.new io.old io.new (specs.serving after)
                 × specs.Table config callers served after places.new specs.nowhere (length io.new) × specs.KeepsFiles config server after
                 × (after.rests ≡ is_resting.new) × (specs.TurnedToClients server → specs.AllTurned after)
                 × (specs.TriedAreTurned server → specs.TriedAreTurned after) × specs.HasOneMore (length io.old) server after)
             × (result ≡ false
-              → specs.Proceeds config callers served (specs.serving server) io.old io.new
+              → specs.Welcomes config callers served server given.new io.old io.new
                   (specs.closing (specs.files_left false listener poller places.new)))
     }
 {
     let mut address = [0; 128];
     let mut size = [128, 0, 0, 0];
     let accepted = linux::accept4(listener, &mut address, &mut size, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    *given = accepted;
     if accepted < 0 {
         if is_broken(-accepted) {
             return false;
@@ -1570,11 +1571,11 @@ fn accepts_at(config: &Setup, is_leaving: bool, listener: u32) -> bool
 }
 
 /// Accepts a client, if there is one, and turns to all clients and to the requests that wait, until the server has to wait again. The first `count` of `events` are what the last wait gave.
-/// Returns whether the server can go on.
+/// Returns whether the server can go on. `accepted` is what the kernel answered if the server tried to accept somebody.
 /// @req REQ-HTTP-005, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025, REQ-RT-013
 fn go_round<J, H: Consult<J, Question, Told>>(
     config: &Setup, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, desk: &mut Desk<H::Waiting>, listener: u32, poller: u32,
-    places: &mut Vec<Option<Connection>>, is_resting: &mut bool, events: &[u8], count: usize,
+    places: &mut Vec<Option<Connection>>, is_resting: &mut bool, events: &[u8], count: usize, accepted: &mut Option<isize>,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires { count * 12 ≤ length events.now }
@@ -1582,6 +1583,7 @@ fn go_round<J, H: Consult<J, Question, Told>>(
     requires sound { specs.AllSound config.now places.old }
     requires awaited { specs.HaveAsked (H-Consult.waits handler.now) desk.old }
     requires turnable { specs.CanTurnTo desk.old }
+    requires untried { accepted.old ≡ None }
     ensures awaited { specs.HaveAsked (H-Consult.waits handler.now) desk.new }
     ensures tended { result ≡ true → specs.IsLaidOut desk.new }
     ensures sound { specs.AllSound config.now places.new }
@@ -1598,17 +1600,22 @@ fn go_round<J, H: Consult<J, Question, Told>>(
           → specs.Round config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin listener poller is_resting.old leaving journal.old places.old io.old desk.old specs.serving
               specs.IsSeated (specs.Attentive config.now moment.now listener (specs.accepts_at config.now leaving listener) (specs.files_before events.now count))
           → (result ≡ true
-              → specs.Round config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin listener poller is_resting.new leaving journal.new places.new io.new desk.new specs.serving
-                  specs.IsSeated (specs.IsReadyToWait config.now))
+              → (marked : List Exchange)
+                × specs.Round config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling accepted.new)) listener poller
+                    is_resting.new leaving journal.new places.new io.new desk.new specs.serving specs.IsSeated (specs.IsReadyToWait config.now))
             × (result ≡ false
-              → specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin listener poller is_leaving journal.new places.new io.new desk.new)
+              → (marked : List Exchange)
+                × specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling accepted.new)) listener poller is_leaving journal.new places.new io.new desk.new)
     }
 {
     let accepts = accepts_at(config, is_leaving, listener);
     let has_new = attend_ready(config, handler, journal, moment, is_leaving, &mut desk.line, poller, listener, accepts, places, events, count);
     dismiss(config, handler, journal, desk, places.as_slice());
     if has_new {
-        if !accept_one(poller, listener, places, is_resting) {
+        let mut given = 0;
+        let goes_on = accept_one(poller, listener, places, is_resting, &mut given);
+        *accepted = Some(given);
+        if !goes_on {
             return false;
         }
         dismiss(config, handler, journal, desk, places.as_slice());
@@ -1686,7 +1693,8 @@ fn serve<J, H: Consult<J, Question, Told>>(
             finish(places);
             return true;
         }
-        if !go_round(config, handler, journal, &moment, leaving.is_some(), desk, listener, poller, places, &mut is_resting, &events, count) {
+        let mut accepted = None;
+        if !go_round(config, handler, journal, &moment, leaving.is_some(), desk, listener, poller, places, &mut is_resting, &events, count, &mut accepted) {
             return false;
         }
     }
