@@ -1,0 +1,737 @@
+-- @req REQ-DB-004, REQ-DB-005
+-- No request gets a connection that another has left in a transaction, and each transaction that a handler begins by its questions comes to
+-- an end.
+from Prim.Native.Nat use ℕ
+from Rattle.rill_db.specs.Inquiry use Inquiry, Leads, Posed, Progress, Stands
+from Rattle.rill_db.specs.Login use Outcome as Login_outcome, is_text, next
+from Rattle.rill_db.specs.Opening use
+  Headway, Opening, Opening_Listens, Opening_Looks, Opening_Sends, Opening_Works, after_reply, at_stage, is_premature, most_rounds,
+  refused_with, work_for, cut_short, Has_worked
+from Rattle.rill_db.specs.Pool use is_ready
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Replies use next_reply
+from Rattle.rill_db.specs.Session use Ends, is_quiet
+from Rattle.rill_db.specs.Transaction use commit_text, fits_in, has_begun, is_idle, role_of, settles, shut, told_ending
+from Rattle.rill_db.types use
+  Back, Begins, Broken, Closed, Committed, Continue, Finished, Idle, Lost, Malformed, NotLoggedIn, NotSent, Open, Over, RolledBack, TimedOut,
+  Underway, Unexpected, Unknown, Unresolved,
+  opening-Work as Work, query-Question as Asked, replies-Reply as Reply, replies-Status as Status,
+  session-OpenFailure as OpenFailure, session-Session as Session, table-Statement as Statement, wire-Lost as Reason
+from Rattle.rill_db.types use Failed
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
+from Rattle.rill_http.specs.Interleaving use Talk, told_with
+from Rattle.rill_server.specs.Consulting use
+  Caller, Consults, LetsGo, PosesIn, Rules, Spare, Trials, Turned, asks_more, asks_on, calls_own, cuts_entrance, forgetting, freed,
+  gives_up, has_nobody_to_answer, has_nobody_to_ask, hears, hears_entrance, in_line, is_leaving_entrance, is_letting_go, is_midway,
+  is_refused, is_turned_away, is_told, joins_line, leaves_entrance, leaves_line, lets_go, looks_at, none_asked, opens, replies_told,
+  replies_unasked, rests, spare_at, spares_of, starts_to_enter, tells, tells_entrance, turned_by, works_on_entrance
+from Rattle.rill_server.specs.Lemmas.Sockets use Each, each-in, each-last, each-out
+from Rattle.rill_server.specs.Link use AllUnopened, Clears, ClearsIn, IsPutBack, LooksAt, Told, has_unread, told_by
+from Rattle.rill_server.specs.Underway use
+  Entry, Poses, Settles_at, StartsEntering, WasPosed, cut_by, failed_by, given_up, stands_at, turned_away
+from Rattle.rill_server.types use
+  Answered, ClientLeft, Entered, Enters, NoDatabase, NoneFree, NotOpened, OutOfPlace, link-Link as Link, link-Question as Question, underway-OpenQuestion as OpenQuestion,
+  underway-Standing as Standing
+from Rattle.rill_server.types use Failed as Not_answered
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange, Reads
+from Rattle.std.specs.System.Linux use Appends, request
+from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Result, Some, cond, drop, false, not, true, ⊤, ◌&&◌, ◌||◌, ◌≢◌
+from native.Bool use leb
+from native.List use length
+from std.List use [], List, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- What the database said
+
+-- What the database last said of its connection: `Idle` is "not in a transaction block" (PostgreSQL 19, §54.2.2). None once a question
+-- failed in a way that ends the session, since nobody was told where that left it.
+abbrev pub Word : Type 0
+Word = Option Status
+
+abbrev pub word_after : Word → Told → Word
+word_after _ (Ok (_, now)) = Some now
+word_after before (Err (Not_answered NotSent)) = before
+word_after _ (Err (Not_answered _)) = None
+word_after before (Err _) = before
+
+abbrev pub last_word : (before : Word) → List (Question × Told) → Word
+last_word before [] = before
+last_word before ((_, told) ∷ more) = last_word (word_after before told) more
+
+-- A request begins on a connection that is outside of a transaction.
+abbrev pub outside : Word
+outside = Some Idle
+
+last_word-then : (before : Word) (earlier : List (Question × Told)) (question : Question) (told : Told)
+  → last_word before (earlier ++ [ (question, told) ]) ≡ word_after (last_word before earlier) told
+last_word-then _ [] _ _ = refl
+last_word-then before ((_, first) ∷ rest) question told = last_word-then (word_after before first) rest question told
+
+-- ---- A connection that no request has
+
+abbrev pub IsRested : Option Session → Type 0
+IsRested None = ⊤
+IsRested (Some session) = is_ready session ≡ true
+
+-- If it has a session, that is outside of a transaction, as far as the database said, and has not failed.
+abbrev pub IsClean : Spare → Type 0
+IsClean (rests _ _ link) = IsRested link.session
+IsClean (opens _ entrance) = entrance.link.session ≡ None
+
+ready-idle : (session : Session) → is_ready session ≡ true → (session.is_over ≡ false) × (session.status ≡ Idle)
+ready-idle session = by session.is_over session.status
+  where
+    by : (over : Bool) (status : Status) → not over && (elim status [ Idle ↦ true | _ ↦ false ]) ≡ true → (over ≡ false) × (status ≡ Idle)
+    by true _ never = absurd (cc never)
+    by false Idle _ = (refl, refl)
+    by false Open never = absurd (cc never)
+    by false Failed never = absurd (cc never)
+
+abbrev IsWelcome : Headway → Type 0
+IsWelcome (Underway _) = ⊤
+IsWelcome (Open session) = is_ready session ≡ true
+IsWelcome (Failed _ _) = ⊤
+
+welcome-as : {headway other : Headway} → headway ≡ other → IsWelcome other → IsWelcome headway
+welcome-as is welcome = subst IsWelcome (sym is) welcome
+
+reply-welcome : (opening : Opening) (left : Bytes) (outcome : Login_outcome) (onwards : Opening → Type 0) (headway : Headway)
+  → ((later : Opening) → onwards later → IsWelcome headway) → after_reply opening left outcome onwards headway → IsWelcome headway
+reply-welcome _ _ (Err _, _) _ _ _ is = welcome-as is tt
+reply-welcome _ _ (Ok Finished, _) _ _ _ is = welcome-as is refl
+reply-welcome opening left (Ok (Continue stage), says) _ _ onward on = onward (at_stage opening stage says left) on
+
+looks-welcome : (replies : List Reply) (opening : Opening) (headway : Headway) → Opening_Looks replies opening headway → IsWelcome headway
+looks-welcome [] opening headway looks = early (is_premature opening.unsent opening.unread) looks
+  where
+    found : (reply : Result (Option (Reply × ℕ)) ⊤)
+      → elim reply [
+          Err _ ↦ headway ≡ refused_with opening (Lost Malformed)
+        | Ok None ↦ headway ≡ Underway opening
+        | Ok (Some (reply, _)) ↦
+            (work : Work) × (work_for opening.attempt.login opening.attempt.stage reply ≡ Some work) × (headway ≡ Underway (record opening { work = Some work }))
+        ]
+      → IsWelcome headway
+    found (Err _) is = welcome-as is tt
+    found (Ok None) is = welcome-as is tt
+    found (Ok (Some _)) (_, _, is) = welcome-as is tt
+
+    early : (test : Bool)
+      → cond test (headway ≡ refused_with opening (NotLoggedIn Unexpected))
+          (elim (next_reply opening.login_most opening.unread) [
+            Err _ ↦ headway ≡ refused_with opening (Lost Malformed)
+          | Ok None ↦ headway ≡ Underway opening
+          | Ok (Some (reply, _)) ↦
+              (work : Work) × (work_for opening.attempt.login opening.attempt.stage reply ≡ Some work) × (headway ≡ Underway (record opening { work = Some work }))
+          ])
+      → IsWelcome headway
+    early true is = welcome-as is tt
+    early false on = found (next_reply opening.login_most opening.unread) on
+looks-welcome (reply ∷ more) opening headway (_, size, _, _, on) =
+  reply-welcome opening (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply) (λ later. Opening_Looks more later headway) headway
+    (λ later looks. looks-welcome more later headway looks) on
+
+follows-welcome : (opening : Opening) (goes moves : Bool) (fails : Reason → Bool) (moved : Type 0) (headway : Headway) → (moved → IsWelcome headway)
+  → cond goes (cond moves moved (headway ≡ Underway opening)) ((reason : Reason) × (fails reason ≡ true) × (headway ≡ cut_short opening reason))
+  → IsWelcome headway
+follows-welcome _ true true _ _ _ onward on = onward on
+follows-welcome _ true false _ _ _ _ is = welcome-as is tt
+follows-welcome _ false _ _ _ _ _ (_, _, is) = welcome-as is tt
+
+hears-welcome : (opening : Opening) (before after : List Exchange) (headway : Headway) → Opening_Listens opening before after headway → IsWelcome headway
+hears-welcome opening _ _ headway (_, follows) = follows-welcome opening _ _ _ _ headway (λ (replies, looks). looks-welcome replies _ headway looks) follows
+
+tells-welcome : (opening : Opening) (before after : List Exchange) (headway : Headway) → Opening_Sends opening before after headway → IsWelcome headway
+tells-welcome opening _ _ headway (_, follows) = follows-welcome opening _ _ _ _ headway (λ is. welcome-as is tt) follows
+
+works-welcome : (opening : Opening) (headway : Headway) → Opening_Works opening headway → IsWelcome headway
+works-welcome opening headway (work, _, does) = go (leb work.missing most_rounds) does
+  where
+    go : (last : Bool)
+      → cond last
+          ((reply : Reply) × (size : ℕ) × (more : List Reply) × (next_reply opening.login_most opening.unread ≡ Ok (Some (reply, size)))
+            × after_reply (record opening { is_connected = true; work = None }) (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+                (λ later. Opening_Looks more later headway) headway)
+          ((later : Work) × Has_worked opening.attempt.login most_rounds work later × (headway ≡ Underway (record opening { work = Some later })))
+      → IsWelcome headway
+    go true (reply, size, more, _, on) =
+      reply-welcome (record opening { is_connected = true; work = None }) (drop size opening.unread) (next opening.attempt.login opening.attempt.stage reply)
+        (λ later. Opening_Looks more later headway) headway (λ later looks. looks-welcome more later headway looks) on
+    go false (_, _, is) = welcome-as is tt
+
+cut-welcome : (opening : Opening) (reason : Reason) → IsWelcome (cut_by opening reason)
+cut-welcome _ Closed = tt
+cut-welcome _ TimedOut = tt
+cut-welcome _ Malformed = tt
+cut-welcome _ (Failed _) = tt
+
+clean-as : {made opened_at : ℕ} {entry other : Entry} → entry ≡ other → IsClean (spare_at made opened_at other) → IsClean (spare_at made opened_at entry)
+clean-as {made} {opened_at} is clean = subst (λ entry. IsClean (spare_at made opened_at entry)) (sym is) clean
+
+closed-rested : {session : Option Session} → session ≡ None → IsRested session
+closed-rested is = subst IsRested (sym is) tt
+
+settles-clean : (made opened_at : ℕ) (link : Link) (headway : Headway) (before after : List Exchange) (entry : Entry) → Settles_at link headway before after entry
+  → link.session ≡ None → IsWelcome headway → IsClean (spare_at made opened_at entry)
+settles-clean _ _ _ (Underway _) _ _ _ (is, _) none _ = clean-as is none
+settles-clean _ _ _ (Open _) _ _ _ (is, _) _ ready = clean-as is ready
+settles-clean _ _ _ (Failed _ _) _ _ _ (is, _) none _ = clean-as is (closed-rested none)
+
+starts-clean : (made opened_at : ℕ) (link : Link) (before after : List Exchange) (entry : Entry) → StartsEntering link before after entry
+  → IsClean (spare_at made opened_at entry)
+starts-clean made opened_at link _ _ entry (none, _, begun, _, is) = clean-as is (by begun)
+  where
+    by : (begun : Result Opening OpenFailure)
+      → IsClean (spare_at made opened_at (elim begun [ Ok opening ↦ Enters (record { link = link; opening = opening }) | Err reason ↦ Entered (failed_by link reason) ]))
+    by (Ok _) = none
+    by (Err _) = closed-rested none
+
+looks-clean : (link left : Link) (before after : List Exchange) → LooksAt link before after left → IsRested link.session → IsRested left.session
+looks-clean link left before after (session, _, looks) rested = by (has_unread link) looks
+  where
+    closed : left ≡ record link { session = None } → IsRested left.session
+    closed is = closed-rested (ap (λ (link : Link). link.session) is)
+
+    by : (unread : Bool)
+      → cond unread ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) before after)
+          ((looked : List Exchange) × (reads : Reads session.file 1 before looked)
+            × cond (is_quiet reads.call.result) ((left ≡ link) × (looked ≡ after))
+                ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after))
+      → IsRested left.session
+    by true (is, _) = closed is
+    by false (_, reads, found) = by_quiet (is_quiet reads.call.result) found
+      where
+        by_quiet : (quiet : Bool) {looked : List Exchange}
+          → cond quiet ((left ≡ link) × (looked ≡ after)) ((left ≡ record link { session = None }) × Appends (request "close" [ session.file ] []) looked after)
+          → IsRested left.session
+        by_quiet true (is, _) = subst (λ (link : Link). IsRested link.session) (sym is) rested
+        by_quiet false (is, _) = closed is
+
+-- What became of the connection of a request that has it no more: it is as before, or was closed.
+abbrev pub IsKeptOrEnded : Session → (left : Link) (before after : List Exchange) → Type 0
+IsKeptOrEnded session left before after =
+  ((is_ready session ≡ true) × (left.session ≡ Some session) × (before ≡ after)) ⊎ ((left.session ≡ None) × Ends session before after)
+
+put_back-goes : (session : Session) (left : Link) (before after : List Exchange) → IsPutBack session left before after → IsKeptOrEnded session left before after
+put_back-goes session left before after put = by (is_ready session) refl put
+  where
+    by : (ready : Bool) → is_ready session ≡ ready
+      → cond ready ((left.session ≡ Some session) × (before ≡ after)) ((left.session ≡ None) × Ends session before after)
+      → IsKeptOrEnded session left before after
+    by true ready (kept, same) = inl (ready, kept, same)
+    by false _ (none, ended) = inr (none, ended)
+
+goes-rested : (session : Session) (left : Link) {before after : List Exchange} → IsKeptOrEnded session left before after → IsRested left.session
+goes-rested _ _ (inl (ready, kept, _)) = subst IsRested (sym kept) ready
+goes-rested _ _ (inr (none, _)) = closed-rested none
+
+clears-clean : (link left : Link) (before after : List Exchange) → Clears link left before after → IsRested left.session
+clears-clean link left before after (_, _, clears) = by link.session clears
+  where
+    by : (session : Option Session)
+      → elim session as (λ _. Type 0) [ None ↦ (left.session ≡ None) × (before ≡ after) | Some session ↦ IsPutBack session left before after ]
+      → IsRested left.session
+    by None (none, _) = closed-rested none
+    by (Some session) put = goes-rested session left (put_back-goes session left before after put)
+
+freed-clean : (free : List Spare) (made : ℕ) (link cleared : Option Link) (before after : List Exchange) → ClearsIn link cleared before after
+  → Each IsClean free → Each IsClean (free ++ freed made cleared)
+freed-clean free made link cleared before after clears clean = by link clears
+  where
+    none : cleared ≡ None → Each IsClean (free ++ freed made cleared)
+    none is = subst (λ cleared. Each IsClean (free ++ freed made cleared)) (sym is) (subst (Each IsClean) (sym (append-nil free)) clean)
+
+    by : (link : Option Link) → ClearsIn link cleared before after → Each IsClean (free ++ freed made cleared)
+    by None (is, _) = none is
+    by (Some link) (left, is, clears) =
+      subst (λ cleared. Each IsClean (free ++ freed made cleared)) (sym is)
+        (each-last IsClean free (rests made true left) clean (clears-clean link left before after clears))
+
+goes-clean : (free : List Spare) (made : ℕ) (turned : Turned) (cleared : Option Link) (before after : List Exchange) → LetsGo turned cleared before after
+  → Each IsClean free → Each IsClean (free ++ freed made cleared)
+goes-clean free made (in_line _) cleared _ _ (is, _) clean =
+  subst (λ cleared. Each IsClean (free ++ freed made cleared)) (sym is) (subst (Each IsClean) (sym (append-nil free)) clean)
+goes-clean free made (asks_on _ open_one) cleared before after goes clean = freed-clean free made (Some (given_up open_one)) cleared before after goes clean
+goes-clean _ _ (is_told _ _) _ _ _ never _ = absurd never
+
+forgetting-clean : (has_waited : Bool) (free : List Spare) → Each IsClean free → Each IsClean (cond has_waited (forgetting free) free)
+forgetting-clean false _ clean = clean
+forgetting-clean true [] _ = tt
+forgetting-clean true (rests _ _ _ ∷ rest) (here, more) = (here, forgetting-clean true rest more)
+forgetting-clean true (opens _ _ ∷ rest) (here, more) = (here, forgetting-clean true rest more)
+
+begun-clean : (since : ℕ) (links : List Link) → AllUnopened links → Each IsClean (spares_of since links)
+begun-clean _ [] _ = tt
+begun-clean since (_ ∷ rest) (none, _, more) = (closed-rested none, begun-clean since rest more)
+
+spare-moved : (free others : List Spare) (old new : Spare) → (IsClean old → IsClean new) → Each IsClean (free ++ old ∷ others) → Each IsClean (free ++ new ∷ others)
+spare-moved free others old new moves clean =
+  let (here, rest) = each-out IsClean free others {one = old} clean in each-in IsClean free others {one = new} (moves here) rest
+
+-- ---- A connection that a request has
+
+-- A session that can go on is where the database last said.
+abbrev pub IsAt : Word → Session → Type 0
+IsAt word session = session.is_over ≡ false → Some session.status ≡ word
+
+abbrev pub HasAt : Word → Option Session → Type 0
+HasAt _ None = ⊥
+HasAt word (Some session) = IsAt word session
+
+-- The database had no part in it.
+abbrev pub IsUnasked : Told → Type 0
+IsUnasked answer = (word : Word) → word_after word answer ≡ word
+
+abbrev pub IsWhere : Word → Turned → Type 0
+IsWhere word (in_line _) = word ≡ outside
+IsWhere word (asks_on _ open_one) = WasPosed open_one.inquiry × (Some open_one.inquiry.session.status ≡ word)
+IsWhere word (is_told None answer) = (word ≡ outside) × IsUnasked answer
+IsWhere word (is_told (Some link) answer) = HasAt (word_after word answer) link.session
+
+mod _ {Place : Type 0} where
+  -- The connection of the request is where the answers to its questions left it.
+  abbrev pub IsFollowed : Caller Place → Type 0
+  IsFollowed caller = IsWhere (last_word outside caller.talk.told) caller.turned
+
+over-at : {word : Word} (session : Session) → session.is_over ≡ true → IsAt word session
+over-at _ over going = absurd (cc (over, going))
+
+settled-at : (word : Word) (test : Bool) (session : Session) → IsAt word session → IsAt word (cond test session (shut session))
+settled-at _ true _ at = at
+settled-at _ false session _ = over-at (shut session) refl
+
+abbrev IsBackAt : Word → Progress → Type 0
+IsBackAt word (Underway inquiry) = WasPosed inquiry × (Some inquiry.session.status ≡ word)
+IsBackAt word (Back session result) = IsAt (word_after word (told_by result)) session
+
+back-as : {word : Word} {progress other : Progress} → progress ≡ other → IsBackAt word other → IsBackAt word progress
+back-as {word} is at = subst (IsBackAt word) (sym is) at
+
+status-of : {one other : Session} → one ≡ other → Some one.status ≡ Some other.status
+status-of is = ap (λ (session : Session). Some session.status) is
+
+over-of : {one other : Session} → one ≡ other → one.is_over ≡ other.is_over
+over-of is = ap (λ (session : Session). session.is_over) is
+
+leads-at : (word : Word) (old : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) (progress : Progress) → Some old.status ≡ word
+  → Leads old question limit input output progress → IsBackAt word progress
+leads-at _ old question limit input output (Underway _) at stands = ((old, question, limit, input, output, stands), status-of stands.0 ∙ at)
+leads-at _ _ _ _ _ _ (Back _ (Ok _)) _ (is, _, _) = λ _. status-of is
+leads-at _ _ _ _ _ _ (Back session (Err (Broken _))) _ (is, _, _) = over-at session (over-of is)
+leads-at _ _ _ _ _ _ (Back session (Err (Lost Malformed))) _ (is, _, _) = over-at session (over-of is)
+leads-at _ _ _ _ _ _ (Back _ (Err (Lost Closed))) _ never = absurd never
+leads-at _ _ _ _ _ _ (Back _ (Err (Lost TimedOut))) _ never = absurd never
+leads-at _ _ _ _ _ _ (Back _ (Err (Lost (Failed _)))) _ never = absurd never
+leads-at _ _ _ _ _ _ (Back _ (Err NotSent)) _ never = absurd never
+leads-at _ _ _ _ _ _ (Back _ (Err Over)) _ never = absurd never
+
+follows-at : (word : Word) (inquiry : Inquiry) (goes : Bool) (fails : Reason → Bool) (came went : Bytes) (progress : Progress)
+  → WasPosed inquiry → Some inquiry.session.status ≡ word
+  → cond goes
+      ((old : Session) (question : Bytes) (limit : ℕ) (input output : Bytes) → Stands old question limit inquiry input output
+        → Leads old question limit (input ++ came) (output ++ went) progress)
+      ((reason : Reason) × (fails reason ≡ true) × (progress ≡ Back (shut inquiry.session) (Err (Lost reason))))
+  → IsBackAt word progress
+follows-at word _ true _ came went progress (old, question, limit, input, output, stands) at follows =
+  leads-at word old question limit (input ++ came) (output ++ went) progress (sym (status-of stands.0) ∙ at) (follows old question limit input output stands)
+follows-at _ inquiry false _ _ _ _ _ _ (_, _, is) = back-as is (over-at (shut inquiry.session) refl)
+
+posed-at : (word : Word) (session : Session) (asked : Result (Bytes × Asked) ⊤) (progress : Progress) → IsAt word session → Posed session asked progress
+  → IsBackAt word progress
+posed-at word session asked progress at posed = by session.is_over refl posed
+  where
+    by_asked : (asked : Result (Bytes × Asked) ⊤) → session.is_over ≡ false
+      → elim asked as (λ _. Type 0) [ Err _ ↦ progress ≡ Back session (Err NotSent) | Ok (question, first) ↦ Leads session question first.limit [] [] progress ]
+      → IsBackAt word progress
+    by_asked (Err _) _ is = back-as is at
+    by_asked (Ok (question, first)) going leads = leads-at word session question first.limit [] [] progress (at going) leads
+
+    by : (over : Bool) → session.is_over ≡ over
+      → cond over (progress ≡ Back session (Err Over))
+          (elim asked as (λ _. Type 0) [ Err _ ↦ progress ≡ Back session (Err NotSent) | Ok (question, first) ↦ Leads session question first.limit [] [] progress ])
+      → IsBackAt word progress
+    by true over is = back-as is (over-at session over)
+    by false going on = by_asked asked going on
+
+abbrev IsStandingAt : Word → ℕ → Standing → Type 0
+IsStandingAt word asked_at standing = IsWhere word (turned_by asked_at standing)
+
+standing-as : {word : Word} {asked_at : ℕ} {standing other : Standing} → standing ≡ other → IsStandingAt word asked_at other → IsStandingAt word asked_at standing
+standing-as {word} {asked_at} is at = subst (IsStandingAt word asked_at) (sym is) at
+
+stands-at : (word : Word) (asked_at : ℕ) (link : Link) (statement : Statement) (before : Status) (progress : Progress) → IsBackAt word progress
+  → IsStandingAt word asked_at (stands_at link statement before progress)
+stands-at _ _ _ _ _ (Underway _) at = at
+stands-at word _ _ statement before (Back session result) at = settled-at (word_after word (told_by result)) (settles statement before result) session at
+
+has-at : {word : Word} (link : Link) (session : Session) → link.session ≡ Some session → HasAt word link.session → IsAt word session
+has-at {word} _ _ is at = subst (HasAt word) is at
+
+poses-at : (word : Word) (asked_at : ℕ) (link : Link) (question : Question) (standing : Standing) → Poses link question standing → HasAt word link.session
+  → IsStandingAt word asked_at standing
+poses-at word asked_at link question standing (session, is, poses) at = by (fits_in question.statement session.status) poses
+  where
+    by : (fits : Bool)
+      → cond fits
+          ((progress : Progress) × Posed session (ask question.statement.text question.statement.arguments question.limit) progress
+            × (standing ≡ stands_at (record link { session = None }) question.statement session.status progress))
+          (standing ≡ Answered link (Err OutOfPlace))
+      → IsStandingAt word asked_at standing
+    by true (progress, posed, stands) =
+      standing-as {word = word} {asked_at = asked_at} stands
+        (stands-at word asked_at (record link { session = None }) question.statement session.status progress
+          (posed-at word session (ask question.statement.text question.statement.arguments question.limit) progress (has-at {word = word} link session is at) posed))
+    by false stands = standing-as {word = word} {asked_at = asked_at} stands at
+
+rested-at : (word : Word) (link : Link) (session : Session) → link.session ≡ Some session → word ≡ outside → IsRested link.session → HasAt word link.session
+rested-at word link session is idle rested =
+  subst (HasAt word) (sym is) (λ _. ap Some (ready-idle session (subst IsRested is rested)).1 ∙ sym idle)
+
+more-at : (word : Word) (link : Option Link) (answer : Told) (calls : List Exchange) (question : Question) (turned : Turned) → PosesIn link answer calls question turned
+  → IsWhere word (is_told link answer) → IsWhere (word_after word answer) turned
+more-at word None answer _ _ _ is (idle, unasked) = subst (IsWhere (word_after word answer)) (sym is) (unasked word ∙ idle, unasked)
+more-at word (Some link) answer calls question _ (standing, poses, is) at =
+  subst (IsWhere (word_after word answer)) (sym is) (poses-at (word_after word answer) (length calls) link question standing poses at)
+
+mod _ {Place : Type 0} where
+  caller-moved : (earlier later : List (Caller Place)) (old new : Caller Place) → (IsFollowed old → IsFollowed new)
+    → Each IsFollowed (earlier ++ old ∷ later) → Each IsFollowed (earlier ++ new ∷ later)
+  caller-moved earlier later old new moves all =
+    let (here, others) = each-out IsFollowed earlier later {one = old} all in each-in IsFollowed earlier later {one = new} (moves here) others
+
+-- ---- The account
+
+mod _ {Place Done Journal Waiting Stage : Type 0} {moves : Moves Journal Question Told} {waits : Awaits Question Told Waiting} {links : List Link}
+    {rules : Rules Place Done Stage} {first : Journal} {before : List Exchange} {start : Stage} where
+  -- @req REQ-DB-004, REQ-DB-005
+  -- At any moment, each connection that no request has is outside of a transaction, however it became free: after a reply, when the server
+  -- stops, once it was opened, or when that was given up. So `leaves_line` gives a request no other. One that a request has is where its
+  -- answers left it.
+  pub all-clean : {callers : List (Caller Place)} {finished : List _} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+    → Consults moves waits links rules first before start callers finished last free trials calls stage → Each IsFollowed callers × Each IsClean free
+  all-clean (none_asked unopened) = (tt, begun-clean (length before) links unopened)
+  all-clean (calls_own _ _ _ free _ _ stage _ call runs _ _ _) =
+    let (followed, clean) = all-clean runs in (followed, forgetting-clean (rules.has_waited stage call) free clean)
+  all-clean (replies_unasked _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = all-clean runs
+  all-clean (joins_line callers _ _ _ _ _ _ _ _ _ _ runs _ _ _ _) =
+    let (followed, clean) = all-clean runs in (each-last IsFollowed callers _ followed refl, clean)
+  all-clean (starts_to_enter _ _ _ free others _ calls after _ since is_settled link entry runs _ _ _ starts _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (rests since is_settled link) (spare_at (length after) (length after) entry)
+      (λ _. starts-clean (length after) (length after) link calls after entry starts) clean)
+  all-clean (hears_entrance _ _ _ free others _ calls after _ opened_at entrance entry runs _ _ _ (headway, heard, listens, settles) _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (opens opened_at entrance) (spare_at (length after) opened_at entry)
+      (λ none. settles-clean (length after) opened_at entrance.link headway heard after entry settles none (hears-welcome entrance.opening calls heard headway listens)) clean)
+  all-clean (tells_entrance _ _ _ free others _ calls after _ opened_at entrance entry runs _ _ _ (_, headway, told, sends, settles) _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (opens opened_at entrance) (spare_at (length after) opened_at entry)
+      (λ none. settles-clean (length after) opened_at entrance.link headway told after entry settles none (tells-welcome entrance.opening calls told headway sends)) clean)
+  all-clean (works_on_entrance _ _ _ free others _ calls after _ opened_at entrance entry runs _ _ _ (_, headway, works, settles) _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (opens opened_at entrance) (spare_at (length after) opened_at entry)
+      (λ none. settles-clean (length after) opened_at entrance.link headway calls after entry settles none (works-welcome entrance.opening headway works)) clean)
+  all-clean (cuts_entrance _ _ _ free others _ calls after _ opened_at entrance reason entry runs _ _ _ settles _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (opens opened_at entrance) (spare_at (length after) opened_at entry)
+      (λ none. settles-clean (length after) opened_at entrance.link (cut_by entrance.opening reason) calls after entry settles none (cut-welcome entrance.opening reason)) clean)
+  all-clean (looks_at _ _ _ free others _ calls after _ since is_settled link left runs _ _ _ looks _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (rests since is_settled link) (rests (length after) is_settled left) (looks-clean link left calls after looks) clean)
+  all-clean (is_refused earlier later _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) =
+    let (followed, clean) = all-clean runs in (caller-moved earlier later _ _ (λ idle. (idle, λ _. refl)) followed, clean)
+  all-clean (leaves_line earlier later _ _ free others _ calls _ talk _ since is_settled link standing runs _ _ _ _ _ _ poses) =
+    let (followed, clean) = all-clean runs in
+    let (rested, rest) = each-out IsClean free others {one = rests since is_settled link} clean in
+    ( caller-moved earlier later _ _
+        (λ idle. poses-at (last_word outside talk.told) (length calls) link talk.question standing poses
+          (rested-at (last_word outside talk.told) link poses.0 poses.1 idle rested)) followed,
+      rest )
+  all-clean (has_nobody_to_ask earlier later _ _ _ _ _ _ _ _ runs _ _ _) =
+    let (followed, clean) = all-clean runs in (caller-moved earlier later _ _ (λ idle. (idle, λ _. refl)) followed, clean)
+  all-clean (hears earlier later _ _ _ _ _ _ _ talk asked_at open_one standing runs _ _ _ (progress, (it, follows), is) _) =
+    let (followed, clean) = all-clean runs in
+    ( caller-moved earlier later _ _
+        (λ (posed, at). standing-as {word = last_word outside talk.told} {asked_at = asked_at} is
+          (stands-at (last_word outside talk.told) asked_at open_one.link open_one.statement open_one.before progress
+            (follows-at (last_word outside talk.told) open_one.inquiry _ _ _ _ progress posed at follows))) followed,
+      clean )
+  all-clean (tells earlier later _ _ _ _ _ _ _ talk asked_at open_one standing runs _ _ _ (_, progress, (it, follows), is) _) =
+    let (followed, clean) = all-clean runs in
+    ( caller-moved earlier later _ _
+        (λ (posed, at). standing-as {word = last_word outside talk.told} {asked_at = asked_at} is
+          (stands-at (last_word outside talk.told) asked_at open_one.link open_one.statement open_one.before progress
+            (follows-at (last_word outside talk.told) open_one.inquiry _ _ _ _ progress posed at follows))) followed,
+      clean )
+  all-clean (gives_up earlier later _ _ _ _ _ _ talk _ open_one reason runs _ _ _) =
+    let (followed, clean) = all-clean runs in
+    ( caller-moved earlier later _ _
+        (λ _. settled-at None (settles open_one.statement open_one.before (Err (Lost reason))) (shut open_one.inquiry.session)
+          (over-at (shut open_one.inquiry.session) refl)) followed,
+      clean )
+  all-clean (has_nobody_to_answer earlier later _ _ _ _ _ _ _ _ runs _ _ _) =
+    let (followed, clean) = all-clean runs in (caller-moved earlier later _ _ (λ idle. (idle, λ _. refl)) followed, clean)
+  all-clean (is_turned_away earlier later _ _ _ _ _ _ _ _ runs _ _ _ _) =
+    let (followed, clean) = all-clean runs in (caller-moved earlier later _ _ (λ idle. (idle, λ _. refl)) followed, clean)
+  all-clean (asks_more earlier later _ _ _ _ _ calls _ talk link answer question turned runs _ _ poses) =
+    let (followed, clean) = all-clean runs in
+    ( caller-moved earlier later _ _
+        (λ at. subst (λ word. IsWhere word turned) (sym (last_word-then outside talk.told talk.question answer))
+          (more-at (last_word outside talk.told) link answer calls question turned poses at)) followed,
+      clean )
+  all-clean (replies_told earlier later _ _ _ free _ calls after _ _ link cleared _ _ runs _ _ _ clears _) =
+    let (followed, clean) = all-clean runs in
+    ((each-out IsFollowed earlier later followed).1, freed-clean free (length after) link cleared calls after clears clean)
+  all-clean (lets_go earlier later _ _ free _ calls after _ caller cleared runs _ goes _) =
+    let (followed, clean) = all-clean runs in
+    ((each-out IsFollowed earlier later followed).1, goes-clean free (length after) caller.turned cleared calls after goes clean)
+  all-clean (leaves_entrance _ _ _ free others _ calls after _ opened_at entrance cleared runs _ clears _) =
+    let (followed, clean) = all-clean runs in
+    (followed, spare-moved free others (opens opened_at entrance) (rests (length after) false cleared) (λ _. clears-clean (turned_away entrance) cleared calls after clears) clean)
+  all-clean (is_midway _ _ _ _ _ _ _ _ runs _ _ _) = all-clean runs
+  all-clean (is_letting_go _ _ _ _ _ _ _ _ _ _ runs _ _ _) = all-clean runs
+  all-clean (is_leaving_entrance _ _ _ _ _ _ _ _ _ _ _ runs _ _ _) = all-clean runs
+
+-- ---- How a transaction ends
+
+pub data Outcome : Type 0 where
+  Commits : Outcome
+  RollsBack : Outcome
+  -- The `BEGIN` never got there, or was refused.
+  NeverBegan : Outcome
+
+-- A `BEGIN` of a request with its answer, and what the request asked before and after it.
+pub record Begun : Type 0 where
+  pub earlier : List (Question × Told)
+  pub question : Question
+  pub answer : Told
+  pub later : List (Question × Told)
+
+abbrev pub turns_of : Begun → List (Question × Told)
+turns_of begun = begun.earlier ++ (begun.question, begun.answer) ∷ begun.later
+
+-- Whether a question may have been sent, in whole or in part. After a failure of the connection nobody can tell from the answer.
+abbrev pub may_be_sent : Told → Bool
+may_be_sent (Ok _) = true
+may_be_sent (Err (Not_answered NotSent)) = false
+may_be_sent (Err (Not_answered Over)) = false
+may_be_sent (Err (Not_answered _)) = true
+may_be_sent (Err _) = false
+
+abbrev pub has_surely_begun : Told → Bool
+has_surely_begun (Ok (answer, now)) = has_begun answer now
+has_surely_begun (Err _) = false
+
+-- A `BEGIN` is only asked outside of a transaction. So one may have begun if the database says that the connection is in one, whatever else
+-- it answers.
+abbrev pub may_have_begun : Told → Bool
+may_have_begun (Ok (_, now)) = not (is_idle now)
+may_have_begun (Err failure) = may_be_sent (Err failure)
+
+abbrev pub IsBegun : Begun → Type 0
+IsBegun begun = (role_of begun.question.statement.text ≡ Begins) × (may_have_begun begun.answer ≡ true)
+
+abbrev pub says_idle : List (Question × Told) → Bool
+says_idle [] = false
+says_idle ((_, Ok (_, now)) ∷ more) = is_idle now || says_idle more
+says_idle ((_, Err _) ∷ more) = says_idle more
+
+-- Whether the transaction was kept, by the first answer that says that the connection is in none any more. None if no answer tells.
+abbrev pub is_told_kept : List (Question × Told) → Option Bool
+is_told_kept [] = None
+is_told_kept ((_, Ok (answer, Idle)) ∷ _) =
+  elim (told_ending answer Idle) [ Committed ↦ Some true | RolledBack _ ↦ Some false | Unresolved _ ↦ None | Unknown _ ↦ None ]
+is_told_kept ((_, Ok (_, Open)) ∷ more) = is_told_kept more
+is_told_kept ((_, Ok (_, Failed)) ∷ more) = is_told_kept more
+is_told_kept ((_, Err _) ∷ more) = is_told_kept more
+
+abbrev pub Agrees : (is_kept : Option Bool) → Outcome → Type 0
+Agrees None _ = ⊤
+Agrees (Some is_kept) outcome = outcome ≡ cond is_kept Commits RollsBack
+
+abbrev pub may_have_committed : List (Question × Told) → Bool
+may_have_committed [] = false
+may_have_committed ((question, told) ∷ more) = is_text commit_text question.statement.text && may_be_sent told || may_have_committed more
+
+never-told : (turns : List (Question × Told)) → says_idle turns ≡ false → is_told_kept turns ≡ None
+never-told [] _ = refl
+never-told ((_, Ok (_, Idle)) ∷ _) never = cc never
+never-told ((_, Ok (_, Open)) ∷ more) silent = never-told more silent
+never-told ((_, Ok (_, Failed)) ∷ more) silent = never-told more silent
+never-told ((_, Err _) ∷ more) silent = never-told more silent
+
+-- What becomes of a transaction in a database that rolls back whatever it didn't say it had kept.
+abbrev careful : (is_kept : Option Bool) → Outcome
+careful None = RollsBack
+careful (Some is_kept) = cond is_kept Commits RollsBack
+
+careful-ends : (is_kept : Option Bool) → careful is_kept ≢ NeverBegan
+careful-ends None never = cc never
+careful-ends (Some true) never = cc never
+careful-ends (Some false) never = cc never
+
+careful-agrees : (is_kept : Option Bool) → Agrees is_kept (careful is_kept)
+careful-agrees None = tt
+careful-agrees (Some _) = refl
+
+-- What a request that is let go was told: that no answer came in time, or that the question wasn't sent, if no byte of it was.
+abbrev pub left_with : OpenQuestion → Told
+left_with open_one = cond open_one.inquiry.has_begun (Err (Not_answered (Lost TimedOut))) (Err (Not_answered NotSent))
+
+begun-outside : (answer : Told) (before : Word) → may_have_begun answer ≡ true → word_after before answer ≡ outside → ⊥
+begun-outside (Ok (_, Open)) _ _ is = cc is
+begun-outside (Ok (_, Failed)) _ _ is = cc is
+begun-outside (Ok (_, Idle)) _ never _ = cc never
+begun-outside (Err (Not_answered NotSent)) _ never _ = cc never
+begun-outside (Err (Not_answered Over)) _ never _ = cc never
+begun-outside (Err (Not_answered (Lost _))) _ _ is = cc is
+begun-outside (Err (Not_answered (Broken _))) _ _ is = cc is
+begun-outside (Err NoDatabase) _ never _ = cc never
+begun-outside (Err ClientLeft) _ never _ = cc never
+begun-outside (Err NoneFree) _ never _ = cc never
+begun-outside (Err (NotOpened _)) _ never _ = cc never
+begun-outside (Err OutOfPlace) _ never _ = cc never
+
+idle-said : (before : Word) (turns : List (Question × Told)) → (before ≡ outside → ⊥) → last_word before turns ≡ outside → says_idle turns ≡ true
+idle-said _ [] inside is = absurd (inside is)
+idle-said _ ((_, Ok (_, Idle)) ∷ _) _ _ = refl
+idle-said _ ((_, Ok (_, Open)) ∷ more) _ is = idle-said (Some Open) more (λ never. cc never) is
+idle-said _ ((_, Ok (_, Failed)) ∷ more) _ is = idle-said (Some Failed) more (λ never. cc never) is
+idle-said before ((_, Err (Not_answered NotSent)) ∷ more) inside is = idle-said before more inside is
+idle-said _ ((_, Err (Not_answered Over)) ∷ more) _ is = idle-said None more (λ never. cc never) is
+idle-said _ ((_, Err (Not_answered (Lost _))) ∷ more) _ is = idle-said None more (λ never. cc never) is
+idle-said _ ((_, Err (Not_answered (Broken _))) ∷ more) _ is = idle-said None more (λ never. cc never) is
+idle-said before ((_, Err NoDatabase) ∷ more) inside is = idle-said before more inside is
+idle-said before ((_, Err ClientLeft) ∷ more) inside is = idle-said before more inside is
+idle-said before ((_, Err NoneFree) ∷ more) inside is = idle-said before more inside is
+idle-said before ((_, Err (NotOpened _)) ∷ more) inside is = idle-said before more inside is
+idle-said before ((_, Err OutOfPlace) ∷ more) inside is = idle-said before more inside is
+
+last_word-join : (before : Word) (earlier later : List (Question × Told)) → last_word before (earlier ++ later) ≡ last_word (last_word before earlier) later
+last_word-join _ [] _ = refl
+last_word-join before ((_, told) ∷ rest) later = last_word-join (word_after before told) rest later
+
+mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Question Told) (waits : Awaits Question Told Waiting) (links : List Link)
+    (rules : Rules Place Done Stage) (first : Journal) (before : List Exchange) (start : Stage) where
+  -- `Parts turns session calls`: after the calls the request parts with the session, and `turns` is all that it asked on it.
+  pub data Parts : (turns : List (Question × Told)) → Session → (calls : List Exchange) → Type 0 where
+    has_reply : (earlier later : List (Caller Place)) (finished : List _) (last : Journal) (free : List Spare) (trials : Trials) (calls : List Exchange) (stage : Stage)
+      (talk : Talk Place Question Told) (link : Link) (answer : Told) (session : Session)
+      → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = is_told (Some link) answer } ∷ later) finished last free trials calls stage
+      → link.session ≡ Some session → Parts (told_with talk answer) session calls
+    -- Never in the middle of a round, where a write may be done that the inquiry doesn't know of yet.
+    is_let_go : (earlier later : List (Caller Place)) (finished : List _) (last : Journal) (free : List Spare) (trials : Trials) (calls : List Exchange) (stage : Stage)
+      (talk : Talk Place Question Told) (asked_at : ℕ) (open_one : OpenQuestion) (session : Session)
+      → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = asks_on asked_at open_one } ∷ later) finished last free trials calls stage
+      → rules.IsStopping stage
+      → (given_up open_one).session ≡ Some session → Parts (told_with talk (left_with open_one)) session calls
+
+  -- `IsOutcome begun session calls outcome`: this is what became of the transaction in the end, whose connection was that of the session, when
+  -- the calls had been made.
+  abbrev pub Outcomes : Type 1
+  Outcomes = Begun → Session → (calls : List Exchange) → Outcome → Type 0
+
+  -- @req REQ-DB-005
+  -- What is known of the end of a transaction. If a whole answer said that it was committed or rolled back, and that the connection is in none
+  -- any more, it is so. If no answer said that the connection is in none, only a `COMMIT` can have committed it. This leaves more open than the
+  -- database told in three cases. Either end is allowed after a `COMMIT` of which the tag came but not the rest of the answer, and after one that
+  -- was refused while the connection stayed in the transaction. After a `BEGIN` that was done but came with an error, `NeverBegan` is allowed.
+  abbrev pub IsEnd : Begun → Outcome → Type 0
+  IsEnd begun outcome =
+    (has_surely_begun begun.answer ≡ true → outcome ≢ NeverBegan)
+      × (says_idle begun.later ≡ false → may_have_committed begun.later ≡ false → outcome ≢ Commits)
+      × Agrees (is_told_kept begun.later) outcome
+
+  -- The transaction has an end, and whatever `IsOutcome` says of it is so.
+  abbrev pub HasEnd : Outcomes → Begun → Session → (after : List Exchange) → Type 0
+  HasEnd IsOutcome begun session after =
+    ((outcome : Outcome) × IsOutcome begun session after outcome) × ((outcome : Outcome) → IsOutcome begun session after outcome → IsEnd begun outcome)
+
+  -- The premise about PostgreSQL, which nothing checks. A transaction that was begun with `BEGIN` has been committed or rolled back once the
+  -- database says that the connection is in none, or some time after the connection was closed. In the second case it is rolled back, unless
+  -- it was asked to commit. PostgreSQL has to notice that a connection was closed, and the transaction holds its locks until then. How long
+  -- that takes is open: a query that runs or waits for a lock may keep it from looking. Nothing is said of a statement outside of such a
+  -- transaction, which commits by itself. `Parts` also has answers that PostgreSQL never gives, such as a `ROLLBACK` answered with the tag of a
+  -- `COMMIT`. Since they never come, `IsOutcome` can say of them whatever this asks for.
+  abbrev pub Each_ends : Outcomes → Type 0
+  Each_ends IsOutcome =
+    (begun : Begun) (session : Session) (calls after : List Exchange) → Parts (turns_of begun) session calls → IsBegun begun
+      → ((says_idle begun.later ≡ true) × (calls ≡ after)) ⊎ Ends session calls after
+      → HasEnd IsOutcome begun session after
+
+  -- It can hold.
+  can-end : Each_ends (λ begun _ _ outcome. outcome ≡ careful (is_told_kept begun.later))
+  can-end begun _ _ _ _ _ _ =
+    let is_kept = is_told_kept begun.later in
+    let ends : IsEnd begun (careful is_kept) =
+          ( (λ _. careful-ends is_kept),
+            (λ silent _. subst (λ is_kept. careful is_kept ≢ Commits) (sym (never-told begun.later silent)) (λ never. cc never)),
+            careful-agrees is_kept ) in
+    ((careful is_kept, refl), λ _ is. subst (IsEnd begun) (sym is) ends)
+
+  -- The connection is free for the next request, or closed. Whichever it is, each transaction that the request began has its end.
+  abbrev pub HasEndedAll : Outcomes → (turns : List (Question × Told)) → Session → (cleared : Option Link) (calls after : List Exchange) → Type 0
+  HasEndedAll IsOutcome turns session cleared calls after =
+    ((left : Link) × (cleared ≡ Some left) × IsKeptOrEnded session left calls after)
+      × ((begun : Begun) → turns_of begun ≡ turns → IsBegun begun
+        → HasEnd IsOutcome begun session after)
+
+  mod _ (IsOutcome : Outcomes) (each_ends : Each_ends IsOutcome) where
+    ends-all : (turns : List (Question × Told)) (link : Link) (cleared : Option Link) (calls after : List Exchange) → ClearsIn (Some link) cleared calls after
+      → HasAt (last_word outside turns) link.session → ((session : Session) → link.session ≡ Some session → Parts turns session calls)
+      → (session : Session) × (link.session ≡ Some session) × HasEndedAll IsOutcome turns session cleared calls after
+    ends-all turns link cleared calls after (left, is, (_, _, clears)) at parts = by link.session refl clears at
+      where
+        by : (there : Option Session) → link.session ≡ there
+          → elim there as (λ _. Type 0) [ None ↦ (left.session ≡ None) × (calls ≡ after) | Some session ↦ IsPutBack session left calls after ]
+          → HasAt (last_word outside turns) there → (session : Session) × (link.session ≡ Some session) × HasEndedAll IsOutcome turns session cleared calls after
+        by None _ _ never = absurd never
+        by (Some session) has put at = (session, has, ((left, is, goes), λ begun same begins. each_ends begun session calls after (parts-as same) begins (how begun same begins goes)))
+          where
+            goes : IsKeptOrEnded session left calls after
+            goes = put_back-goes session left calls after put
+
+            parts-as : {other : List (Question × Told)} → other ≡ turns → Parts other session calls
+            parts-as same = subst (λ turns. Parts turns session calls) (sym same) (parts session has)
+
+            how : (begun : Begun) → turns_of begun ≡ turns → IsBegun begun → IsKeptOrEnded session left calls after
+              → ((says_idle begun.later ≡ true) × (calls ≡ after)) ⊎ Ends session calls after
+            how begun same (_, begins) (inl (ready, _, unmoved)) =
+              let (going, idle) = ready-idle session ready in
+              let said : last_word outside (turns_of begun) ≡ outside = ap (last_word outside) same ∙ sym (at going) ∙ ap Some idle in
+              inl
+                ( idle-said (word_after (last_word outside begun.earlier) begun.answer) begun.later
+                    (begun-outside begun.answer (last_word outside begun.earlier) begins)
+                    (sym (last_word-join outside begun.earlier ((begun.question, begun.answer) ∷ begun.later)) ∙ said),
+                  unmoved )
+            how _ _ _ (inr (_, ended)) = inr ended
+
+    -- @req REQ-DB-005
+    -- When a handler has given its reply, no transaction that it began stays open. One that never replies and asks for ever may keep its own open. A request that never got a connection has asked nothing.
+    pub replied-ends : (earlier later : List (Caller Place)) {finished : List _} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+      (talk : Talk Place Question Told) (link : Link) (cleared : Option Link) (answer : Told) (after : List Exchange)
+      → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = is_told (Some link) answer } ∷ later) finished last free trials calls stage
+      → ClearsIn (Some link) cleared calls after
+      → (session : Session) × (link.session ≡ Some session) × HasEndedAll IsOutcome (told_with talk answer) session cleared calls after
+    replied-ends earlier later talk link cleared answer after runs clears =
+      ends-all (told_with talk answer) link cleared _ after clears
+        (subst (λ word. HasAt word link.session) (sym (last_word-then outside talk.told talk.question answer)) (each-out IsFollowed earlier later (all-clean runs).0).0)
+        (λ session has. has_reply earlier later _ _ _ _ _ _ talk link answer session runs has)
+
+    -- @req REQ-DB-005
+    -- Nor when the server stops and lets the request go while the database has yet to answer.
+    pub let_go-ends : (earlier later : List (Caller Place)) {finished : List _} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+      (talk : Talk Place Question Told) (asked_at : ℕ) (open_one : OpenQuestion) (cleared : Option Link) (after : List Exchange)
+      → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = asks_on asked_at open_one } ∷ later) finished last free trials calls stage
+      → rules.IsStopping stage
+      → LetsGo (asks_on asked_at open_one) cleared calls after
+      → (session : Session) × ((given_up open_one).session ≡ Some session)
+        × HasEndedAll IsOutcome (told_with talk (left_with open_one)) session cleared calls after
+    let_go-ends earlier later talk asked_at open_one cleared after runs stops goes =
+      let turns = told_with talk (left_with open_one) in
+      ends-all turns (given_up open_one) cleared _ after goes
+        (settled-at (last_word outside turns) (settles open_one.statement open_one.before (Err (Lost TimedOut))) (shut open_one.inquiry.session)
+          (over-at (shut open_one.inquiry.session) refl))
+        (λ session has. is_let_go earlier later _ _ _ _ _ _ talk asked_at open_one session runs stops has)

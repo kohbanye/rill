@@ -75,7 +75,8 @@ For the last five, take the contracts, the code and the proofs from the example 
 | The goals of `main` stay open | A fact for a route is missing or in another order, the entries of `table` are in another order, or a `take` is missing or has another number than the handler reads. `Route::get` and its like want the handler to read all captures of the pattern. A handler that reads from the path has `take` twice: in the table, since the router hands on that many, and in its own line, since `With` takes its input from these |
 | A goal of an `impl-crate-…` | The fields are in another order than in the struct, a name is misspelled, or the reader is for another type |
 | `Named` is refused, since `NamesStatuses` or `NamesReplies` is missing | The failure or the output doesn't name its statuses: copy the `NamesStatuses` of the template's `Refused`, or leave `Named` out |
-| The goal of `statuses` or `named_replies` stays open | The list leaves out a status that a value has, or has one that is no failure's, or `exists` doesn't say which values there are |
+| The goal of `statuses` stays open | The list leaves out a status that a failure has, or has one that is no failure's, or `exists` doesn't say which failures there are |
+| The goal of `named_replies` stays open | A reply is covered by no name, because of its status or because its only `Content-Type` is another. Or a name can't be told: its status isn't final, its media type isn't one, or it has a media type with 204, 205 or 304. Or `exists` doesn't say which values there are |
 | A goal on an overflow | The rule counts without a bound, and the code doesn't: widen the type, or use `checked_…` and refuse |
 
 - Don't weaken the specification, take out a precondition or skip a proof to get a build through. If a goal is false, the code or the rule is wrong: say which.
