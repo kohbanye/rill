@@ -11,9 +11,10 @@ from Rattle.rill_db.specs.Pool use is_ready
 from Rattle.rill_db.specs.Query use ask
 from Rattle.rill_db.specs.Replies use next_reply
 from Rattle.rill_db.specs.Session use Ends, is_quiet
-from Rattle.rill_db.specs.Transaction use commit_text, fits_in, is_idle, role_of, settles, shut
+from Rattle.rill_db.specs.Transaction use commit_text, fits_in, has_begun, is_idle, role_of, settles, shut, told_ending
 from Rattle.rill_db.types use
-  Back, Begins, Broken, Closed, Continue, Finished, Idle, Lost, Malformed, NotLoggedIn, NotSent, Open, Over, TimedOut, Underway, Unexpected,
+  Back, Begins, Broken, Closed, Committed, Continue, Finished, Idle, Lost, Malformed, NotLoggedIn, NotSent, Open, Over, RolledBack, TimedOut,
+  Underway, Unexpected, Unknown, Unresolved,
   opening-Work as Work, query-Question as Asked, replies-Reply as Reply, replies-Status as Status,
   session-OpenFailure as OpenFailure, session-Session as Session, table-Statement as Statement, wire-Lost as Reason
 from Rattle.rill_db.types use Failed
@@ -519,14 +520,14 @@ may_be_sent (Err (Not_answered Over)) = false
 may_be_sent (Err (Not_answered _)) = true
 may_be_sent (Err _) = false
 
--- A `BEGIN` is only asked outside of a transaction. So one has begun if the database says that the connection is in one, also if an error
--- came with that.
 abbrev pub has_surely_begun : Told → Bool
-has_surely_begun (Ok (_, now)) = not (is_idle now)
+has_surely_begun (Ok (answer, now)) = has_begun answer now
 has_surely_begun (Err _) = false
 
+-- A `BEGIN` is only asked outside of a transaction. So one may have begun if the database says that the connection is in one, whatever else
+-- it answers.
 abbrev pub may_have_begun : Told → Bool
-may_have_begun (Ok answer) = has_surely_begun (Ok answer)
+may_have_begun (Ok (_, now)) = not (is_idle now)
 may_have_begun (Err failure) = may_be_sent (Err failure)
 
 abbrev pub IsBegun : Begun → Type 0
@@ -537,9 +538,47 @@ says_idle [] = false
 says_idle ((_, Ok (_, now)) ∷ more) = is_idle now || says_idle more
 says_idle ((_, Err _) ∷ more) = says_idle more
 
+-- Whether the transaction was kept, by the first answer that says that the connection is in none any more. None if no answer tells.
+abbrev pub is_told_kept : List (Question × Told) → Option Bool
+is_told_kept [] = None
+is_told_kept ((_, Ok (answer, Idle)) ∷ _) =
+  elim (told_ending answer Idle) [ Committed ↦ Some true | RolledBack _ ↦ Some false | Unresolved _ ↦ None | Unknown _ ↦ None ]
+is_told_kept ((_, Ok (_, Open)) ∷ more) = is_told_kept more
+is_told_kept ((_, Ok (_, Failed)) ∷ more) = is_told_kept more
+is_told_kept ((_, Err _) ∷ more) = is_told_kept more
+
+abbrev pub Agrees : (is_kept : Option Bool) → Outcome → Type 0
+Agrees None _ = ⊤
+Agrees (Some is_kept) outcome = outcome ≡ cond is_kept Commits RollsBack
+
 abbrev pub may_have_committed : List (Question × Told) → Bool
 may_have_committed [] = false
 may_have_committed ((question, told) ∷ more) = is_text commit_text question.statement.text && may_be_sent told || may_have_committed more
+
+never-told : (turns : List (Question × Told)) → says_idle turns ≡ false → is_told_kept turns ≡ None
+never-told [] _ = refl
+never-told ((_, Ok (_, Idle)) ∷ _) never = cc never
+never-told ((_, Ok (_, Open)) ∷ more) silent = never-told more silent
+never-told ((_, Ok (_, Failed)) ∷ more) silent = never-told more silent
+never-told ((_, Err _) ∷ more) silent = never-told more silent
+
+-- What becomes of a transaction in a database that rolls back whatever it didn't say it had kept.
+abbrev careful : (is_kept : Option Bool) → Outcome
+careful None = RollsBack
+careful (Some is_kept) = cond is_kept Commits RollsBack
+
+careful-ends : (is_kept : Option Bool) → careful is_kept ≢ NeverBegan
+careful-ends None never = cc never
+careful-ends (Some true) never = cc never
+careful-ends (Some false) never = cc never
+
+careful-agrees : (is_kept : Option Bool) → Agrees is_kept (careful is_kept)
+careful-agrees None = tt
+careful-agrees (Some _) = refl
+
+-- What a request that is let go was told: that no answer came in time, or that the question wasn't sent, if no byte of it was.
+abbrev pub left_with : OpenQuestion → Told
+left_with open_one = cond open_one.inquiry.has_begun (Err (Not_answered (Lost TimedOut))) (Err (Not_answered NotSent))
 
 begun-outside : (answer : Told) (before : Word) → may_have_begun answer ≡ true → word_after before answer ≡ outside → ⊥
 begun-outside (Ok (_, Open)) _ _ is = cc is
@@ -582,11 +621,10 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
       (talk : Talk Place Question Told) (link : Link) (answer : Told) (session : Session)
       → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = is_told (Some link) answer } ∷ later) finished last free trials calls stage
       → link.session ≡ Some session → Parts (told_with talk answer) session calls
-    -- The question that is open counts as one that got no answer in time.
     is_let_go : (earlier later : List (Caller Place)) (finished : List _) (last : Journal) (free : List Spare) (trials : Trials) (calls : List Exchange) (stage : Stage)
       (talk : Talk Place Question Told) (asked_at : ℕ) (open_one : OpenQuestion) (session : Session)
       → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = asks_on asked_at open_one } ∷ later) finished last free trials calls stage
-      → (given_up open_one).session ≡ Some session → Parts (told_with talk (Err (Not_answered (Lost TimedOut)))) session calls
+      → (given_up open_one).session ≡ Some session → Parts (told_with talk (left_with open_one)) session calls
 
   -- `IsOutcome begun session calls outcome`: this is what became of the transaction in the end, whose connection was that of the session, when
   -- the calls had been made.
@@ -594,11 +632,13 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
   Outcomes = Begun → Session → (calls : List Exchange) → Outcome → Type 0
 
   -- @req REQ-DB-005
-  -- What is known of the end of a transaction. If the database never said that it was over, only a `COMMIT` can have committed it.
+  -- What is known of the end of a transaction. It is what the database said. If it never said that the transaction was over, only a `COMMIT`
+  -- can have committed it.
   abbrev pub IsEnd : Begun → Outcome → Type 0
   IsEnd begun outcome =
     (has_surely_begun begun.answer ≡ true → outcome ≢ NeverBegan)
       × (says_idle begun.later ≡ false → may_have_committed begun.later ≡ false → outcome ≢ Commits)
+      × Agrees (is_told_kept begun.later) outcome
 
   -- The premise about PostgreSQL, which nothing checks. A transaction that was begun with `BEGIN` has been committed or rolled back once the
   -- database says that the connection is in none, or some time after the connection was closed. In the second case it is rolled back, unless
@@ -611,9 +651,14 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
       → ((says_idle begun.later ≡ true) × (calls ≡ after)) ⊎ Ends session calls after
       → (outcome : Outcome) × IsOutcome begun session after outcome × IsEnd begun outcome
 
-  -- It can hold: of a database that rolls everything back.
-  can-end : Each_ends (λ _ _ _ outcome. outcome ≡ RollsBack)
-  can-end _ _ _ _ _ _ _ = (RollsBack, refl, ((λ _ never. cc never), λ _ _ never. cc never))
+  -- It can hold.
+  can-end : Each_ends (λ begun _ _ outcome. outcome ≡ careful (is_told_kept begun.later))
+  can-end begun _ _ _ _ _ _ =
+    let is_kept = is_told_kept begun.later in
+    ( careful is_kept, refl,
+      ( (λ _. careful-ends is_kept),
+        (λ silent _. subst (λ is_kept. careful is_kept ≢ Commits) (sym (never-told begun.later silent)) (λ never. cc never)),
+        careful-agrees is_kept ) )
 
   -- The connection is free for the next request, or closed. Whichever it is, each transaction that the request began has its end.
   abbrev pub HasEndedAll : Outcomes → (turns : List (Question × Told)) → Session → (cleared : Option Link) (calls after : List Exchange) → Type 0
@@ -653,7 +698,7 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
             how _ _ _ (inr (_, ended)) = inr ended
 
     -- @req REQ-DB-005
-    -- When a handler has given its reply, no transaction that it began stays open. A request that never got a connection has asked nothing.
+    -- When a handler has given its reply, no transaction that it began stays open. One that never replies and asks for ever may keep its own open. A request that never got a connection has asked nothing.
     pub replied-ends : (earlier later : List (Caller Place)) {finished : List _} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
       (talk : Talk Place Question Told) (link : Link) (cleared : Option Link) (answer : Told) (after : List Exchange)
       → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = is_told (Some link) answer } ∷ later) finished last free trials calls stage
@@ -671,9 +716,9 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Questio
       → Consults moves waits links rules first before start (earlier ++ record { talk = talk; turned = asks_on asked_at open_one } ∷ later) finished last free trials calls stage
       → LetsGo (asks_on asked_at open_one) cleared calls after
       → (session : Session) × ((given_up open_one).session ≡ Some session)
-        × HasEndedAll IsOutcome (told_with talk (Err (Not_answered (Lost TimedOut)))) session cleared calls after
+        × HasEndedAll IsOutcome (told_with talk (left_with open_one)) session cleared calls after
     let_go-ends earlier later talk asked_at open_one cleared after runs goes =
-      let turns = told_with talk (Err (Not_answered (Lost TimedOut))) in
+      let turns = told_with talk (left_with open_one) in
       ends-all turns (given_up open_one) cleared _ after goes
         (settled-at (last_word outside turns) (settles open_one.statement open_one.before (Err (Lost TimedOut))) (shut open_one.inquiry.session)
           (over-at (shut open_one.inquiry.session) refl))
