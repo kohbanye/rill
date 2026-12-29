@@ -1,0 +1,501 @@
+//! The lines that a server writes about itself to standard error, and when.
+
+ghost { from native.List use get_or };
+use crate::{Connection, Setup, errno_in, is_broken, is_passing, read_clock, read_moment};
+use rill_http::{push_decimal, timestamp};
+use std::io;
+use std::marker::Model;
+use std::os::linux;
+
+const MOST_DUE: usize = 65536;
+const MOST_LOST: u32 = 0xffff_ffff;
+const MOST_AT_ONCE: usize = 4096;
+const POLLOUT: u8 = 4;
+const EINTR: u16 = 4;
+const EAGAIN: u16 = 11;
+const LAST_WAIT: u128 = 1000000000;
+const MILLISECOND: u128 = 1000000;
+
+/// How a server came to its end.
+#[derive(Clone, Copy, Drop)]
+pub enum Ending {
+    AllDone,
+    CutShort { is_told_again: bool, open_ones: usize },
+    CantGoOn,
+}
+
+impl Model for Ending {
+    ghost Value = { specs.Ending };
+    ghost AllDone = { specs.all_done };
+    ghost CutShort = { λ is_told_again open_ones. specs.cut_short is_told_again open_ones };
+    ghost CantGoOn = { specs.cant_go_on };
+}
+
+/// What a server tells about itself. `open_ones` counts its connections.
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    Listening { port: u16 },
+    CantAccept { errno: u64 },
+    Stopping { open_ones: usize },
+    LinesLost { count: u32 },
+    Stopped { ending: Ending },
+}
+
+impl Model for Event {
+    ghost Value = { specs.Event };
+    ghost Listening = { λ port. specs.listening_at port };
+    ghost CantAccept = { λ errno. specs.cant_accept errno };
+    ghost Stopping = { λ open_ones. specs.told_to_stop open_ones };
+    ghost LinesLost = { λ count. specs.lines_lost count };
+    ghost Stopped = { λ ending. specs.stopped ending };
+}
+
+fn push_open(open_ones: usize, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.shown_open open_ones }
+{
+    out.extend_from_slice(b",\"open\":");
+    push_decimal(open_ones as u64, out);
+}
+
+fn level(event: Event) -> &'static [u8]
+    ensures { result.now ≡ (specs.told_as event).0 }
+{
+    match event {
+        Event::Listening { port: _ } => b"INFO",
+        Event::CantAccept { errno: _ } => b"WARN",
+        Event::Stopping { open_ones: _ } => b"INFO",
+        Event::LinesLost { count: _ } => b"WARN",
+        Event::Stopped { ending } => match ending {
+            Ending::AllDone => b"INFO",
+            Ending::CutShort { is_told_again: _, open_ones: _ } => b"WARN",
+            Ending::CantGoOn => b"ERROR",
+        },
+    }
+}
+
+fn push_message(event: Event, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ (specs.told_as event).1 }
+{
+    match event {
+        Event::Listening { port } => {
+            out.extend_from_slice(b"listening\",\"port\":");
+            push_decimal(port as u64, out);
+        }
+        Event::CantAccept { errno } => {
+            out.extend_from_slice(b"can't accept\",\"errno\":");
+            push_decimal(errno, out);
+        }
+        Event::Stopping { open_ones } => {
+            out.extend_from_slice(b"stopping\"");
+            push_open(open_ones, out);
+        }
+        Event::LinesLost { count } => {
+            out.extend_from_slice(b"lines lost\",\"count\":");
+            push_decimal(count as u64, out);
+        }
+        Event::Stopped { ending } => match ending {
+            Ending::AllDone => out.extend_from_slice(b"stopped\",\"why\":\"all done\""),
+            Ending::CutShort { is_told_again, open_ones } => {
+                out.extend_from_slice(b"stopped\",\"why\":\"");
+                out.extend_from_slice(if is_told_again { b"second signal\"" } else { b"time is up\"" });
+                push_open(open_ones, out);
+            }
+            Ending::CantGoOn => out.extend_from_slice(b"stopped\",\"why\":\"can't go on\""),
+        },
+    }
+}
+
+fn push_time(time: Option<u64>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.shown_time time }
+{
+    let written = match time {
+        None => None,
+        Some(seconds) => timestamp(seconds),
+    };
+    match written {
+        None => out.extend_from_slice(b"null"),
+        Some(written) => {
+            out.push(b'"');
+            out.extend_from_slice(written.as_slice());
+            out.push(b'"');
+        }
+    }
+}
+
+fn line(time: Option<u64>, event: Event) -> Vec<u8>
+    ensures { result ≡ specs.line time event }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(b"{\"time\":");
+    push_time(time, &mut out);
+    out.extend_from_slice(b",\"level\":\"");
+    out.extend_from_slice(level(event));
+    out.extend_from_slice(b"\",\"msg\":\"");
+    push_message(event, &mut out);
+    out.extend_from_slice(b"}\n");
+    out
+}
+
+/// What there is to write, and what came of it so far.
+#[derive(Drop)]
+pub struct Lines {
+    due: Vec<u8>,
+    lost: u32,
+    is_full: bool,
+    is_failing: bool,
+    time: Option<u64>,
+    ghost few: { length due ≤ 65536 },
+}
+
+impl Model for Lines {
+    ghost Value = { specs.Lines };
+    ghost Lines = {
+        λ due lost is_full is_failing time.
+          record { due = due; lost = lost; has_room = false; is_full = is_full; is_failing = is_failing; time = time }
+    };
+}
+
+/// How many bytes the server writes at once: as many whole lines as there may be, or a part of a longer one.
+fn batch(due: &[u8]) -> usize
+    ensures { take result due.now ≡ specs.batch_of due.now }
+    ensures bound { (result ≤ length due.now) × (result ≤ 4096) }
+    ensures some { 0 < length due.now → 0 < result }
+{
+    let most = if due.len() < MOST_AT_ONCE { due.len() } else { MOST_AT_ONCE };
+    let mut at = 0;
+    let mut ends = 0;
+    while at < most {
+        if due[at] == b'\n' {
+            ends = at + 1;
+        }
+        at += 1;
+    }
+    if ends == 0 { most } else { ends }
+}
+
+impl Lines {
+    pub fn none() -> Lines
+        ensures { result ≡ specs.no_lines_yet }
+    {
+        Lines { due: Vec::new(), lost: 0, is_full: false, is_failing: false, time: None }
+    }
+
+    pub fn is_due(&self) -> bool
+        ensures { result ≡ not (specs.is_empty self.now.due) }
+    {
+        self.due.len() > 0
+    }
+
+    /// Whether the server is to wake early to try again.
+    pub fn is_held_up(&self) -> bool
+        ensures { result ≡ self.now.is_full }
+    {
+        self.is_full
+    }
+
+    fn try_again(&mut self)
+        ensures { self.new ≡ record self.old { is_full = false } }
+    {
+        self.is_full = false;
+    }
+
+    fn give_up(&mut self)
+        ensures { self.new ≡ record self.old { is_failing = true } }
+    {
+        self.is_failing = true;
+    }
+
+    fn read_time(&mut self, time: Option<u64>)
+        ensures { self.new ≡ record self.old { time = time } }
+    {
+        self.time = time;
+    }
+
+    fn add(&mut self, bytes: &[u8]) -> bool
+        ensures {
+            self.new ≡ cond (leb (length self.old.due + length bytes.now) specs.most_due) (record self.old { due = self.old.due ++ bytes.now }) self.old
+        }
+        ensures added { result ≡ leb (length self.old.due + length bytes.now) specs.most_due }
+    {
+        if bytes.len() > MOST_DUE - self.due.len() {
+            return false;
+        }
+        self.due.extend_from_slice(bytes);
+        true
+    }
+
+    fn tell_missing(&mut self)
+        ensures { self.new ≡ specs.with_missing self.old }
+    {
+        if self.lost > 0 {
+            let missing = line(self.time, Event::LinesLost { count: self.lost });
+            if self.add(missing.as_slice()) {
+                self.lost = 0;
+            }
+        }
+    }
+
+    /// @req REQ-NFR-004
+    pub fn note(&mut self, event: Event)
+        ensures { self.new ≡ specs.noted event self.old }
+    {
+        let told = line(self.time, event);
+        let mut both = Vec::new();
+        if self.lost > 0 {
+            both = line(self.time, Event::LinesLost { count: self.lost });
+        }
+        both.extend_from_slice(told.as_slice());
+        self.is_failing = false;
+        if self.add(both.as_slice()) {
+            self.lost = 0;
+        } else if !self.add(told.as_slice()) {
+            if self.lost < MOST_LOST {
+                self.lost += 1;
+            }
+            self.tell_missing();
+        }
+    }
+
+    /// Asks whether there is room in `file`, and waits at most `wait` milliseconds for some.
+    fn ask(&mut self, file: u32, wait: u32) -> bool
+        always io { specs.Own (specs.AsksRoom file wait io.old) io.log }
+        ensures io {
+            (it : specs.AsksRoom file wait io.old io.new)
+              × (specs.after_asking file it.call self.old ≡ record self.new { has_room = result })
+        }
+        ensures kept { result ≡ true → self.new ≡ self.old }
+        ensures none { self.new.has_room ≡ false }
+    {
+        let [a, b, c, d] = file.to_le_bytes();
+        let mut question = [a, b, c, d, POLLOUT, 0, 0, 0];
+        let found = linux::poll(&mut question, 1, wait);
+        if found > 0 {
+            if question[6] == POLLOUT && question[7] == 0 {
+                return true;
+            }
+            self.is_failing = true;
+        } else if found == 0 || found == -4 || found == -11 {
+            self.is_full = true;
+        } else {
+            self.is_failing = true;
+        }
+        false
+    }
+
+    /// Writes once, after there was room.
+    fn write(&mut self, file: u32)
+        requires { 0 < length self.old.due }
+        always io {
+            specs.Own (specs.Writes file (specs.batch self.old) io.old) io.log
+        }
+        ensures io {
+            (it : specs.Writes file (specs.batch self.old) io.old io.new)
+              × (self.new ≡ specs.after_telling it.call (record self.old { has_room = true }))
+        }
+    {
+        let count = batch(self.due.as_slice());
+        match io::write(file, self.due.as_slice().split_at(count).0) {
+            Ok(0) => self.is_full = true,
+            Ok(written) => {
+                self.due = self.due.as_slice().split_at(written).1.to_vec();
+                self.tell_missing();
+            }
+            Err(error) => {
+                if error.0 == EINTR || error.0 == EAGAIN {
+                    self.is_full = true;
+                } else {
+                    self.is_failing = true;
+                }
+            }
+        }
+    }
+
+    /// Writes what is due, as long as there is room for it. It doesn't wait for any.
+    /// @req REQ-NFR-004
+    pub fn tell(&mut self, file: u32)
+        always io { specs.Own (λ calls. (lines : specs.Lines) × specs.Speaks file io.old self.old calls lines) io.log }
+        ensures io { specs.Speaks file io.old self.old io.new self.new }
+        ensures same { self.new.time ≡ self.old.time }
+        ensures still { self.new.has_room ≡ false }
+        ensures told { specs.is_empty self.new.due || self.new.is_full || self.new.is_failing ≡ true }
+    {
+        while self.is_due() && !self.is_full && !self.is_failing {
+            if self.ask(file, 0) {
+                self.write(file);
+            }
+        }
+    }
+
+    /// Writes the last lines, and gives whoever reads them a second for it.
+    /// @req REQ-NFR-004
+    pub fn finish(&mut self, file: u32)
+        always io { specs.Own (λ calls. (it : specs.Flush) × specs.Flushes file io.old (specs.last_lines self.old) calls it) io.log }
+        ensures io { (it : specs.Flush) × specs.Flushes file io.old (specs.last_lines self.old) io.new it × specs.IsFlushed it }
+    {
+        let mut since = None;
+        while self.is_due() && !self.is_failing {
+            let Some(now) = read_clock() else {
+                self.is_failing = true;
+                return;
+            };
+            let first = match since {
+                Some(first) => first,
+                None => now,
+            };
+            since = Some(first);
+            let left = if first <= now && now - first < LAST_WAIT { LAST_WAIT - (now - first) } else { 0 };
+            let wait = (left / MILLISECOND) as u32;
+            if wait == 0 {
+                return;
+            }
+            if self.ask(file, wait) {
+                self.write(file);
+            }
+        }
+    }
+}
+
+/// What a server says of itself. It says nothing if its `config` has no file for that.
+#[derive(Drop)]
+pub struct Speaker {
+    lines: Lines,
+    is_refusing: bool,
+    has_begun: bool,
+    woke_with: usize,
+    ghost still: { lines.has_room ≡ false },
+}
+
+impl Model for Speaker {
+    ghost Value = { specs.Log };
+    ghost Speaker = {
+        λ lines is_refusing has_begun woke_with.
+          record specs.new_log { lines = lines; is_refusing = is_refusing; has_begun = has_begun; woke_with = woke_with }
+    };
+}
+
+fn has_client(places: &[Option<Connection>], file: u32) -> bool
+    ensures { result ≡ elim (get_or places.now file None) [ None ↦ false | Some _ ↦ true ] }
+{
+    (file as usize) < places.len() && places[file as usize].is_some()
+}
+
+pub fn open_ones(places: &[Option<Connection>]) -> usize
+    ensures { result ≡ specs.open_ones places.now }
+{
+    let mut count = 0;
+    let mut file = 0;
+    while file < places.len() {
+        if places[file].is_some() {
+            count += 1;
+        }
+        file += 1;
+    }
+    count
+}
+
+impl Speaker {
+    pub fn new() -> Speaker
+        ensures { result ≡ specs.new_log }
+    {
+        Speaker { lines: Lines::none(), is_refusing: false, has_begun: false, woke_with: 0 }
+    }
+
+    /// @req REQ-NFR-004
+    pub fn tell(&mut self, config: &Setup, places: &[Option<Connection>])
+        always io { specs.Own (specs.IsVoicing config.now places.now io.old (specs.log_of config.now self.old)) io.log }
+        ensures io { specs.Voices config.now places.now io.old (specs.log_of config.now self.old) io.new (specs.log_of config.now self.new) }
+        ensures told { specs.HasVoiced config.now self.new }
+    {
+        let Some(file) = config.lines else { return };
+        if has_client(places, file) {
+            self.lines.give_up();
+        } else {
+            self.lines.tell(file);
+        }
+    }
+
+    /// Whether the server is to wake early to try again.
+    pub fn hurries(&self, config: &Setup) -> bool
+        ensures { result ≡ specs.hurries config.now self.now }
+    {
+        config.lines.is_some() && self.lines.is_due() && self.lines.is_full
+    }
+
+    /// The server has waited.
+    pub fn try_again(&mut self, config: &Setup)
+        ensures { specs.log_of config.now self.new ≡ specs.waited_log config.now (specs.log_of config.now self.old) }
+    {
+        if config.lines.is_some() {
+            self.lines.try_again();
+        }
+    }
+
+    /// The server has read the time of day, which it does once after each wait.
+    pub fn note_time(&mut self, config: &Setup, port: u16, open_count: usize, time: Option<u64>)
+        ensures {
+            specs.log_of config.now self.new ≡ specs.dated_log config.now port open_count time (specs.log_of config.now self.old)
+        }
+    {
+        if config.lines.is_none() {
+            return;
+        }
+        self.lines.read_time(time);
+        self.woke_with = open_count;
+        if !self.has_begun {
+            self.has_begun = true;
+            self.lines.note(Event::Listening { port });
+        }
+    }
+
+    /// `is_first` says whether the first signal has just come.
+    pub fn note_signal(&mut self, config: &Setup, is_first: bool, places: &[Option<Connection>])
+        ensures {
+            specs.log_of config.now self.new ≡ specs.heard_log config.now (specs.log_of config.now self.old) is_first (specs.open_ones places.now)
+        }
+    {
+        if is_first && config.lines.is_some() {
+            self.lines.note(Event::Stopping { open_ones: open_ones(places) });
+        }
+    }
+
+    /// `accepted` is what came of accepting a client, if the server tried.
+    pub fn note_client(&mut self, config: &Setup, accepted: Option<isize>)
+        ensures { specs.log_of config.now self.new ≡ specs.accepted_log config.now (specs.log_of config.now self.old) accepted }
+    {
+        if config.lines.is_none() {
+            return;
+        }
+        let Some(accepted) = accepted else { return };
+        if accepted >= 0 {
+            self.is_refusing = false;
+            return;
+        }
+        let errno = errno_in(accepted);
+        if !is_broken(errno) && !is_passing(errno) && !self.is_refusing {
+            self.is_refusing = true;
+            self.lines.note(Event::CantAccept { errno });
+        }
+    }
+
+    /// How many connections were open when the server last woke.
+    pub fn woke_with(&self) -> usize
+        ensures { result ≡ self.now.woke_with }
+    {
+        self.woke_with
+    }
+
+    /// The server has ended. This writes what is left to say, as `Lines::finish`.
+    /// @req REQ-NFR-004
+    pub fn finish(self, file: u32, ending: Ending)
+        always io {
+            specs.Own (λ calls. specs.ReadsWallClock io.old calls ⊎ (it : specs.Flush) × specs.EndsLines file ending self.lines io.old calls it) io.log
+        }
+        ensures io { (it : specs.Flush) × specs.EndsLines file ending self.lines io.old io.new it × specs.IsFlushed it }
+    {
+        let Speaker { mut lines, is_refusing: _, has_begun: _, woke_with: _ } = self;
+        let moment = read_moment();
+        lines.read_time(moment.seconds());
+        lines.note(Event::Stopped { ending });
+        lines.finish(file);
+    }
+}

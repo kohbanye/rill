@@ -11,9 +11,9 @@ Rill is under development and not ready for production, and Rattle itself is a r
 - JSON in both directions, and forms and query strings as input, with derived conversions
 - a PostgreSQL client with queries, transactions and a connection pool. A server asks its handlers' questions on up to a configured number of connections, one for each request that asks. Handlers can't use the client's own pool yet
 
-[`examples/`](examples) has small servers, and [`templates/service`](templates/service) one to start from. `examples/notice` uses access control, CORS, metrics and the OpenAPI document. None of these uses the log, until the server can write it to standard output.
+[`examples/`](examples) has small servers, and [`templates/service`](templates/service) one to start from. `examples/notice` uses access control, CORS, metrics and the OpenAPI document. The server can write [lines about itself](docs/deployment.md#the-servers-lines) to standard error.
 
-One process uses one core, and several can [serve one port](docs/deployment.md#on-several-cores). These are missing: a general async runtime, streamed bodies, TLS (use a reverse proxy), and writing the log out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
+One process uses one core, and several can [serve one port](docs/deployment.md#on-several-cores). These are missing: a general async runtime, streamed bodies, TLS (use a reverse proxy), and a log of the requests that is written out. All clients wait while a handler runs. The [roadmap](docs/roadmap.md) says what each phase has so far. `python3 tools/ci/trace.py` lists the proof requirements of the first version that no specification or contract cites yet, or only in part.
 
 ## Documents
 

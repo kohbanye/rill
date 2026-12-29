@@ -1,4 +1,4 @@
-use crate::Config;
+use crate::{Config, Log};
 use rill_http::{BodyLimits, Limits};
 use std::env;
 use std::marker::Model;
@@ -24,12 +24,13 @@ const DEFAULT_STOP_TIME: u64 = 20;
 /// | `RILL_STOP_SECONDS` | `stop_time` | 1 to 2^31 - 1; left out, it is 20 |
 /// | `RILL_REUSE_PORT` | `reuse_port` | 0 or 1; left out, it is 0 |
 /// | `RILL_PORT` | `port` | 1 to 65535 |
+/// | `RILL_LOG` | `log` | `events` or `off`; left out, it is `off` |
 ///
-/// A value is 1 to 19 decimal digits and nothing else. A variable that is left out keeps its default, which is that of
+/// Every value but that of `RILL_LOG` is 1 to 19 decimal digits and nothing else. A variable that is left out keeps its default, which is that of
 /// `Config::defaults` unless the table says otherwise. One that is there twice is a fault. Any other name that starts with `RILL_` is a fault, since it may be a
 /// misspelled one, unless it starts with `RILL_DB_`: those are the settings of `rill-db`, which a program without a
 /// database does not look at. Kubernetes adds such names for a service called `rill`, unless `enableServiceLinks` is false.
-/// @req REQ-NFR-007, REQ-HTTP-005, REQ-RT-013
+/// @req REQ-NFR-004, REQ-NFR-007, REQ-HTTP-005, REQ-RT-013
 #[derive(Drop)]
 pub struct Settings {
     pub config: Config,
@@ -54,6 +55,8 @@ pub enum Fault {
     OutOfRange(Vec<u8>),
     /// `max_head_bytes` is not at least 9 more than `max_request_line`.
     HeadTooSmall,
+    /// `RILL_LOG` is neither `events` nor `off`.
+    UnknownLog,
 }
 
 impl Model for Fault {
@@ -63,6 +66,7 @@ impl Model for Fault {
     ghost Unreadable = { λ name. specs.unreadable name };
     ghost OutOfRange = { λ name. specs.out_of_range name };
     ghost HeadTooSmall = { specs.head_too_small };
+    ghost UnknownLog = { specs.unknown_log };
 }
 
 impl Fault {
@@ -79,6 +83,7 @@ impl Fault {
             Fault::Unreadable(name) => about(b"not 1 to 19 decimal digits: ", name),
             Fault::OutOfRange(name) => about(b"out of range: ", name),
             Fault::HeadTooSmall => b"RILL_MAX_HEAD_BYTES is not at least 9 more than RILL_MAX_REQUEST_LINE\n".to_vec(),
+            Fault::UnknownLog => b"RILL_LOG is neither events nor off\n".to_vec(),
         }
     }
 }
@@ -117,6 +122,7 @@ fn is_known(name: &[u8]) -> bool
         || is_same(name, b"RILL_STOP_SECONDS")
         || is_same(name, b"RILL_REUSE_PORT")
         || is_same(name, b"RILL_PORT")
+        || is_same(name, b"RILL_LOG")
 }
 
 #[total]
@@ -188,8 +194,21 @@ fn setting(name: &[u8], low: u64, high: u64, default: u64) -> Result<u64, Fault>
     if low <= number && number <= high { Ok(number) } else { Err(Fault::OutOfRange(name.to_vec())) }
 }
 
+#[total]
+fn log_told() -> Result<Log, Fault>
+    ensures { result ≡ specs.log_told (specs.environment this-call.ends) }
+{
+    let Some(text) = env::var_bytes(b"RILL_LOG") else {
+        return Ok(Log::Off);
+    };
+    if is_same(text, b"off") {
+        return Ok(Log::Off);
+    }
+    if is_same(text, b"events") { Ok(Log::Events) } else { Err(Fault::UnknownLog) }
+}
+
 impl Settings {
-    /// @req REQ-NFR-007, REQ-HTTP-005
+    /// @req REQ-NFR-004, REQ-NFR-007, REQ-HTTP-005
     #[total]
     pub fn from_environment(default_port: u16) -> Result<Settings, Fault>
         requires { 1 ≤ default_port }
@@ -203,7 +222,7 @@ impl Settings {
         if let Some(fault) = misnamed() {
             return Err(fault);
         }
-        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port: _, database } = Config::defaults();
+        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port: _, database, log: _ } = Config::defaults();
         let max_head_bytes = setting(b"RILL_MAX_HEAD_BYTES", 23, LARGEST_SIZE, limits.max_head_bytes as u64)?;
         let max_request_line = setting(b"RILL_MAX_REQUEST_LINE", 14, LARGEST_SIZE, limits.max_request_line as u64)?;
         let max_field_bytes = setting(b"RILL_MAX_FIELD_BYTES", 4, LARGEST_SIZE, limits.max_field_bytes as u64)?;
@@ -217,6 +236,7 @@ impl Settings {
         let stop_time = setting(b"RILL_STOP_SECONDS", 1, LONGEST_TIME, DEFAULT_STOP_TIME)?;
         let reuse_port = setting(b"RILL_REUSE_PORT", 0, 1, 0)?;
         let port = setting(b"RILL_PORT", 1, 65535, default_port as u64)?;
+        let log = log_told()?;
         if max_request_line + 9 > max_head_bytes {
             return Err(Fault::HeadTooSmall);
         }
@@ -236,6 +256,7 @@ impl Settings {
                 places,
                 reuse_port: reuse_port == 1,
                 database,
+                log,
             },
             port: port as u16,
             stop_time: stop_time as u32,
