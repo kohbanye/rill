@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
 
-@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021
+@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021, REQ-WEB-030
 """
 
 import contextlib
@@ -156,7 +156,8 @@ class OrdersTest(unittest.TestCase):
                 self.assertEqual(connection.ask(sent(*lines)), UNKNOWN)
             self.assert_kept()
             number = self.assert_made(connection.ask(sent(*fields, key)), "tea")
-            self.assertEqual(self.assert_made(connection.ask(sent(key, *fields)), "tea"), number)
+            for line in (key, b"Authorization: bEARER   a"):
+                self.assertEqual(self.assert_made(connection.ask(sent(line, *fields)), "tea"), number)
         self.assert_kept((number, "Aiko", "tea"))
 
     def test_says_that_a_refusal_is_a_problem(self):

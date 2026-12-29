@@ -225,4 +225,6 @@ A handler that takes `State` should say in its contract what it does with the va
 
 Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
 
+The token of `Authorization: Bearer` is not an argument of a handler, as `TypedHeader<Authorization<Bearer>>` is in axum. The `Access` takes it in `authenticate`, with `Bearer::of(head)`. Without credentials the answer has to be 401 with a challenge, and only the access control gives one. An argument of type `Header<T>` that can't be read gives 400. The token is only what the client says, and may hold any bytes that a field may: compare it with one that you know, in a time that doesn't tell how much of it is right, as `examples/notice` does.
+
 REQ-DX-002 is met only in part: the shape of JSON is written by hand, though its code is derived.

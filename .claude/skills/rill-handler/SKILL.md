@@ -23,7 +23,7 @@ Say in one sentence for each endpoint what it answers, with which status, and wh
 | Reads nothing and gives a status | `Health` of `rill_web`; `is_alive` in `examples/notes` | `on_reading (exactly (Ok tt))` |
 | Changes state that requests share | `examples/counter`: `Add` in `Tracking` | `answered_keeping`, with the state before and after |
 | Asks the database | `examples/notes`: the `async fn`s `list` and `add` with their policies `List` and `Add`, in `Asking(Async::new(..))` | `async_moves` in `table` |
-| Lets only some clients in | `examples/notice`: `Editor`, `Change` in `Secured`, in a group that is `Behind` the `Editor` | `behind`, with one `SecuredEntry` for each route |
+| Lets only some clients in | `examples/notice`: `Editor`, which reads the token with `Bearer::of`, `Change` in `Secured`, in a group that is `Behind` the `Editor` | `behind`, with one `SecuredEntry` for each route |
 | Lets only some clients in, and asks the database for them | `tests/letters`: `Read` in `Secured` of `rill_web::asking` | `asking_behind`, with one `SecuredEntry` for each route |
 | Changes something once, however often a client sends the request | `tests/orders_server`: `order`, with `Header<IdempotencyKey>` and rill-db's `repeat::claim` | `async_protected_moves` in `orders_once`, with `claimed` and `finished` |
 

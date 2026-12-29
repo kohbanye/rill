@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `letters_server`, a protected `async fn` that asks PostgreSQL. Build //tests/letters_server first.
 
-@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-RT-005, REQ-RT-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
+@req REQ-WEB-004, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-030, REQ-RT-005, REQ-RT-011, REQ-DB-001, REQ-DB-002, REQ-DB-003
 """
 
 import contextlib
@@ -72,6 +72,7 @@ class LettersTest(unittest.TestCase):
             self.assert_letter(connection.ask(get(b"x2", b"Bearer b")), "x2", "Ben", "Hi")
             self.assertEqual(connection.ask(get(b"x1", b"Bearer b")), MISSING)
             self.assertEqual(connection.ask(get(b"x3", b"Bearer b")), MISSING)
+            self.assert_letter(connection.ask(get(b"x1", b"bEARER   a")), "x1", "Aiko", "Hello")
 
     def test_answers_both_of_two_tasks_that_ask(self):
         """That a task which waits for an answer isn't passed off as `Stuck`, which would give 503, is only tested, and not proved."""
