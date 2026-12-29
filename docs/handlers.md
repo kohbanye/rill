@@ -130,14 +130,14 @@ table = [ (record { method = post; pattern = [ literal prices_path ] }, λ captu
 
 `prices` ties the parts together: the request is read by `ReadsJson`, the rule gives the output, and the output becomes the reply. For another handler of this form, copy it and change the names.
 
-`main` promises that the whole program serves this table on 127.0.0.1:8080 until SIGTERM or SIGINT tells it to stop, and does nothing else, whatever clients send. [deployment.md](deployment.md#stopping) says how it stops. It does not promise that an answer comes, or how fast, and it takes the compiler and the operating system at their word. [trust-model.md](trust-model.md) has the full list.
+`main` promises that the whole program serves this table on 127.0.0.1:8080 until SIGTERM or SIGINT tells it to stop, writes [its own lines](deployment.md#the-servers-lines) to standard error, and does nothing else, whatever clients send. [deployment.md](deployment.md#stopping) says how it stops. It does not promise that an answer comes, or how fast, and it takes the compiler and the operating system at their word. [trust-model.md](trust-model.md) has the full list.
 
 ## 5. The proof that is left
 
 The build proves the rule, the conversions and the handler by itself. Only `main` has two goals: what it has done when it returns, and what it may have done at any time before. Their proofs name the contract of each step that built the router:
 
 ```antt
-main-serve_with-always known = own_steps λ _ held. rw (known.defaults.ensures.value, known.new.ensures.value, known.post-routes.ensures.value) at held
+main-serve_with-always known = own_steps λ _ held. rw (known.with_log-config.ensures.value, known.defaults.ensures.value, known.new.ensures.value, known.post-routes.ensures.value) at held
 ```
 
 `post-routes` is the call of `Route::post` whose result is `routes`. A further route takes three changes. To answer `POST /quotes` like `/prices`, for example:

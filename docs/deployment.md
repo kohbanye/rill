@@ -142,11 +142,12 @@ There is no line for a request yet; the proxy's access log has those. `Logged` i
 
 The server has one thread, so it asks with `poll` whether standard error has room before it writes, and writes at most 4096 bytes at once. Up to 64 KiB of lines wait in memory. What has no room there is lost and counted. If a write fails, the server serves on and tries again with the next line. When it ends, whoever reads the lines has one second to take the rest. So standard error can hold up the server, and with it all clients, only in these cases:
 
-- **A pipe with other writers:** one of them may take the room between the question and the write. Give the server a pipe of its own.
+- **A pipe or a journal's socket with other writers:** one of them may take the room between the question and the write. Give the server one of its own. In systemd, processes of one unit share the socket, so let each server have a unit, as with a template unit.
+- **A pipe whose reader makes it smaller** (`F_SETPIPE_SZ`).
 - **A file on a slow or hung disk:** Linux always says that a file has room, and the write then takes as long as the disk does. The same holds for `O_SYNC`.
 - **A terminal** whose output is stopped, as with Ctrl-S, or that is slow.
 
-The journal of systemd, as in the unit above, and a pipe that only the server writes to are neither. If standard error is a file and the process has a limit for the size of files (`LimitFSIZE`), reaching it ends the process.
+None of this holds for the journal of systemd with one server in the unit, as above, nor for a pipe that only the server writes to. If standard error is a file and the process has a limit for the size of files (`LimitFSIZE`), reaching it ends the process.
 
 With the lines on, the server's first call is `fcntl` with `F_DUPFD_CLOEXEC`: it gets a number of its own for standard error, from 3 on, and closes it in the end. So nothing that the program does with descriptor 2 later can send the lines to somebody else, and closing descriptor 2 at the start leads them nowhere else either. If the call fails, because descriptor 2 is closed or the process has no descriptor left, the server serves without lines, and nothing says so. So if you turned the lines on and the one for `listening` is missing, look at where standard error leads.
 
