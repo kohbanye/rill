@@ -12,6 +12,8 @@ use rill_web::asking::{Asking, Route, Router};
 use rill_web::between::{all_with, beside_with, no_wish};
 use rill_web::both::Both as Pair;
 use rill_web::channel::{Channel, Ends, Wish, Word as Said};
+use rill_web::notify::{Notify, Wish as Rings, Word as Rang};
+use rill_web::oneshot::{Oneshot, Wish as Hands, Word as Heard};
 use rill_web::semaphore::{Semaphore, Wish as Permits, Word as Granted};
 use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
@@ -1363,6 +1365,267 @@ pub async fn calls_and_answers(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
 }
 
+/// Tasks that wake each other. The input is the limit with which they commit.
+#[derive(Drop)]
+pub struct Wakes;
+
+impl Policy for Wakes {
+    type Input = u32;
+    type Question = Result<Question, Rings>;
+    type Told = Result<Told, Rang>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_commit_or (λ _. ⊤) };
+}
+
+/// Wakes one if its number is less than 10, and else waits. Commits then.
+pub async fn wakes_or_waits(start: Start<Wakes>) -> Replied<Wakes>
+    canceled { ⊤ }
+{
+    let (number, mut talk) = start.begin();
+    let _ = talk.ask(Err(if number < 10 { Rings::WakeOne } else { Rings::Wait })).await;
+    let _ = talk.ask(Ok(commit_of(number))).await;
+    talk.reply(1)
+}
+
+pub async fn wakes_all(start: Start<Wakes>) -> Replied<Wakes>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(Err(Rings::WakeAll)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(1)
+}
+
+pub async fn wakes_twice(start: Start<Wakes>) -> Replied<Wakes>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(Err(Rings::WakeOne)).await;
+    let _ = talk.ask(Err(Rings::WakeOne)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(1)
+}
+
+/// Commits three times before it waits, and once after.
+pub async fn waits_late(start: Start<Wakes>) -> Replied<Wakes>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Err(Rings::Wait)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(1)
+}
+
+/// Like `waits_late`, and waits once more.
+pub async fn waits_late_twice(start: Start<Wakes>) -> Replied<Wakes>
+    canceled { ⊤ }
+{
+    let (limit, mut talk) = start.begin();
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Err(Rings::Wait)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Err(Rings::Wait)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(1)
+}
+
+/// Both that wake have their turn before those that wait.
+/// @req REQ-RT-007
+#[partial]
+pub async fn wakes_two_that_wait(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let mut tasks = Vec::new();
+    for number in [1, 2, 11, 12] {
+        tasks.push(task(part(|start| wakes_or_waits(start)), number));
+    }
+    let given = all_with(&mut talk, Notify::new(), tasks).await;
+    talk.reply(yes_or_no(given.is_ok()))
+}
+
+/// What wakes one is stored for who comes late, and what wakes all isn't.
+/// @req REQ-RT-007
+#[partial]
+pub async fn wakes_one_that_comes_late(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| wakes_or_waits(start)), 1);
+    let second = task(part(|start| waits_late(start)), 2);
+    let by_one = beside_with(&mut talk, Notify::new(), first, second).await;
+    let first = task(part(|start| wakes_all(start)), 3);
+    let second = task(part(|start| waits_late(start)), 4);
+    let by_all = beside_with(&mut talk, Notify::new(), first, second).await;
+    talk.reply(yes_or_no(matches!(by_one, Ok((1, 1))) && by_all.is_err()))
+}
+
+/// The first wakes twice before the second waits twice.
+/// @req REQ-RT-007
+#[partial]
+pub async fn stores_one_for_two(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| wakes_twice(start)), 1);
+    let second = task(part(|start| waits_late_twice(start)), 2);
+    let given = beside_with(&mut talk, Notify::new(), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// With a number, sends it. Without one, receives it and commits with it as the limit.
+#[derive(Drop)]
+pub struct TellsOnce;
+
+impl Policy for TellsOnce {
+    type Input = Option<u32>;
+    type Question = Result<Question, Hands<u32>>;
+    type Told = Result<Told, Heard<u32>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_tells };
+}
+
+/// Gives 1 if the number was sent or came, and 2 if it came back or nothing comes any more.
+pub async fn tells_or_hears(start: Start<TellsOnce>) -> Replied<TellsOnce>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    let Some(number) = role else {
+        let heard = talk.ask(Err(Hands::Receive)).await;
+        if let Err(Heard::Item(number)) = heard {
+            let _ = talk.ask(Ok(commit_of(number))).await;
+            return talk.reply(1);
+        }
+        return talk.reply(if let Err(Heard::Closed) = heard { 2 } else { 0 });
+    };
+    let _ = talk.ask(Ok(commit_of(0))).await;
+    match talk.ask(Err(Hands::Send(number))).await {
+        Err(Heard::Done) => talk.reply(1),
+        Err(Heard::Back(back)) if back == number => talk.reply(2),
+        _ => talk.reply(0),
+    }
+}
+
+pub async fn is_over_at_once(start: Start<TellsOnce>) -> Replied<TellsOnce>
+    canceled { ⊤ }
+{
+    let (_, talk) = start.begin();
+    talk.reply(0)
+}
+
+/// The number arrives, also if the receiver is the first task. It comes back if the receiver is over, and the receiver hears if the sender is over.
+/// @req REQ-RT-007
+#[partial]
+pub async fn tells_once(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| tells_or_hears(start)), None);
+    let second = task(part(|start| tells_or_hears(start)), Some(5));
+    let arrives = beside_with(&mut talk, Oneshot::from_to(1, 0), first, second).await;
+    let first = task(part(|start| tells_or_hears(start)), Some(6));
+    let second = task(part(|start| is_over_at_once(start)), None);
+    let comes_back = beside_with(&mut talk, Oneshot::new(), first, second).await;
+    let first = task(part(|start| is_over_at_once(start)), Some(7));
+    let second = task(part(|start| tells_or_hears(start)), None);
+    let never_comes = beside_with(&mut talk, Oneshot::new(), first, second).await;
+    talk.reply(yes_or_no(matches!((arrives, comes_back, never_comes), (Ok((1, 1)), Ok((2, 0)), Ok((0, 2))))))
+}
+
+/// Sends its number, and then 6 before the first can have come. Gives 1 if only the 6 comes back.
+pub async fn tells_twice(start: Start<TellsOnce>) -> Replied<TellsOnce>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    let Some(number) = role else {
+        return talk.reply(0);
+    };
+    let first = talk.ask(Err(Hands::Send(number))).await;
+    let second = talk.ask(Err(Hands::Send(6))).await;
+    talk.reply(if let (Err(Heard::Done), Err(Heard::Back(6))) = (first, second) { 1 } else { 0 })
+}
+
+/// Commits, receives, commits with what came as the limit, and receives again. Gives 1 if nothing comes any more then.
+pub async fn hears_once(start: Start<TellsOnce>) -> Replied<TellsOnce>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    if role.is_some() {
+        return talk.reply(0);
+    }
+    let _ = talk.ask(Ok(commit_of(0))).await;
+    let Err(Heard::Item(number)) = talk.ask(Err(Hands::Receive)).await else {
+        return talk.reply(0);
+    };
+    let _ = talk.ask(Ok(commit_of(number))).await;
+    let again = talk.ask(Err(Hands::Receive)).await;
+    talk.reply(if let Err(Heard::Closed) = again { 1 } else { 0 })
+}
+
+/// The second number comes back while the first is still there.
+/// @req REQ-RT-007
+#[partial]
+pub async fn tells_no_second_time(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| tells_twice(start)), Some(5));
+    let second = task(part(|start| hears_once(start)), None);
+    let given = beside_with(&mut talk, Oneshot::new(), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
+/// With a number, sends it and wakes the other. Without one, waits until it is woken, receives, and commits with what came as the limit.
+#[derive(Drop)]
+pub struct RingsAndTells;
+
+impl Policy for RingsAndTells {
+    type Input = Option<u32>;
+    type Question = Result<Question, Result<Rings, Hands<u32>>>;
+    type Told = Result<Told, Result<Rang, Heard<u32>>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_rings };
+}
+
+pub async fn rings_and_tells(start: Start<RingsAndTells>) -> Replied<RingsAndTells>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    if let Some(number) = role {
+        let _ = talk.ask(Ok(commit_of(0))).await;
+        let sent = talk.ask(Err(Err(Hands::Send(number)))).await;
+        let _ = talk.ask(Err(Ok(Rings::WakeOne))).await;
+        return talk.reply(if let Err(Err(Heard::Done)) = sent { 1 } else { 0 });
+    }
+    let _ = talk.ask(Err(Ok(Rings::Wait))).await;
+    let Err(Err(Heard::Item(number))) = talk.ask(Err(Err(Hands::Receive))).await else {
+        return talk.reply(0);
+    };
+    let _ = talk.ask(Ok(commit_of(number))).await;
+    talk.reply(1)
+}
+
+/// A notify and a oneshot in one scope.
+/// @req REQ-RT-007
+#[partial]
+pub async fn wakes_and_tells(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| rings_and_tells(start)), Some(5));
+    let second = task(part(|start| rings_and_tells(start)), None);
+    let given = beside_with(&mut talk, Pair { first: Notify::new(), second: Oneshot::new() }, first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
@@ -1546,6 +1809,54 @@ pub fn consult_calls_and_answers(database: &mut Database) -> Option<Reply>
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| calls_and_answers(start))), End));
     consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_wakes_two_that_wait(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| wakes_two_that_wait(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
+}
+
+#[partial]
+pub fn consult_wakes_one_that_comes_late(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| wakes_one_that_comes_late(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
+}
+
+#[partial]
+pub fn consult_stores_one_for_two(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| stores_one_for_two(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
+}
+
+#[partial]
+pub fn consult_tells_once(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| tells_once(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
+}
+
+#[partial]
+pub fn consult_tells_no_second_time(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| tells_no_second_time(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
+}
+
+#[partial]
+pub fn consult_wakes_and_tells(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| wakes_and_tells(start))), End));
+    consult(&router, &mut (), &request(), database, 16)
 }
 
 #[partial]
@@ -1991,6 +2302,84 @@ fn shares_three_things()
     let reply = consult_calls_and_answers(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [5]);
+}
+
+/// Two wake one each before the first that was woken has its turn. If they woke the same, the other would wait without an end.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn wakes_another_with_each_call()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_wakes_two_that_wait(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 11, 12]);
+}
+
+/// Whoever comes late finds what `WakeOne` left, and nothing of `WakeAll`.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn keeps_a_notification_for_one_only()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_wakes_one_that_comes_late(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 2, 2, 2, 3, 4, 4, 4]);
+}
+
+/// The second gets one notification for two calls, and waits for another without an end.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn stores_no_second_notification()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_stores_one_for_two(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [2, 1, 2, 2, 2]);
+}
+
+/// The number arrives, and each hears if the other is over.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn sends_once_or_says_why_not()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_tells_once(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 5, 0]);
+}
+
+/// A second number doesn't take the place of the first, and doesn't come after it.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn refuses_a_second_item()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_tells_no_second_time(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 5]);
+}
+
+/// A notify and a oneshot in one scope.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn shares_a_notify_and_a_oneshot()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_wakes_and_tells(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 5]);
 }
 
 /// @req REQ-RT-007
