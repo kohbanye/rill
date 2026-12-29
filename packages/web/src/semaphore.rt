@@ -1,0 +1,225 @@
+//! A semaphore between the tasks of a scope, which lets a bounded number of them at something.
+
+use crate::between::{Between, Standing};
+use rill_spec::{Mark, Record};
+
+/// `size` permits, which the tasks of a scope acquire and release. A task that has to wait stands in a line, and permits go to its front only:
+/// a request for many isn't passed by a later one for few. So do tokio's `Semaphore` and Go's `x/sync/semaphore`.
+///
+/// The permits belong to the task of this scope that acquired them, until it gives them back or is over. In tokio they belong to a value, whose drop
+/// gives them back. No other task can release them, as it can in Go, and nobody can add any, as tokio's `add_permits` does. A task that is over leaves
+/// nothing behind.
+///
+/// Tasks that hold permits and acquire more can wait for each other. Then the scope is `Stuck`: the front of the line wants more than is free, and
+/// nobody else can go on. This can't happen if no task acquires while it holds some.
+///
+/// It bounds how many tasks are at something, and not how many there are: 1000 tasks of `all_with` that take turns with 2 permits hold up the server
+/// for 2 s. If their number comes from a request, bound it before.
+/// @req REQ-RT-007, REQ-RT-012
+#[derive(Drop)]
+pub struct Semaphore {
+    size: u32,
+    free: u32,
+    held: Vec<(usize, u32)>,
+    line: Vec<(usize, u32)>,
+    ghost adds_up: { free + specs.total held ≡ size },
+}
+
+#[derive(Drop)]
+pub enum Wish {
+    /// Waits in the line for this many permits, also for 0. The build refuses a policy that wishes for more than there are.
+    /// A task that goes on after a scope of its own was `Stuck` may hold permits that it never heard of: see `ReleaseAll`.
+    Acquire(u32),
+    /// Gives back this many. It is `Word::Refused` if the task holds fewer, and then it keeps them all.
+    Release(u32),
+    /// Gives back all that the task holds. What the parts of a scope of its own acquire counts as the task's, together with what it acquired itself.
+    /// If that scope is `Stuck`, a permit may have been granted that no part heard of. In tokio such a permit is dropped and so given back. Here
+    /// the task keeps it until it is over, unless it wishes this, or `Release` of as many as it knows to be too many.
+    ReleaseAll,
+}
+
+#[derive(Drop)]
+pub enum Word {
+    Done,
+    Refused,
+}
+
+impl Semaphore {
+    pub fn new(size: u32) -> Semaphore
+        ensures { (result.size ≡ size) × (result.free ≡ size) × (result.held ≡ []) × (result.line ≡ []) }
+    {
+        Semaphore { size, free: size, held: Vec::new(), line: Vec::new() }
+    }
+
+    fn held_by(&self, who: usize) -> u32
+        ensures { result ≡ specs.held_by self.now who }
+    {
+        match entry_of(&self.held, who) {
+            Some(at) => self.held[at].1,
+            None => 0,
+        }
+    }
+
+    fn give_all_back(&mut self, who: usize)
+        ensures { specs.Gives_all_back self.old who self.new × (self.new.line ≡ self.old.line) × (self.new.size ≡ self.old.size) }
+    {
+        if let Some(at) = entry_of(&self.held, who) {
+            self.free += self.held[at].1;
+            self.held[at] = (who, 0);
+        }
+    }
+
+    fn place(&mut self, who: usize, waits_for: Option<u32>)
+        ensures {
+            (self.new.line ≡ specs.line_with self.old.line who waits_for) × (self.new.free ≡ self.old.free) × (self.new.held ≡ self.old.held)
+              × (self.new.size ≡ self.old.size)
+        }
+    {
+        if stands_so(&self.line, who, &waits_for) {
+            return;
+        }
+        remove_all(&mut self.line, who);
+        if let Some(many) = waits_for {
+            self.line.push((who, many));
+        }
+    }
+}
+
+fn waits_for(size: u32, standing: &Standing<&Wish>) -> Option<u32>
+    ensures { result ≡ specs.waits_for size (specs.standing_in standing.now) }
+{
+    match standing {
+        Standing::Wishes(Wish::Acquire(many)) if *many <= size => Some(*many),
+        _ => None,
+    }
+}
+
+fn is_first(line: &Vec<(usize, u32)>, who: usize, many: u32) -> bool
+    ensures { result ≡ true ↔ ((rest : _) × (line.now ≡ (who, many) ∷ rest)) }
+{
+    match line.get(0) {
+        Some((first, wanted)) => *first == who && *wanted == many,
+        None => false,
+    }
+}
+
+fn stands_so(line: &Vec<(usize, u32)>, who: usize, waits_for: &Option<u32>) -> bool
+    ensures { result ≡ specs.stands_so (specs.places_in line.now who) waits_for.now }
+{
+    let mut place = None;
+    for (number, many) in line {
+        if *number == who {
+            if let Some(_) = place {
+                return false;
+            }
+            place = Some(*many);
+        }
+    }
+    place == *waits_for
+}
+
+fn remove_all(line: &mut Vec<(usize, u32)>, who: usize)
+    ensures { line.new ≡ specs.without_task who line.old }
+{
+    let mut at = 0;
+    while at < line.len() {
+        if line[at].0 == who {
+            line.remove(at);
+        } else {
+            at += 1;
+        }
+    }
+}
+
+fn hold(held: &mut Vec<(usize, u32)>, who: usize, many: u32)
+    ensures { held.new ≡ specs.with_held held.old who many }
+{
+    match entry_of(held, who) {
+        Some(at) => held[at] = (who, many),
+        None => held.push((who, many)),
+    }
+}
+
+fn entry_of(held: &Vec<(usize, u32)>, who: usize) -> Option<usize>
+    ensures { specs.Is_entry_of held.now who result }
+{
+    for at in 0..held.len() {
+        if held[at].0 == who {
+            return Some(at);
+        }
+    }
+    None
+}
+
+impl Record for Wish {
+    ghost read = { specs.permit_wish_in };
+    ghost holds = { specs.permit_wish_holds };
+
+    fn record(&self) -> Mark {
+        match self {
+            Wish::Acquire(many) => Mark::pair(true.record(), Mark::pair(true.record(), many.record())),
+            Wish::Release(many) => Mark::pair(true.record(), Mark::pair(false.record(), many.record())),
+            Wish::ReleaseAll => Mark::pair(false.record(), false.record()),
+        }
+    }
+}
+
+impl Record for Word {
+    ghost read = { specs.permit_word_in };
+    ghost holds = { λ _. ⊤ };
+
+    fn record(&self) -> Mark {
+        matches!(self, Word::Done).record()
+    }
+}
+
+impl Between for Semaphore {
+    type Wish = Wish;
+    type Word = Word;
+
+    ghost steps = { specs.semaphore_steps };
+    ghost blocks = { specs.semaphore_blocks };
+    ghost notes = { specs.semaphore_notes };
+    ghost knows = { specs.semaphore_knows };
+    ghost is_for = { specs.semaphore_is_for };
+    ghost lets = { specs.semaphore_lets };
+
+    fn grant(&mut self, who: usize, wish: Wish) -> Result<Word, Wish> {
+        match wish {
+            Wish::Acquire(many) => {
+                if many > self.size {
+                    return Ok(Word::Refused);
+                }
+                if !is_first(&self.line, who, many) || self.free < many {
+                    return Err(Wish::Acquire(many));
+                }
+                let held = self.held_by(who) + many;
+                self.line.remove(0);
+                self.free -= many;
+                hold(&mut self.held, who, held);
+                Ok(Word::Done)
+            }
+            Wish::Release(many) => {
+                let held = self.held_by(who);
+                if held < many {
+                    return Ok(Word::Refused);
+                }
+                hold(&mut self.held, who, held - many);
+                self.free += many;
+                Ok(Word::Done)
+            }
+            Wish::ReleaseAll => {
+                self.give_all_back(who);
+                Ok(Word::Done)
+            }
+        }
+    }
+
+    fn stands(&mut self, who: usize, standing: Standing<&Wish>) {
+        let waits_for = waits_for(self.size, &standing);
+        if let Standing::Over = standing {
+            self.give_all_back(who);
+        }
+        self.place(who, waits_for);
+    }
+}
