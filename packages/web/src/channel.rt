@@ -1,10 +1,19 @@
-//! A channel between two tasks, which holds a bounded number of items.
+//! A channel between the tasks of a scope, which holds a bounded number of items.
 
 use crate::between::Between;
 use rill_spec::{Mark, Record};
 use std::collections::VecDeque;
 
-/// Closed by either end, or once either task is over. What is in it can still be received then.
+/// What a task may do with a channel. In tokio these are the `Sender` and the `Receiver`, which are values and can be moved to another task. Here
+/// the channel keeps them for each task of the scope, from its start.
+#[derive(Clone, Copy, Drop)]
+pub struct Ends {
+    pub sends: bool,
+    pub receives: bool,
+}
+
+/// A task loses its ends when it wishes `Wish::Close`, and once it is over, at the latest before another task's wish is granted or left to wait. Once nobody can receive any more, an item that is sent comes back. Once
+/// nobody can send any more, `Wish::Receive` gets what is still in the channel and then `Word::Closed`, and so it does for a task that closed. While another task can still receive, `Word::Closed` isn't final for a task that closed: it can take what is sent later.
 ///
 /// A wish is taken back if the future of `ask` is dropped in the poll that made it. If it is dropped unpolled in the poll that brings the
 /// answer, the wish was granted, and an item received that way is lost. In tokio, dropping `recv` never loses one.
@@ -13,15 +22,66 @@ use std::collections::VecDeque;
 pub struct Channel<I: Drop> {
     items: VecDeque<I>,
     room: usize,
-    is_closed: bool,
+    ends: Vec<Ends>,
 }
 
 impl<I: Drop> Channel<I> {
+    /// The first task sends, and the second receives.
     pub fn new(room: usize) -> Channel<I>
         requires { 0 < room }
-        ensures { (result.items ≡ []) × (result.room ≡ room) × (result.is_closed ≡ false) }
+        ensures { (result.items ≡ []) × (result.room ≡ room) × (result.ends ≡ [ specs.sends_only, specs.receives_only ]) }
     {
-        Channel { items: VecDeque::new(), room, is_closed: false }
+        let mut ends = Vec::new();
+        ends.push(Ends { sends: true, receives: false });
+        ends.push(Ends { sends: false, receives: true });
+        Channel { items: VecDeque::new(), room, ends }
+    }
+
+    /// Each task has the ends at its place, and none if there are none. A scope refuses more ends than it has tasks.
+    pub fn with_ends(room: usize, ends: Vec<Ends>) -> Channel<I>
+        requires { 0 < room }
+        ensures { (result.items ≡ []) × (result.room ≡ room) × (result.ends ≡ ends) }
+    {
+        Channel { items: VecDeque::new(), room, ends }
+    }
+
+    fn ends_of(&self, who: usize) -> Ends
+        ensures { result ≡ specs.ends_at self.now.ends who }
+    {
+        match self.ends.get(who) {
+            Some(ends) => *ends,
+            None => Ends { sends: false, receives: false },
+        }
+    }
+
+    fn someone_sends(&self) -> bool
+        ensures { result ≡ specs.someone_sends self.now.ends }
+    {
+        for ends in &self.ends {
+            if ends.sends {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn someone_receives(&self) -> bool
+        ensures { result ≡ specs.someone_receives self.now.ends }
+    {
+        for ends in &self.ends {
+            if ends.receives {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn close(&mut self, who: usize)
+        ensures { specs.closes self.old who self.new }
+    {
+        if let Some(ends) = self.ends.get_mut(who) {
+            *ends = Ends { sends: false, receives: false };
+        }
     }
 }
 
@@ -74,12 +134,14 @@ impl<I: Record + Drop> Between for Channel<I> {
     ghost steps = { specs.channel_steps };
     ghost blocks = { specs.channel_blocks };
     ghost leaves = { specs.closes };
-    ghost knows = { λ channel. channel.is_closed ≡ true };
+    ghost knows = { specs.channel_knows };
+    ghost is_for = { specs.channel_is_for };
+    ghost lets = { specs.channel_lets };
 
-    fn grant(&mut self, wish: Wish<I>) -> Result<Word<I>, Wish<I>> {
+    fn grant(&mut self, who: usize, wish: Wish<I>) -> Result<Word<I>, Wish<I>> {
         match wish {
             Wish::Send(item) => {
-                if self.is_closed {
+                if !self.ends_of(who).sends || !self.someone_receives() {
                     Ok(Word::Back(item))
                 } else if self.items.len() < self.room {
                     self.items.push_back(item);
@@ -91,20 +153,20 @@ impl<I: Record + Drop> Between for Channel<I> {
             Wish::Receive => {
                 if let Some(item) = self.items.pop_front() {
                     Ok(Word::Item(item))
-                } else if self.is_closed {
+                } else if !self.ends_of(who).receives || !self.someone_sends() {
                     Ok(Word::Closed)
                 } else {
                     Err(Wish::Receive)
                 }
             }
             Wish::Close => {
-                self.is_closed = true;
+                self.close(who);
                 Ok(Word::Done)
             }
         }
     }
 
-    fn leave(&mut self) {
-        self.is_closed = true;
+    fn leave(&mut self, who: usize) {
+        self.close(who);
     }
 }

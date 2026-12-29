@@ -10,7 +10,7 @@ use rill_server::{Config, Link, Question, Told, run_asking};
 use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
 use rill_web::between::{beside_with, no_wish};
-use rill_web::channel::{Channel, Wish, Word as Said};
+use rill_web::channel::{Channel, Ends, Wish, Word as Said};
 use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
 
@@ -532,7 +532,7 @@ impl Policy for Produces {
     type Told = Result<Told, Said<u32>>;
     type Output = u32;
 
-    ghost asks = { specs.asks_commit_or_wish };
+    ghost asks = { specs.asks_commit_or specs.Is_to_send };
 }
 
 pub async fn produces(start: Start<Produces>) -> Replied<Produces>
@@ -553,7 +553,7 @@ pub async fn produces(start: Start<Produces>) -> Replied<Produces>
 
 #[partial]
 fn give_up_wish(talk: &mut Talk<Produces>, wish: Wish<u32>)
-    requires { talk.old.0.1 ≡ None }
+    requires { (talk.old.0.1 ≡ None) × specs.Is_to_send wish }
 {
     let _ = poll_once(talk.ask(Err(wish)));
 }
@@ -584,7 +584,7 @@ impl Policy for Consumes {
     type Told = Result<Told, Said<u32>>;
     type Output = Vec<u32>;
 
-    ghost asks = { specs.asks_commit_or_wish };
+    ghost asks = { specs.asks_commit_or specs.Is_to_receive };
 }
 
 #[partial]
@@ -606,7 +606,7 @@ pub async fn consumes(start: Start<Consumes>) -> Replied<Consumes>
     talk.reply(items)
 }
 
-/// Sends to itself and receives it, as often as its input says, and commits with 9 as the limit then.
+/// Sends to itself and receives it, as often as its input says, and commits with 9 as the limit then. Gives how often it got back what it sent.
 #[derive(Drop)]
 pub struct Mutters;
 
@@ -614,21 +614,62 @@ impl Policy for Mutters {
     type Input = u32;
     type Question = Result<Question, Wish<u32>>;
     type Told = Result<Told, Said<u32>>;
-    type Output = ();
+    type Output = u32;
 
-    ghost asks = { specs.asks_commit_or_wish };
+    ghost asks = { specs.asks_commit_or (λ _. ⊤) };
 }
 
 pub async fn mutters(start: Start<Mutters>) -> Replied<Mutters>
     canceled { ⊤ }
 {
     let (times, mut talk) = start.begin();
+    let mut same = 0;
     for time in 0..times {
-        let _ = talk.ask(Err(Wish::Send(time))).await;
-        let _ = talk.ask(Err(Wish::Receive)).await;
+        let sent = talk.ask(Err(Wish::Send(time))).await;
+        let received = talk.ask(Err(Wish::Receive)).await;
+        if matches!(sent, Err(Said::Done)) && matches!(received, Err(Said::Item(item)) if item == time) && same < 1000 {
+            same += 1;
+        }
     }
     let _ = talk.ask(Ok(commit_of(9))).await;
-    talk.reply(())
+    talk.reply(same)
+}
+
+/// Closes and sends its input then. Gives how often that came back.
+pub async fn closes(start: Start<Mutters>) -> Replied<Mutters>
+    canceled { ⊤ }
+{
+    let (number, mut talk) = start.begin();
+    let _ = talk.ask(Err(Wish::Close)).await;
+    let said = talk.ask(Err(Wish::Send(number))).await;
+    talk.reply(if matches!(said, Err(Said::Back(back)) if back == number) { 1 } else { 0 })
+}
+
+fn only_sends() -> Ends
+    ensures { result ≡ specs.sends_only }
+{
+    Ends { sends: true, receives: false }
+}
+
+fn only_receives() -> Ends
+    ensures { result ≡ specs.receives_only }
+{
+    Ends { sends: false, receives: true }
+}
+
+fn sends_and_receives() -> Ends
+    ensures { (result.sends ≡ true) × (result.receives ≡ true) }
+{
+    Ends { sends: true, receives: true }
+}
+
+fn both(first: Ends, second: Ends) -> Vec<Ends>
+    ensures { result ≡ [ first, second ] }
+{
+    let mut ends = Vec::new();
+    ends.push(first);
+    ends.push(second);
+    ends
 }
 
 fn first_three() -> Vec<u32> {
@@ -679,7 +720,8 @@ pub async fn sends_too_late(start: Start<Several>) -> Replied<Several>
     let given = beside_with(&mut talk, Channel::new(1), first, second).await;
     let first = task(part(|start| consumes(start)), 0);
     let second = task(part(|start| produces(start)), first_three());
-    let other = beside_with(&mut talk, Channel::new(1), first, second).await;
+    let channel = Channel::with_ends(1, both(only_receives(), only_sends()));
+    let other = beside_with(&mut talk, channel, first, second).await;
     talk.reply(yes_or_no(matches!(given, Ok((0, _))) && matches!(other, Ok((_, 0)))))
 }
 
@@ -696,6 +738,7 @@ pub async fn gives_up_a_wish(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(matches!(given, Ok((1, items)) if items.as_slice() == [7])))
 }
 
+/// Either could send, and both only receive.
 /// @req REQ-RT-007
 #[partial]
 pub async fn waits_for_each_other(start: Start<Several>) -> Replied<Several>
@@ -704,7 +747,8 @@ pub async fn waits_for_each_other(start: Start<Several>) -> Replied<Several>
     let ((), mut talk) = start.begin();
     let first = task(part(|start| consumes(start)), 9);
     let second = task(part(|start| consumes(start)), 9);
-    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
+    let channel = Channel::with_ends(1, both(sends_and_receives(), sends_and_receives()));
+    let given = beside_with(&mut talk, channel, first, second).await;
     talk.reply(yes_or_no(given.is_err()))
 }
 
@@ -728,8 +772,23 @@ pub async fn asks_beside_one_that_mutters(start: Start<Several>) -> Replied<Seve
     let ((), mut talk) = start.begin();
     let first = task(part(|start| mutters(start)), 20);
     let second = task(part(|start| no_wish(start)), task(part(|start| commits_twice(start)), 7));
-    let given = beside_with(&mut talk, Channel::new(1), first, second).await;
-    talk.reply(yes_or_no(given.is_ok()))
+    let channel = Channel::with_ends(1, both(sends_and_receives(), only_receives()));
+    let given = beside_with(&mut talk, channel, first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((20, 7)))))
+}
+
+/// The first goes on with its own ends after the second closed.
+/// @req REQ-RT-007
+#[partial]
+pub async fn beside_one_that_closes(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| mutters(start)), 20);
+    let second = task(part(|start| closes(start)), 5);
+    let channel = Channel::with_ends(1, both(sends_and_receives(), sends_and_receives()));
+    let given = beside_with(&mut talk, channel, first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((20, 1)))))
 }
 
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
@@ -850,6 +909,14 @@ pub fn consult_asks_beside_one_that_mutters(database: &mut Database) -> Option<R
     panics_only_if { ⊤ }
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| asks_beside_one_that_mutters(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_beside_one_that_closes(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| beside_one_that_closes(start))), End));
     consult(&router, &mut (), &request(), database, 12)
 }
 
@@ -1128,6 +1195,18 @@ fn asks_beside_one_that_mutters_as_told()
     let reply = consult_asks_beside_one_that_mutters(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [7, 7, 9]);
+}
+
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn beside_one_that_closes_as_told()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_beside_one_that_closes(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [9]);
 }
 
 /// @req REQ-RT-011
