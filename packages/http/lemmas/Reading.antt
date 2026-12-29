@@ -1,0 +1,73 @@
+-- @req REQ-HTTP-010
+-- What a client gets of content that the server writes in pieces, if it reads as this server reads the body of a request.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.List use append-nil
+from std.Path use ap, sym, ◌∙◌
+from Rattle.rill_http.specs.BodyFraming use Framing, chunked, is_http10, with_length
+from Rattle.rill_http.specs.Connection use BodyLimits, body_read, body_waits, read_body
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Lemmas.Chunks use cut-off-waits, reads-back
+from Rattle.rill_http.specs.Lemmas.Grows use length_append
+from Rattle.rill_http.specs.Pieces use Length, by_length, cut_for, fits_whole, in_chunks, is_short, known, unknown, written_end, written_pieces
+from Rattle.rill_http.specs.Response use joined
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- How a client that has read the head finds the end of the content (RFC 9112 §6.3), if not by the end of the connection.
+abbrev pub framing_for : RequestHead → Length → Option Framing
+framing_for _ (known size) = Some (with_length size)
+framing_for request unknown = cond (is_http10 request) None (Some chunked)
+
+joined-as-it-is : (pieces : List Bytes) → written_pieces by_length pieces ≡ joined pieces
+joined-as-it-is [] = refl
+joined-as-it-is (piece ∷ rest) = ap (λ later. piece ++ later) (joined-as-it-is rest)
+
+take-all : (bytes more : Bytes) → take (length bytes) (bytes ++ more) ≡ bytes
+take-all [] _ = refl
+take-all (byte ∷ rest) more = ap (λ later. byte ∷ later) (take-all rest more)
+
+-- The client is ready to take as much.
+pub record Takes_all (limits : BodyLimits) (request : RequestHead) (stated : Length) (pieces : List Bytes) : Type 0 where
+  pub size : leb (length (joined pieces)) limits.max_body ≡ true
+  pub stated_size : elim stated [ known size ↦ leb size limits.max_body | unknown ↦ true ] ≡ true
+  pub written : leb (length (written_pieces (cut_for request stated) pieces ++ written_end (cut_for request stated))) limits.max_chunked ≡ true
+
+-- Content that is whole is read whole, whatever follows on the connection.
+pub whole-is-read : (limits : BodyLimits) (request : RequestHead) (stated : Length) (pieces : List Bytes) (more : Bytes) (framing : Framing) → framing_for request stated ≡ Some framing
+  → Takes_all limits request stated pieces → fits_whole stated pieces ≡ true
+  → read_body limits framing (written_pieces (cut_for request stated) pieces ++ written_end (cut_for request stated) ++ more)
+    ≡ body_read (joined pieces) (length (written_pieces (cut_for request stated) pieces ++ written_end (cut_for request stated)))
+whole-is-read limits request (known size) pieces more framing framed takes whole =
+  let all : length (joined pieces) ≡ size = grind whole in
+  let content : written_pieces by_length pieces ++ [] ≡ joined pieces = append-nil (written_pieces by_length pieces) ∙ joined-as-it-is pieces in
+  let is : with_length size ≡ framing = cc framed in
+  let longer = length_append (joined pieces) more in
+  let bound : size ≤ length (joined pieces ++ more) = omega only (all, longer) in
+  let enough : leb size (length (joined pieces ++ more)) ≡ true = grind bound in
+  let taken : take size (joined pieces ++ more) ≡ joined pieces = ap (λ count. take count (joined pieces ++ more)) (sym all) ∙ take-all (joined pieces) more in
+  rw (sym is, content, takes.stated_size, enough, taken, all) refl
+whole-is-read limits request unknown pieces more framing framed takes _ = by (is_http10 request) refl
+  where
+    by : (is_old : Bool) → is_http10 request ≡ is_old
+      → read_body limits framing (written_pieces (cut_for request unknown) pieces ++ written_end (cut_for request unknown) ++ more)
+        ≡ body_read (joined pieces) (length (written_pieces (cut_for request unknown) pieces ++ written_end (cut_for request unknown)))
+    by true old = absurd (cc (rw old at framed))
+    by false new =
+      let is : chunked ≡ framing = cc (rw new at framed) in
+      let read = reads-back limits.max_body limits.max_chunked pieces more (grind (rw new at takes.written)) (grind takes.size) in
+      rw (sym is, new, read) refl
+
+-- As long as something is missing, a client waits for more. So if the connection ends there, it knows that the content is not whole (RFC 9112 §8).
+pub short-content-waits : (limits : BodyLimits) (request : RequestHead) (stated : Length) (pieces : List Bytes) (framing : Framing) → framing_for request stated ≡ Some framing
+  → Takes_all limits request stated pieces → is_short stated pieces ≡ true → read_body limits framing (written_pieces (cut_for request stated) pieces) ≡ body_waits
+short-content-waits limits request (known size) pieces framing framed takes short =
+  let is : with_length size ≡ framing = cc framed in
+  let few : leb size (length (joined pieces)) ≡ false = grind short in
+  rw (sym is, joined-as-it-is pieces, takes.stated_size, few) refl
+short-content-waits limits request unknown pieces framing framed takes _ = by (is_http10 request) refl
+  where
+    by : (is_old : Bool) → is_http10 request ≡ is_old → read_body limits framing (written_pieces (cut_for request unknown) pieces) ≡ body_waits
+    by true old = absurd (cc (rw old at framed))
+    by false new =
+      let is : chunked ≡ framing = cc (rw new at framed) in
+      let waits = cut-off-waits limits.max_body limits.max_chunked pieces (written_pieces in_chunks pieces) 48 [ 13, 10, 13, 10 ] (grind (rw new at takes.written)) (grind takes.size) refl in
+      rw (sym is, new, waits) refl
