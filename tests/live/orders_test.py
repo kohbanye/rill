@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
 
-@req REQ-DB-001, REQ-DB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-021
+@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021
 """
 
 import contextlib
@@ -43,12 +43,12 @@ def order(item, *keys, token=b"a"):
 
 
 def post(body, *keys, token=b"a"):
-    head = b"POST /orders HTTP/1.1\r\n"
+    head = b"POST /orders HTTP/1.1\r\nHost: a\r\n"
     if token:
         head += b"Authorization: Bearer " + token + b"\r\n"
     for key in keys:
         head += b"Idempotency-Key: " + key + b"\r\n"
-    return head + b"Host: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+    return head + b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
 
 
 class OrdersTest(unittest.TestCase):
@@ -124,6 +124,8 @@ class OrdersTest(unittest.TestCase):
         with self.serving() as server, server.connect() as connection:
             one = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
             other = self.assert_made(connection.ask(order("tea", b'"k1"', token=b"b")), "tea")
+            for number, token in ((one, b"a"), (other, b"b")):
+                self.assertEqual(self.assert_made(connection.ask(order("tea", b'"k1"', token=token)), "tea"), number)
         self.assert_kept((one, "Aiko", "tea"), (other, "Ben", "tea"))
 
     def test_refuses_a_key_for_another_item(self):
@@ -141,14 +143,26 @@ class OrdersTest(unittest.TestCase):
             self.assertEqual(connection.ask(order("tea", b'"k1"', token=b"c")), UNKNOWN)
         self.assert_kept()
 
+    def test_takes_the_key_of_a_client_from_the_only_such_field(self):
+        body = b'{"item": "tea"}'
+        fields = (b"Host: a", b'Idempotency-Key: "k1"', b"Content-Type: application/json", b"Content-Length: %d" % len(body))
+        key = b"Authorization: Bearer a"
+
+        def sent(*lines):
+            return b"\r\n".join((b"POST /orders HTTP/1.1", *lines, b"", body))
+
+        with self.serving() as server, server.connect() as connection:
+            for lines in ((key, *fields, key), (*fields, key, b"authorization: Bearer b"), fields):
+                self.assertEqual(connection.ask(sent(*lines)), UNKNOWN)
+            self.assert_kept()
+            number = self.assert_made(connection.ask(sent(*fields, key)), "tea")
+            self.assertEqual(self.assert_made(connection.ask(sent(key, *fields)), "tea"), number)
+        self.assert_kept((number, "Aiko", "tea"))
+
     def test_says_that_a_refusal_is_a_problem(self):
         with self.serving() as server, contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.port, timeout=PATIENCE)) as client:
-            body = json.dumps({"item": "tea"}).encode()
-            client.putrequest("POST", "/orders", skip_host=True, skip_accept_encoding=True)
-            fields = (("Authorization", "Bearer a"), ("Host", "a"), ("Idempotency-Key", '""'), ("Content-Type", "application/json"), ("Content-Length", len(body)))
-            for name, value in fields:
-                client.putheader(name, value)
-            client.endheaders(body)
+            fields = {"Idempotency-Key": '""', "Content-Type": "application/json", "Authorization": "Bearer a"}
+            client.request("POST", "/orders", json.dumps({"item": "tea"}), fields)
             response = client.getresponse()
             self.assertEqual(response.status, 400)
             self.assertEqual(response.headers.get_all("Content-Type"), ["application/problem+json"])
