@@ -228,7 +228,8 @@ class CleansUp(unittest.TestCase):
 
 
 class Server:
-    def __init__(self, program=SERVER, port=None, **settings):
+    def __init__(self, program=SERVER, port=None, errors=None, prepare=None, **settings):
+        self.errors, self.prepare = errors, prepare
         self.program = program
         self.wanted_port = port
         self.environment = {name: value for name, value in os.environ.items() if not name.startswith("RILL_")}
@@ -245,7 +246,8 @@ class Server:
         else:
             with socket.create_server(("127.0.0.1", 0)) as probe:
                 self.port = probe.getsockname()[1]
-        self.process = subprocess.Popen([self.program], env=dict(self.environment, RILL_PORT=str(self.port)), stdin=subprocess.DEVNULL)
+        environment = dict(self.environment, RILL_PORT=str(self.port))
+        self.process = subprocess.Popen([self.program], env=environment, stdin=subprocess.DEVNULL, stderr=self.errors, preexec_fn=self.prepare)
         deadline = time.monotonic() + PATIENCE
         try:
             while self.is_running() and time.monotonic() < deadline:

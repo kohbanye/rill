@@ -148,14 +148,14 @@ The server has one thread, so it asks with `poll` whether standard error has roo
 
 The journal of systemd, as in the unit above, and a pipe that only the server writes to are neither. If standard error is a file and the process has a limit for the size of files (`LimitFSIZE`), reaching it ends the process.
 
-With the lines on, the server's first call is `fcntl` with `F_DUPFD_CLOEXEC`: it gets a number of its own for standard error, from 3 on, and closes it in the end. So nothing that the program does with descriptor 2 later can send the lines to somebody else, and if descriptor 2 is closed at the start, the server writes no lines, and serves.
+With the lines on, the server's first call is `fcntl` with `F_DUPFD_CLOEXEC`: it gets a number of its own for standard error, from 3 on, and closes it in the end. So nothing that the program does with descriptor 2 later can send the lines to somebody else, and closing descriptor 2 at the start leads them nowhere else either. If the call fails, because descriptor 2 is closed or the process has no descriptor left, the server serves without lines, and nothing says so. So if you turned the lines on and the one for `listening` is missing, look at where standard error leads.
 
 ## Stopping
 
 When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. An application that `rill new` made has 20 as well, as `STOP_SECONDS` in its `src/main.rt`, until it reads its settings from the environment. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
 
-- Whatever runs the server has to give it longer than `RILL_STOP_SECONDS` before it kills it: `TimeoutStopSec` of systemd, or `terminationGracePeriodSeconds` of Kubernetes, which is 30 by default.
-- With `RILL_LOG=events` it may take up to a second more to write its last lines.
+- Whatever runs the server has to give it longer than `RILL_STOP_SECONDS` before it kills it, and with `RILL_LOG=events` longer than a second more: `TimeoutStopSec` of systemd, or `terminationGracePeriodSeconds` of Kubernetes, which is 30 by default.
+- That second is for the last lines, if whoever reads them is slow. It begins once all connections are closed, so no client waits for it.
 - A second SIGTERM or SIGINT ends it at once, as if the time were up. Two of the same kind that come before the server has read the first count as one, since Linux doesn't queue them (signal(7)). uvicorn does that only for a second SIGINT, so take care that nothing sends SIGTERM twice.
 - SIGTERM lets requests finish, as with uvicorn. nginx uses SIGQUIT for that, and stops at once on SIGTERM.
 - Go's `Shutdown`, uvicorn and nginx have no limit until one is set. Rill has one from the start.
