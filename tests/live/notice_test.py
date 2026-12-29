@@ -31,15 +31,16 @@ JSON = {"Content-Type": "application/json"}
 NOT_SENT = 'Bearer realm="notice"'
 NOT_VALID = 'Bearer realm="notice", error="invalid_token"'
 SENT_NOTICE = {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+OTHERS = {"responses": {"default": {}}}
 DOCUMENT = {
     "openapi": "3.2.0",
     "info": {"title": "Notice", "version": "1"},
     "paths": {
         "/notice": {
-            "get": {},
-            "put": {"requestBody": {"content": {"application/json": {"schema": SENT_NOTICE}}, "required": True}},
+            "get": OTHERS,
+            "put": {"requestBody": {"content": {"application/json": {"schema": SENT_NOTICE}}, "required": True}, **OTHERS},
         },
-        "/openapi.json": {"get": {}},
+        "/openapi.json": {"get": OTHERS},
     },
 }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Checks that the code in docs/handlers.md is that of templates/service, and that its wrong version and the refusal shown for
-it are those that wrong_versions.py checks.
+"""Checks that the code in docs/handlers.md is that of templates/service or tests/replies, and that its wrong version and
+the refusal shown for it are those that wrong_versions.py checks.
 
 @req REQ-DX-002
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 from wrong_versions import read_refusals
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ROOT / "templates" / "service"
+PROGRAMS = [ROOT / "templates" / "service", ROOT / "tests" / "replies"]
 SOURCE = "templates/service/src/main.rt"
 BLOCK = re.compile(r"^```(\w+)\n(.*?)^```$", re.M | re.S)
 FENCE = re.compile(r"^[ \t>]*(?:`{3}|~{3}).*$", re.M)
@@ -42,9 +42,9 @@ class GuideTest(unittest.TestCase):
     def test_each_kind_of_block_is_checked(self):
         self.assertEqual(set(self.blocks), {"sh", "rattle", "antt", "diff", "text"})
 
-    def test_code_is_that_of_the_template(self):
+    def test_code_is_that_of_a_program(self):
         for language, pattern in (("rattle", "*.rt"), ("antt", "*.antt")):
-            sources = [path.read_text(encoding="utf-8") for path in TEMPLATE.rglob(pattern)]
+            sources = [path.read_text(encoding="utf-8") for program in PROGRAMS for path in program.rglob(pattern)]
             for block in self.blocks[language]:
                 self.assertTrue(any(block in source for source in sources), block)
 

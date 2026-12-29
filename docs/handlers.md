@@ -121,7 +121,7 @@ None of these refusals has content. A layer around the router gives them some, s
 The table in the specification has what the routes in `main` say, in the same order:
 
 ```rattle
-    let routes = Route::post(b"/prices", With(Price), End);
+    let routes = Route::post(b"/prices", Named(With(Price)), End);
 ```
 
 ```antt
@@ -142,7 +142,7 @@ main-serve_with-always known = own_steps λ _ held. rw (known.with_log-config.en
 
 `post-routes` is the call of `Route::post` whose result is `routes`. A further route takes three changes. To answer `POST /quotes` like `/prices`, for example:
 
-- In `main`, add `let routes = Route::post(b"/quotes", With(Price), End);` before the line for `/prices`, and in that line write `routes` for `End`.
+- In `main`, add `let routes = Route::post(b"/quotes", Named(With(Price)), End);` before the line for `/prices`, and in that line write `routes` for `End`.
 - In `table`, add a second entry after the one for `/prices`, with a path of its own. A route that `main` adds earlier comes later in the table.
 - In both proofs, write `known.post-routes-2.ensures.value, known.post-routes.ensures.value` where there was only the second. The later call has the number, and comes first.
 
@@ -219,11 +219,56 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | A router with many routes, and its proof | `tests/routes` |
 | A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
+| The replies of a handler in the OpenAPI document | `Named(With(Price))` in `templates/service`, and rill-web in [architecture.md](architecture.md#rill-web) |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
 
 A handler that takes `State` should say in its contract what it does with the value, if it matters that two routes might get each other's: the router's table shows the value only as far as the contract does.
 
 Routes that share one access control go into a group: `Behind::new(access, Secured::put(path, Handler, End), others)`. A protected handler outside a group still needs a `Guard` of its own. The build refuses it on a `Route` without one, and refuses a handler in a group that isn't protected.
+
+`Router::openapi` describes what a handler reads without more. Its replies are described only for a handler in a `Named`, as `Named(With(Price))`. The output's type has to name them: `Json` and `Vec<u8>` do so already, a `Result` does if its failure has `NamesStatuses`, and a type with an `IntoReply` of its own needs a `NamesReplies`. The build refuses a list that leaves out a status which the failure can have. If it refuses a `Named` because the failure has no `NamesStatuses`, write that implementation, as `templates/service/src/main.rt` does for `Refused`.
+
+An output that is a `Status` can't be named, since it can be any status that `Status` has. Give the handler an output type of its own instead, such as this one from `tests/replies` for a reply that is always 204, and `Result<Done, Refused>` if it can also refuse. If there are two statuses, make it an enum and name both:
+
+```rattle
+#[derive(Drop)]
+struct Done;
+
+impl IntoReply for Done {
+    ghost reply_of = { λ _. specs.status_reply 204 };
+    ghost exists = { λ _. ⊤ };
+    ghost ready = { ⊤ };
+
+    fn into_reply(self) -> Reply {
+        Status::no_content().into_reply()
+    }
+}
+
+impl NamesReplies for Done {
+    ghost names = { [ specs.named 204 None ] };
+
+    #[partial]
+    fn named_replies() -> Vec<NamedReply> {
+        vec![NamedReply { status: 204, media_type: None }]
+    }
+}
+```
+
+Its specification needs `named` and `status_reply`:
+
+```antt
+pub from Rattle.rill_web.specs use named, status_reply
+```
+
+If a status is named both with a media type and without one, as when a `Result` has a 400 with a body of its own and a failure with 400, its content can be any, and the document names none for it.
+
+The names are about the handler's output. Other replies of the route come under their status if it is named, and else under `default`: an argument that can't be read, an access control that refuses, or a layer that replaces the reply. For a handler in `Asking`:
+
+- If the database can't be reached, the handler is told so and replies with an output, so the status that it gives then is among the names, such as the 503 of `Refused` in `tests/letters_server`.
+- If an `async fn` ends without a reply, or waits while it has no open question that an answer could come to, the reply is a 500. With an open question it waits for the database, whose time limit is for silence and not for a whole answer (see rill-server in [architecture.md](architecture.md#rill-server)). `Async` has a `Result` with `Stuck` as its output, so the 500 is named too.
+- If the client has left, or the server's time to stop is up, nobody gets a reply, and the document says nothing of it.
+
+A reply to HEAD has no content, but its `Content-Type` is that of the output, so the operation of a route for HEAD names the media type too.
 
 The token of `Authorization: Bearer` is not an argument of a handler, as `TypedHeader<Authorization<Bearer>>` is in axum. The `Access` takes it in `authenticate`, with `Bearer::of(head)`. Without credentials the answer has to be 401 with a challenge, and only the access control gives one. An argument of type `Header<T>` that can't be read gives 400. The token is only what the client says, and may hold any bytes that a field may: compare it with one that you know, in a time that doesn't tell how much of it is right, as `examples/notice` does.
 
