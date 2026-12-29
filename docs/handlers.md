@@ -150,6 +150,26 @@ A handler of another form needs a contract of its own beside `prices`. For `GET 
 
 If the names differ, take the proof out for a moment: the error then lists all that is known.
 
+### Many routes
+
+- **Where to build the router:** in `main` or another `#[partial]` function, with one `let routes = …` for each route, as above. Twenty routes with twelve layers around the router build that way without a proof.
+- **From about 26 routes on**, the build no longer finds out by itself that no two routes conflict, though it is true. It says so with the goal `new-requires` of the function that calls `Router::new`:
+
+  ```text
+  error: `main` has goals that its tactic doesn't prove
+      goal new-requires, line 63 : ⟦specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true⟧ where routes = get-routes-26.result
+  ```
+
+  Then prove it in `proofs/Lib.antt` with the facts of all routes, the last call first. `tests/routes` does so for forty:
+
+  ```antt
+  main-new-requires known = rw (known.get-routes-26.ensures.value, …, known.get-routes-2.ensures.value, known.get-routes.ensures.value) refl
+  ```
+
+- **The build takes longer** the more routes a function adds, with or without that proof. A trial with `dev` took 20 seconds of processor time for 30 routes, 46 for 40 and 166 for 60. One of 100 routes was stopped after 400 seconds.
+- **In a `#[total]` function**, three routes to a handler with an error type of its own build. With four, goals such as `drop-value-ends` stay open. Build the router in a `#[partial]` function instead. The handlers are total all the same.
+- **Don't write the type of the router in a signature**, such as `Route<(), With<Price>, Route<…>>`. With eight routes such a function doesn't build, not even a `#[partial]` one.
+
 ## 6. A wrong version
 
 Refuse an order whose total is just at the limit, which the rule allows:
@@ -197,6 +217,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | An `async fn` handler behind an access control | `tests/letters_server` |
 | A request that a client may send again, with `Idempotency-Key` | `tests/orders_server` |
 | Settings from the environment | `examples/configured` |
+| A router with many routes, and its proof | `tests/routes` |
 | A query of your own, such as a join | `tests/queries`, and rill-db in [architecture.md](architecture.md#rill-db) |
 | The order of the steps, and which example to copy for which handler | [`.claude/skills/rill-handler/SKILL.md`](../.claude/skills/rill-handler/SKILL.md), for people as well as for AI |
 | Routes for some principals only, CORS and metrics | `examples/notice`, and rill-web in [architecture.md](architecture.md#rill-web) |
