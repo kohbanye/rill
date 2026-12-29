@@ -153,19 +153,9 @@ If the names differ, take the proof out for a moment: the error then lists all t
 ### Many routes
 
 - **Where to build the router:** in `main` or another `#[partial]` function, with one `let routes = …` for each route, as above. Twenty routes with twelve layers around the router build that way without a proof.
-- **From about 26 routes on**, the build no longer finds out by itself that no two routes conflict, though it is true. It says so with the goal `new-requires` of the function that calls `Router::new`:
-
-  ```text
-  error: `main` has goals that its tactic doesn't prove
-      goal new-requires, line 63 : ⟦specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true⟧ where routes = get-routes-26.result
-  ```
-
-  Then prove it in `proofs/Lib.antt` with the facts of all routes, the last call first. `tests/routes` does so for forty:
-
-  ```antt
-  main-new-requires known = rw (known.get-routes-26.ensures.value, …, known.get-routes-2.ensures.value, known.get-routes.ensures.value) refl
-  ```
-
+- **An open goal `new-requires`** of the function that calls `Router::new`, which ends with `specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true`, means one of two things, if no call of `Route` has an open goal for its path:
+  - **Two routes conflict**, and the build is right to refuse them. They have the same pattern and method, or their patterns differ and one path fits both, whatever their methods are: `/users/me` and `/users/{id}` conflict. Look for this first, and change a path. No proof helps.
+  - **There are about 26 routes or more**, and the build no longer finds out by itself that none conflict. Prove it with the facts of all routes, the last call first, as [`tests/routes/proofs/Lib.antt`](../tests/routes/proofs/Lib.antt) does for forty. In `main`, that is `main-new-requires known = rw (known.get-routes-26.ensures.value, …, known.get-routes.ensures.value) refl`, with `main-new-requires-goal` as its type. If this ends in `false ≡ true`, two routes do conflict.
 - **The build takes longer** the more routes a function adds, with or without that proof. A trial with `dev` took 20 seconds of processor time for 30 routes, 46 for 40 and 166 for 60. One of 100 routes was stopped after 400 seconds.
 - **In a `#[total]` function**, three routes to a handler with an error type of its own build. With four, goals such as `drop-value-ends` stay open. Build the router in a `#[partial]` function instead. The handlers are total all the same.
 - **Don't write the type of the router in a signature**, such as `Route<(), With<Price>, Route<…>>`. With eight routes such a function doesn't build, not even a `#[partial]` one.
