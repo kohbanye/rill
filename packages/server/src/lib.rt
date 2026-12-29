@@ -88,6 +88,9 @@ const DATES_END: u128 = 253402300800;
 ///   clock after it has ended its own, at least 1 and less than 2^31. Until then the server reads what still comes and
 ///   throws it away, since the client could lose the last response otherwise. What the client sends gives it no more
 ///   time, and `max_wait` no longer counts. The connection keeps its place meanwhile.
+/// - `line_time` is how many seconds a request waits in line for a connection to the database, from the server's first look at the clock after it
+///   got in line, at least 1 and less than 2^31. Then its handler is told `AskFailure::NoneFree`. The time in which the database has to answer
+///   a question comes after that and counts apart.
 /// - `places` is how many connections the server can hold, at least 6 and at most 2^20. A connection takes the place that
 ///   its descriptor numbers, so other descriptors of the program take places as well. The server closes a connection at
 ///   once if there is no place for it. Keep it below the limit on descriptors (`ulimit -n`), so that there are some left.
@@ -105,6 +108,7 @@ pub struct Config {
     pub head_time: u32,
     pub body_time: u32,
     pub linger_time: u32,
+    pub line_time: u32,
     pub places: u32,
     pub reuse_port: bool,
     pub database: Option<[u8; 16]>,
@@ -114,8 +118,8 @@ pub struct Config {
 impl Model for Config {
     ghost Value = { specs.Config };
     ghost Config = {
-        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database log.
-          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { level = log }
+        λ limits body_limits max_wait head_time body_time linger_time line_time places reuse_port database log.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { level = log; line_time = line_time }
     };
 }
 
@@ -147,6 +151,7 @@ impl Config {
             head_time: 60,
             body_time: 300,
             linger_time: 5,
+            line_time: 30,
             places: 1000,
             reuse_port: false,
             database: None,
@@ -160,8 +165,8 @@ impl Config {
     pub fn with_log(self, log: Log) -> Config
         ensures { result ≡ record self { level = log } }
     {
-        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database, log: _ } = self;
-        Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database, log }
+        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database, log: _ } = self;
+        Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database, log }
     }
 }
 
@@ -199,6 +204,7 @@ struct Setup {
     head_time: u32,
     body_time: u32,
     linger_time: u32,
+    line_time: u32,
     places: u32,
     reuse_port: bool,
     database: Option<[u8; 16]>,
@@ -210,8 +216,8 @@ struct Setup {
 impl Model for Setup {
     ghost Value = { specs.Config };
     ghost Setup = {
-        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database stops log lines.
-          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops; level = log; lines = lines }
+        λ limits body_limits max_wait head_time body_time linger_time line_time places reuse_port database stops log lines.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops; level = log; lines = lines; line_time = line_time }
     };
 }
 
@@ -233,6 +239,7 @@ impl Setup {
             head_time: config.head_time,
             body_time: config.body_time,
             linger_time: config.linger_time,
+            line_time: config.line_time,
             places: config.places,
             reuse_port: config.reuse_port,
             database: config.database,
@@ -879,10 +886,10 @@ fn catch_up<J, H: Consult<J, Question, Told>>(
             (calls : List Exchange) (server : specs.Server) (file : ℕ) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) calls (specs.serving server)
           → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length calls → specs.HasSent config.now callers served peer connection.old
-          → (turns : List Turn) × (start : ℕ)
-            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new)
+          → (turns : List Turn) × (joined : specs.Joined seen)
+            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at joined asking.new)
                 (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) calls (specs.serving server)
-            × specs.Relates config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) peer connection.new
+            × specs.Relates config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) peer connection.new
             × (specs.is_empty connection.new.out ≡ false → peer.has_written ≡ true)
     }
 {
@@ -922,11 +929,11 @@ fn take_input<J, H: Consult<J, Question, Told>>(
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
-          → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
-            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
+          → (turns : List Turn) × (joined : specs.Joined seen) × (after : specs.Server)
+            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
-                (λ later. specs.MaySay config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) after file later connection.new)
-                (λ later. specs.MayEnd config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) server.leaving later connection.new)
+                (λ later. specs.MaySay config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) after file later connection.new)
+                (λ later. specs.MayEnd config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) server.leaving later connection.new)
             × (length io.old ≤ length io.new)
     }
 {
@@ -1016,11 +1023,11 @@ fn attend<J, H: Consult<J, Question, Told>>(
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Relates config.now callers served peer connection.old
-          → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
-            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
+          → (turns : List Turn) × (joined : specs.Joined seen) × (after : specs.Server)
+            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
-                (λ later. specs.Relates config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) later connection.new)
-                (λ later. specs.MayEnd config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) server.leaving later connection.new)
+                (λ later. specs.Relates config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) later connection.new)
+                (λ later. specs.MayEnd config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) server.leaving later connection.new)
             × (length io.old ≤ length io.new)
     }
 {
@@ -1128,10 +1135,10 @@ fn turn<J, H: Consult<J, Question, Told>>(
             (server : specs.Server) (peer : specs.Peer)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.TurnsTo config.now server file peer → peer.accepted_at ≤ length io.old → specs.Stays config.now callers served peer connection.old
-          → (turns : List Turn) × (start : ℕ) × (after : specs.Server)
-            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
+          → (turns : List Turn) × (joined : specs.Joined seen) × (after : specs.Server)
+            × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) (journal.new, free) io.new (specs.serving after)
             × specs.Left server after file peer result
-                (λ later. specs.Stays config.now (callers ++ specs.caller_of peer.accepted_at start asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) later connection.new)
+                (λ later. specs.Stays config.now (callers ++ specs.caller_of peer.accepted_at joined asking.new) (served ++ specs.served_on (specs.is_leaving server) peer.accepted_at turns) later connection.new)
                 specs.IsFinished
             × (length io.old ≤ length io.new)
     }
@@ -1236,7 +1243,7 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
             (free : specs.Idle) (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
@@ -1245,12 +1252,12 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
             (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
-            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) (lined ++ more) line.new × specs.HasKeptPlaces server after
+            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) seen (lined ++ more) line.new × specs.HasKeptPlaces server after
             × specs.TriedAreTurned after × specs.Changes server after file (specs.peer_at after file)
             × (specs.is_ready after file ≡ true → specs.IsLeftAlone (specs.peer_at after file))
     }
@@ -1269,7 +1276,7 @@ fn turn_to<J, H: Consult<J, Question, Told>>(
         unsafe { linux::close(file) };
     }
     if let Some(asking) = asking {
-        line.push(InLine { file, asking });
+        line.push(InLine::joining(file, asking));
     }
 }
 
@@ -1290,7 +1297,7 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
             (free : specs.Idle) (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
     }
@@ -1299,12 +1306,12 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
             (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server → specs.AllTurned server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
-            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) (lined ++ more) line.new × specs.HasKeptPlaces server after
+            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) seen (lined ++ more) line.new × specs.HasKeptPlaces server after
             × specs.TriedAreTurned after × specs.AllTurned after
     }
 {
@@ -1405,7 +1412,7 @@ fn attend_ready<J, H: Consult<J, Question, Told>>(
             (free : specs.Idle) (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.TriedAreTurned server
           → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
           → specs.SeesNew accepts listener (specs.files_before events.now count) server
@@ -1416,14 +1423,14 @@ fn attend_ready<J, H: Consult<J, Question, Told>>(
             (server : specs.Server)
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen callers served (journal.old, free) io.old (specs.serving server)
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
-          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) lined line.old → specs.AreAmong lined callers
+          → specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated server) seen lined line.old → specs.AreAmong lined callers
           → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.TriedAreTurned server
           → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
           → specs.SeesNew accepts listener (specs.files_before events.now count) server
           → (more : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen (callers ++ more) all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now (callers ++ more) all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
-            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) (lined ++ more) line.new × specs.HasKeptPlaces server after
+            × specs.IsLined (H-Consult.waits handler.now) (specs.MayBeSeated after) seen (lined ++ more) line.new × specs.HasKeptPlaces server after
             × specs.TriedAreTurned after × specs.TurnedToClients after × specs.HasNew listener result after
     }
 {
@@ -1652,7 +1659,7 @@ fn go_round<J, H: Consult<J, Question, Told>>(
     requires turnable { specs.CanTurnTo desk.old }
     requires untried { accepted.old ≡ None }
     ensures awaited { specs.HaveAsked (H-Consult.waits handler.now) desk.new }
-    ensures tended { result ≡ true → specs.IsLaidOut desk.new }
+    ensures tended { result ≡ true → specs.IsLaidOut config.now.line_time desk.new }
     ensures sound { specs.AllSound config.now places.new }
     ensures few { length places.new ≡ length places.old }
     ensures in_time { result ≡ true → specs.AllInTime is_leaving places.new }
@@ -1705,7 +1712,7 @@ fn serve<J, H: Consult<J, Question, Told>>(
     requires stays { leaving.old ≡ None }
     requires nobody { (desk.old.asked ≡ []) × (desk.old.line ≡ []) }
     requires begun { specs.NoneOf specs.is_opening desk.old.spares × (desk.old.attempts.pause ≡ None) }
-    requires tended { specs.IsLaidOut desk.old }
+    requires tended { specs.IsLaidOut config.now.line_time desk.old }
     requires eager { specs.MayTry config.now speaker.old }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (free : specs.Idle) → specs.IsKnown config.now port speaker.old origin.telling
@@ -1740,7 +1747,7 @@ fn serve<J, H: Consult<J, Question, Told>>(
         }
         speaker.tell(config, places.as_slice());
         let Some(now) = read_clock() else { return false };
-        let patience = desk.patience(now);
+        let patience = desk.patience(now, config.line_time);
         let first = wait_for(config, places, now);
         let hurries = speaker.hurries(config);
         let wait = nap(is_resting || hurries, shorter(*leaving, now, if patience < first { patience } else { first }));
@@ -2228,9 +2235,9 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database: _, log: _ } = Config::defaults();
+    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database: _, log: _ } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
-    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && places == 1000 && !reuse_port);
+    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && line_time == 30 && places == 1000 && !reuse_port);
 }
