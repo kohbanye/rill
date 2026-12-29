@@ -1,5 +1,5 @@
 -- @req REQ-HTTP-001
--- What a server wrote can be read in one way only: two responses that begin the same bytes have one status, one length of content and one end.
+-- What a server wrote can be read in one way only: two responses that begin the same bytes have one status, one length of content and one end, even if one of them is to a HEAD request.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use Bool, List, [], cond, drop, eqb, false, length, not, refl, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌||◌
 from std.List use append_assoc
@@ -114,6 +114,15 @@ stated : (closes : Bool) (head : ResponseHead) (body : Bytes) → is_bodiless he
 stated true head body has = rw has refl
 stated false head body has = rw has refl
 
+states-no-length : (closes : Bool) (head : ResponseHead) (body : Bytes) → values_named content_length (server_fields closes true head body) ≡ []
+states-no-length closes head body = by closes (is_bodiless head.status) refl
+  where
+    by : (closes bodiless : Bool) → is_bodiless head.status ≡ bodiless → values_named content_length (server_fields closes true head body) ≡ []
+    by true true is = rw is refl
+    by true false is = rw is refl
+    by false true is = rw is refl
+    by false false is = rw is refl
+
 spaced-append : (first second : List Field) → lines (first ++ second) ≡ lines first ++ lines second
 spaced-append [] _ = refl
 spaced-append (field ∷ first) second = rw (spaced-append first second) (simp append_assoc refl)
@@ -125,10 +134,20 @@ apart : (closes omits : Bool) (head : ResponseHead) (body rest : Bytes) → rend
     ≡ http11 ++ (sp ∷ (status_code head.status ++ (sp ∷ (head.reason ++ (13 ∷ 10 ∷ (lines (all_fields closes omits head body) ++ (crlf ++ (cond omits [] body ++ rest))))))))
 apart closes omits head body rest = rw (spaced-append head.fields (server_fields closes omits head body)) (simp append_assoc refl)
 
+same-end : (one other after later : Bytes) → length one ≡ length other → one ++ after ≡ other ++ later → after ≡ later
+same-end [] [] _ _ _ same = same
+same-end [] (_ ∷ _) _ _ sizes _ = absurd omega
+same-end (_ ∷ _) [] _ _ sizes _ = absurd omega
+same-end (_ ∷ one) (_ ∷ other) after later sizes same = same-end one other after later omega (cc same)
+
+nothing-sent : (head : ResponseHead) (body : Bytes) → fits_body head body ≡ true → is_bodiless head.status ≡ true → length body ≡ 0
+nothing-sent head body fits bodiless = grind (fits, bodiless)
+
+-- `after` and `later` are what follows the two responses.
 pub record Same (one other : ResponseHead) (omits omitted : Bool) (body content after later : Bytes) : Type 0 where
   pub status : one.status ≡ other.status
-  pub size : omits ≡ false → omitted ≡ false → length body ≡ length content
-  pub rest : cond omits [] body ++ after ≡ cond omitted [] content ++ later
+  pub size : length (cond omits [] body) ≡ length (cond omitted [] content)
+  pub end : after ≡ later
 
 pub same-response : (closes closed omits omitted : Bool) (one other : ResponseHead) (body content after later : Bytes) → is_response_head one ≡ true → fits_body one body ≡ true
     → is_response_head other ≡ true → fits_body other content ≡ true
@@ -144,19 +163,34 @@ same-response closes closed omits omitted one other body content after later val
     (plain-append one.fields (server_fields closes omits one body) (fields-are-plain one.fields (grind valid)) (server-fields-are-plain closes omits one body))
     (plain-append other.fields (server_fields closed omitted other content) (fields-are-plain other.fields (grind right)) (server-fields-are-plain closed omitted other content))
     (cc reasons.1) in
-  record {
-    status = status;
-    size = λ kept held. sizes (is_bodiless one.status) refl kept held status fields;
-    rest = rest;
-  }
+  let size = sizes omits omitted (is_bodiless one.status) refl refl refl status fields in
+  record { status = status; size = size; end = same-end (cond omits [] body) (cond omitted [] content) after later size rest }
   where
-    sizes : (bodiless : Bool) → is_bodiless one.status ≡ bodiless → omits ≡ false → omitted ≡ false → one.status ≡ other.status
-      → all_fields closes omits one body ≡ all_fields closed omitted other content → length body ≡ length content
-    sizes true none _ _ status _ = grind (fits, suits, none, status)
-    sizes false has kept held status fields =
-      let first = states-none one.fields (server_fields closes omits one body) (grind valid) ∙ ap (λ omits. values_named content_length (server_fields closes omits one body)) kept ∙ stated closes one body has in
+    of-one : values_named content_length (all_fields closes omits one body) ≡ values_named content_length (server_fields closes omits one body)
+    of-one = states-none one.fields (server_fields closes omits one body) (grind valid)
+
+    of-other : values_named content_length (all_fields closed omitted other content) ≡ values_named content_length (server_fields closed omitted other content)
+    of-other = states-none other.fields (server_fields closed omitted other content) (grind right)
+
+    sizes : (omitting omitting_other bodiless : Bool) → omits ≡ omitting → omitted ≡ omitting_other → is_bodiless one.status ≡ bodiless → one.status ≡ other.status
+      → all_fields closes omits one body ≡ all_fields closed omitted other content → length (cond omits [] body) ≡ length (cond omitted [] content)
+    sizes true true _ omitting also _ _ _ = rw (omitting, also) refl
+    sizes true false true omitting also none status _ = rw (omitting, also) (sym (nothing-sent other content suits (sym (ap is_bodiless status) ∙ none)))
+    sizes false true true omitting also none _ _ = rw (omitting, also) (nothing-sent one body fits none)
+    sizes false false true omitting also none status _ =
+      rw (omitting, also) (nothing-sent one body fits none ∙ sym (nothing-sent other content suits (sym (ap is_bodiless status) ∙ none)))
+    sizes true false false omitting also has status fields =
+      let first = of-one ∙ ap (λ omits. values_named content_length (server_fields closes omits one body)) omitting ∙ states-no-length closes one body in
       let second =
-        states-none other.fields (server_fields closed omitted other content) (grind right) ∙ ap (λ omits. values_named content_length (server_fields closed omits other content)) held
-          ∙ stated closed other content (sym (ap is_bodiless status) ∙ has) in
+        of-other ∙ ap (λ omits. values_named content_length (server_fields closed omits other content)) also ∙ stated closed other content (sym (ap is_bodiless status) ∙ has) in
+      absurd (cc (sym first ∙ ap (values_named content_length) fields ∙ second))
+    sizes false true false omitting also has _ fields =
+      let first = of-one ∙ ap (λ omits. values_named content_length (server_fields closes omits one body)) omitting ∙ stated closes one body has in
+      let second = of-other ∙ ap (λ omits. values_named content_length (server_fields closed omits other content)) also ∙ states-no-length closed other content in
+      absurd (cc (sym second ∙ sym (ap (values_named content_length) fields) ∙ first))
+    sizes false false false omitting also has status fields =
+      let first = of-one ∙ ap (λ omits. values_named content_length (server_fields closes omits one body)) omitting ∙ stated closes one body has in
+      let second =
+        of-other ∙ ap (λ omits. values_named content_length (server_fields closed omits other content)) also ∙ stated closed other content (sym (ap is_bodiless status) ∙ has) in
       let texts = sym first ∙ ap (values_named content_length) fields ∙ second in
-      same-number (length body) (length content) (cc texts)
+      rw (omitting, also) (same-number (length body) (length content) (cc texts))
