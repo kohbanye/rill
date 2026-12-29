@@ -1,0 +1,155 @@
+use core::marker::Model;
+
+use crate::machine::RequestHead;
+use crate::response::{ResponseHead, push_decimal, write_lines};
+
+/// What is known of the length of the content when a response begins.
+#[derive(Clone, Copy, Drop)]
+pub enum Length {
+    Known(u64),
+    Unknown,
+}
+
+impl Model for Length {
+    ghost Value = { specs.Length };
+    ghost Known = { λ size. specs.known size };
+    ghost Unknown = { specs.unknown };
+}
+
+/// How a client learns where the content ends.
+#[derive(Clone, Copy, Drop)]
+pub enum Cut {
+    ByLength,
+    InChunks,
+    /// With the connection. The client can't tell then whether something is missing.
+    ToTheEnd,
+}
+
+impl Model for Cut {
+    ghost Value = { specs.Cut };
+    ghost ByLength = { specs.by_length };
+    ghost InChunks = { specs.in_chunks };
+    ghost ToTheEnd = { specs.to_the_end };
+}
+
+/// @req REQ-HTTP-010
+pub fn cut_for(request: &RequestHead, length: Length) -> Cut
+    ensures { result ≡ specs.cut_for request.now length }
+{
+    match length {
+        Length::Known(_) => Cut::ByLength,
+        Length::Unknown => {
+            if is_http10(request) {
+                Cut::ToTheEnd
+            } else {
+                Cut::InChunks
+            }
+        }
+    }
+}
+
+/// Appends the head of a response whose content comes later, with `Connection: close` if `closing`. The response to a HEAD request has none, so
+/// `write_answer` writes that one. After a request that ends its connection, as every HTTP/1.0 request does, `closing` has to be true.
+/// @req REQ-HTTP-003, REQ-HTTP-010
+pub fn write_opening(request: &RequestHead, head: &ResponseHead, length: Length, closing: bool, out: &mut Vec<u8>)
+    requires valid { specs.is_opening (record { head = head.now; length = length }) ≡ true }
+    requires accepted { (framing : specs.Framing) × specs.accept request.now ≡ Ok framing }
+    requires has_content { specs.is_head_request request.now ≡ false }
+    requires closes { specs.closes_after request.now ≡ true → closing ≡ true }
+    ensures { out.new ≡ out.old ++ specs.render_opening closing request.now (record { head = head.now; length = length }) }
+{
+    write_lines(head, out);
+    write_cut(request, length, out);
+    if closing {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+fn write_cut(request: &RequestHead, length: Length, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ (specs.render_fields (specs.cut_fields request.now length) (specs.single_spaces (specs.cut_fields request.now length))) }
+{
+    match length {
+        Length::Known(size) => {
+            out.extend_from_slice(b"Content-Length: ");
+            push_decimal(size, out);
+            out.extend_from_slice(b"\r\n");
+        }
+        Length::Unknown => {
+            if !is_http10(request) {
+                out.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            }
+        }
+    }
+}
+
+fn is_http10(head: &RequestHead) -> bool
+    ensures { result ≡ specs.is_http10 head.now }
+{
+    head.major == 1 && head.minor == 0
+}
+
+/// Appends a piece of the content. An empty one appends nothing, since an empty chunk would end the content.
+/// @req REQ-HTTP-010
+pub fn write_piece(cut: Cut, piece: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.written_piece cut piece.now }
+{
+    match cut {
+        Cut::InChunks => {
+            if piece.len() != 0 {
+                push_hexadecimal(piece.len() as u64, out);
+                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(piece);
+                out.extend_from_slice(b"\r\n");
+            }
+        }
+        _ => out.extend_from_slice(piece),
+    }
+}
+
+/// Appends what ends the content: the last chunk, or nothing if the content isn't in chunks. That all pieces have been written, up to the length that
+/// was stated, is for the caller's contract to say, with `specs.fits_whole`.
+/// @req REQ-HTTP-010
+pub fn write_end(cut: Cut, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.written_end cut }
+{
+    match cut {
+        Cut::InChunks => out.extend_from_slice(b"0\r\n\r\n"),
+        _ => {}
+    }
+}
+
+fn push_hexadecimal(number: u64, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.hexadecimal number }
+{
+    if number >= 16 {
+        push_hexadecimal(number / 16, out);
+    }
+    let digit = (number % 16) as u8;
+    out.push(if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) });
+}
+
+/// @req REQ-HTTP-010
+#[test]
+fn writes_content_in_chunks()
+    panics_only_if { ⊤ }
+{
+    let mut out = Vec::new();
+    write_piece(Cut::InChunks, b"0123456789abcdefghijklmnop", &mut out);
+    write_piece(Cut::InChunks, b"", &mut out);
+    write_piece(Cut::InChunks, b"!", &mut out);
+    write_end(Cut::InChunks, &mut out);
+    assert!(out.as_slice() == b"1a\r\n0123456789abcdefghijklmnop\r\n1\r\n!\r\n0\r\n\r\n");
+}
+
+/// @req REQ-HTTP-010
+#[test]
+fn writes_content_of_a_known_length_as_it_is()
+    panics_only_if { ⊤ }
+{
+    let mut out = Vec::new();
+    write_piece(Cut::ByLength, b"01", &mut out);
+    write_piece(Cut::ByLength, b"2", &mut out);
+    write_end(Cut::ByLength, &mut out);
+    assert!(out.as_slice() == b"012");
+}

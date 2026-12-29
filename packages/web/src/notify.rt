@@ -1,0 +1,182 @@
+//! A notify between the tasks of a scope: one task waits until another wakes it.
+
+use crate::between::{Between, Standing};
+use rill_spec::{Mark, Record};
+
+/// Tasks of a scope wait here until another task wakes them, as with tokio's `Notify`. Nothing is passed on but that it happened.
+///
+/// `WakeOne` wakes the task that has waited longest. Tasks that wait from the start are in the order in which the scope has them. If nobody
+/// waits, it keeps one notification for the next that comes, and never more than one. `WakeAll` wakes all that wait, and keeps nothing for who
+/// comes later. A task that was woken isn't counted as waiting: a second `WakeOne` wakes the next, also if the first task had no turn since.
+///
+/// If nobody is left to wake those that wait, the scope is `Stuck`.
+///
+/// A task that drops the future of `ask` after it was granted `Wait`, without polling it again, loses the notification. In tokio the
+/// next that waits gets it then, if it came from `notify_one`.
+/// @req REQ-RT-007
+#[derive(Drop)]
+pub struct Notify {
+    stored: bool,
+    line: Vec<usize>,
+    woken_alone: Vec<usize>,
+    woken_with_all: Vec<usize>,
+}
+
+#[derive(Drop)]
+pub enum Wish {
+    /// Waits until it is woken, or takes the notification that is kept.
+    Wait,
+    /// Wakes the task that has waited longest, or keeps one notification if nobody waits.
+    WakeOne,
+    /// Wakes all that wait now.
+    WakeAll,
+}
+
+#[derive(Drop)]
+pub enum Word {
+    Done,
+}
+
+impl Notify {
+    pub fn new() -> Notify
+        ensures { specs.notify_is_for result 0 }
+    {
+        Notify { stored: false, line: Vec::new(), woken_alone: Vec::new(), woken_with_all: Vec::new() }
+    }
+
+    /// Whether the task has one place, in the line or among the woken.
+    fn has_one_place(&self, who: usize) -> bool
+        ensures { result ≡ specs.has_one_place self.now who }
+    {
+        let places = (times_in(&self.line, who), times_in(&self.woken_alone, who), times_in(&self.woken_with_all, who));
+        matches!(places, (1, 0, 0) | (0, 1, 0) | (0, 0, 1))
+    }
+
+    fn remove(&mut self, who: usize)
+        ensures { self.new ≡ specs.without_waiter self.old who }
+    {
+        remove_all(&mut self.line, who);
+        remove_all(&mut self.woken_alone, who);
+        remove_all(&mut self.woken_with_all, who);
+    }
+
+    fn wake_one(&mut self)
+        ensures { self.new ≡ specs.wakes_one self.old self.old.line }
+    {
+        if self.line.is_empty() {
+            self.stored = true;
+        } else {
+            let first = self.line.remove(0);
+            self.woken_alone.push(first);
+        }
+    }
+
+    fn told_waits(&mut self, who: usize, waits: bool)
+        ensures { self.new ≡ specs.told_waits self.old who waits }
+    {
+        if !waits {
+            let was_woken_alone = is_in(&self.woken_alone, who);
+            self.remove(who);
+            if was_woken_alone {
+                self.wake_one();
+            }
+        } else if !self.has_one_place(who) {
+            let stored = self.stored;
+            self.remove(who);
+            self.stored = false;
+            if stored {
+                self.woken_alone.push(who);
+            } else {
+                self.line.push(who);
+            }
+        }
+    }
+}
+
+fn times_in(list: &Vec<usize>, who: usize) -> usize
+    ensures { result ≡ specs.times_in list.now who }
+{
+    let mut times = 0;
+    for number in list {
+        if *number == who {
+            times += 1;
+        }
+    }
+    times
+}
+
+fn is_in(list: &Vec<usize>, who: usize) -> bool
+    ensures { result ≡ specs.is_in list.now who }
+{
+    for number in list {
+        if *number == who {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_all(list: &mut Vec<usize>, who: usize)
+    ensures { list.new ≡ specs.others_in list.old who }
+{
+    let mut at = 0;
+    while at < list.len() {
+        if list[at] == who {
+            list.remove(at);
+        } else {
+            at += 1;
+        }
+    }
+}
+
+impl Record for Wish {
+    ghost read = { specs.notify_wish_in };
+    ghost holds = { λ _. ⊤ };
+
+    fn record(&self) -> Mark {
+        match self {
+            Wish::Wait => Mark::pair(true.record(), true.record()),
+            Wish::WakeOne => Mark::pair(false.record(), true.record()),
+            Wish::WakeAll => Mark::pair(false.record(), false.record()),
+        }
+    }
+}
+
+impl Record for Word {
+    ghost read = { specs.notify_word_in };
+    ghost holds = { λ _. ⊤ };
+
+    fn record(&self) -> Mark {
+        true.record()
+    }
+}
+
+impl Between for Notify {
+    type Wish = Wish;
+    type Word = Word;
+
+    ghost steps = { specs.notify_steps };
+    ghost blocks = { specs.notify_blocks };
+    ghost notes = { specs.notify_notes };
+    ghost knows = { specs.notify_knows };
+    ghost is_for = { specs.notify_is_for };
+    ghost lets = { λ _ _ _. ⊤ };
+
+    fn grant(&mut self, who: usize, wish: Wish) -> Result<Word, Wish> {
+        match wish {
+            Wish::Wait => {
+                if !is_in(&self.woken_alone, who) && !is_in(&self.woken_with_all, who) {
+                    return Err(Wish::Wait);
+                }
+                self.remove(who);
+            }
+            Wish::WakeOne => self.wake_one(),
+            Wish::WakeAll => self.woken_with_all.append(&mut self.line),
+        }
+        Ok(Word::Done)
+    }
+
+    fn stands(&mut self, who: usize, standing: Standing<&Wish>) {
+        self.told_waits(who, matches!(standing, Standing::Wishes(Wish::Wait)));
+    }
+}

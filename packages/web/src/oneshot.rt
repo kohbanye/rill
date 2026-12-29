@@ -1,0 +1,125 @@
+//! A oneshot between two tasks of a scope: one of them sends one item to the other.
+
+use crate::between::{Between, Standing};
+use rill_spec::{Mark, Record};
+
+/// One task sends one item, and one other receives it, as with tokio's `oneshot`.
+///
+/// To send never waits. If the receiver is over, the sender gets its item back. `Done` says that the receiver can still take it, and not that it
+/// will. The receiver waits until the item is there, and gets `Closed` once the sender is over without having sent. An item that is there can still
+/// be received after the sender is over. It is dropped once the receiver is over.
+/// @req REQ-RT-007
+#[derive(Drop)]
+pub struct Oneshot<I> {
+    sender: usize,
+    receiver: usize,
+    can_send: bool,
+    can_receive: bool,
+    item: Option<I>,
+}
+
+#[derive(Drop)]
+pub enum Wish<I> {
+    /// Sends the item. Only the first that is taken is sent; a later one is `Word::Back`.
+    Send(I),
+    /// Waits for the item. Once it has come, `Word::Closed`.
+    Receive,
+}
+
+#[derive(Drop)]
+pub enum Word<I> {
+    Done,
+    Back(I),
+    Item(I),
+    Closed,
+}
+
+impl<I> Oneshot<I> {
+    /// The first task sends and the second receives.
+    pub fn new() -> Oneshot<I>
+        ensures { result ≡ record { sender = 0; receiver = 1; can_send = true; can_receive = true; item = None } }
+    {
+        Oneshot::from_to(0, 1)
+    }
+
+    /// The tasks with these places send and receive. A task that has both ends has to send first: if it receives first, it waits for itself, and the
+    /// scope is `Stuck`.
+    pub fn from_to(sender: usize, receiver: usize) -> Oneshot<I>
+        ensures { result ≡ record { sender = sender; receiver = receiver; can_send = true; can_receive = true; item = None } }
+    {
+        Oneshot { sender, receiver, can_send: true, can_receive: true, item: None }
+    }
+}
+
+impl<I: Record + Drop> Record for Wish<I> {
+    ghost read = { specs.oneshot_wish_in I-Record.read };
+    ghost holds = { specs.oneshot_wish_holds I-Record.holds };
+
+    fn record(&self) -> Mark {
+        match self {
+            Wish::Send(item) => Mark::pair(true.record(), item.record()),
+            Wish::Receive => Mark::pair(false.record(), true.record()),
+        }
+    }
+}
+
+impl<I: Record + Drop> Record for Word<I> {
+    ghost read = { specs.oneshot_word_in I-Record.read };
+    ghost holds = { specs.oneshot_word_holds I-Record.holds };
+
+    fn record(&self) -> Mark {
+        match self {
+            Word::Item(item) => Mark::pair(true.record(), Mark::pair(true.record(), item.record())),
+            Word::Back(item) => Mark::pair(true.record(), Mark::pair(false.record(), item.record())),
+            Word::Done => Mark::pair(false.record(), true.record()),
+            Word::Closed => Mark::pair(false.record(), false.record()),
+        }
+    }
+}
+
+impl<I: Record + Drop> Between for Oneshot<I> {
+    type Wish = Wish<I>;
+    type Word = Word<I>;
+
+    ghost steps = { specs.oneshot_steps };
+    ghost blocks = { specs.oneshot_blocks };
+    ghost notes = { specs.oneshot_notes };
+    ghost knows = { specs.oneshot_knows };
+    ghost is_for = { specs.oneshot_is_for };
+    ghost lets = { specs.oneshot_lets };
+
+    fn grant(&mut self, who: usize, wish: Wish<I>) -> Result<Word<I>, Wish<I>> {
+        match wish {
+            Wish::Send(item) => {
+                if who != self.sender || !self.can_send || !self.can_receive {
+                    return Ok(Word::Back(item));
+                }
+                self.can_send = false;
+                self.item = Some(item);
+                Ok(Word::Done)
+            }
+            Wish::Receive => {
+                if who != self.receiver || !self.can_receive {
+                    return Ok(Word::Closed);
+                }
+                if let Some(item) = self.item.take() {
+                    self.can_receive = false;
+                    return Ok(Word::Item(item));
+                }
+                if self.can_send { Err(Wish::Receive) } else { Ok(Word::Closed) }
+            }
+        }
+    }
+
+    fn stands(&mut self, who: usize, standing: Standing<&Wish<I>>) {
+        if let Standing::Over = standing {
+            if who == self.sender {
+                self.can_send = false;
+            }
+            if who == self.receiver {
+                self.can_receive = false;
+                self.item = None;
+            }
+        }
+    }
+}
