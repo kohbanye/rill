@@ -1,4 +1,4 @@
-use crate::sides::{Side, compare, note_answer, note_question, sides};
+use crate::sides::{Side, compare, note_answer, note_question, note_withdrawal, sides};
 use rill_spec::Record;
 use std::cell::{HasKey, KeyedCell, Seen};
 use std::future::Future;
@@ -100,13 +100,17 @@ pub struct Talk<P: Policy> {
     heard: Side,
     posed: Seen<Option<P::Question>>,
     is_sent: bool,
+    is_open: bool,
     ghost name: { heard.name ≡ place.0.0 },
     ghost agreed: { is_sent ≡ true → (specs.said P-Question-Record.read P-Told-Record.read heard).1 ≡ posed.1 },
+    ghost idle: { is_sent ≡ false → (specs.said P-Question-Record.read P-Told-Record.read heard).1 ≡ None },
+    ghost closed: { is_open ≡ false → posed.1 ≡ None },
+    ghost open: { is_open ≡ true → (question : P-Question) × (posed.1 ≡ Some question) },
 }
 
 impl<P: Policy> Model for Talk<P> {
     ghost Value = { (specs.Tree × Option P-Question) × P-Input };
-    ghost Talk = { λ place heard posed is_sent. ((specs.model_of heard, posed.1), place.1) };
+    ghost Talk = { λ place heard posed is_sent is_open. ((specs.model_of heard, posed.1), place.1) };
 }
 
 /// What a handler is given: its input, and its end of a talk in which nothing was said yet.
@@ -165,12 +169,13 @@ pub(crate) fn talk<P: Policy>(input: P::Input) -> (Line<P>, Start<P>)
     let place = Place { slot: Rc::new(KeyedCell::new(Slot::Here(state))), first };
     let posed = Seen::of(&None);
     let line = Line { place: place.share(), told: own_told };
-    (line, Start { input, talk: Talk { place, heard: own_heard, posed, is_sent: false } })
+    (line, Start { input, talk: Talk { place, heard: own_heard, posed, is_sent: false, is_open: false } })
 }
 
 impl<P: Policy> Talk<P> {
-    /// If the future is dropped after it was first polled and before the answer is there, the question stays open: it may still be asked,
-    /// nobody gets its answer, and nothing more can be asked or replied.
+    /// If the future is dropped before the answer is there, the question is taken back, as long as it hasn't left the handler. It leaves at the
+    /// end of the poll in which it was asked. After that it stays open: it was asked, nobody gets its answer, and nothing more can be
+    /// asked or replied. `has_open_question` tells which it is.
     ///
     /// The answer wakes no `Waker`, since that may panic: the handler is polled again as a whole. Something that polls this future only once it is
     /// woken never gets the answer, and the handler is `Stuck`.
@@ -199,6 +204,7 @@ impl<P: Policy> Talk<P> {
     {
         let asked = Some(question);
         self.posed = Seen::of(&asked);
+        self.is_open = true;
         self.is_sent = false;
         if let (Some(question), Some(mut state)) = (asked, self.place.take()) {
             if let Next::Thinks = state.next {
@@ -224,12 +230,41 @@ impl<P: Policy> Talk<P> {
                 note_answer::<P::Question, P::Told>(&mut self.heard, &mut heard, &answer);
                 self.posed = Seen::of(&None);
                 self.is_sent = false;
+                self.is_open = false;
                 (Next::Thinks, Some(answer))
             }
             next => (next, None),
         };
         self.place.put(State { input, heard, told, next });
         answer
+    }
+
+    /// Whether a question was given up that couldn't be taken back.
+    /// @req REQ-RT-008
+    pub fn has_open_question(&self) -> bool
+        ensures { (result ≡ false → self.now.0.1 ≡ None) × (result ≡ true → (question : P-Question) × (self.now.0.1 ≡ Some question)) }
+    {
+        self.is_open
+    }
+
+    fn take_back(&mut self)
+        ensures { specs.Given_up P-Question-Record.read P-Told-Record.read self.old self.new }
+    {
+        if !self.is_sent {
+            self.posed = Seen::of(&None);
+            self.is_open = false;
+            return;
+        }
+        if let Some(mut state) = self.place.take() {
+            if let Next::Asks(_) = state.next {
+                note_withdrawal::<P::Question, P::Told>(&mut self.heard, &mut state.heard);
+                state.next = Next::Thinks;
+                self.posed = Seen::of(&None);
+                self.is_sent = false;
+                self.is_open = false;
+            }
+            self.place.put(state);
+        }
     }
 
     /// @req REQ-WEB-004, REQ-WEB-008
@@ -248,10 +283,17 @@ impl<P: Policy> Talk<P> {
     }
 }
 
-#[derive_where(Drop)]
 #[keyed_by(Policy, Record)]
 struct Hearing<'a, P: Policy> {
     talk: &'a mut Talk<P>,
+}
+
+impl<P: Policy> Drop for Hearing<'_, P> {
+    ghost dropped = { λ it. Lift (specs.Given_up P-Question-Record.read P-Told-Record.read it.talk.old it.talk.new) };
+
+    fn drop(&mut self) {
+        self.talk.take_back();
+    }
 }
 
 impl<P: Policy> Future for Hearing<'_, P> {
@@ -262,7 +304,7 @@ impl<P: Policy> Future for Hearing<'_, P> {
             Lift ((now.talk.new ≡ start.talk.new)
               × specs.Heard P-Question-Record.read P-Told-Record.read start.talk.old now.talk.old (specs.answer_in result))
     };
-    ghost finished = { λ it. Lift (it.talk.new ≡ it.talk.old) };
+    ghost finished = { λ it. Lift (specs.Given_up P-Question-Record.read P-Told-Record.read it.talk.old it.talk.new) };
 
     fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<P::Told> {
         match self.talk.hear() {

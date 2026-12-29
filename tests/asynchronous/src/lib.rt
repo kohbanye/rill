@@ -137,6 +137,55 @@ pub async fn drops_its_question(start: Start<Abandoned>) -> Replied<Abandoned> {
     }
 }
 
+/// Lets the handler's poll end once.
+#[derive(Drop)]
+struct Yield {
+    is_over: bool,
+}
+
+impl Future for Yield {
+    type Output = ();
+
+    ghost reaches = { λ _ _ _. Lift ⊤ };
+    ghost finished = { λ _. Lift ⊤ };
+
+    fn poll(&pin mut self, _context: &mut Context<'_>) -> Poll<()> {
+        if self.is_over {
+            return Poll::Ready(());
+        }
+        self.is_over = true;
+        Poll::Pending
+    }
+
+    fn finish(pin self) {
+        drop(self);
+    }
+}
+
+impl Unpin for Yield {}
+
+/// Polls the future once, and drops it when the handler is polled again.
+#[partial]
+async fn poll_and_leave<F: Future<Output = Told> + Drop>(future: F)
+    requires { specs.Waits_calmly F-Future F-Drop future }
+    panics_only_if { ⊥ }
+{
+    let mut future = Box::pin(future);
+    let _ = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    Yield { is_over: false }.await;
+}
+
+/// Drops its question once the answer is there, without a look at it, and says whether the question is open then.
+#[partial]
+pub async fn leaves_an_answer(start: Start<Abandoned>, is_open: &Cell<bool>) -> Replied<Abandoned> {
+    let ((), mut talk) = start.begin();
+    poll_and_leave(talk.ask(plainly(commit()))).await;
+    is_open.set(talk.has_open_question());
+    loop {
+        pending::<()>().await;
+    }
+}
+
 #[derive(Drop, rill_db::Row)]
 pub struct Word {
     pub text: String,
@@ -509,16 +558,20 @@ fn give_up_wish(talk: &mut Talk<Produces>, wish: Wish<u32>)
     let _ = poll_once(talk.ask(Err(wish)));
 }
 
-/// Sends a number and doesn't wait until it is sent.
+/// Gives up sending 5, and then sends 7. Gives how many the channel took.
 #[partial]
 pub async fn sends_and_gives_up(start: Start<Produces>) -> Replied<Produces>
     canceled { ⊤ }
 {
     let (_, mut talk) = start.begin();
     give_up_wish(&mut talk, Wish::Send(5));
-    loop {
-        pending::<()>().await;
+    if talk.has_open_question() {
+        loop {
+            pending::<()>().await;
+        }
     }
+    let said = talk.ask(Err(Wish::Send(7))).await;
+    talk.reply(if let Err(Said::Done) = said { 1 } else { 0 })
 }
 
 /// Receives until nothing more comes, or it has as many as its input says, and commits with 9 as the limit after each.
@@ -630,7 +683,7 @@ pub async fn sends_too_late(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(matches!(given, Ok((0, _))) && matches!(other, Ok((_, 0)))))
 }
 
-/// What was given up is sent once all the same.
+/// What was given up is never sent.
 /// @req REQ-RT-007, REQ-RT-008
 #[partial]
 pub async fn gives_up_a_wish(start: Start<Several>) -> Replied<Several>
@@ -640,7 +693,7 @@ pub async fn gives_up_a_wish(start: Start<Several>) -> Replied<Several>
     let first = task(part(|start| sends_and_gives_up(start)), Vec::new());
     let second = task(part(|start| consumes(start)), 9);
     let given = beside_with(&mut talk, Channel::new(1), first, second).await;
-    talk.reply(yes_or_no(given.is_err()))
+    talk.reply(yes_or_no(matches!(given, Ok((1, items)) if items.as_slice() == [7])))
 }
 
 /// @req REQ-RT-007
@@ -838,6 +891,17 @@ pub fn consult_dropping(database: &mut Database) -> Option<Reply>
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| drops_its_question(start))), End));
     consult(&router, &mut (), &request(), database, 3)
+}
+
+/// Also says whether the question was open after its answer was left.
+#[partial]
+pub fn consult_leaving_an_answer(database: &mut Database) -> (Option<Reply>, bool)
+    panics_only_if { ⊤ }
+{
+    let is_open = Cell::new(false);
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| leaves_an_answer(start, &is_open))), End));
+    let reply = consult(&router, &mut (), &request(), database, 3);
+    (reply, is_open.get())
 }
 
 #[partial]
@@ -1075,7 +1139,7 @@ fn cancels_both_parts_with_their_scope()
     let mut database = Database { begins: true, asked: Vec::new() };
     let (reply, first_is_left, second_is_left) = consult_leaving_both(&mut database);
     assert!(matches!(reply, Some(reply) if reply.head.status == 500));
-    assert!(database.asked.len() == 1);
+    assert!(database.asked.is_empty());
     assert!(first_is_left && second_is_left);
 }
 
@@ -1088,7 +1152,7 @@ fn cancels_all_parts_with_their_scope()
     let mut database = Database { begins: true, asked: Vec::new() };
     let (reply, first_is_left, second_is_left) = consult_leaving_all(&mut database);
     assert!(matches!(reply, Some(reply) if reply.head.status == 500));
-    assert!(database.asked.len() == 1);
+    assert!(database.asked.is_empty());
     assert!(first_is_left && second_is_left);
 }
 
@@ -1119,11 +1183,24 @@ fn fails_a_handler_that_waits_for_something_else()
 /// @req REQ-WEB-004, REQ-RT-008
 #[test]
 #[partial]
-fn may_ask_a_question_that_its_handler_dropped()
+fn takes_back_a_question_that_its_handler_dropped()
     panics_only_if { ⊤ }
 {
     let mut database = Database { begins: true, asked: Vec::new() };
     let reply = consult_dropping(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 500));
+    assert!(database.asked.is_empty());
+}
+
+/// @req REQ-RT-008
+#[test]
+#[partial]
+fn keeps_a_question_open_whose_answer_nobody_heard()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let (reply, is_open) = consult_leaving_an_answer(&mut database);
+    assert!(is_open);
     assert!(matches!(reply, Some(reply) if reply.head.status == 500));
     assert!(database.asked.len() == 1);
 }
