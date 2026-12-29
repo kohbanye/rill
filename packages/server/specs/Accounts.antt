@@ -240,12 +240,33 @@ reading_awake poller is_waking earlier (call ∷ rest) =
 abbrev pub pause_seconds : ℕ
 pause_seconds = 1
 
--- So many milliseconds are left at `now` of the pause after an attempt that failed when `made` calls had been made, rounded up. It counts
--- from the first reading of the clock after that. A clock that went back ends it.
-abbrev pub pause_after : (made : ℕ) → (calls : List Exchange) → (now : ℕ) → ℕ
-pause_after made calls now =
+-- So many milliseconds are left at `now` of the `seconds` after `made` calls had been made, rounded up. They count from the first reading of
+-- the clock after that. A clock that went back ends them.
+abbrev pub left_after : (seconds made : ℕ) → (calls : List Exchange) → (now : ℕ) → ℕ
+left_after seconds made calls now =
   let since : ℕ = elim (reading_first (drop made calls)) [ None ↦ now | Some first ↦ first ] in
-  cond (is_silent pause_seconds since now) 0 ((since + pause_seconds * 10 ^ 9 - now + 999999) / 1000000)
+  cond (is_silent seconds since now) 0 ((since + seconds * 10 ^ 9 - now + 999999) / 1000000)
+
+-- The pause after an attempt that failed when `made` calls had been made.
+abbrev pub pause_after : (made : ℕ) → (calls : List Exchange) → (now : ℕ) → ℕ
+pause_after = left_after pause_seconds
+
+-- @req REQ-HTTP-025
+-- They are over by the last reading that was the first one after a wait. So they never are before the server has waited.
+abbrev pub is_over_after : (seconds poller made : ℕ) → List Exchange → Bool
+is_over_after seconds poller made calls =
+  elim (reading_awake poller false None (drop made calls)) [ None ↦ false | Some now ↦ eqb (left_after seconds made calls now) 0 ]
+
+-- Until the first in line has waited for too long.
+abbrev pub line_left : Config → (calls : List Exchange) → Waiting_ones → (now : ℕ) → ℕ
+line_left _ _ [] _ = longest_wait
+line_left config calls (caller ∷ rest) now =
+  elim caller.turned [ in_line joined_at ↦ min (left_after config.line_time joined_at calls now) (line_left config calls rest now) | _ ↦ line_left config calls rest now ]
+
+abbrev pub NoneOverdue : Config → (poller : ℕ) → (calls : List Exchange) → Waiting_ones → Type 0
+NoneOverdue _ _ _ [] = ⊤
+NoneOverdue config poller calls (caller ∷ rest) =
+  elim caller.turned [ in_line joined_at ↦ is_over_after config.line_time poller joined_at calls ≡ false | _ ↦ ⊤ ] × NoneOverdue config poller calls rest
 
 abbrev pub is_pausing : (poller made : ℕ) → List Exchange → Bool
 is_pausing poller made calls =
@@ -258,7 +279,7 @@ wants_another callers free = has_closed free && not (has_open free) && ltb (coun
 -- @req REQ-HTTP-025
 -- While a request asks on a connection, one more is opened for each in line. After an attempt that failed none is opened for a second, and
 -- then one at a time until one has succeeded. While no request asks, one is opened at a time, and none before the next wait once all in line
--- are told of a failure.
+-- are told of a failure. `MayEnter` allows none while the time of a request in line is up: that one is turned away first.
 abbrev pub may_enter : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → List Spare → Trials → Bool
 may_enter poller calls callers free trials =
   wants_another callers free && has_ready free && elim trials.refusal [ None ↦ true | Some _ ↦ false ]
@@ -308,28 +329,38 @@ HasLeft _ _ = ⊥
 abbrev pub IsLinePresent : Stage → Waiting_ones → Type 0
 IsLinePresent _ [] = ⊤
 IsLinePresent stage (caller ∷ rest) =
-  elim caller.turned [ in_line ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
+  elim caller.turned [ in_line _ ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
 
 -- @req REQ-HTTP-025
 -- None of the clients in line is known to be of no more use. Only for such ones is a connection opened.
 abbrev pub IsLineLive : Stage → Waiting_ones → Type 0
 IsLineLive _ [] = ⊤
-IsLineLive stage (caller ∷ rest) = elim caller.turned [ in_line ↦ MayPose stage caller.talk.place | _ ↦ ⊤ ] × IsLineLive stage rest
+IsLineLive stage (caller ∷ rest) = elim caller.turned [ in_line _ ↦ MayPose stage caller.talk.place | _ ↦ ⊤ ] × IsLineLive stage rest
+
+-- @req REQ-HTTP-025
+-- A request is turned away once its time is up and the server has turned to every question and login that the last wait reported, has given every
+-- open connection that was free, and has told of every attempt that failed. So it still gets a connection that came free with that wait. The server
+-- begins no other connection for it.
+abbrev pub MayTurnAway : Config → (calls : List Exchange) → Stage → Waiting_ones → (free : List Spare) → Trials → (joined_at : ℕ) → Type 0
+MayTurnAway config calls stage callers free trials joined_at =
+  (is_over_after config.line_time (poller_of stage) joined_at calls ≡ true)
+    × (has_open free ≡ false) × (trials.refusal ≡ None)
+    × ((seen : Views) × AreTrue (poller_of stage) calls seen × AllTended seen callers × AllEntering trials.has_computed seen free)
 
 -- @req REQ-HTTP-025
 -- All is done for the requests that wait that has to be done before the server waits. It is done before the server reads the clock for
 -- that, since the application does nothing between that reading and the wait.
-abbrev pub HasTended : (links : List Link) → (calls : List Exchange) → Views → Stage → Waiting_ones → (free : List Spare) → Trials → Type 0
-HasTended links calls seen stage callers free trials =
+abbrev pub HasTended : Config → (links : List Link) → (calls : List Exchange) → Views → Stage → Waiting_ones → (free : List Spare) → Trials → Type 0
+HasTended config links calls seen stage callers free trials =
   IsLineHeld links (poller_of stage) calls free trials callers × IsLinePresent stage callers × AllTended seen callers
-    × AllEntering trials.has_computed seen free
+    × AllEntering trials.has_computed seen free × NoneOverdue config (poller_of stage) calls callers
 
 abbrev pub tasks_of : Config → (calls : List Exchange) → Views → Waiting_ones → List Spare → Trials → Tasks
 tasks_of config calls seen callers free trials =
   record {
     waits_at = waiting_at callers;
     may_arm_at = λ file adds sends. may_arm_for seen callers file adds sends || may_arm_spare seen free file adds sends;
-    question_left = λ now. min (first_left seen callers now) (min (first_entered seen free now) (pause_left calls callers free trials now));
+    question_left = λ now. min (first_left seen callers now) (min (first_entered seen free now) (min (pause_left calls callers free trials now) (line_left config calls callers now)));
     lacks_room = lacks_room config.lines calls
   }
 
@@ -421,7 +452,7 @@ rules_of config links = record {
   Calls = λ callers finished free trials calls stage call later.
     (next config (length calls) stage call ≡ Some later)
       × ((seen : Views) × AreTrue (poller_of stage) calls seen × Permits (service_from config (tasks_of config calls seen callers free trials) finished) stage call
-        × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended links calls seen stage callers free trials))
+        × (IsServing stage → reads_clock call || waits (poller_of stage) call ≡ true → HasTended config links calls seen stage callers free trials))
       × (links ≡ [] → callers ≡ []) × (Ends_with stage call → (callers ≡ []) × AllRest free) × SaysAll config (served_of finished) stage call;
   MayBegin = λ callers finished stage place request. IsNextOn config callers finished stage place request × (links ≡ [] → callers ≡ []);
   MayAct = IsAwake config;
@@ -437,11 +468,12 @@ rules_of config links = record {
   MayWork = λ calls stage trials opened_at entrance.
     (trials.has_computed ≡ false) × (GivesNew calls → (entered (poller_of stage) calls opened_at entrance).is_due ≡ false);
   MayEnter = λ calls stage callers free trials.
-    IsServing stage × IsLineLive stage callers × (may_enter (poller_of stage) calls callers free trials ≡ true);
+    IsServing stage × IsLineLive stage callers × NoneOverdue config (poller_of stage) calls callers × (may_enter (poller_of stage) calls callers free trials ≡ true);
   is_fresh = λ calls stage since. not (has_waited_since (poller_of stage) since calls);
   has_waited = λ stage call. waits (poller_of stage) call;
   MayPose = MayPose;
   HasLeft = HasLeft;
+  MayTurnAway = MayTurnAway config;
   IsStopping = IsStopping config;
   MayAbandon = MayAbandon config;
   Confined = AsidesOf config.database;

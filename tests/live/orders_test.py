@@ -10,6 +10,7 @@ import json
 import secrets
 import select
 import signal
+import socket
 import time
 import unittest
 
@@ -35,6 +36,7 @@ EMPTY_KEY = problem(400, "empty-key", "The Idempotency-Key is empty")
 RUNS = problem(409, "busy", "Another request is at work")
 OTHER_ITEM = problem(422, "other-item", "The Idempotency-Key was used for another item")
 UNFIT = problem(422, "unfit-item", "The item can't be stored")
+UNMADE = problem(503, "no-order", "This request made no order")
 UNAVAILABLE = problem(503, "unknown-outcome", "It is not known whether the order was made")
 
 
@@ -70,10 +72,10 @@ class OrdersTest(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def serving(self, port=None, connections=8):
+    def serving(self, port=None, connections=8, line=PATIENCE):
         server = Server(
             ORDERS, DB_PORT=port or self.database.port, DB_USER="orders", DB_DATABASE="postgres", DB_PASSWORD=self.password,
-            DB_WAIT_SECONDS=PATIENCE, DB_CONNECTIONS=connections,
+            DB_WAIT_SECONDS=PATIENCE, DB_CONNECTIONS=connections, LINE_SECONDS=line,
         )
         try:
             yield server
@@ -173,7 +175,7 @@ class OrdersTest(unittest.TestCase):
     def test_names_sections_that_the_guide_has(self):
         lines = (ROOT / GUIDE).read_text(encoding="utf-8").splitlines()
         sections = {line[3:].lower().replace(" ", "-") for line in lines if line.startswith("## ")}
-        named = {json.loads(refusal.body)["type"].partition("#")[2] for refusal in (EMPTY_KEY, RUNS, OTHER_ITEM, UNFIT, UNAVAILABLE)}
+        named = {json.loads(refusal.body)["type"].partition("#")[2] for refusal in (EMPTY_KEY, RUNS, OTHER_ITEM, UNFIT, UNMADE, UNAVAILABLE)}
         self.assertEqual(sections, named)
 
     def test_refuses_a_body_that_is_no_order(self):
@@ -230,12 +232,30 @@ class OrdersTest(unittest.TestCase):
                     answer = connection.ask(order("tea", b'"k1"'))
                 self.assert_kept((self.assert_made(answer, "tea"), "Aiko", "tea"))
 
+    def test_says_that_a_request_made_no_order_if_no_connection_came_free(self):
+        with self.serving(connections=1, line=1) as server, server.connect() as first, server.connect() as second:
+            with self.database.holding("LOCK TABLE purchase"):
+                first.send(order("tea", b'"k1"'))
+                self.wait_for_locks(1)
+                self.assertEqual(second.ask(order("rice", b'"k2"')), UNMADE)
+                self.assertEqual(select.select([first.socket], [], [], 0)[0], [])
+            number = self.assert_made(first.response(), "tea")
+            other = self.assert_made(second.ask(order("rice", b'"k2"')), "rice")
+        self.assert_kept((number, "Aiko", "tea"), (other, "Aiko", "rice"))
+
+    def test_says_that_a_request_made_no_order_if_the_database_is_gone(self):
+        with socket.create_server(("127.0.0.1", 0)) as unused:
+            port = unused.getsockname()[1]
+        with self.serving(port=port) as server, server.connect() as connection:
+            self.assertEqual(connection.ask(order("tea", b'"k1"')), UNMADE)
+        self.assert_kept()
+
     def test_gives_the_key_back_if_the_order_cannot_be_made(self):
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(order("a\0b", b'"k1"')), UNFIT)
             number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
             self.database.ask("REVOKE INSERT ON purchase FROM orders")
-            self.assertEqual(connection.ask(order("tea", b'"k2"')), UNAVAILABLE)
+            self.assertEqual(connection.ask(order("tea", b'"k2"')), UNMADE)
             self.database.ask("GRANT INSERT ON purchase TO orders")
             other = self.assert_made(connection.ask(order("tea", b'"k2"')), "tea")
         self.assert_kept((number, "Aiko", "tea"), (other, "Aiko", "tea"))

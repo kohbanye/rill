@@ -257,6 +257,22 @@ class WithDatabase(StopTest):
             one.socket.close()
         self.assert_ends(server)
 
+    def test_ends_in_its_time_with_a_request_in_line(self):
+        with self.database.holding("LOCK TABLE note"):
+            server, (holder,) = self.asking(1, connections=1, LINE_SECONDS=1, STOP_SECONDS=3)
+            queued = self.connected(server)
+            queued.send(LIST)
+            port = queued.socket.getsockname()[1]
+            wait_until(lambda: server.held(port) == (0, 0), "the request in line")
+            told = time.monotonic()
+            self.tell(server)
+            self.assertEqual(queued.response(), Response(503, True, b""))
+            self.assertIsNone(queued.response())
+            queued.socket.close()
+            self.assert_ends(server)
+            self.assertLess(time.monotonic() - told, 10)
+            self.assert_no_reply(holder)
+
     def test_does_nothing_for_what_follows_the_last_reply(self):
         with self.database.holding("LOCK TABLE note"):
             server, (one,) = self.asking(1, connections=2, requests=LIST + ADD)

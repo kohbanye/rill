@@ -147,6 +147,14 @@ class Refusal(unittest.TestCase):
         self.assertEqual(refusal(found(GOALS, moved(3))), refusal(found(moved(3), GOALS)))
         self.assertDiffer(found(moved(3)), found(moved(3), moved(3)))
 
+    def test_leaves_out_that_a_body_was_not_at_hand(self):
+        notice = "antt: stopped at {}: do this [said by antt's panic hook, once for each kind of limit]\n"
+        body = notice.format("a definition that it had to unfold, whose body this check was not handed")
+        self.assertEqual(refusal(body + found(GOALS)), refusal(found(GOALS)))
+        self.assertIsNone(refusal(body + found(GOALS), status=101))
+        self.assertIsNone(refusal(body))
+        self.assertIsNone(refusal(notice.format("its limit of steps") + found(GOALS)))
+
     def test_is_none_for_a_cut_report(self):
         cut = ["", GOALS, "killed\n" + found(GOALS), found(GOALS).replace("1 error", "2 errors"), found(GOALS) + "more\n", found()]
         for output in cut:

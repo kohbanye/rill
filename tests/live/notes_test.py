@@ -34,6 +34,9 @@ FULL = Response(409, False, b"")
 WAIT = 2
 DELAY = 2.5
 PROMPT = 1
+LINE = 1
+LONG_LINE = 4
+LATER = 0.5
 PATIENCE = 60
 MOST_ROUNDS = 1000000
 FIRST_WITH_ROUNDS = 160000
@@ -336,6 +339,65 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(slow.response(), ADDED)
             self.assertEqual(json.loads(queued.response().body), [{"text": "slow"}])
             self.wait_until(1, "pg_stat_activity WHERE usename = 'notes'")
+
+    def timed(self, connection, line=LINE):
+        started = time.monotonic()
+        response = connection.ask(LIST)
+        passed = time.monotonic() - started
+        self.assertGreaterEqual(passed, line)
+        self.assertLess(passed, line + DELAY)
+        return response
+
+    def test_turns_away_a_request_whose_time_in_line_is_up(self):
+        with (
+            self.serving(PATIENCE, DB_CONNECTIONS=1, LINE_SECONDS=LINE) as server,
+            server.connect() as holder, server.connect() as queued,
+        ):
+            with self.database.holding("LOCK TABLE note"):
+                holder.send(add("held"))
+                self.wait_for_blocked(1)
+                self.assertEqual(self.timed(queued), UNAVAILABLE)
+                self.assertEqual(select.select([holder.socket], [], [], 0)[0], [])
+            self.assertEqual(holder.response(), ADDED)
+            self.assert_lists(queued, ["held"])
+
+    def test_turns_away_a_request_while_a_database_does_not_let_it_in(self):
+        with (
+            OddDatabase(say_nothing) as odd, self.serving(PATIENCE, port=odd.port, DB_CONNECTIONS=1, LINE_SECONDS=LINE) as server,
+            server.connect() as connection,
+        ):
+            self.assertEqual(self.timed(connection), UNAVAILABLE)
+
+    def test_keeps_the_place_and_time_of_the_next_in_line(self):
+        with (
+            self.serving(PATIENCE, DB_CONNECTIONS=1, LINE_SECONDS=LINE) as server,
+            server.connect() as holder, server.connect() as first, server.connect() as second,
+        ):
+            with self.database.holding("LOCK TABLE note"):
+                holder.send(add("held"))
+                self.wait_for_blocked(1)
+                first.send(add("turned away"))
+                time.sleep(LATER)
+                second.send(LIST)
+                self.assertEqual(first.response(), UNAVAILABLE)
+                self.assertEqual(select.select([holder.socket, second.socket], [], [], 0)[0], [])
+            self.assertEqual(holder.response(), ADDED)
+            self.assertEqual(json.loads(second.response().body), [{"text": "held"}])
+        self.assertEqual(self.kept(), ["held"])
+
+    def test_counts_the_time_of_the_next_in_line_from_its_own_start(self):
+        with (
+            self.serving(PATIENCE, DB_CONNECTIONS=1, LINE_SECONDS=LONG_LINE) as server,
+            server.connect() as holder, server.connect() as first, server.connect() as second,
+        ):
+            with self.database.holding("LOCK TABLE note"):
+                holder.send(add("held"))
+                self.wait_for_blocked(1)
+                first.send(LIST)
+                time.sleep(LATER)
+                self.assertEqual(self.timed(second, LONG_LINE), UNAVAILABLE)
+                self.assertEqual(first.response(), UNAVAILABLE)
+            self.assertEqual(holder.response(), ADDED)
 
     def test_asks_for_several_clients_at_once(self):
         """Up to as many as the server may have connections. The rest wait in line, and those that ask nothing do not wait."""
