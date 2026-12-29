@@ -10,6 +10,7 @@ use rill_server::{Config, Link, Question, Told, run_asking};
 use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
 use rill_web::between::{all_with, beside_with, no_wish};
+use rill_web::both::Both as Pair;
 use rill_web::channel::{Channel, Ends, Wish, Word as Said};
 use rill_web::semaphore::{Semaphore, Wish as Permits, Word as Granted};
 use rill_web::scope::{Either, all, beside, part, task};
@@ -940,7 +941,7 @@ impl Policy for Works {
     type Told = Result<Told, Granted>;
     type Output = u32;
 
-    ghost asks = { specs.asks_commit_or specs.Wants_at_most_two };
+    ghost asks = { specs.asks_commit_or (specs.Wants_at_most 2) };
 }
 
 /// Commits twice while it holds its permits, and gives them back.
@@ -1150,6 +1151,218 @@ pub async fn both_give_back_too_much(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
 }
 
+/// With a number, commits twice with it as the limit while it holds a permit, and sends it. Without one, receives until nothing more comes, and commits
+/// with each number that came as the limit while it holds a permit. Gives how many numbers the channel took from it or gave it, of those for which it got
+/// a permit and could give it back.
+#[derive(Drop)]
+pub struct Hauls;
+
+impl Policy for Hauls {
+    type Input = Option<u32>;
+    type Question = Result<Question, Result<Wish<u32>, Permits>>;
+    type Told = Result<Told, Result<Said<u32>, Granted>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_hauls };
+}
+
+#[partial]
+pub async fn hauls(start: Start<Hauls>) -> Replied<Hauls>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    let mut count = 0;
+    match role {
+        Some(number) => {
+            let acquired = talk.ask(Err(Err(Permits::Acquire(1)))).await;
+            let _ = talk.ask(Ok(commit_of(number))).await;
+            let _ = talk.ask(Ok(commit_of(number))).await;
+            let released = talk.ask(Err(Err(Permits::Release(1)))).await;
+            let sent = talk.ask(Err(Ok(Wish::Send(number)))).await;
+            if matches!((acquired, released, sent), (Err(Err(Granted::Done)), Err(Err(Granted::Done)), Err(Ok(Said::Done)))) {
+                count = 1;
+            }
+        }
+        None => loop {
+            let Err(Ok(Said::Item(number))) = talk.ask(Err(Ok(Wish::Receive))).await else {
+                break;
+            };
+            let acquired = talk.ask(Err(Err(Permits::Acquire(1)))).await;
+            let _ = talk.ask(Ok(commit_of(number))).await;
+            let released = talk.ask(Err(Err(Permits::Release(1)))).await;
+            if count < 1000 && matches!((acquired, released), (Err(Err(Granted::Done)), Err(Err(Granted::Done)))) {
+                count += 1;
+            }
+        },
+    }
+    talk.reply(count)
+}
+
+/// Commits with 0 as the limit while it holds a permit, sends its number twice, commits with 1, and is over without giving the permit back.
+pub async fn hauls_and_keeps_its_permit(start: Start<Hauls>) -> Replied<Hauls>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    let mut count = 0;
+    if let Some(number) = role {
+        let _ = talk.ask(Err(Err(Permits::Acquire(1)))).await;
+        let _ = talk.ask(Ok(commit_of(0))).await;
+        if let Err(Ok(Said::Done)) = talk.ask(Err(Ok(Wish::Send(number)))).await {
+            count = 1;
+        }
+        if let Err(Ok(Said::Done)) = talk.ask(Err(Ok(Wish::Send(number)))).await {
+            count += 1;
+        }
+        let _ = talk.ask(Ok(commit_of(1))).await;
+    }
+    talk.reply(count)
+}
+
+/// Waits for a number while it holds a permit.
+pub async fn waits_with_a_permit(start: Start<Hauls>) -> Replied<Hauls>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    if role.is_none() {
+        let _ = talk.ask(Err(Err(Permits::Acquire(1)))).await;
+        let _ = talk.ask(Ok(commit_of(0))).await;
+        let _ = talk.ask(Err(Ok(Wish::Receive))).await;
+    }
+    talk.reply(1)
+}
+
+/// Gives its permit back before it waits for a number.
+pub async fn waits_without_a_permit(start: Start<Hauls>) -> Replied<Hauls>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    if role.is_none() {
+        let _ = talk.ask(Err(Err(Permits::Acquire(1)))).await;
+        let _ = talk.ask(Ok(commit_of(0))).await;
+        let _ = talk.ask(Err(Err(Permits::Release(1)))).await;
+        let _ = talk.ask(Err(Ok(Wish::Receive))).await;
+    }
+    talk.reply(1)
+}
+
+/// Three work with two permits and send what they have to a fourth, which takes a permit for each.
+/// @req REQ-RT-007
+#[partial]
+pub async fn hauls_among(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let mut ends = Vec::new();
+    let mut tasks = Vec::new();
+    for role in roles_of(3) {
+        ends.push(ends_for(&role));
+        tasks.push(task(part(|start| hauls(start)), role));
+    }
+    let shared = Pair { first: Channel::with_ends(1, ends), second: Semaphore::new(2) };
+    let given = all_with(&mut talk, shared, tasks).await;
+    talk.reply(yes_or_no(matches!(given, Ok(counts) if counts.as_slice() == [1, 1, 1, 3])))
+}
+
+/// The first is over while it holds the only permit, for which the second waits.
+/// @req REQ-RT-007
+#[partial]
+pub async fn hauls_after_one_that_kept(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| hauls_and_keeps_its_permit(start)), Some(5));
+    let second = task(part(|start| hauls(start)), None);
+    let shared = Pair { first: Channel::new(1), second: Semaphore::new(1) };
+    let given = beside_with(&mut talk, shared, first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((2, 2)))))
+}
+
+/// The first waits for a number while it holds the only permit, and the second waits for the permit before it sends one. If the first gives the permit
+/// back before it waits, both come to their end.
+/// @req REQ-RT-007
+#[partial]
+pub async fn waits_across_both(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let channel = Channel::with_ends(1, both(only_receives(), only_sends()));
+    let first = task(part(|start| waits_with_a_permit(start)), None);
+    let second = task(part(|start| hauls(start)), Some(5));
+    let given = beside_with(&mut talk, Pair { first: channel, second: Semaphore::new(1) }, first, second).await;
+    let channel = Channel::with_ends(1, both(only_receives(), only_sends()));
+    let first = task(part(|start| waits_without_a_permit(start)), None);
+    let second = task(part(|start| hauls(start)), Some(5));
+    let other = beside_with(&mut talk, Pair { first: channel, second: Semaphore::new(1) }, first, second).await;
+    talk.reply(yes_or_no(given.is_err() && matches!(other, Ok((1, 1)))))
+}
+
+/// Sends its number and gives 1 if the answer is yes. Without a number, waits for one, commits with it as the limit while it holds a permit, and says yes.
+#[derive(Drop)]
+pub struct Calls;
+
+impl Policy for Calls {
+    type Input = Option<u32>;
+    type Question = Result<Question, Result<Wish<u32>, Result<Wish<bool>, Permits>>>;
+    type Told = Result<Told, Result<Said<u32>, Result<Said<bool>, Granted>>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_calls };
+}
+
+fn of_requests(wish: Wish<u32>) -> Result<Question, Result<Wish<u32>, Result<Wish<bool>, Permits>>>
+    ensures { result ≡ Err (Ok wish) }
+{
+    Err(Ok(wish))
+}
+
+fn of_answers(wish: Wish<bool>) -> Result<Question, Result<Wish<u32>, Result<Wish<bool>, Permits>>>
+    ensures { result ≡ Err (Err (Ok wish)) }
+{
+    Err(Err(Ok(wish)))
+}
+
+fn of_permits(wish: Permits) -> Result<Question, Result<Wish<u32>, Result<Wish<bool>, Permits>>>
+    ensures { result ≡ Err (Err (Err wish)) }
+{
+    Err(Err(Err(wish)))
+}
+
+pub async fn calls(start: Start<Calls>) -> Replied<Calls>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    if let Some(number) = role {
+        let _ = talk.ask(of_requests(Wish::Send(number))).await;
+        let answer = talk.ask(of_answers(Wish::Receive)).await;
+        return talk.reply(if let Err(Err(Ok(Said::Item(true)))) = answer { 1 } else { 0 });
+    }
+    let Err(Ok(Said::Item(number))) = talk.ask(of_requests(Wish::Receive)).await else {
+        return talk.reply(0);
+    };
+    let acquired = talk.ask(of_permits(Permits::Acquire(1))).await;
+    let _ = talk.ask(Ok(commit_of(number))).await;
+    let released = talk.ask(of_permits(Permits::Release(1))).await;
+    let has_worked = matches!((acquired, released), (Err(Err(Err(Granted::Done))), Err(Err(Err(Granted::Done)))));
+    let _ = talk.ask(of_answers(Wish::Send(has_worked))).await;
+    talk.reply(if has_worked { 1 } else { 0 })
+}
+
+/// Two channels and a semaphore in one scope: a pair in a pair.
+/// @req REQ-RT-007
+#[partial]
+pub async fn calls_and_answers(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let requests = Channel::new(1);
+    let answers = Channel::with_ends(1, both(only_receives(), only_sends()));
+    let shared = Pair { first: requests, second: Pair { first: answers, second: Semaphore::new(1) } };
+    let first = task(part(|start| calls(start)), Some(5));
+    let second = task(part(|start| calls(start)), None);
+    let given = beside_with(&mut talk, shared, first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
@@ -1300,6 +1513,38 @@ pub fn consult_both_give_back_too_much(database: &mut Database) -> Option<Reply>
     panics_only_if { ⊤ }
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| both_give_back_too_much(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_hauls_among(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| hauls_among(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_hauls_after_one_that_kept(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| hauls_after_one_that_kept(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_waits_across_both(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| waits_across_both(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_calls_and_answers(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| calls_and_answers(start))), End));
     consult(&router, &mut (), &request(), database, 12)
 }
 
@@ -1694,6 +1939,58 @@ fn takes_back_only_what_the_task_itself_holds()
     let reply = consult_both_give_back_too_much(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [1, 2, 1, 2, 1, 2, 1, 2]);
+}
+
+/// Three send what they worked on with two permits, and a fourth takes a permit for each of the three.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn shares_a_channel_and_permits()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_hauls_among(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 1, 0, 1, 2, 2, 0, 1, 2]);
+}
+
+/// The first holds the only permit until it is over. The second gets that only then, and hears that nothing more comes.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn tells_both_that_a_task_is_over()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_hauls_after_one_that_kept(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 1, 5, 5]);
+}
+
+/// A task that waits for a number while it holds the only permit keeps the other from sending one, unless it gives the permit back first.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn ends_when_tasks_wait_across_both()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_waits_across_both(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 0, 5, 5]);
+}
+
+/// Two channels and a semaphore in one scope.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn shares_three_things()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_calls_and_answers(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [5]);
 }
 
 /// @req REQ-RT-007
