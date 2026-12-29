@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
 
-@req REQ-DB-001, REQ-DB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-021
+@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021
 """
 
 import contextlib
+import http.client
 import json
 import secrets
 import select
@@ -19,11 +20,22 @@ from relay import Relay
 ORDERS = ROOT / "bazel-bin/tests/orders_server/orders_server"
 LOCKED = "SELECT count(*) FROM pg_stat_activity WHERE usename = 'orders' AND wait_event_type = 'Lock'"
 PATIENCE = 60
+GUIDE = "tests/orders_server/README.md"
+
+
+def problem(status, section, title):
+    named = "https://github.com/kohbanye/rill/blob/main/{}#{}".format(GUIDE, section)
+    return Response(status, False, json.dumps({"type": named, "title": title, "status": status}, separators=(",", ":")).encode())
+
+
 UNREADABLE = Response(400, False, b"")
 UNKNOWN = Response(401, False, b"")
-RUNS = Response(409, False, b"")
-UNFIT = Response(422, False, b"")
-UNAVAILABLE = Response(503, False, b"")
+NO_ORDER = Response(422, False, b"")
+EMPTY_KEY = problem(400, "empty-key", "The Idempotency-Key is empty")
+RUNS = problem(409, "busy", "Another request is at work")
+OTHER_ITEM = problem(422, "other-item", "The Idempotency-Key was used for another item")
+UNFIT = problem(422, "unfit-item", "The item can't be stored")
+UNAVAILABLE = problem(503, "unknown-outcome", "It is not known whether the order was made")
 
 
 def order(item, *keys, token=b"a"):
@@ -31,12 +43,12 @@ def order(item, *keys, token=b"a"):
 
 
 def post(body, *keys, token=b"a"):
-    head = b"POST /orders HTTP/1.1\r\n"
+    head = b"POST /orders HTTP/1.1\r\nHost: a\r\n"
     if token:
         head += b"Authorization: Bearer " + token + b"\r\n"
     for key in keys:
         head += b"Idempotency-Key: " + key + b"\r\n"
-    return head + b"Host: a\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+    return head + b"Content-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body
 
 
 class OrdersTest(unittest.TestCase):
@@ -112,27 +124,62 @@ class OrdersTest(unittest.TestCase):
         with self.serving() as server, server.connect() as connection:
             one = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
             other = self.assert_made(connection.ask(order("tea", b'"k1"', token=b"b")), "tea")
+            for number, token in ((one, b"a"), (other, b"b")):
+                self.assertEqual(self.assert_made(connection.ask(order("tea", b'"k1"', token=token)), "tea"), number)
         self.assert_kept((one, "Aiko", "tea"), (other, "Ben", "tea"))
 
     def test_refuses_a_key_for_another_item(self):
         with self.serving() as server, server.connect() as connection:
             number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
-            self.assertEqual(connection.ask(order("coffee", b'"k1"')), UNFIT)
+            self.assertEqual(connection.ask(order("coffee", b'"k1"')), OTHER_ITEM)
         self.assert_kept((number, "Aiko", "tea"))
 
     def test_refuses_a_request_without_one_key(self):
         with self.serving() as server, server.connect() as connection:
-            for keys in ((), (b"k1",), (b'"k1"', b'"k1"'), (b'""',), (b'"' + b"a" * 256 + b'"',)):
+            for keys in ((), (b"k1",), (b'"k1"', b'"k1"'), (b'"' + b"a" * 256 + b'"',)):
                 self.assertEqual(connection.ask(order("tea", *keys)), UNREADABLE)
+            self.assertEqual(connection.ask(order("tea", b'""')), EMPTY_KEY)
             self.assertEqual(connection.ask(order("tea", b'"k1"', token=None)), UNKNOWN)
             self.assertEqual(connection.ask(order("tea", b'"k1"', token=b"c")), UNKNOWN)
         self.assert_kept()
+
+    def test_takes_the_key_of_a_client_from_the_only_such_field(self):
+        body = b'{"item": "tea"}'
+        fields = (b"Host: a", b'Idempotency-Key: "k1"', b"Content-Type: application/json", b"Content-Length: %d" % len(body))
+        key = b"Authorization: Bearer a"
+
+        def sent(*lines):
+            return b"\r\n".join((b"POST /orders HTTP/1.1", *lines, b"", body))
+
+        with self.serving() as server, server.connect() as connection:
+            for lines in ((key, *fields, key), (*fields, key, b"authorization: Bearer b"), fields):
+                self.assertEqual(connection.ask(sent(*lines)), UNKNOWN)
+            self.assert_kept()
+            number = self.assert_made(connection.ask(sent(*fields, key)), "tea")
+            self.assertEqual(self.assert_made(connection.ask(sent(key, *fields)), "tea"), number)
+        self.assert_kept((number, "Aiko", "tea"))
+
+    def test_says_that_a_refusal_is_a_problem(self):
+        with self.serving() as server, contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.port, timeout=PATIENCE)) as client:
+            fields = {"Idempotency-Key": '""', "Content-Type": "application/json", "Authorization": "Bearer a"}
+            client.request("POST", "/orders", json.dumps({"item": "tea"}), fields)
+            response = client.getresponse()
+            self.assertEqual(response.status, 400)
+            self.assertEqual(response.headers.get_all("Content-Type"), ["application/problem+json"])
+            self.assertEqual(response.headers.get_all("Cache-Control"), ["no-store"])
+            self.assertEqual(json.loads(response.read())["status"], response.status)
+
+    def test_names_sections_that_the_guide_has(self):
+        lines = (ROOT / GUIDE).read_text(encoding="utf-8").splitlines()
+        sections = {line[3:].lower().replace(" ", "-") for line in lines if line.startswith("## ")}
+        named = {json.loads(refusal.body)["type"].partition("#")[2] for refusal in (EMPTY_KEY, RUNS, OTHER_ITEM, UNFIT, UNAVAILABLE)}
+        self.assertEqual(sections, named)
 
     def test_refuses_a_body_that_is_no_order(self):
         with self.serving() as server, server.connect() as connection:
             self.assertEqual(connection.ask(post(b'{"item": ', b'"k1"')), UNREADABLE)
             for body in (b"{}", b'{"item": 42}', b'{"item": null}'):
-                self.assertEqual(connection.ask(post(body, b'"k1"')), UNFIT)
+                self.assertEqual(connection.ask(post(body, b'"k1"')), NO_ORDER)
             self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
 
     def test_makes_one_order_of_two_requests_at_once(self):

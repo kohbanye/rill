@@ -1,0 +1,247 @@
+//! Two tasks of one handler that share something, such as a channel, and wait for each other through it.
+//!
+//! A task that takes part has a policy whose question is `Ok` for one of the handler's own, or `Err` for a wish to what is shared. The scope
+//! grants the wishes itself, so nothing of them reaches the handler's talk, its policy or the server.
+
+use crate::asking::Turn;
+use crate::asynchronous::{Paused, Resumable, Stuck, go_on, waits_for_itself};
+use crate::scope::Task;
+use crate::talk::{Policy, Replied, Start, Talk};
+use rill_spec::Record;
+use std::future::pending;
+use std::marker::PhantomData;
+
+/// What two tasks share.
+pub trait Between: Drop {
+    type Wish: Record + Drop;
+    type Word: Record + Drop;
+
+    ghost steps: { Self → Self-Wish → Self-Word → Self → Type 0 };
+
+    /// It can't grant the wish as it is.
+    ghost blocks: { Self → Self-Wish → Type 0 };
+
+    /// It is told that a task is over.
+    ghost leaves: { Self → Self → Type 0 };
+
+    /// It was told that a task is over.
+    ghost knows: { Self → Type 0 };
+
+    /// Grants the wish, or gives it back.
+    fn grant(&mut self, wish: Self::Wish) -> Result<Self::Word, Self::Wish>
+        ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old wish word self.new }
+        ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old wish };
+
+    /// Is told that a task is over, maybe more than once.
+    fn leave(&mut self)
+        ensures { leaves self.old self.new × knows self.new };
+}
+
+fn note_question<P: Policy>(question: &P::Question)
+    ensures { P-Question-Record.holds question.now }
+{
+    let _ = question.record();
+}
+
+fn note_told<P: Policy>(told: &P::Told)
+    ensures { P-Told-Record.holds told.now }
+{
+    let _ = told.record();
+}
+
+fn note_turn<P: Policy, V, O>(turn: &Turn<P::Question, V, O>)
+    ensures { specs.Is_proper P-Question-Record.holds turn.now }
+{
+    if let Turn::Poses(question, _) = turn {
+        let _ = question.record();
+    }
+}
+
+fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
+    middle: &mut M, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other_asks: bool,
+) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
+    ensures {
+        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          other_asks middle.old turn middle.new result.0 result.1
+    }
+{
+    if !other_asks {
+        middle.leave();
+    }
+    match turn {
+        Turn::Poses(question, waiting) => {
+            note_question::<A>(&question);
+            match question {
+                Ok(question) => (Turn::Poses(Ok(question), waiting), false),
+                Err(wish) => match middle.grant(wish) {
+                    Ok(word) => {
+                        let told = Err(word);
+                        note_told::<A>(&told);
+                        (go_on(waiting, told), true)
+                    }
+                    Err(wish) => (Turn::Poses(Err(wish), waiting), false),
+                },
+            }
+        }
+        Turn::Gives(output) => (Turn::Gives(output), false),
+    }
+}
+
+fn still_asks<Q, V, O>(turn: &Turn<Q, V, O>) -> bool
+    ensures { result ≡ specs.is_asking turn.now }
+{
+    matches!(turn, Turn::Poses(_, _))
+}
+
+fn asks_outside<Q, W, V, O>(turn: &Turn<Result<Q, W>, V, O>) -> bool
+    ensures { result ≡ specs.asks_outside turn.now }
+{
+    matches!(turn, Turn::Poses(Ok(_), _))
+}
+
+/// Runs two tasks that share `middle` until both are over, and gives what both gave. `middle` is told when one is over. If no task can go on,
+/// since each that isn't over waits for what is shared, it drops them and is `Stuck`. A question to the handler's talk waits for at most two
+/// wishes and one question of the other task.
+///
+/// A wish that a task gave up in the poll that made it, by dropping the future of `ask`, never reaches `middle`. The scope polls the task again
+/// only with the answer; if the task drops the future then without polling it, the wish was granted, and the task can't wish or ask anything more.
+/// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
+#[partial]
+#[never_panics]
+pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, B: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, R: Resumable, S: Resumable>(
+    talk: &mut Talk<P>, middle: M, first: Task<A, R>, second: Task<B, S>,
+) -> Result<(A::Output, B::Output), Stuck>
+    requires silent { talk.old.0.1 ≡ None }
+    requires allowed {
+        specs.Lets_linked (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
+    }
+    ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
+    ensures over {
+        specs.Linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
+    }
+    canceled input { talk.new.1 ≡ talk.old.1 }
+    canceled dropped {
+        specs.Linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1
+    }
+{
+    let mut middle = middle;
+    let mut left = first.begun();
+    let mut right = second.begun();
+    let mut left_is_next = true;
+    loop {
+        let right_asks = still_asks(&right);
+        let (next, left_moved) = meet(&mut middle, left, right_asks);
+        left = next;
+        let left_asks = still_asks(&left);
+        let (next, right_moved) = meet(&mut middle, right, left_asks);
+        right = next;
+        note_turn::<A, _, _>(&left);
+        note_turn::<B, _, _>(&right);
+        if asks_outside(&left) && (left_is_next || !asks_outside(&right)) {
+            let Turn::Poses(question, waiting) = left else {
+                unreachable!();
+            };
+            note_question::<A>(&question);
+            let Ok(question) = question else {
+                unreachable!();
+            };
+            let told = Ok(talk.ask(question).await);
+            note_told::<A>(&told);
+            left = go_on(waiting, told);
+            left_is_next = false;
+        } else if asks_outside(&right) {
+            let Turn::Poses(question, waiting) = right else {
+                unreachable!();
+            };
+            note_question::<B>(&question);
+            let Ok(question) = question else {
+                unreachable!();
+            };
+            let told = Ok(talk.ask(question).await);
+            note_told::<B>(&told);
+            right = go_on(waiting, told);
+            left_is_next = true;
+        } else if !left_moved && !right_moved {
+            return match right {
+                Turn::Poses(_, waiting) => {
+                    drop(waiting);
+                    drop(left);
+                    Err(waits_for_itself())
+                }
+                Turn::Gives(other) => match left {
+                    Turn::Gives(Ok(output)) => match other {
+                        Ok(other) => Ok((output, other)),
+                        Err(stuck) => Err(stuck),
+                    },
+                    Turn::Gives(Err(stuck)) => Err(stuck),
+                    Turn::Poses(_, waiting) => {
+                        drop(waiting);
+                        Err(waits_for_itself())
+                    }
+                },
+            };
+        }
+    }
+}
+
+/// The policy of a task with the policy `P` that stands beside one with wishes, and has none.
+#[derive_where(Drop)]
+pub struct NoWish<P, R, W, V>(PhantomData<(P, R, W, V)>);
+
+impl<P: Policy, R: Resumable, W: Record + Drop, V: Record + Drop> Policy for NoWish<P, R, W, V> {
+    type Input = Task<P, R>;
+    type Question = Result<P::Question, W>;
+    type Told = Result<P::Told, V>;
+    type Output = P::Output;
+
+    ghost asks = { λ task. specs.asks_no_wish P-Policy.asks task.input.1 task.turn };
+    ghost gives = { λ task. specs.gives_no_wish P-Policy.gives task.input.1 task.turn };
+}
+
+/// Lets a task that only asks the handler's questions run beside one that shares something: `task(part(|start| no_wish(start)), task(look_up, code))`.
+/// Dropping it drops the task.
+/// @req REQ-RT-008, REQ-RT-011
+#[partial]
+#[never_panics]
+pub async fn no_wish<P: Policy, R: Resumable, W: Record + Drop, V: Record + Drop>(start: Start<NoWish<P, R, W, V>>) -> Replied<NoWish<P, R, W, V>>
+    canceled {
+        specs.Is_dropped_on_its_way
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds P-Policy.asks P-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          start.input.1 start.turn
+    }
+{
+    let (task, mut talk) = start.begin();
+    let mut turn = task.begun();
+    loop {
+        match turn {
+            Turn::Poses(question, waiting) => {
+                note_question::<P>(&question);
+                match talk.ask(Ok(question)).await {
+                    Ok(told) => {
+                        note_told::<P>(&told);
+                        turn = go_on(waiting, told);
+                    }
+                    Err(_) => {
+                        drop(waiting);
+                        break;
+                    }
+                }
+            }
+            Turn::Gives(Ok(output)) => return talk.reply(output),
+            Turn::Gives(Err(_)) => break,
+        }
+    }
+    loop {
+        pending::<()>().await;
+    }
+}

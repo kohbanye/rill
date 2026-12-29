@@ -28,7 +28,7 @@ MOST = 1 << 24
 
 def get(code, *keys, name=b"Authorization"):
     signed = b"".join(name + b": " + key + b"\r\n" for key in keys)
-    return b"GET /letters/" + code + b" HTTP/1.1\r\n" + signed + b"Host: a\r\n\r\n"
+    return b"GET /letters/" + code + b" HTTP/1.1\r\nHost: a\r\n" + signed + b"\r\n"
 
 
 class LettersTest(unittest.TestCase):
