@@ -203,6 +203,7 @@ class LogTest(CleansUp):
         self.assertEqual(Reader(reading).line(), listening(server))
 
     def test_goes_on_when_its_reader_goes_and_comes_back(self):
+        """The line for the signal finds no reader, and is written with the next one."""
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "lines")
             os.mkfifo(path)
@@ -214,20 +215,26 @@ class LogTest(CleansUp):
             os.close(writing)
             self.assertEqual(Reader(reading).line(), listening(server))
             os.close(reading)
-            self.assertEqual(self.connected(server).ask(HELLO), ANSWER)
+            idle = self.connected(server)
+            self.assertEqual(idle.ask(HELLO), ANSWER)
             slow = self.connected(server)
             slow.send(HELLO[:5])
             self.wait_for_input(server, slow)
+            server.process.send_signal(signal.SIGTERM)
+            deadline = time.monotonic() + PATIENCE
+            while server.listens():
+                self.assertLess(time.monotonic(), deadline, "the server still listens")
+                time.sleep(0.005)
+            idle.socket.close()
+            time.sleep(AT_ONCE)
             again = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             self.addCleanup(self.close, again)
-            server.process.send_signal(signal.SIGTERM)
             reader = Reader(again)
-            self.assertEqual(reader.line()["msg"], "stopping")
             slow.send(HELLO[5:])
             self.assertEqual(slow.response(), LAST_ANSWER)
             slow.socket.close()
             self.assertEqual(server.process.wait(PATIENCE), 0)
-            self.assertEqual(reader.rest_of_lines(), [ALL_DONE])
+            self.assertEqual(reader.rest_of_lines(), [stopping(2), ALL_DONE])
 
     def test_ends_in_order_without_its_reader(self):
         server, reader = self.logged()
