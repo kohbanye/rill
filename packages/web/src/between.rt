@@ -1,4 +1,4 @@
-//! Two tasks of one handler that share something, such as a channel, and wait for each other through it.
+//! Tasks of one handler that share something, such as a channel, and wait for each other through it.
 //!
 //! A task that takes part has a policy whose question is `Ok` for one of the handler's own, or `Err` for a wish to what is shared. The scope
 //! grants the wishes itself, so nothing of them reaches the handler's talk, its policy or the server.
@@ -11,30 +11,35 @@ use rill_spec::Record;
 use std::future::pending;
 use std::marker::PhantomData;
 
-/// What two tasks share.
+/// What tasks share. Each task has a number, from 0, in the order in which the scope was given them.
 pub trait Between: Drop {
     type Wish: Record + Drop;
     type Word: Record + Drop;
 
-    ghost steps: { Self → Self-Wish → Self-Word → Self → Type 0 };
+    ghost steps: { Self → ℕ → Self-Wish → Self-Word → Self → Type 0 };
 
-    /// It can't grant the wish as it is.
-    ghost blocks: { Self → Self-Wish → Type 0 };
+    /// It can't grant this task's wish as it is.
+    ghost blocks: { Self → ℕ → Self-Wish → Type 0 };
 
-    /// It is told that a task is over.
-    ghost leaves: { Self → Self → Type 0 };
+    /// It is told that this task is over.
+    ghost leaves: { Self → ℕ → Self → Type 0 };
 
-    /// It was told that a task is over.
-    ghost knows: { Self → Type 0 };
+    /// It was told that this task is over.
+    ghost knows: { Self → ℕ → Type 0 };
 
-    /// Grants the wish, or gives it back.
-    fn grant(&mut self, wish: Self::Wish) -> Result<Self::Word, Self::Wish>
-        ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old wish word self.new }
-        ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old wish };
+    /// That this knows of no more tasks than there are, as it is at the start.
+    ghost is_for: { Self → (tasks : ℕ) → Type 0 };
+    /// What the task may wish, as this is at the start.
+    ghost lets: { Self → ℕ → Self-Wish → Type 0 };
 
-    /// Is told that a task is over, maybe more than once.
-    fn leave(&mut self)
-        ensures { leaves self.old self.new × knows self.new };
+    /// Grants the wish of the task `who`, or gives it back. A scope passes on only what `lets` allowed at the start, and nothing here checks that.
+    fn grant(&mut self, who: usize, wish: Self::Wish) -> Result<Self::Word, Self::Wish>
+        ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old who wish word self.new }
+        ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old who wish };
+
+    /// Is told that the task `who` is over, maybe more than once.
+    fn leave(&mut self, who: usize)
+        ensures { leaves self.old who self.new × knows self.new who };
 }
 
 fn note_question<P: Policy>(question: &P::Question)
@@ -58,23 +63,24 @@ fn note_turn<P: Policy, V, O>(turn: &Turn<P::Question, V, O>)
 }
 
 fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
-    middle: &mut M, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other_asks: bool,
+    middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other: usize, other_asks: bool,
 ) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
     ensures {
-        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
+          (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows other)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
           other_asks middle.old turn middle.new result.0 result.1
     }
 {
     if !other_asks {
-        middle.leave();
+        middle.leave(other);
     }
     match turn {
         Turn::Poses(question, waiting) => {
             note_question::<A>(&question);
             match question {
                 Ok(question) => (Turn::Poses(Ok(question), waiting), false),
-                Err(wish) => match middle.grant(wish) {
+                Err(wish) => match middle.grant(who, wish) {
                     Ok(word) => {
                         let told = Err(word);
                         note_told::<A>(&told);
@@ -100,9 +106,15 @@ fn asks_outside<Q, W, V, O>(turn: &Turn<Result<Q, W>, V, O>) -> bool
     matches!(turn, Turn::Poses(Ok(_), _))
 }
 
-/// Runs two tasks that share `middle` until both are over, and gives what both gave. `middle` is told when one is over. If no task can go on,
+/// Runs two tasks that share `middle` until both are over, and gives what both gave. `middle` is told that one is over before it grants
+/// another wish, and before the scope says that no task can go on. If no task can go on,
 /// since each that isn't over waits for what is shared, it drops them and is `Stuck`. A question to the handler's talk waits for at most two
 /// wishes and one question of the other task.
+///
+/// The policy of each task says in `asks` which wishes it may make, as `Err(wish)`. `middle` has to allow them all for that task, by `lets`: a channel
+/// allows only a task that sends to wish `Wish::Send`, and only one that receives to wish `Wish::Receive`. If the build refuses
+/// `policy_of_first_fits_middle` or `policy_of_second_fits_middle`, narrow that policy, or give the task the end with `Channel::with_ends`.
+/// `middle` has to be for two tasks: a channel with the ends of a third would wait for a task that isn't there.
 ///
 /// A wish that a task gave up in the poll that made it, by dropping the future of `ask`, never reaches `middle`. The scope polls the task again
 /// only with the answer; if the task drops the future then without polling it, the wish was granted, and the task can't wish or ask anything more.
@@ -119,6 +131,9 @@ pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Q
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
           first.input.1 first.turn second.input.1 second.turn middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
     }
+    requires for_two_tasks { M-Between.is_for middle 2 }
+    requires policy_of_first_fits_middle { specs.Lets_wish A-Policy.asks first.input.1 (M-Between.lets middle 0) }
+    requires policy_of_second_fits_middle { specs.Lets_wish B-Policy.asks second.input.1 (M-Between.lets middle 1) }
     ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
     ensures over {
         specs.Linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
@@ -140,10 +155,10 @@ pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Q
     let mut left_is_next = true;
     loop {
         let right_asks = still_asks(&right);
-        let (next, left_moved) = meet(&mut middle, left, right_asks);
+        let (next, left_moved) = meet(&mut middle, 0, left, 1, right_asks);
         left = next;
         let left_asks = still_asks(&left);
-        let (next, right_moved) = meet(&mut middle, right, left_asks);
+        let (next, right_moved) = meet(&mut middle, 1, right, 0, left_asks);
         right = next;
         note_turn::<A, _, _>(&left);
         note_turn::<B, _, _>(&right);
