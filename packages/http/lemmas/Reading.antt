@@ -1,21 +1,72 @@
 -- @req REQ-HTTP-010
 -- What a client gets of content that the server writes in pieces, if it reads as this server reads the body of a request.
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, leb, length, refl, take, true, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, List, None, Ok, Option, Some, [], cond, false, leb, length, refl, ltb, take, true, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌
 from std.List use append-nil
 from std.Path use ap, sym, ◌∙◌
-from Rattle.rill_http.specs.BodyFraming use Framing, chunked, is_http10, with_length
+from Rattle.rill_http.specs.BodyFraming use Framing, chunked, content_length_bound, framing, is_http10, length_of, with_length, without_body
 from Rattle.rill_http.specs.Connection use BodyLimits, body_read, body_waits, read_body
-from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Head use Field, RequestHead
 from Rattle.rill_http.specs.Lemmas.Chunks use cut-off-waits, reads-back
 from Rattle.rill_http.specs.Lemmas.Grows use length_append
-from Rattle.rill_http.specs.Pieces use Length, by_length, cut_for, fits_whole, in_chunks, is_short, known, unknown, written_end, written_pieces
+from Rattle.rill_http.specs.Lemmas.Openings use names-none, without-closing
+from Rattle.rill_http.specs.Lemmas.Readable use states-none
+from Rattle.rill_http.specs.Pieces use Length, Opening, by_length, cut_fields, cut_for, fits_whole, in_chunks, is_opening, is_short, known, last_chunk, opening_fields, to_the_end, unknown, written_end, written_pieces
 from Rattle.rill_http.specs.Response use joined
-from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Bytes use Bytes, all, decimal, decimal_from, is_digit, non_empty
+from Rattle.core.specs.Lemmas.Numbers.Decimal use is_numeral
+from Rattle.core.specs.Numbers.Decimal use AreDigits, of_natural, value_after
+
+decimal-is : (total : ℕ) (text : Bytes) → decimal_from total text ≡ value_after total text
+decimal-is _ [] = refl
+decimal-is total (byte ∷ rest) = decimal-is (total * 10 + (byte - 48)) rest
+
+not-empty : (text : Bytes) → (text ≡ [] → ⊥) → non_empty text ≡ true
+not-empty [] some = absurd (some refl)
+not-empty (_ ∷ _) _ = refl
+
+all-digits : (text : Bytes) → AreDigits text → all is_digit text ≡ true
+all-digits [] _ = refl
+all-digits (byte ∷ rest) digits = grind (digits.0, all-digits rest digits.1)
+
+-- A client reads the length as the number that it is, up to the bound that this server has too.
+length-is-read : (size : ℕ) → ltb size content_length_bound ≡ true → length_of (of_natural size) ≡ Ok size
+length-is-read size small =
+  let (some, digits, value) = is_numeral size in
+  let is : decimal (of_natural size) ≡ size = decimal-is 0 (of_natural size) ∙ value in
+  rw (not-empty (of_natural size) some, all-digits (of_natural size) digits, is, small) refl
 
 -- How a client that has read the head finds the end of the content (RFC 9112 §6.3), if not by the end of the connection.
 abbrev pub framing_for : RequestHead → Length → Option Framing
 framing_for _ (known size) = Some (with_length size)
 framing_for request unknown = cond (is_http10 request) None (Some chunked)
+
+-- The fields of the response, read as this server reads those of a request.
+abbrev fields_read : List Field → RequestHead
+fields_read fields = record { method = []; target = []; major = 1; minor = 1; fields = fields }
+
+-- For a response, neither a length nor a coding means that the content goes on to the end of the connection.
+abbrev told : Option Framing → Framing
+told None = without_body
+told (Some framing) = framing
+
+-- The fields of the opening say how the content ends, whatever the application's own fields are.
+pub says-how-it-ends : (closes : Bool) (request : RequestHead) (opening : Opening) → is_opening opening ≡ true
+  → elim opening.length [ known size ↦ ltb size content_length_bound | unknown ↦ true ] ≡ true
+  → framing (fields_read (opening.head.fields ++ opening_fields closes request opening.length)) ≡ Ok (told (framing_for request opening.length))
+says-how-it-ends closes request opening valid small =
+  let added = opening_fields closes request opening.length in
+  let lengths = states-none opening.head.fields added (grind valid) ∙ (without-closing closes request opening.length).0 in
+  let codings = names-none opening.head.fields added (grind valid) ∙ (without-closing closes request opening.length).1 in
+  rw (codings, lengths) (by opening.length small)
+  where
+    by : (stated : Length) → elim stated [ known size ↦ ltb size content_length_bound | unknown ↦ true ] ≡ true
+      → framing (fields_read (cut_fields request stated)) ≡ Ok (told (framing_for request stated))
+    by (known size) small = rw (length-is-read size small) refl
+    by unknown _ = of (is_http10 request) refl
+      where
+        of : (is_old : Bool) → is_http10 request ≡ is_old → framing (fields_read (cut_fields request unknown)) ≡ Ok (told (framing_for request unknown))
+        of true is = rw is refl
+        of false is = rw is refl
 
 joined-as-it-is : (pieces : List Bytes) → written_pieces by_length pieces ≡ joined pieces
 joined-as-it-is [] = refl
@@ -29,7 +80,7 @@ take-all (byte ∷ rest) more = ap (λ later. byte ∷ later) (take-all rest mor
 pub record Takes_all (limits : BodyLimits) (request : RequestHead) (stated : Length) (pieces : List Bytes) : Type 0 where
   pub size : leb (length (joined pieces)) limits.max_body ≡ true
   pub stated_size : elim stated [ known size ↦ leb size limits.max_body | unknown ↦ true ] ≡ true
-  pub written : leb (length (written_pieces (cut_for request stated) pieces ++ written_end (cut_for request stated))) limits.max_chunked ≡ true
+  pub in_all : cut_for request stated ≡ in_chunks → leb (length (written_pieces in_chunks pieces ++ last_chunk)) limits.max_chunked ≡ true
 
 -- Content that is whole is read whole, whatever follows on the connection.
 pub whole-is-read : (limits : BodyLimits) (request : RequestHead) (stated : Length) (pieces : List Bytes) (more : Bytes) (framing : Framing) → framing_for request stated ≡ Some framing
@@ -53,7 +104,7 @@ whole-is-read limits request unknown pieces more framing framed takes _ = by (is
     by true old = absurd (cc (rw old at framed))
     by false new =
       let is : chunked ≡ framing = cc (rw new at framed) in
-      let read = reads-back limits.max_body limits.max_chunked pieces more (grind (rw new at takes.written)) (grind takes.size) in
+      let read = reads-back limits.max_body limits.max_chunked pieces more (grind (takes.in_all (rw new refl))) (grind takes.size) in
       rw (sym is, new, read) refl
 
 -- As long as something is missing, a client waits for more. So if the connection ends there, it knows that the content is not whole (RFC 9112 §8).
@@ -69,5 +120,29 @@ short-content-waits limits request unknown pieces framing framed takes _ = by (i
     by true old = absurd (cc (rw old at framed))
     by false new =
       let is : chunked ≡ framing = cc (rw new at framed) in
-      let waits = cut-off-waits limits.max_body limits.max_chunked pieces (written_pieces in_chunks pieces) 48 [ 13, 10, 13, 10 ] (grind (rw new at takes.written)) (grind takes.size) refl in
+      let waits = cut-off-waits limits.max_body limits.max_chunked pieces (written_pieces in_chunks pieces) 48 [ 13, 10, 13, 10 ] (grind (takes.in_all (rw new refl))) (grind takes.size) refl in
       rw (sym is, new, waits) refl
+
+-- An HTTP/1.0 client gets the pieces, joined, and nothing else. Only the end of the connection ends them, so nothing tells it whether they are all.
+pub old-client-gets-the-pieces : (pieces : List Bytes) → written_pieces to_the_end pieces ++ written_end to_the_end ≡ joined pieces
+old-client-gets-the-pieces pieces = append-nil (written_pieces to_the_end pieces) ∙ as-it-is pieces
+  where
+    as-it-is : (pieces : List Bytes) → written_pieces to_the_end pieces ≡ joined pieces
+    as-it-is [] = refl
+    as-it-is (piece ∷ rest) = ap (λ later. piece ++ later) (as-it-is rest)
+
+abbrev narrow : BodyLimits
+narrow = record { max_body = 8; max_chunked = 5 }
+
+abbrev asked : RequestHead
+asked = record { method = [ 71, 69, 84 ]; target = [ 47 ]; major = 1; minor = 1; fields = [] }
+
+-- The limit on what comes in chunks doesn't touch content of a stated length.
+seven-bytes : Takes_all narrow asked (known 7) [ [ 1, 2, 3 ], [ 4, 5, 6, 7 ] ]
+seven-bytes = record { size = refl; stated_size = refl; in_all = λ same. absurd (cc same) }
+
+seven-are-read : read_body narrow (with_length 7) [ 1, 2, 3, 4, 5, 6, 7 ] ≡ body_read [ 1, 2, 3, 4, 5, 6, 7 ] 7
+seven-are-read = refl
+
+six-of-seven-wait : read_body narrow (with_length 7) [ 1, 2, 3, 4, 5, 6 ] ≡ body_waits
+six-of-seven-wait = refl
