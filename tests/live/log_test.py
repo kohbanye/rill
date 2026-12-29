@@ -120,6 +120,13 @@ class LogTest(CleansUp):
             line = reader.line()
         self.assertEqual(line, listening(server))
 
+    def wait_until_asleep(self, server):
+        """The server sleeps only in `epoll_wait`, before which it has asked once whether it can write."""
+        deadline = time.monotonic() + PATIENCE
+        while Path("/proc", str(server.process.pid), "stat").read_text().rpartition(")")[2].split()[0] != "S":
+            self.assertLess(time.monotonic(), deadline, "the server doesn't wait")
+            time.sleep(0.005)
+
     def stop(self, server, status=0):
         server.process.send_signal(signal.SIGTERM)
         self.assertEqual(server.process.wait(PATIENCE), status)
@@ -238,11 +245,11 @@ class LogTest(CleansUp):
             while server.listens():
                 self.assertLess(time.monotonic(), deadline, "the server still listens")
                 time.sleep(0.005)
-            idle.socket.close()
-            time.sleep(AT_ONCE)
+            self.wait_until_asleep(server)
             again = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             self.addCleanup(self.close, again)
             reader = Reader(again, self.begun)
+            idle.socket.close()
             slow.send(HELLO[5:10])
             self.wait_for_input(server, slow)
             time.sleep(AT_ONCE)
@@ -274,4 +281,5 @@ class LogTest(CleansUp):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     unittest.main()
