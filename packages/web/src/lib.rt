@@ -4,6 +4,8 @@
 mod access;
 pub mod asking;
 mod asking_group;
+mod asking_merged;
+mod asking_sections;
 pub mod asynchronous;
 mod asynchronous_access;
 mod describe;
@@ -15,6 +17,7 @@ mod header;
 mod idempotency;
 mod json;
 mod logging;
+mod merged;
 mod metrics;
 mod middleware;
 mod openapi;
@@ -30,6 +33,7 @@ pub mod notify;
 pub mod oneshot;
 pub mod semaphore;
 mod running;
+mod sections;
 mod sharing;
 mod sides;
 mod state;
@@ -38,6 +42,7 @@ mod versioned;
 
 pub use access::{Access, Guard, Protected};
 pub use logging::{Log, Logged, LoggedWaiting, Logs};
+pub use merged::{Merged, Nested};
 pub use metrics::{Metered, Metrics, Tally};
 pub use middleware::{Cors, CorsPolicy, Limited};
 pub use openapi::Endpoint;
@@ -54,6 +59,7 @@ pub use probes::{probes, Check, Health, Ready};
 pub use reply::{Failure, IntoReply, Status};
 pub use router::{pattern, End, Handle, Route, Router, Routes, Segment};
 pub use rill_spec::{Mark, Record};
+pub use sections::Sections;
 pub use sharing::{Holds, Sharing, State, Supplied};
 pub use state::{Client, History, Machine, Shared};
 pub use versioned::{Revalidated, RevalidatedWaiting, Storage, Versioned};
@@ -508,6 +514,67 @@ fn a_group_is_behind_one_policy()
     assert!(router.respond(&mut last, &with_the_key(b"GET", b"/me")).head.status == 204 && last == 1);
 }
 
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-017
+#[test]
+fn groups_answer_under_their_prefixes()
+    panics_only_if { ⊤ }
+{
+    let users = Router::new(Route::post(b"/", With(Health), Route::get(b"/{id}", Echo, End)));
+    let files = Router::new(Route::get(b"/{*path}", Echo, End));
+    let router = Sections::new().nest(b"/users", users).nest(b"/files", files).router();
+    let one = router.respond(&mut (), &request(b"GET", b"/users/7"));
+    assert!(one.head.status == 200 && one.body.as_slice() == b"7");
+    assert!(router.respond(&mut (), &request(b"GET", b"/files/a/b")).body.as_slice() == b"a/b");
+    assert!(router.respond(&mut (), &request(b"POST", b"/users")).head.status == 200);
+    assert!(router.respond(&mut (), &request(b"HEAD", b"/users/7")).head.status == 200);
+    assert!(router.respond(&mut (), &request(b"GET", b"/users/")).head.status == 404);
+    assert!(router.respond(&mut (), &request(b"GET", b"/files")).head.status == 404);
+    assert!(router.respond(&mut (), &request(b"GET", b"/7")).head.status == 404);
+    assert!(router.respond(&mut (), &request(b"GET", b"/users2/7")).head.status == 404);
+    let refused = router.respond(&mut (), &request(b"DELETE", b"/users/7"));
+    assert!(refused.head.status == 405);
+    assert!(refused.head.fields[0].value.as_slice() == b"GET, HEAD, OPTIONS");
+    let allowed = router.respond(&mut (), &request(b"OPTIONS", b"/users"));
+    assert!(allowed.head.status == 204);
+    assert!(allowed.head.fields[0].value.as_slice() == b"POST, OPTIONS");
+    assert!(router.respond(&mut (), &request(b"OPTIONS", b"*")).head.status == 204);
+}
+
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003
+#[test]
+fn routers_are_joined_as_they_are()
+    panics_only_if { ⊤ }
+{
+    let read = Router::new(Route::get(b"/users/{id}", Echo, End));
+    let write = Router::new(Route::post(b"/users/{id}", Echo, Route::post(b"/users", With(Health), End)));
+    let router = read.merge(write);
+    assert!(router.respond(&mut (), &request(b"GET", b"/users/7")).body.as_slice() == b"7");
+    assert!(router.respond(&mut (), &request(b"POST", b"/users/8")).body.as_slice() == b"8");
+    assert!(router.respond(&mut (), &request(b"POST", b"/users")).head.status == 200);
+    let refused = router.respond(&mut (), &request(b"DELETE", b"/users/7"));
+    assert!(refused.head.status == 405);
+    assert!(refused.head.fields[0].value.as_slice() == b"GET, POST, HEAD, OPTIONS");
+}
+
+/// @req REQ-WEB-001, REQ-WEB-003, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+#[test]
+fn a_guarded_group_in_a_group_keeps_its_guard()
+    panics_only_if { ⊤ }
+{
+    let group = Secured::get(b"/me", Whoami, Secured::post(b"/me", Whoami, End));
+    let account = Router::new(Behind::new(Keys, group, Route::delete(b"/me", With(Health), End)));
+    let version = Sections::new().nest(b"/account", account).router();
+    let router = Sections::new().nest(b"/v1", version).router();
+    let mut last = 99;
+    assert!(router.respond(&mut last, &request(b"GET", b"/v1/account/me")).head.status == 401 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"POST", b"/v1/account/me")).head.status == 403 && last == 99);
+    let refused = router.respond(&mut last, &request(b"PUT", b"/v1/account/me"));
+    assert!(refused.head.status == 405 && last == 99);
+    assert!(refused.head.fields[0].value.as_slice() == b"GET, POST, DELETE, HEAD, OPTIONS");
+    assert!(router.respond(&mut last, &request(b"GET", b"/v1/me")).head.status == 404 && last == 99);
+    assert!(router.respond(&mut last, &with_the_key(b"GET", b"/v1/account/me")).head.status == 204 && last == 1);
+}
+
 /// @req REQ-WEB-013
 #[test]
 fn limits_refuse_long_bodies()
@@ -658,6 +725,19 @@ fn describes_routes_in_openapi()
               \"not\":{\"enum\":[\".\",\"..\"]}}}],\
               \"get\":{},\"additionalOperations\":{\"COPY\":{}}}}}"
     );
+}
+
+/// @req REQ-WEB-001, REQ-WEB-015
+#[test]
+fn describes_groups_as_one_chain()
+    panics_only_if { ⊤ }
+{
+    let users = Router::new(Route::post(b"/", With(Health), Route::get(b"/{id}", Echo, End)));
+    let files = Router::new(Route::get(b"/", With(Health), Route::get(b"/{*path}", Echo, End)));
+    let router: Router<(), _> = Sections::new().nest(b"/users", users).nest(b"/files", files).router();
+    let files = Route::get(b"/files", With(Health), Route::get(b"/files/{*path}", Echo, End));
+    let chain: Router<(), _> = Router::new(Route::post(b"/users", With(Health), Route::get(b"/users/{id}", Echo, files)));
+    assert!(router.openapi(b"Rill", b"1") == chain.openapi(b"Rill", b"1"));
 }
 
 /// The text of a form's only pair, whose name is `q`.
@@ -1416,6 +1496,33 @@ fn a_group_that_asks_is_behind_one_policy()
     let reply = consult(&router, &mut last, &with_the_key(b"GET", b"/me"), &mut source, 1);
     assert!(matches!(reply, Some(reply) if reply.head.status == 204));
     assert!(source.0 == 1);
+    let reply = consult(&router, &mut last, &request(b"GET", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 200));
+    assert!(source.0 == 2);
+}
+
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-010, REQ-WEB-011
+#[test]
+fn groups_that_ask_answer_under_their_prefixes()
+    panics_only_if { ⊤ }
+{
+    let group = asking::Secured::get(b"/me", Known, asking::Secured::post(b"/me", Known, End));
+    let account = asking::Router::new(asking::Behind::new(Keys, group, End));
+    let numbers = asking::Router::new(asking::Route::get(b"/{n}", asking::Asking(Double), End));
+    let router = asking::Sections::new().nest(b"/account", account).nest(b"/double", numbers).router();
+    let mut source = Doubling(0);
+    let mut last = 0;
+    let reply = consult(&router, &mut last, &request(b"GET", b"/account/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 401));
+    let reply = consult(&router, &mut last, &with_the_key(b"POST", b"/account/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 403));
+    let reply = consult(&router, &mut last, &request(b"GET", b"/double/"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 404));
+    let reply = consult(&router, &mut last, &request(b"DELETE", b"/double/21"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 405));
+    assert!(source.0 == 0);
+    let reply = consult(&router, &mut last, &with_the_key(b"GET", b"/account/me"), &mut source, 1);
+    assert!(matches!(reply, Some(reply) if reply.head.status == 204));
     let reply = consult(&router, &mut last, &request(b"GET", b"/double/21"), &mut source, 1);
     assert!(matches!(reply, Some(reply) if reply.head.status == 200));
     assert!(source.0 == 2);
