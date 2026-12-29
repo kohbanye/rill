@@ -1,6 +1,6 @@
 //! The lines that a server writes about itself to standard error, and when.
 
-use crate::read_clock;
+use crate::{Connection, Setup, is_broken, is_passing, read_clock};
 use rill_http::{push_decimal, push_timestamp};
 use std::io;
 use std::marker::Model;
@@ -19,7 +19,7 @@ const MILLISECOND: u128 = 1000000;
 #[derive(Clone, Copy, Drop)]
 pub enum Ending {
     AllDone,
-    CutShort { is_told_again: bool, open_ones: u32 },
+    CutShort { is_told_again: bool, open_ones: usize },
     CantGoOn,
 }
 
@@ -34,8 +34,8 @@ impl Model for Ending {
 #[derive(Clone, Copy, Drop)]
 pub enum Event {
     Listening { port: u16 },
-    CantAccept { errno: u32 },
-    Stopping { open_ones: u32 },
+    CantAccept { errno: u64 },
+    Stopping { open_ones: usize },
     LinesLost { count: u32 },
     Stopped { ending: Ending },
 }
@@ -49,7 +49,7 @@ impl Model for Event {
     ghost Stopped = { λ ending. specs.stopped ending };
 }
 
-fn push_open(open_ones: u32, out: &mut Vec<u8>)
+fn push_open(open_ones: usize, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.shown_open open_ones }
 {
     out.extend_from_slice(b",\"open\":");
@@ -82,7 +82,7 @@ fn push_message(event: Event, out: &mut Vec<u8>)
         }
         Event::CantAccept { errno } => {
             out.extend_from_slice(b"can't accept\",\"errno\":");
-            push_decimal(errno as u64, out);
+            push_decimal(errno, out);
         }
         Event::Stopping { open_ones } => {
             out.extend_from_slice(b"stopping\"");
@@ -188,11 +188,21 @@ impl Lines {
         self.is_full
     }
 
-    /// The server has waited, and `time` is what the clock says.
-    pub fn wake(&mut self, time: Option<u64>)
-        ensures { self.new ≡ record self.old { is_full = false; time = time } }
+    fn try_again(&mut self)
+        ensures { self.new ≡ record self.old { is_full = false } }
     {
         self.is_full = false;
+    }
+
+    fn give_up(&mut self)
+        ensures { self.new ≡ record self.old { is_failing = true } }
+    {
+        self.is_failing = true;
+    }
+
+    fn read_time(&mut self, time: Option<u64>)
+        ensures { self.new ≡ record self.old { time = time } }
+    {
         self.time = time;
     }
 
@@ -301,6 +311,7 @@ impl Lines {
         always io { specs.Own (λ calls. (lines : specs.Lines) × specs.Speaks file io.old self.old calls lines) io.log }
         ensures io { specs.Speaks file io.old self.old io.new self.new }
         ensures same { self.new.time ≡ self.old.time }
+        ensures still { self.new.has_room ≡ false }
         ensures told { specs.is_empty self.new.due || self.new.is_full || self.new.is_failing ≡ true }
     {
         while self.is_due() && !self.is_full && !self.is_failing {
@@ -335,6 +346,121 @@ impl Lines {
             if self.ask(file, wait) {
                 self.write(file);
             }
+        }
+    }
+}
+
+/// What a server says of itself. It says nothing if its `config` has no file for that.
+#[derive(Drop)]
+pub struct Speaker {
+    lines: Lines,
+    is_refusing: bool,
+    has_begun: bool,
+    woke_with: usize,
+    ghost still: { lines.has_room ≡ false },
+}
+
+impl Model for Speaker {
+    ghost Value = { specs.Log };
+    ghost Speaker = {
+        λ lines is_refusing has_begun woke_with.
+          record specs.new_log { lines = lines; is_refusing = is_refusing; has_begun = has_begun; woke_with = woke_with }
+    };
+}
+
+fn open_ones(places: &[Option<Connection>]) -> usize
+    ensures { result ≡ specs.open_ones places.now }
+{
+    let mut count = 0;
+    let mut file = 0;
+    while file < places.len() {
+        if places[file].is_some() {
+            count += 1;
+        }
+        file += 1;
+    }
+    count
+}
+
+impl Speaker {
+    pub fn new() -> Speaker
+        ensures { result ≡ specs.new_log }
+    {
+        Speaker { lines: Lines::none(), is_refusing: false, has_begun: false, woke_with: 0 }
+    }
+
+    /// @req REQ-NFR-004
+    pub fn tell(&mut self, config: &Setup, places: &[Option<Connection>])
+        always io { specs.Own (specs.IsVoicing config.now places.now io.old (specs.log_of config.now self.old)) io.log }
+        ensures io { specs.Voices config.now places.now io.old (specs.log_of config.now self.old) io.new (specs.log_of config.now self.new) }
+        ensures told { specs.HasVoiced config.now self.new }
+    {
+        let Some(file) = config.lines else { return };
+        let is_client = (file as usize) < places.len() && places[file as usize].is_some();
+        if is_client {
+            self.lines.give_up();
+        } else {
+            self.lines.tell(file);
+        }
+    }
+
+    /// Whether the server is to wake early to try again.
+    pub fn hurries(&self, config: &Setup) -> bool
+        ensures { result ≡ specs.hurries config.now self.now }
+    {
+        config.lines.is_some() && self.lines.is_due() && self.lines.is_full
+    }
+
+    /// The server has waited.
+    pub fn try_again(&mut self, config: &Setup)
+        ensures { specs.log_of config.now self.new ≡ specs.waited_log config.now (specs.log_of config.now self.old) }
+    {
+        if config.lines.is_some() {
+            self.lines.try_again();
+        }
+    }
+
+    /// The server has read the time of day, which it does once after each wait.
+    pub fn note_time(&mut self, config: &Setup, port: u16, places: &[Option<Connection>], time: Option<u64>)
+        ensures {
+            specs.log_of config.now self.new ≡ specs.dated_log config.now port (specs.open_ones places.now) time (specs.log_of config.now self.old)
+        }
+    {
+        if config.lines.is_none() {
+            return;
+        }
+        self.lines.read_time(time);
+        self.woke_with = open_ones(places);
+        if !self.has_begun {
+            self.has_begun = true;
+            self.lines.note(Event::Listening { port });
+        }
+    }
+
+    /// `is_first` says whether the first signal has just come.
+    pub fn note_signal(&mut self, config: &Setup, is_first: bool, places: &[Option<Connection>])
+        ensures {
+            specs.log_of config.now self.new ≡ specs.heard_log config.now (specs.log_of config.now self.old) is_first (specs.open_ones places.now)
+        }
+    {
+        if is_first && config.lines.is_some() {
+            self.lines.note(Event::Stopping { open_ones: open_ones(places) });
+        }
+    }
+
+    /// `accepted` is what came of accepting a client, if the server tried.
+    pub fn note_client(&mut self, config: &Setup, accepted: Option<isize>)
+        ensures { specs.log_of config.now self.new ≡ specs.accepted_log config.now (specs.log_of config.now self.old) accepted }
+    {
+        if config.lines.is_none() {
+            return;
+        }
+        let Some(accepted) = accepted else { return };
+        if accepted >= 0 {
+            self.is_refusing = false;
+        } else if !is_broken(-accepted) && !is_passing(-accepted) && !self.is_refusing {
+            self.is_refusing = true;
+            self.lines.note(Event::CantAccept { errno: (-accepted) as u64 });
         }
     }
 }

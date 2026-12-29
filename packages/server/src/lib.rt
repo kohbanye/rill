@@ -22,6 +22,7 @@ mod settings;
 pub mod underway;
 use answering::{Alone, Asking, AtOnce, Stop, converse};
 use desk::{Desk, InLine, dismiss, tend};
+use lines::Speaker;
 pub use link::{AskFailure, Link, Question, Told};
 pub use settings::{Fault, Settings};
 
@@ -89,6 +90,7 @@ const DATES_END: u128 = 253402300800;
 ///   once if there is no place for it. Keep it below the limit on descriptors (`ulimit -n`), so that there are some left.
 /// - `reuse_port` lets other processes of the same user, which set it too, listen on the same port. The kernel then deals the
 ///   clients out to them by their addresses, whatever each has to do. Without it, a second server on a taken port can't listen.
+/// - `log` says which lines the server writes to standard error about itself. With any, it needs one place more, for a descriptor of its own.
 /// - `database` is the address of the database that the application may connect to while the server runs, as a
 ///   `struct sockaddr_in`. Without one it makes no calls of its own.
 /// @req REQ-APP-002, REQ-HTTP-005, REQ-HTTP-011, REQ-HTTP-021, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025
@@ -103,14 +105,29 @@ pub struct Config {
     pub places: u32,
     pub reuse_port: bool,
     pub database: Option<[u8; 16]>,
+    pub log: Log,
 }
 
 impl Model for Config {
     ghost Value = { specs.Config };
     ghost Config = {
-        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database.
-          specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database
+        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database log.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { level = log }
     };
+}
+
+/// Which lines the server writes to standard error about itself: none, or one for each event, as when it listens, can't accept a client, or stops.
+/// @req REQ-NFR-004
+#[derive(Clone, Copy, Drop)]
+pub enum Log {
+    Off,
+    Events,
+}
+
+impl Model for Log {
+    ghost Value = { specs.Level };
+    ghost Off = { specs.without_lines };
+    ghost Events = { specs.with_events };
 }
 
 impl Config {
@@ -128,6 +145,7 @@ impl Config {
             places: 1000,
             reuse_port: false,
             database: None,
+            log: Log::Off,
         }
     }
 }
@@ -157,20 +175,21 @@ struct Setup {
     reuse_port: bool,
     database: Option<[u8; 16]>,
     stops: Option<Stops>,
+    log: Log,
+    lines: Option<u32>,
 }
 
 impl Model for Setup {
     ghost Value = { specs.Config };
     ghost Setup = {
-        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database stops.
-          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops }
+        λ limits body_limits max_wait head_time body_time linger_time places reuse_port database stops log lines.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops; level = log; lines = lines }
     };
 }
 
 impl Setup {
-    fn new(config: &Config, stops: Option<Stops>) -> Setup
-        ensures made { result ≡ record config.now { stops = stops } }
-        ensures unstopped { stops ≡ None → result ≡ config.now }
+    fn new(config: &Config, stops: Option<Stops>, lines: Option<u32>) -> Setup
+        ensures { result ≡ record config.now { stops = stops; lines = lines } }
     {
         let Limits { max_head_bytes, max_request_line, max_field_bytes, max_fields } = &config.limits;
         Setup {
@@ -189,6 +208,8 @@ impl Setup {
             reuse_port: config.reuse_port,
             database: config.database,
             stops,
+            log: config.log,
+            lines,
         }
     }
 }
@@ -1603,11 +1624,11 @@ fn go_round<J, H: Consult<J, Question, Told>>(
               specs.IsSeated (specs.Attentive config.now moment.now listener (specs.accepts_at config.now leaving listener) (specs.files_before events.now count))
           → (result ≡ true
               → (marked : List Exchange)
-                × specs.Round config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling accepted.new)) listener poller
+                × specs.Round config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling.log accepted.new)) listener poller
                     is_resting.new leaving journal.new places.new io.new desk.new specs.serving specs.IsSeated (specs.IsReadyToWait config.now))
             × (result ≡ false
               → (marked : List Exchange)
-                × specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling accepted.new)) listener poller is_leaving journal.new places.new io.new desk.new)
+                × specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.accepted_log config.now origin.telling.log accepted.new)) listener poller is_leaving journal.new places.new io.new desk.new)
     }
 {
     let accepts = accepts_at(config, is_leaving, listener);
@@ -1633,7 +1654,7 @@ fn go_round<J, H: Consult<J, Question, Told>>(
 /// @req REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025, REQ-IO-004, REQ-WEB-008, REQ-RT-013
 fn serve<J, H: Consult<J, Question, Told>>(
     config: &Setup, handler: &H, journal: &mut J, leaving: &mut Option<Leaving>, desk: &mut Desk<H::Waiting>, listener: u32, poller: u32,
-    places: &mut Vec<Option<Connection>>,
+    places: &mut Vec<Option<Connection>>, speaker: &mut Speaker, port: u16,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires free { places.old ≡ replicate config.now.places None }
@@ -1641,8 +1662,9 @@ fn serve<J, H: Consult<J, Question, Told>>(
     requires nobody { (desk.old.asked ≡ []) × (desk.old.line ≡ []) }
     requires begun { specs.NoneOf specs.is_opening desk.old.spares × (desk.old.attempts.pause ≡ None) }
     requires tended { specs.IsLaidOut desk.old }
+    requires silent { speaker.old ≡ specs.new_log }
     always io {
-        specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (free : specs.Idle)
+        specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (free : specs.Idle) → specs.IsKnown config.now port speaker.old origin.telling
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen [] [] (journal.old, free) io.old (specs.waking (specs.new_server config.now listener poller))
           → specs.IsAtDesk (H-Consult.waits handler.now) (λ _ _. ⊤) seen [] free desk.old → specs.IsStaffedFor origin desk.old
           → specs.IsRunning config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin calls) io.log
@@ -1650,30 +1672,37 @@ fn serve<J, H: Consult<J, Question, Told>>(
     ensures few { length places.new ≡ length places.old }
     ensures told { config.now.stops ≡ None → result ≡ false }
     ensures io {
-        (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (free : specs.Idle)
+        (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (free : specs.Idle) → specs.IsKnown config.now port speaker.old origin.telling
           → specs.Stands config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin seen [] [] (journal.old, free) io.old (specs.waking (specs.new_server config.now listener poller))
           → specs.IsAtDesk (H-Consult.waits handler.now) (λ _ _. ⊤) seen [] free desk.old → specs.IsStaffedFor origin desk.old
           → (result ≡ false
-              → specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin listener poller (specs.has_to_stop leaving.new) journal.new places.new io.new desk.new)
-            × (result ≡ true → specs.Departs config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) origin listener poller journal.new io.new desk.new)
+              → (marked : List Exchange)
+                × specs.Stopped config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.log_of config.now speaker.new)) listener poller (specs.has_to_stop leaving.new) journal.new places.new io.new desk.new)
+            × (result ≡ true
+              → (marked : List Exchange)
+                × specs.Departs config.now (H-Consult.moves handler.now) (H-Consult.waits handler.now) (specs.later_on origin marked (specs.log_of config.now speaker.new)) listener poller journal.new io.new desk.new)
     }
 {
     let mut events = [0; EVENTS * EVENT_SIZE];
     if read_clock().is_none() {
         return false;
     }
-    let _ = read_moment();
+    let begun = read_moment();
+    speaker.note_time(config, port, places.as_slice(), begun.seconds());
     let mut is_resting = false;
     'serving: loop {
         if leaving.is_some() && is_vacant(places.as_slice()) && desk.is_quiet() {
             return true;
         }
+        speaker.tell(config, places.as_slice());
         let Some(now) = read_clock() else { return false };
         let patience = desk.patience(now);
         let first = wait_for(config, places, now);
-        let wait = nap(is_resting, shorter(*leaving, now, if patience < first { patience } else { first }));
+        let hurries = speaker.hurries(config);
+        let wait = nap(is_resting || hurries, shorter(*leaving, now, if patience < first { patience } else { first }));
         desk.forget();
         let answer = linux::epoll_wait(poller, &mut events, EVENTS as u32, wait);
+        speaker.try_again(config);
         if answer < 0 && answer != -4 {
             return false;
         }
@@ -1683,11 +1712,14 @@ fn serve<J, H: Consult<J, Question, Told>>(
         desk.wake(woke, &events, count);
         wake_leaving(leaving, woke);
         let moment = read_moment();
+        speaker.note_time(config, port, places.as_slice(), moment.seconds());
         is_resting = resume(poller, listener, is_resting);
         let mut is_first = false;
         if is_to_hear(config, *leaving, &events, count) {
             if let Some(stops) = &config.stops {
-                if !hear(stops, leaving, &mut is_resting, &mut is_first, listener) {
+                let goes_on = hear(stops, leaving, &mut is_resting, &mut is_first, listener);
+                speaker.note_signal(config, is_first, places.as_slice());
+                if !goes_on {
                     return false;
                 }
             }
@@ -1697,7 +1729,9 @@ fn serve<J, H: Consult<J, Question, Told>>(
             return true;
         }
         let mut accepted = None;
-        if !go_round(config, handler, journal, &moment, leaving.is_some(), desk, listener, poller, places, &mut is_resting, &events, count, &mut accepted) {
+        let goes_on = go_round(config, handler, journal, &moment, leaving.is_some(), desk, listener, poller, places, &mut is_resting, &events, count, &mut accepted);
+        speaker.note_client(config, accepted);
+        if !goes_on {
             return false;
         }
     }
@@ -2071,7 +2105,7 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database: _ } = Config::defaults();
+    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, places, reuse_port, database: _, log: _ } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
