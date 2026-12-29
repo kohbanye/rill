@@ -9,11 +9,13 @@
 //!
 //! A client should send a new UUID for each order, in quotation marks: `Idempotency-Key: "8e03978e-40d5-43e8-bc93-6894a57f9324"`. Any string of
 //! RFC 9651 with 1 to 255 characters is taken, all of them printable ASCII, though section 5 of draft-ietf-httpapi-idempotency-key-header-09 advises
-//! to demand a format. Two more things differ from that draft. A refusal has neither a body nor a `Link`, where section 2.7 recommends a link to the
-//! documentation with 400 and 422, and a description of the problem or such a link with 409. And 409 comes in three cases that the draft doesn't
+//! to demand a format. Another thing differs from that draft: 409 comes in three cases that it doesn't
 //! have: for another item while the first request is at work, where 422 comes only later; while the answer is told to another request that came
 //! again; and for a key that PostgreSQL's hash takes for another one that is in use. That a request that comes again gets the first answer
 //! unchanged is this example's choice: the draft asks for one that fits what was done.
+//!
+//! A refusal of the handler has a problem details object of RFC 9457, whose `type` names one of the sections of `README.md`. The draft shows such
+//! bodies in section 2.7, with the same `type` for all. What is refused before the handler runs, such as a request without a key, has no body.
 //!
 //! The tables are made by `CREATE TABLE purchase (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, buyer text NOT NULL, item text NOT NULL,
 //! CHECK (getdatabaseencoding() = 'UTF8'))`, where the check makes sure that the item is stored as the client is told it, and by the statement for
@@ -23,6 +25,8 @@
 #![targets("x86_64-linux")]
 #![total]
 
+use core::marker::Model;
+use rill_codec::{encode, ToJson};
 use rill_db::{query, typed, QueryFailure};
 use rill_db::query::Answer;
 use rill_db::repeat::{claim, Claiming, Finishing, Hold, Key, Outcome, Step};
@@ -30,13 +34,14 @@ use rill_db::once::Finished;
 use rill_db::session::socket_address;
 use rill_db::settings::Settings as Database;
 use rill_db::transaction::{Ending, Isolation};
-use rill_http::{count_named, is_named, Request, RequestHead};
+use rill_http::{count_named, is_named, Field, Reply, Request, RequestHead, ResponseHead};
 use rill_server::{run_asking, AskFailure, Config, Link, Question, Settings, Told};
-use rill_web::{Access, End, Failure, Header, IdempotencyKey, Json, Status};
+use rill_web::{Access, End, Header, IdempotencyKey, IntoReply, Json, Status};
 use rill_web::asking::{Guard, Route, Router};
 use rill_web::asynchronous::{Admitted, AsyncProtected, Policy, Replied, Start};
 
 ghost { from Rattle.rill_server.specs use Own, all_calls, environment, settings_in };
+ghost { from Rattle.rill_web.specs use answers };
 
 const PORT: u16 = 8080;
 const OTHER_PLACES: usize = 6;
@@ -96,18 +101,90 @@ pub enum Refused {
     Unavailable,
 }
 
-impl Failure for Refused {
-    ghost status_of = { specs.status_of };
-    ghost exists = { λ _. ⊤ };
+fn status_of(reason: &Refused) -> Status
+    ensures { result ≡ specs.status_of reason.now }
+{
+    match reason {
+        Refused::EmptyKey => Status::bad_request(),
+        Refused::Busy => Status::conflict(),
+        Refused::OtherItem => Status::unprocessable_content(),
+        Refused::Unfit => Status::unprocessable_content(),
+        Refused::Unavailable => Status::service_unavailable(),
+    }
+}
 
-    #[partial]
-    fn status(&self) -> Status {
-        match self {
-            Refused::EmptyKey => Status::bad_request(),
-            Refused::Busy => Status::conflict(),
-            Refused::OtherItem => Status::unprocessable_content(),
-            Refused::Unfit => Status::unprocessable_content(),
-            Refused::Unavailable => Status::service_unavailable(),
+/// The section of `README.md` that tells a client what to do.
+fn section_of(reason: &Refused) -> &'static str
+    ensures { result.now ≡ specs.section_of reason.now }
+{
+    match reason {
+        Refused::EmptyKey => "empty-key",
+        Refused::Busy => "busy",
+        Refused::OtherItem => "other-item",
+        Refused::Unfit => "unfit-item",
+        Refused::Unavailable => "unknown-outcome",
+    }
+}
+
+fn title_of(reason: &Refused) -> &'static str
+    ensures { result.now ≡ specs.title_of reason.now }
+{
+    match reason {
+        Refused::EmptyKey => "The Idempotency-Key is empty",
+        Refused::Busy => "Another request is at work",
+        Refused::OtherItem => "The Idempotency-Key was used for another item",
+        Refused::Unfit => "The item can't be stored",
+        Refused::Unavailable => "It is not known whether the order was made",
+    }
+}
+
+/// A problem details object of RFC 9457.
+/// @req REQ-CODEC-006
+#[derive(Drop, rill_codec::ToJson)]
+pub struct Problem {
+    pub r#type: String,
+    pub title: String,
+    pub status: u32,
+}
+
+fn problem_of(reason: &Refused) -> Problem
+    ensures { result ≡ specs.problem_of reason.now }
+{
+    let mut name = String::from("https://github.com/kohbanye/rill/blob/main/tests/orders_server/README.md#");
+    name.push_str(section_of(reason));
+    Problem { r#type: name, title: String::from(title_of(reason)), status: status_of(reason).code() as u32 }
+}
+
+fn refusal(reason: &Refused) -> Reply
+    ensures { result ≡ specs.refusal reason.now }
+    ensures framed { answers result ≡ true }
+{
+    let Reply { head, body: _ } = status_of(reason).into_reply();
+    let ResponseHead { status, reason: phrase, fields: given } = head;
+    let mut fields = given;
+    fields.push(Field { name: owned(b"Content-Type"), value: owned(b"application/problem+json") });
+    Reply { head: ResponseHead { status, reason: phrase, fields }, body: encode(&problem_of(reason).to_json()) }
+}
+
+/// What the client is told: the order, or a problem whose `type` says why there is none.
+/// @req REQ-WEB-007, REQ-WEB-014
+#[derive(Drop)]
+pub struct Ordered(pub Result<Made, Refused>);
+
+impl Model for Ordered {
+    ghost Value = { Result types.Made types.Refused };
+    ghost Ordered = { λ result. result };
+}
+
+impl IntoReply for Ordered {
+    ghost reply_of = { specs.reply_of };
+    ghost exists = { specs.ordered_exists };
+    ghost ready = { ⊤ };
+
+    fn into_reply(self) -> Reply {
+        match self.0 {
+            Ok(made) => Json(made).into_reply(),
+            Err(reason) => refusal(&reason),
         }
     }
 }
@@ -120,7 +197,7 @@ impl Policy for Once {
     type Input = Admitted<String, (Header<IdempotencyKey>, Json<Order>)>;
     type Question = Question;
     type Told = Told;
-    type Output = Result<Json<Made>, Refused>;
+    type Output = Ordered;
 
     ghost asks = { specs.asks_order };
     ghost gives = { specs.gives_order };
@@ -131,7 +208,7 @@ async fn order(start: Start<Once>) -> Replied<Once> {
     let (admitted, mut talk) = start.begin();
     let (who, (Header(IdempotencyKey(chosen)), Json(Order { item }))) = admitted.open();
     if chosen.is_empty() {
-        return talk.reply(Err(Refused::EmptyKey));
+        return talk.reply(Ordered(Err(Refused::EmptyKey)));
     }
     let key = Key { holder: who.clone(), action: String::from("POST /orders"), chosen };
     let (mut statement, mut claiming) = claim(&key, item.clone(), Isolation::ReadCommitted);
@@ -147,14 +224,14 @@ async fn order(start: Start<Once>) -> Replied<Once> {
     };
     let hold = match outcome {
         Outcome::Acts(hold) => hold,
-        other => return talk.reply(without_acting(other, item)),
+        other => return talk.reply(Ordered(without_acting(other, item))),
     };
     let told = talk.ask(asked(query::<Buys>(Bought { buyer: who, item: item.clone() }))).await;
     let id = match number_in(told) {
         Ok(id) => id,
         Err(reason) => {
             let _ = talk.ask(asked(hold.abandon())).await;
-            return talk.reply(Err(reason));
+            return talk.reply(Ordered(Err(reason)));
         }
     };
     let (mut statement, mut finishing) = hold.finish(id.clone());
@@ -168,7 +245,7 @@ async fn order(start: Start<Once>) -> Replied<Once> {
             Step::Ends(finished) => break finished,
         }
     };
-    talk.reply(if is_committed(&finished) { Ok(Json(Made { id, item })) } else { Err(Refused::Unavailable) })
+    talk.reply(Ordered(if is_committed(&finished) { Ok(Made { id, item }) } else { Err(Refused::Unavailable) }))
 }
 
 #[never_panics]
@@ -190,11 +267,11 @@ fn heard(told: Told) -> Result<(Answer, rill_db::Status), QueryFailure>
 }
 
 #[never_panics]
-fn without_acting(outcome: Outcome, item: String) -> Result<Json<Made>, Refused>
+fn without_acting(outcome: Outcome, item: String) -> Result<Made, Refused>
     ensures { result ≡ specs.without_acting outcome item }
 {
     match outcome {
-        Outcome::Repeats(id) => Ok(Json(Made { id, item })),
+        Outcome::Repeats(id) => Ok(Made { id, item }),
         Outcome::StillRuns => Err(Refused::Busy),
         Outcome::Differs => Err(Refused::OtherItem),
         _ => Err(Refused::Unavailable),
