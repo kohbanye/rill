@@ -116,6 +116,8 @@ let routes = Route::get(b"/", Greeting, Route::get(b"/users/{id}", user, End));
 rill_server::run(&Router::new(routes), &mut (), PORT)
 ```
 
+`Sections::nest` puts the routes of a router under a prefix, and `Router::merge` joins two routers. Both give the table that one chain with the whole paths would have, so 404, 405, HEAD, OPTIONS, guards and the OpenAPI document stay the same.
+
 Planned: a `Service` whose `call` returns a future with a ghost `serves` relation, and a `router!` macro.
 
 - **Authentication**: an application's `Access` authenticates a principal from the request head. A `Protected` handler names the type of its access, and `handle` requires a proof that the access value it is given authenticated the principal from the request.
