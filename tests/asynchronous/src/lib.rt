@@ -11,6 +11,7 @@ use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
 use rill_web::between::{all_with, beside_with, no_wish};
 use rill_web::channel::{Channel, Ends, Wish, Word as Said};
+use rill_web::semaphore::{Semaphore, Wish as Permits, Word as Granted};
 use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
 
@@ -19,6 +20,7 @@ use rill_db::Status;
 use rill_http::{Reply, Request, RequestHead, Source, consult};
 use std::cell::Cell;
 use std::future::{Future, pending};
+use std::mem::forget;
 use std::task::{Context, Poll, Waker};
 
 /// Begins a transaction, and commits it only if it began. The reply says whether it did.
@@ -166,12 +168,12 @@ impl Unpin for Yield {}
 
 /// Polls the future once, and drops it when the handler is polled again.
 #[partial]
-async fn poll_and_leave<F: Future<Output = Told> + Drop>(future: F)
+async fn poll_and_leave<T: Drop, F: Future<Output = T> + Drop>(future: F)
     requires { specs.Waits_calmly F-Future F-Drop future }
     panics_only_if { ⊥ }
 {
     let mut future = Box::pin(future);
-    let _ = future.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+    forget(future.as_mut().poll(&mut Context::from_waker(Waker::noop())));
     Yield { is_over: false }.await;
 }
 
@@ -928,6 +930,226 @@ pub async fn asks_among_all(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(given.is_ok()))
 }
 
+/// What a task does with permits: its input is the limit with which it commits, and how many permits it wants, 2 at most.
+#[derive(Drop)]
+pub struct Works;
+
+impl Policy for Works {
+    type Input = (u32, u32);
+    type Question = Result<Question, Permits>;
+    type Told = Result<Told, Granted>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_commit_or specs.Wants_at_most_two };
+}
+
+/// Commits twice while it holds its permits, and gives them back.
+pub async fn works(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let ((limit, wants), mut talk) = start.begin();
+    if wants > 2 {
+        return talk.reply(0);
+    }
+    let acquired = talk.ask(Err(Permits::Acquire(wants))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let released = talk.ask(Err(Permits::Release(wants))).await;
+    talk.reply(if matches!((acquired, released), (Err(Granted::Done), Err(Granted::Done))) { 1 } else { 0 })
+}
+
+/// Is over without giving back what it holds.
+pub async fn keeps_its_permits(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let ((limit, wants), mut talk) = start.begin();
+    if wants > 2 {
+        return talk.reply(0);
+    }
+    let acquired = talk.ask(Err(Permits::Acquire(wants))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(if let Err(Granted::Done) = acquired { 1 } else { 0 })
+}
+
+/// Tries to give back more than it holds, and commits twice. Then it gives back what it holds, and commits twice again.
+pub async fn gives_back_and_goes_on(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let ((limit, wants), mut talk) = start.begin();
+    if wants > 2 {
+        return talk.reply(0);
+    }
+    let acquired = talk.ask(Err(Permits::Acquire(wants))).await;
+    let refused = talk.ask(Err(Permits::Release(wants + 1))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let released = talk.ask(Err(Permits::Release(wants))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(if matches!((acquired, refused, released), (Err(Granted::Done), Err(Granted::Refused), Err(Granted::Done))) { 1 } else { 0 })
+}
+
+/// Acquires one permit after the other.
+pub async fn acquires_one_by_one(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let ((limit, _), mut talk) = start.begin();
+    let _ = talk.ask(Err(Permits::Acquire(1))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Err(Permits::Acquire(1))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(1)
+}
+
+/// Doesn't hear that it got its permits.
+#[partial]
+pub async fn loses_its_permits(start: Start<Works>) -> Replied<Works> {
+    let ((_, wants), mut talk) = start.begin();
+    if wants <= 2 {
+        poll_and_leave(talk.ask(Err(Permits::Acquire(wants)))).await;
+    }
+    loop {
+        pending::<()>().await;
+    }
+}
+
+pub async fn rests(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let (_, talk) = start.begin();
+    talk.reply(0)
+}
+
+/// Goes on after a scope of its own was stuck, in which a part didn't hear that it got the permits. It gives back one of them and then all, and commits twice.
+#[partial]
+pub async fn gives_back_what_its_part_lost(start: Start<Works>) -> Replied<Works>
+    canceled { ⊤ }
+{
+    let ((limit, wants), mut talk) = start.begin();
+    let loses = task(part(|start| loses_its_permits(start)), (limit, wants));
+    let other = task(part(|start| rests(start)), (limit, 0));
+    let given = beside(&mut talk, loses, other).await;
+    let one = talk.ask(Err(Permits::Release(1))).await;
+    let all = talk.ask(Err(Permits::ReleaseAll)).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    let _ = talk.ask(Ok(commit_of(limit))).await;
+    talk.reply(if matches!((given, one, all), (Err(_), Err(Granted::Done), Err(Granted::Done))) { 1 } else { 0 })
+}
+
+fn three_that_work() -> Vec<(u32, u32)> {
+    let mut inputs = Vec::new();
+    inputs.push((1, 1));
+    inputs.push((2, 2));
+    inputs.push((3, 1));
+    inputs
+}
+
+/// The second wants both permits while the first holds one. The third wants the one that is free, but came later.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_in_turn(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let mut tasks = Vec::new();
+    for input in three_that_work() {
+        tasks.push(task(part(|start| works(start)), input));
+    }
+    let given = all_with(&mut talk, Semaphore::new(2), tasks).await;
+    talk.reply(yes_or_no(matches!(given, Ok(counts) if counts.as_slice() == [1, 1, 1])))
+}
+
+/// The first is over while it holds all permits.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_after_one_that_kept(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| keeps_its_permits(start)), (1, 2));
+    let second = task(part(|start| works(start)), (2, 2));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
+/// The first never hears that it got all permits.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_after_one_that_lost(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| loses_its_permits(start)), (1, 2));
+    let second = task(part(|start| works(start)), (2, 2));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// The first goes on after a part of it lost all permits.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_beside_one_that_gives_back(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| gives_back_what_its_part_lost(start)), (1, 2));
+    let second = task(part(|start| works(start)), (2, 2));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
+/// Each holds one of two permits and wants the other.
+/// @req REQ-RT-007
+#[partial]
+pub async fn waits_for_permits_of_each_other(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| acquires_one_by_one(start)), (1, 1));
+    let second = task(part(|start| acquires_one_by_one(start)), (2, 1));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// The first tries to give back too much, commits, gives back what it holds, and commits again.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_after_one_that_goes_on(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| gives_back_and_goes_on(start)), (1, 2));
+    let second = task(part(|start| works(start)), (2, 2));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
+/// The second waits for both permits when the first, which holds one, comes for the other.
+/// @req REQ-RT-007
+#[partial]
+pub async fn works_before_one_that_comes_back(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| acquires_one_by_one(start)), (1, 1));
+    let second = task(part(|start| works(start)), (2, 2));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(given.is_err()))
+}
+
+/// Each holds one permit and tries to give back both.
+/// @req REQ-RT-007
+#[partial]
+pub async fn both_give_back_too_much(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let first = task(part(|start| gives_back_and_goes_on(start)), (1, 1));
+    let second = task(part(|start| gives_back_and_goes_on(start)), (2, 1));
+    let given = beside_with(&mut talk, Semaphore::new(2), first, second).await;
+    talk.reply(yes_or_no(matches!(given, Ok((1, 1)))))
+}
+
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
@@ -1014,6 +1236,70 @@ pub fn consult_asks_among_all(database: &mut Database) -> Option<Reply>
     panics_only_if { ⊤ }
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| asks_among_all(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_in_turn(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_in_turn(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_after_one_that_kept(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_after_one_that_kept(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_after_one_that_lost(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_after_one_that_lost(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_beside_one_that_gives_back(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_beside_one_that_gives_back(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_waits_for_permits_of_each_other(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| waits_for_permits_of_each_other(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_after_one_that_goes_on(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_after_one_that_goes_on(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_works_before_one_that_comes_back(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| works_before_one_that_comes_back(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_both_give_back_too_much(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| both_give_back_too_much(start))), End));
     consult(&router, &mut (), &request(), database, 12)
 }
 
@@ -1304,6 +1590,110 @@ fn shares_among_three_in_turn()
     let reply = consult_shares_among(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [0, 1, 2, 0, 1, 2]);
+}
+
+/// A task that wants fewer permits than another is not served before it, if it came later.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn gives_permits_in_the_order_of_asking()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_in_turn(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 1, 2, 2, 3, 3]);
+}
+
+/// The first is over while it holds all permits.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn gives_back_what_a_task_kept()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_after_one_that_kept(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 2]);
+}
+
+/// The first never hears that it got all permits.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn gives_back_a_grant_that_nobody_heard()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_after_one_that_lost(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [2, 2]);
+}
+
+/// The first goes on after a part of it lost all permits.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn gives_back_what_an_inner_scope_lost()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_beside_one_that_gives_back(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 1, 2]);
+}
+
+/// Each holds one of two permits and wants the other.
+/// @req REQ-RT-007
+#[test]
+#[partial]
+fn ends_when_each_holds_what_the_other_wants()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_waits_for_permits_of_each_other(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2]);
+}
+
+/// The first tries to give back too much, commits, gives back what it holds, and commits again.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn takes_no_more_back_than_a_task_holds()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_after_one_that_goes_on(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 1, 2, 1, 2, 1]);
+}
+
+/// The second waits for both permits when the first, which holds one, comes for the other.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn puts_a_task_that_comes_back_behind_the_others()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_works_before_one_that_comes_back(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1]);
+}
+
+/// Each holds one permit and tries to give back both.
+/// @req REQ-RT-007, REQ-RT-012
+#[test]
+#[partial]
+fn takes_back_only_what_the_task_itself_holds()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_both_give_back_too_much(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [1, 2, 1, 2, 1, 2, 1, 2]);
 }
 
 /// @req REQ-RT-007
