@@ -1,0 +1,350 @@
+-- @req REQ-DB-004
+-- Two loans of a pool are two connections: between its calls, the sockets of all its sessions differ, spare or on loan, and each is open.
+-- `rill-server` has no need of this: it keeps connections of its own instead of a pool, and shows the same of them.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use
+  [], Bool, Err, List, None, Ok, Option, Some, cond, false, inl, inr, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌⊎◌
+from Rattle.rill_db.specs.Apart use EndsApart, FailsApart, GivesNew, KeepsTo, MadeApart, NoneOn, Spares, gives, is_open
+from Rattle.rill_db.specs.Lemmas.Apart use
+  all_end_spares, ends_apart, ends_spares, fails_spares, keeps_open, keeps_spares, made_another, made_open, made_spares,
+  not_lent_apart, opened_apart, spared
+from Rattle.rill_db.specs.Pool use AllEnd, Discarded, Lent, TakenBack, is_kept, sessions_of
+from Rattle.rill_db.specs.Session use Ends, socket_address
+from Rattle.rill_db.types use
+  AllLent, NotOpened, pool-Lease as Lease, pool-LendFailure as LendFailure, pool-Pool as Pool, pool-Spare as Spare, session-Session as Session
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use closes, stays_open
+from Rattle.std.specs.System.Io use Exchange
+from std.List use append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A loan by the name of its owner, of which no two that exist have the same (`clash` in `src/pool.rt`), and the number of its socket.
+pub record Loan : Type 0 where
+  pub name : ℕ
+  pub file : ℕ
+
+abbrev pub loan_of : Lease → Loan
+loan_of lease = record { name = lease.only.name; file = lease.session.file }
+
+abbrev pub files_of : List Loan → List ℕ
+files_of [] = []
+files_of (loan ∷ rest) = loan.file ∷ files_of rest
+
+abbrev pub spare_files : List Spare → List ℕ
+spare_files [] = []
+spare_files (spare ∷ rest) = spare.session.file ∷ spare_files rest
+
+abbrev pub kept_files : Option Pool → List ℕ
+kept_files None = []
+kept_files (Some pool) = spare_files pool.spare
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each _ [] = ⊤
+Each Holds (one ∷ rest) = Holds one × Each Holds rest
+
+abbrev pub Among : {A : Type 0} → A → List A → Type 0
+Among _ [] = ⊥
+Among one (first ∷ rest) = (first ≡ one) ⊎ Among one rest
+
+-- The call neither closes the socket nor puts another in its place.
+abbrev pub Leaves_alone : Exchange → (file : ℕ) → Type 0
+Leaves_alone call file = (closes file call ≡ false) × (gives file call ≡ false)
+
+-- `Lives there loans calls`: a pool that was new after the calls `start` is `there`, unless it was closed, and has these loans. A loan that is
+-- used or given back is one that the pool gave: only a pool can make a `Lease`, and nothing changes its name or its socket. The other calls of
+-- the program leave the sockets alone, which nothing checks: it is a premise.
+pub data Lives (start : List Exchange) : Option Pool → List Loan → (calls : List Exchange) → Type 0 where
+  begins : (pool : Pool) → pool.spare ≡ [] → Lives start (Some pool) [] start
+  lends : (old new : Pool) (loans : List Loan) (calls after : List Exchange) (lease : Lease)
+    → Lives start (Some old) loans calls → Lent old new calls after (Ok lease) → Lives start (Some new) (loan_of lease ∷ loans) after
+  lends_none : (old new : Pool) (loans : List Loan) (calls after : List Exchange) (reason : LendFailure)
+    → Lives start (Some old) loans calls → Lent old new calls after (Err reason) → Lives start (Some new) loans after
+  -- A question on a loan, or the begin or end of a transaction (`answered_apart`, `started_apart` and `asked_once_apart` in `Apart`).
+  uses : (there : Option Pool) (earlier later : List Loan) (loan : Loan) (calls after : List Exchange)
+    → Lives start there (earlier ++ loan ∷ later) calls → KeepsTo loan.file calls after → Lives start there (earlier ++ loan ∷ later) after
+  takes_back : (old new : Pool) (earlier later : List Loan) (lease : Lease) (calls after : List Exchange)
+    → Lives start (Some old) (earlier ++ loan_of lease ∷ later) calls → TakenBack old new lease calls after
+    → Lives start (Some new) (earlier ++ later) after
+  discards : (old new : Pool) (earlier later : List Loan) (lease : Lease) (calls after : List Exchange)
+    → Lives start (Some old) (earlier ++ loan_of lease ∷ later) calls → Discarded old new lease calls after
+    → Lives start (Some new) (earlier ++ later) after
+  closes_loan : (there : Option Pool) (earlier later : List Loan) (lease : Lease) (calls after : List Exchange)
+    → Lives start there (earlier ++ loan_of lease ∷ later) calls → Ends lease.session calls after → Lives start there (earlier ++ later) after
+  closes_pool : (pool : Pool) (loans : List Loan) (calls after : List Exchange)
+    → Lives start (Some pool) loans calls → AllEnd (sessions_of pool.spare) calls after → Lives start None loans after
+  does_other : (there : Option Pool) (loans : List Loan) (calls : List Exchange) (call : Exchange)
+    → Lives start there loans calls → Each (Leaves_alone call) (kept_files there ++ files_of loans) → Lives start there loans (calls ++ [ call ])
+
+-- ---- Lists
+
+each-with : {A : Type 0} {One Two Then : A → Type 0} (them : List A) → ((it : A) → One it → Two it → Then it) → Each One them → Each Two them
+  → Each Then them
+each-with [] _ _ _ = tt
+each-with (it ∷ rest) step (one, ones) (two, twos) = (step it one two, each-with rest step ones twos)
+
+each-out : {A : Type 0} (Holds : A → Type 0) (earlier later : List A) (one : A) → Each Holds (earlier ++ one ∷ later) → Holds one × Each Holds (earlier ++ later)
+each-out _ [] _ _ all = all
+each-out Holds (_ ∷ earlier) later one (first, rest) = let (here, others) = each-out Holds earlier later one rest in (here, (first, others))
+
+each-in : {A : Type 0} (Holds : A → Type 0) (earlier later : List A) (one : A) → Holds one → Each Holds (earlier ++ later) → Each Holds (earlier ++ one ∷ later)
+each-in _ [] _ _ here others = (here, others)
+each-in Holds (_ ∷ earlier) later one here (first, others) = (first, each-in Holds earlier later one here others)
+
+each-after : {A : Type 0} (Holds : A → Type 0) (earlier later : List A) → Each Holds (earlier ++ later) → Each Holds later
+each-after _ [] _ all = all
+each-after Holds (_ ∷ earlier) later (_, rest) = each-after Holds earlier later rest
+
+abbrev pub Differ : List ℕ → Type 0
+Differ [] = ⊤
+Differ (one ∷ rest) = Each (λ other. other ≢ one) rest × Differ rest
+
+differ-out : (earlier later : List ℕ) (one : ℕ) → Differ (earlier ++ one ∷ later) → Each (λ other. other ≢ one) (earlier ++ later) × Differ (earlier ++ later)
+differ-out [] _ _ differ = differ
+differ-out (first ∷ earlier) later one (far, differ) =
+  let (from_first, others_far) = each-out (λ other. other ≢ first) earlier later one far in
+  let (from_one, others) = differ-out earlier later one differ in
+  ((λ same. from_first (sym same), from_one), (others_far, others))
+
+differ-in : (earlier later : List ℕ) (one : ℕ) → Each (λ other. other ≢ one) (earlier ++ later) → Differ (earlier ++ later) → Differ (earlier ++ one ∷ later)
+differ-in [] _ _ far differ = (far, differ)
+differ-in (first ∷ earlier) later one (first_far, far) (firsts, differ) =
+  (each-in (λ other. other ≢ first) earlier later one (λ same. first_far (sym same)) firsts, differ-in earlier later one far differ)
+
+-- ---- That the log only grows
+
+abbrev Grows : (before after : List Exchange) → Type 0
+Grows before after = (added : List Exchange) × (before ++ added ≡ after)
+
+same-grows : {before after : List Exchange} → before ≡ after → Grows before after
+same-grows {before} is = ([], nothing before ∙ is)
+  where
+    nothing : (calls : List Exchange) → calls ++ [] ≡ calls
+    nothing [] = refl
+    nothing (call ∷ rest) = ap (call ∷◌) (nothing rest)
+
+grows-then : {before between after : List Exchange} → Grows before between → Grows between after → Grows before after
+grows-then {before} (first, is) (second, then) = (first ++ second, sym (append_assoc before first second) ∙ ap (◌++ second) is ∙ then)
+
+keeps-grows : {file : ℕ} {before after : List Exchange} → KeepsTo file before after → Grows before after
+keeps-grows (added, is, _) = (added, is)
+
+ends-grows : {file : ℕ} {before after : List Exchange} → EndsApart file before after → Grows before after
+ends-grows (_, keeps, closing) = grows-then (keeps-grows keeps) ([ closing.call ], closing.is_next)
+
+made-grows : {address : Bytes} {file : ℕ} {before after : List Exchange} → MadeApart address file before after → Grows before after
+made-grows (_, _, _, draws, (makes, _), (reached, reaches, _), keeps) =
+  grows-then ([ draws.call ], draws.is_next) (grows-then ([ makes.call ], makes.is_next) (grows-then (reached, reaches) (keeps-grows keeps)))
+
+fails-grows : {address : Bytes} {before after : List Exchange} → FailsApart address before after → Grows before after
+fails-grows (inl is) = same-grows is
+fails-grows (inr (inl draws)) = ([ draws.call ], draws.is_next)
+fails-grows (inr (inr (inl (_, draws, makes, _)))) = grows-then ([ draws.call ], draws.is_next) ([ makes.call ], makes.is_next)
+fails-grows (inr (inr (inr (_, (_, _, _, draws, (makes, _), (reached, reaches, _), ended))))) =
+  grows-then ([ draws.call ], draws.is_next) (grows-then ([ makes.call ], makes.is_next) (grows-then (reached, reaches) (ends-grows ended)))
+
+all_end-grows : (sessions : List Session) {before after : List Exchange} → AllEnd sessions before after → Grows before after
+all_end-grows [] is = same-grows is
+all_end-grows (session ∷ more) (middle, others, ended) = grows-then (all_end-grows more others) (ends-grows (ends_apart session middle _ ended))
+
+earlier-new : {before after : List Exchange} → Grows before after → GivesNew after → GivesNew before
+earlier-new (added, grows) new earlier call later is =
+  new earlier call (later ++ added) (sym (append_assoc earlier (call ∷ later) added) ∙ ap (◌++ added) is ∙ grows)
+
+-- ---- The sockets of a pool
+
+abbrev pub AreOpen : List Exchange → List ℕ → Type 0
+AreOpen calls = Each (λ file. is_open file calls ≡ true)
+
+-- They are open, and no two are the same.
+abbrev pub AreApart : List ℕ → List Exchange → Type 0
+AreApart files calls = AreOpen calls files × Differ files
+
+still-open : {other : ℕ} {before after : List Exchange} → Spares other before after → is_open other before ≡ true → is_open other after ≡ true
+still-open {other} spares all_open = (spared other spares).2 ∙ all_open
+
+-- What is done on one socket leaves the others open.
+others-open : (file : ℕ) (files : List ℕ) (before after : List Exchange) → ((other : ℕ) → other ≢ file → Spares other before after)
+  → Each (λ other. other ≢ file) files → AreOpen before files → AreOpen after files
+others-open _ files _ _ spares far all_open = each-with files (λ other apart held. still-open (spares other apart) held) far all_open
+
+used : (earlier later : List ℕ) (file : ℕ) (before after : List Exchange) → KeepsTo file before after → AreApart (earlier ++ file ∷ later) before
+  → AreApart (earlier ++ file ∷ later) after
+used earlier later file before after keeps (all_open, differ) =
+  let (here, others) = each-out (λ file. is_open file before ≡ true) earlier later file all_open in
+  let (far, _) = differ-out earlier later file differ in
+  ( each-in (λ file. is_open file after ≡ true) earlier later file (keeps_open file keeps ∙ here)
+      (others-open file (earlier ++ later) before after (λ other apart. keeps_spares other apart keeps) far others),
+    differ )
+
+ended : (earlier later : List ℕ) (file : ℕ) (before after : List Exchange) → EndsApart file before after → AreApart (earlier ++ file ∷ later) before
+  → AreApart (earlier ++ later) after
+ended earlier later file before after ends (all_open, differ) =
+  let (_, others) = each-out (λ file. is_open file before ≡ true) earlier later file all_open in
+  let (far, rest) = differ-out earlier later file differ in
+  (others-open file (earlier ++ later) before after (λ other apart. ends_spares other apart ends) far others, rest)
+
+made : (address : Bytes) (files : List ℕ) (file : ℕ) (before after : List Exchange) → GivesNew after → MadeApart address file before after
+  → AreApart files before → AreApart (file ∷ files) after
+made address files file before after new makes (all_open, differ) =
+  ( ( made_open file address makes,
+      each-with files (λ other held _. still-open (made_spares other new held address file makes) held) all_open all_open ),
+    (each-with files (λ other held _. made_another other new held address file makes) all_open all_open, differ) )
+
+failed : (address : Bytes) (files : List ℕ) (before after : List Exchange) → GivesNew after → FailsApart address before after → AreApart files before
+  → AreApart files after
+failed address files before after new fails (all_open, differ) =
+  (each-with files (λ other held _. still-open (fails_spares other new held address fails) held) all_open all_open, differ)
+
+one-more : (file : ℕ) (before : List Exchange) (call : Exchange) (held : Bool)
+  → stays_open held file (before ++ [ call ]) ≡ cond (gives file call) true (cond (closes file call) false (stays_open held file before))
+one-more _ [] _ _ = refl
+one-more file (first ∷ before) call held = one-more file before call (cond (gives file first) true (cond (closes file first) false held))
+
+left-alone : (files : List ℕ) (calls : List Exchange) (call : Exchange) → Each (Leaves_alone call) files → AreApart files calls
+  → AreApart files (calls ++ [ call ])
+left-alone files calls call alone (all_open, differ) =
+  (each-with files (λ file (unclosed, ungiven) held. one-more file calls call false ∙ rw (ungiven, unclosed) held) alone all_open, differ)
+
+-- ---- The pool
+
+files-join : (earlier later : List Loan) → files_of (earlier ++ later) ≡ files_of earlier ++ files_of later
+files-join [] _ = refl
+files-join (loan ∷ rest) later = ap (loan.file ∷◌) (files-join rest later)
+
+spares-join : (earlier later : List Spare) → spare_files (earlier ++ later) ≡ spare_files earlier ++ spare_files later
+spares-join [] _ = refl
+spares-join (spare ∷ rest) later = ap (spare.session.file ∷◌) (spares-join rest later)
+
+-- The place of a loan among all sockets.
+found : (kept : List ℕ) (earlier later : List Loan) (loan : Loan)
+  → kept ++ files_of (earlier ++ loan ∷ later) ≡ (kept ++ files_of earlier) ++ loan.file ∷ files_of later
+found kept earlier later loan = ap (kept ++◌) (files-join earlier (loan ∷ later)) ∙ sym (append_assoc kept (files_of earlier) (loan.file ∷ files_of later))
+
+without : (kept : List ℕ) (earlier later : List Loan) → (kept ++ files_of earlier) ++ files_of later ≡ kept ++ files_of (earlier ++ later)
+without kept earlier later = append_assoc kept (files_of earlier) (files_of later) ∙ ap (kept ++◌) (sym (files-join earlier later))
+
+apart-as : {one other : List ℕ} (calls : List Exchange) → one ≡ other → AreApart one calls → AreApart other calls
+apart-as calls is apart = subst (λ files. AreApart files calls) is apart
+
+closed-one : (kept : List ℕ) (earlier later : List Loan) (loan : Loan) (before after : List Exchange) → EndsApart loan.file before after
+  → AreApart (kept ++ files_of (earlier ++ loan ∷ later)) before → AreApart (kept ++ files_of (earlier ++ later)) after
+closed-one kept earlier later loan before after ends apart =
+  apart-as after (without kept earlier later)
+    (ended (kept ++ files_of earlier) (files_of later) loan.file before after ends (apart-as before (found kept earlier later loan) apart))
+
+-- A loan that comes back stands behind the spare ones.
+put-back : (kept : List ℕ) (earlier later : List Loan) (loan : Loan) (calls : List Exchange) → AreApart (kept ++ files_of (earlier ++ loan ∷ later)) calls
+  → AreApart ((kept ++ [ loan.file ]) ++ files_of (earlier ++ later)) calls
+put-back kept earlier later loan calls apart =
+  let (all_open, differ) = apart-as calls (found kept earlier later loan) apart in
+  let IsOpen = λ (file : ℕ). is_open file calls ≡ true in
+  let (here, others) = each-out IsOpen (kept ++ files_of earlier) (files_of later) loan.file all_open in
+  let (far, rest) = differ-out (kept ++ files_of earlier) (files_of later) loan.file differ in
+  let same = without kept earlier later in
+  apart-as calls (sym (append_assoc kept [ loan.file ] (files_of (earlier ++ later))))
+    ( each-in IsOpen kept (files_of (earlier ++ later)) loan.file here (subst (Each IsOpen) same others),
+      differ-in kept (files_of (earlier ++ later)) loan.file (subst (Each (λ other. other ≢ loan.file)) same far) (subst Differ same rest) )
+
+none-on : (other : ℕ) (spares : List Spare) (loans : List ℕ) → Among other loans → Differ (spare_files spares ++ loans) → NoneOn other (sessions_of spares)
+none-on _ [] _ _ _ = tt
+none-on other (spare ∷ rest) loans among (far, differ) =
+  (at loans among (each-after (λ file. file ≢ spare.session.file) (spare_files rest) loans far), none-on other rest loans among differ)
+  where
+    at : (loans : List ℕ) → Among other loans → Each (λ file. file ≢ spare.session.file) loans → other ≢ spare.session.file
+    at [] never _ = absurd never
+    at (_ ∷ _) (inl is) (far, _) = λ same. far (is ∙ same)
+    at (_ ∷ rest) (inr among) (_, far) = at rest among far
+
+each-among : {A : Type 0} (them : List A) → Each (λ one. Among one them) them
+each-among [] = tt
+each-among (_ ∷ rest) = (inl refl, each-with rest (λ _ among _. inr among) (each-among rest) (each-among rest))
+
+differ-after : (earlier later : List ℕ) → Differ (earlier ++ later) → Differ later
+differ-after [] _ differ = differ
+differ-after (_ ∷ earlier) later (_, differ) = differ-after earlier later differ
+
+-- @req REQ-DB-004
+-- The sockets of the spare connections and those on loan, all together.
+pub all-apart : {start : List Exchange} {there : Option Pool} {loans : List Loan} {calls : List Exchange} → Lives start there loans calls → GivesNew calls
+  → AreApart (kept_files there ++ files_of loans) calls
+all-apart {start = start} (begins pool none) _ = subst (λ spares. AreApart (spare_files spares ++ []) start) (sym none) (tt, tt)
+all-apart (lends old new loans calls after lease lives lent) gives_new = by (all-apart lives) lent
+  where
+    by : (GivesNew calls → AreApart (spare_files old.spare ++ files_of loans) calls) → Lent old new calls after (Ok lease) → AreApart (spare_files new.spare ++ lease.session.file ∷ files_of loans) after
+    by apart (_, _, _, _, inl (spare, was, is, _, same)) =
+      let before = apart (subst GivesNew (sym same) gives_new) in
+      let place : spare_files old.spare ++ files_of loans ≡ spare_files new.spare ++ lease.session.file ∷ files_of loans =
+        ap (λ spares. spare_files spares ++ files_of loans) was ∙ ap (◌++ files_of loans) (spares-join new.spare [ spare ])
+          ∙ append_assoc (spare_files new.spare) [ spare.session.file ] (files_of loans)
+          ∙ ap (λ (session : Session). spare_files new.spare ++ session.file ∷ files_of loans) (sym is) in
+      subst (AreApart (spare_files new.spare ++ lease.session.file ∷ files_of loans)) same (apart-as calls place before)
+    by apart (_, _, _, _, inr (none, empty, _, opened)) =
+      let makes = opened_apart old.server old.user old.database old.password old.rounds lease.session calls after opened in
+      let before = apart (earlier-new (made-grows makes) gives_new) in
+      apart-as after (ap (λ spares. spare_files spares ++ lease.session.file ∷ files_of loans) (sym empty))
+        (made (socket_address old.server) (files_of loans) lease.session.file calls after gives_new makes
+          (apart-as calls (ap (λ spares. spare_files spares ++ files_of loans) none) before))
+all-apart (lends_none old new loans calls after reason lives refused) gives_new =
+  let fails = not_lent_apart old new calls after reason refused in
+  let before = all-apart lives (earlier-new (fails-grows fails) gives_new) in
+  apart-as after (ap (λ (pool : Pool). spare_files pool.spare ++ files_of loans) (sym (same-pool reason refused)))
+    (failed (socket_address old.server) _ calls after gives_new fails before)
+  where
+    same-pool : (reason : LendFailure) → Lent old new calls after (Err reason) → new ≡ old
+    same-pool AllLent (is, _, _, _) = is
+    same-pool (NotOpened _) (is, _, _, _) = is
+all-apart (uses there earlier later loan calls after lives keeps) gives_new =
+  let before = all-apart lives (earlier-new (keeps-grows keeps) gives_new) in
+  apart-as after (sym (found (kept_files there) earlier later loan))
+    (used (kept_files there ++ files_of earlier) (files_of later) loan.file calls after keeps (apart-as calls (found (kept_files there) earlier later loan) before))
+all-apart (takes_back old new earlier later lease calls after lives (_, _, taken)) gives_new = by (all-apart lives) (is_kept old lease.session) taken
+  where
+    by : (GivesNew calls → AreApart (spare_files old.spare ++ files_of (earlier ++ loan_of lease ∷ later)) calls) → (kept : Bool)
+      → cond kept
+          (((spare : Spare) × (new.spare ≡ old.spare ++ [ spare ]) × (spare.session ≡ lease.session) × (spare.only ≡ lease.only)) × (calls ≡ after))
+          ((new.spare ≡ old.spare) × Ends lease.session calls after)
+      → AreApart (spare_files new.spare ++ files_of (earlier ++ later)) after
+    by apart true ((spare, now, is, _), same) =
+      let before = apart (subst GivesNew (sym same) gives_new) in
+      let place : spare_files new.spare ≡ spare_files old.spare ++ [ lease.session.file ] =
+        ap spare_files now ∙ spares-join old.spare [ spare ] ∙ ap (λ (session : Session). spare_files old.spare ++ [ session.file ]) is in
+      subst (AreApart (spare_files new.spare ++ files_of (earlier ++ later))) same
+        (apart-as calls (ap (◌++ files_of (earlier ++ later)) (sym place)) (put-back (spare_files old.spare) earlier later (loan_of lease) calls before))
+    by apart false (same, ends) =
+      let closed = ends_apart lease.session calls after ends in
+      apart-as after (ap (λ spares. spare_files spares ++ files_of (earlier ++ later)) (sym same))
+        (closed-one (spare_files old.spare) earlier later (loan_of lease) calls after closed (apart (earlier-new (ends-grows closed) gives_new)))
+all-apart (discards old new earlier later lease calls after lives (_, _, same, ends)) gives_new =
+  let closed = ends_apart lease.session calls after ends in
+  apart-as after (ap (λ spares. spare_files spares ++ files_of (earlier ++ later)) (sym same))
+    (closed-one (spare_files old.spare) earlier later (loan_of lease) calls after closed (all-apart lives (earlier-new (ends-grows closed) gives_new)))
+all-apart (closes_loan there earlier later lease calls after lives ends) gives_new =
+  let closed = ends_apart lease.session calls after ends in
+  closed-one (kept_files there) earlier later (loan_of lease) calls after closed (all-apart lives (earlier-new (ends-grows closed) gives_new))
+all-apart (closes_pool pool loans calls after lives ends) gives_new =
+  let (all_open, differ) = all-apart lives (earlier-new (all_end-grows (sessions_of pool.spare) ends) gives_new) in
+  ( each-with (files_of loans)
+      (λ other among held. still-open (all_end_spares other (sessions_of pool.spare) (none-on other pool.spare (files_of loans) among differ) calls after ends) held)
+      (each-among (files_of loans)) (each-after (λ file. is_open file calls ≡ true) (spare_files pool.spare) (files_of loans) all_open),
+    differ-after (spare_files pool.spare) (files_of loans) differ )
+all-apart (does_other there loans calls call lives alone) gives_new =
+  left-alone (kept_files there ++ files_of loans) calls call alone (all-apart lives (earlier-new ([ call ], refl) gives_new))
+
+-- @req REQ-DB-004
+-- Two loans that a program has at one time have two owners, and so two names. Their sockets are two as well.
+pub two-loans : {start : List Exchange} {there : Option Pool} {loans : List Loan} {calls : List Exchange} → Lives start there loans calls → GivesNew calls
+  → (one other : Loan) → Among one loans → Among other loans → one.name ≢ other.name → one.file ≢ other.file
+two-loans {there = there} {loans = loans} lives gives_new one other =
+  among loans (differ-after (kept_files there) (files_of loans) (all-apart lives gives_new).1)
+  where
+    far-from : (file : ℕ) (loans : List Loan) (loan : Loan) → Among loan loans → Each (λ other. other ≢ file) (files_of loans) → loan.file ≢ file
+    far-from _ [] _ never _ = absurd never
+    far-from _ (_ ∷ _) _ (inl is) (far, _) = λ same. far (ap (λ (loan : Loan). loan.file) is ∙ same)
+    far-from file (_ ∷ rest) loan (inr there) (_, far) = far-from file rest loan there far
+
+    among : (loans : List Loan) → Differ (files_of loans) → Among one loans → Among other loans → one.name ≢ other.name → one.file ≢ other.file
+    among [] _ never _ _ = absurd never
+    among (_ ∷ _) _ (inl is) (inl too) names = absurd (names (ap (λ (loan : Loan). loan.name) (sym is ∙ too)))
+    among (first ∷ rest) (far, _) (inl is) (inr there) _ = λ same. far-from first.file rest other there far (sym same ∙ ap (λ (loan : Loan). loan.file) (sym is))
+    among (first ∷ rest) (far, _) (inr there) (inl is) _ = λ same. far-from first.file rest one there far (same ∙ ap (λ (loan : Loan). loan.file) (sym is))
+    among (_ ∷ rest) (_, differ) (inr here) (inr there) names = among rest differ here there names
