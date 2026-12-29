@@ -1,10 +1,10 @@
--- @req REQ-NFR-007, REQ-HTTP-005
+-- @req REQ-NFR-004, REQ-NFR-007, REQ-HTTP-005
 -- What a server is told by the environment that its program starts with, which never changes while it runs. No file is read.
 from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false, leb, length, not, take, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌||◌, ◌∷◌, ◌^◌
 from Rattle.std.specs.System.Env use first_value, variables
 from Rattle.rill_http.specs.BodyFraming use bytes_equal
 from Rattle.rill_spec.specs.Bytes use Bytes, all, between, decimal
-from Rattle.rill_server.specs.Conversations use Config, config, default_config
+from Rattle.rill_server.specs.Conversations use Config, Level, config, default_config, with_events, without_lines
 
 -- "RILL_MAX_HEAD_BYTES"
 abbrev pub max_head_bytes_name : Bytes
@@ -58,6 +58,10 @@ reuse_port_name = [ 82, 73, 76, 76, 95, 82, 69, 85, 83, 69, 95, 80, 79, 82, 84 ]
 abbrev pub port_name : Bytes
 port_name = [ 82, 73, 76, 76, 95, 80, 79, 82, 84 ]
 
+-- "RILL_LOG"
+abbrev pub log_name : Bytes
+log_name = [ 82, 73, 76, 76, 95, 76, 79, 71 ]
+
 abbrev pub is_known : (name : Bytes) → Bool
 is_known name =
     bytes_equal name max_head_bytes_name
@@ -71,6 +75,7 @@ is_known name =
     || bytes_equal name body_seconds_name || bytes_equal name linger_seconds_name || bytes_equal name stop_seconds_name
     || bytes_equal name reuse_port_name
     || bytes_equal name port_name
+    || bytes_equal name log_name
 
 -- "RILL_", but not "RILL_DB_": those are for `rill-db` to read, which refuses the ones that it does not know.
 abbrev pub is_reserved : (name : Bytes) → Bool
@@ -97,6 +102,8 @@ pub data Fault : Type 0 where
   out_of_range : (name : Bytes) → Fault
   -- `max_head_bytes` is not at least 9 more than `max_request_line`.
   head_too_small : Fault
+  -- `RILL_LOG` is neither `events` nor `off`.
+  unknown_log : Fault
 
 -- The line that tells an operator of a fault. An unknown name is given as it is, whatever bytes it has.
 abbrev pub message : Fault → Bytes
@@ -110,6 +117,8 @@ message (unreadable name) = [ 110, 111, 116, 32, 49, 32, 116, 111, 32, 49, 57, 3
 message (out_of_range name) = [ 111, 117, 116, 32, 111, 102, 32, 114, 97, 110, 103, 101, 58, 32 ] ++ name ++ [ 10 ]
 -- "RILL_MAX_HEAD_BYTES is not at least 9 more than RILL_MAX_REQUEST_LINE\n"
 message head_too_small = [ 82, 73, 76, 76, 95, 77, 65, 88, 95, 72, 69, 65, 68, 95, 66, 89, 84, 69, 83, 32, 105, 115, 32, 110, 111, 116, 32, 97, 116, 32, 108, 101, 97, 115, 116, 32, 57, 32, 109, 111, 114, 101, 32, 116, 104, 97, 110, 32, 82, 73, 76, 76, 95, 77, 65, 88, 95, 82, 69, 81, 85, 69, 83, 84, 95, 76, 73, 78, 69, 10 ]
+-- "RILL_LOG is neither events nor off\n"
+message unknown_log = [ 82, 73, 76, 76, 95, 76, 79, 71, 32, 105, 115, 32, 110, 101, 105, 116, 104, 101, 114, 32, 101, 118, 101, 110, 116, 115, 32, 110, 111, 114, 32, 111, 102, 102, 10 ]
 
 abbrev pub is_among : (name : Bytes) → List Bytes → Bool
 is_among _ [] = false
@@ -143,7 +152,15 @@ setting environment name low high default = elim (first_value name environment) 
     ]
 ]
 
-abbrev pub and_then : Result ℕ Fault → (ℕ → Result Settings Fault) → Result Settings Fault
+-- @req REQ-NFR-004
+-- "off" or "events".
+abbrev pub log_told : (environment : List Bytes) → Result Level Fault
+log_told environment = elim (first_value log_name environment) [
+  | None ↦ Ok default_config.level
+  | Some text ↦ cond (bytes_equal text [ 111, 102, 102 ]) (Ok without_lines) (cond (bytes_equal text [ 101, 118, 101, 110, 116, 115 ]) (Ok with_events) (Err unknown_log))
+]
+
+abbrev pub and_then : {A : Type 0} → Result A Fault → (A → Result Settings Fault) → Result Settings Fault
 and_then (Ok number) next = next number
 and_then (Err fault) _ = Err fault
 
@@ -175,15 +192,16 @@ settings_in environment default_port = elim (misnamed [] (variables environment)
       and_then (read stop_seconds_name 1 longest_time default_stop_time) (λ stop_time.
       and_then (read reuse_port_name 0 1 0) (λ reuse_port.
       and_then (read port_name 1 65535 default_port) (λ port.
+      and_then (log_told environment) (λ level.
         cond (leb (max_request_line + 9) max_head_bytes)
           (Ok (settings
-            (config
+            (record (config
               (record {
                 max_head_bytes = max_head_bytes; max_request_line = max_request_line;
                 max_field_bytes = max_field_bytes; max_fields = max_fields
               })
               (record { max_body = max_body; max_chunked = max_chunked }) max_wait head_time body_time linger_time default_config.places
-              (eqb reuse_port 1) default_config.database)
+              (eqb reuse_port 1) default_config.database) { level = level })
             port stop_time))
-          (Err head_too_small))))))))))))))
+          (Err head_too_small)))))))))))))))
 ]

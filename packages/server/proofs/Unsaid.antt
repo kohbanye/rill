@@ -1,0 +1,155 @@
+-- @req REQ-NFR-004, REQ-IO-006
+-- What a server that writes lines about itself does not do. Its number for them is 3.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use None
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from Rattle.rill_server.specs.Conversations use longest_wait
+from Rattle.rill_server.specs.Lemmas.Turning use eqb-self
+from Rattle.rill_server.specs.Logging use Flush, Lines, MayFlush, MayTell, after_asking, after_telling, all_done, cant_accept, failing, flushed_by, last_lines, line, listening_at, no_lines_yet, stopped
+from Rattle.rill_server.specs.Loop use asks_room
+from Rattle.rill_server.specs.Reporting use TakesOver
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from native.Bool use eqb, eqb-eq-true_iff, leb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+apart : (a b : ℕ) → eqb a b ≡ false → a ≡ b → ⊥
+apart a b differ same = absurd (cc (sym differ ∙ ap (λ a. eqb a b) same ∙ eqb-self b))
+
+-- ---- The signals
+
+abbrev both_signals : Bytes
+both_signals = [ 2, 64, 0, 0, 0, 0, 0, 0 ]
+
+-- The server never reads its signals in a way that could wait for one.
+pub refuses-signals-that-block : (handed : ℕ) (before after : List Exchange) (asked : Exchange) → TakesOver handed before after asked
+  → asked.request ≡ request "signalfd4" [ 0xffff_ffff, 1, 8, 0x8_0000 ] [ both_signals ] → ⊥
+refuses-signals-that-block _ _ _ _ (_, _, it, same) is =
+  apart _ _ refl (ap (λ asked. get_or asked.arguments 3 0) (sym it.is_call.0 ∙ ap (λ (call : Exchange). call.request) same ∙ is))
+
+-- SIGINT is 2 and SIGTERM is 15, so the second byte says that SIGTERM comes too.
+pub refuses-to-miss-sigterm : (handed : ℕ) (before after : List Exchange) (asked : Exchange) → TakesOver handed before after asked
+  → asked.request ≡ request "signalfd4" [ 0xffff_ffff, 1, 8, 0x8_0800 ] [ [ 2, 0, 0, 0, 0, 0, 0, 0 ] ] → ⊥
+refuses-to-miss-sigterm _ _ _ _ (_, _, it, same) is =
+  absurd (cc (ap (λ asked. get_or (get_or asked.sent 0 []) 1 0) (sym it.is_call.0 ∙ ap (λ (call : Exchange). call.request) same ∙ is)))
+
+-- ---- The lines, while it serves
+
+abbrev writes_at : (file : ℕ) → Bytes → Exchange
+writes_at file sent = record { request = request "write" [ file, length sent ] [ sent ]; received = []; result = pos (length sent) }
+
+abbrev asks_at_three : (wait : ℕ) → (received : List Bytes) → (found : ℕ) → Exchange
+asks_at_three wait received found = record { request = request "poll" [ 1, wait ] [ [ 3, 0, 0, 0, 4, 0, 0, 0 ] ]; received = received; result = pos found }
+
+-- As it does when it has no clients.
+abbrev waits_for_long : (poller : ℕ) → Exchange
+waits_for_long poller = record { request = request "epoll_wait" [ poller, 64, longest_wait ] []; received = [ [] ]; result = pos 0 }
+
+abbrev first_line : Bytes
+first_line = line None (listening_at 8080)
+
+abbrev last_line : Bytes
+last_line = line None (stopped all_done)
+
+-- What waits if the server had no descriptor left again and again, and accepted a client in between each time.
+abbrev refusals : (count : ℕ) → Bytes
+refusals zero = []
+refusals (suc count) = line None (cant_accept 24) ++ refusals count
+
+abbrev with_room : Bytes → Lines
+with_room due = record no_lines_yet { due = due; has_room = true }
+
+abbrev without_room : Bytes → Lines
+without_room due = record no_lines_yet { due = due }
+
+abbrev size_sent : List Bytes → ℕ
+size_sent sent = length (get_or sent 0 [])
+
+-- The line that says that it listens, without the end of the line.
+pub refuses-a-line-without-its-end : MayTell 3 (with_room first_line) (writes_at 3 (take 58 first_line)) → ⊥
+refuses-a-line-without-its-end (_, writes, _, _) = apart _ _ refl (ap size_sent (writes refl).1)
+
+-- The first 4096 bytes end in the middle of a line.
+pub refuses-a-part-after-whole-lines : MayTell 3 (with_room (refusals 69)) (writes_at 3 (take 4096 (refusals 69))) → ⊥
+refuses-a-part-after-whole-lines (_, writes, _, _) = apart _ _ refl (ap size_sent (writes refl).1)
+
+pub refuses-to-wait-for-room : MayTell 3 (without_room first_line) (asks_at_three 100 [ [ 3, 0, 0, 0, 4, 0, 4, 0 ] ] 1) → ⊥
+refuses-to-wait-for-room (asks, _, _, _) = absurd (cc ((asks refl).0))
+
+-- For a pipe that nobody reads any more `poll` answers `POLLERR` (8), or that and `POLLOUT` (12) if the pipe has room. The server doesn't try to write then.
+pub refuses-to-write-without-a-reader : (answer : ℕ) → eqb answer 4 ≡ false → (sent : Bytes) (result : ℤ)
+  → MayTell 3 (after_asking 3 (asks_at_three 0 [ [ 3, 0, 0, 0, 4, 0, answer, 0 ] ] 1) (without_room first_line)) (record (writes_at 3 sent) { result = result }) → ⊥
+refuses-to-write-without-a-reader answer other _ _ (_, writes, _, _) = by (eqb answer 4) other (writes refl).0
+  where
+    by : (is_alone : Bool) → is_alone ≡ false
+      → (cond (is_alone && true) (record (without_room first_line) { has_room = true }) (failing (without_room first_line))).has_room ≡ true → ⊥
+    by true never _ = absurd (cc never)
+    by false _ never = absurd (cc never)
+
+-- The kernel took one byte of a line. The server doesn't wait for its clients as if it had taken all of it.
+pub refuses-to-lose-the-rest : (poller : ℕ) → MayTell 3 (after_telling (record (writes_at 3 first_line) { result = pos 1 }) (with_room first_line)) (waits_for_long poller) → ⊥
+refuses-to-lose-the-rest _ (_, _, _, waits) = elim (waits refl refl) [
+  | inl fails ↦ absurd (cc fails)
+  | inr full ↦ absurd (cc full.0)
+  ]
+
+pub refuses-lines-at-another-descriptor : MayTell 3 (with_room first_line) (writes_at 2 first_line) → ⊥
+refuses-lines-at-another-descriptor (_, _, goes_on, _) = absurd (cc (goes_on refl))
+
+-- ---- The last lines
+
+abbrev clock_says : (seconds : ℕ) → (nanoseconds : Bytes) → Exchange
+clock_says seconds nanoseconds =
+  record { request = request "clock_gettime" [ 1 ] []; received = [ [ seconds, 0, 0, 0, 0, 0, 0, 0 ] ++ nanoseconds ++ [ 0, 0, 0, 0 ] ]; result = pos 0 }
+
+abbrev on_the_second : Bytes
+on_the_second = [ 0, 0, 0, 0 ]
+
+abbrev half_a_second : Bytes
+half_a_second = [ 0, 101, 205, 29 ]
+
+abbrev finds_none : (wait : ℕ) → Exchange
+finds_none wait = asks_at_three wait [ [ 3, 0, 0, 0, 4, 0, 0, 0 ] ] 0
+
+abbrev is_interrupted : (wait : ℕ) → Exchange
+is_interrupted wait = record (asks_at_three wait [] 0) { result = negsuc 3 }
+
+abbrev at_three : Flush
+at_three = flushed_by 3 (clock_says 3 on_the_second) (last_lines (without_room last_line))
+
+-- A signal ended the first wait after half a second, and there was no room for the other half.
+abbrev after_two_waits : Flush
+after_two_waits =
+  flushed_by 3 (clock_says 4 on_the_second) (flushed_by 3 (finds_none 500) (flushed_by 3 (clock_says 3 half_a_second) (flushed_by 3 (is_interrupted 1000) at_three)))
+
+never-in-no-time : (wait : ℕ) → leb 1 wait ≡ true → wait * 10 ^ 6 ≤ 0 → ⊥
+never-in-no-time zero is _ = absurd (cc is)
+never-in-no-time (suc _) _ less = absurd (omega less)
+
+asked-for : (wait asked : ℕ) → asks_room 3 wait (finds_none asked) ≡ true → asked ≡ wait
+asked-for wait asked is = by (eqb asked wait) refl is
+  where
+    by : (it : Bool) → eqb asked wait ≡ it → it && true && true ≡ true → asked ≡ wait
+    by true same _ = (eqb-eq-true_iff asked wait).0 same
+    by false _ never = absurd (cc never)
+
+-- The time runs from this reading on, and the server waits for no more than a second in all.
+pub refuses-a-wait-of-two-seconds : MayFlush 3 at_three (finds_none 2000) → ⊥
+refuses-a-wait-of-two-seconds (_, may) = elim may [
+  | inl reads ↦ absurd (cc reads.0)
+  | inr (inl (wait, asks, _, within)) ↦ absurd (omega only (asked-for wait 2000 asks, within))
+  | inr (inr writes) ↦ absurd (cc writes.0)
+  ]
+
+-- The time runs from the first reading, not from the one before.
+pub refuses-time-anew-after-a-wait : MayFlush 3 after_two_waits (finds_none 500) → ⊥
+refuses-time-anew-after-a-wait (_, may) = elim may [
+  | inl reads ↦ absurd (cc reads.0)
+  | inr (inl (wait, _, some, within)) ↦ never-in-no-time wait some within
+  | inr (inr writes) ↦ absurd (cc writes.0)
+  ]

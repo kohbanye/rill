@@ -15,7 +15,7 @@ from Rattle.rill_http.specs.Date use Time, is_among
 from Rattle.rill_http.specs.Turns use Begins
 from Rattle.rill_server.specs.Asides use HasOutside, IsAside, makes
 from Rattle.rill_server.specs.Conversations use
-  Config, Reading, Service, Tasks, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, reads_clock, same, same_parts,
+  Config, Reading, Service, Tasks, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, one_if, reads_clock, same, same_parts,
   reads_wall_clock, timeout_answer, times_with, wall_time, waits_for_same
 from Rattle.rill_http.specs.Awaiting use awaits
 from Rattle.rill_spec.specs.Bytes use Bytes
@@ -83,6 +83,8 @@ pub record Leaving : Type 0 where
   -- Its time is up, or it was told once more. It waits and reads no longer, writes once more to each client for which it has something, and closes
   -- all connections.
   pub is_over : Bool
+  -- It was told once more, for whoever reads its lines.
+  pub is_told_again : Bool
 
 pub record Server : Type 0 where
   pub listener : ℕ
@@ -699,7 +701,7 @@ after_signal config server call =
   (cond (is_stop_signal call)
     (elim server.leaving [
       None ↦ hearing read
-    | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true }); ready = unheard config server.ready })
+    | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true; is_told_again = true }); ready = unheard config server.ready })
     ])
     (serving read))
 
@@ -709,7 +711,7 @@ after_hearing config server call =
   elim (clock_answer call) [
     Ok now ↦ elim config.stops [
         None ↦ stopping server
-      | Some stops ↦ shutting (record server { leaving = Some (record { until = now + stops.time * 10 ^ 9; is_over = false }) })
+      | Some stops ↦ shutting (record server { leaving = Some (record { until = now + stops.time * 10 ^ 9; is_over = false; is_told_again = false }) })
       ]
   | Err _ ↦ stopping server
   ]
@@ -721,6 +723,43 @@ shut server = record server { rests = false }
 abbrev pub takes_leave : Server → Exchange → Bool
 takes_leave server call = is_deserted server.peers && (is_leaving server && on "close" server.poller call)
 
+-- ---- The lines
+
+-- @req REQ-NFR-004
+-- A pipe that `poll` finds ready takes so many bytes at once (pipe(7)), if nobody else writes there. A terminal may have less room, and then the server waits for it.
+abbrev pub most_at_once : ℕ
+most_at_once = 4096
+
+-- The `struct pollfd` that asks for room at `file` (`POLLOUT`).
+abbrev pub question_at : (file : ℕ) → Bytes
+question_at file = take 4 (long file) ++ [ 4, 0, 0, 0 ]
+
+abbrev pub asks_room : (file wait : ℕ) → Exchange → Bool
+asks_room file wait = makes "poll" [ 1, wait ] [ question_at file ]
+
+-- It doesn't wait for the answer.
+abbrev pub asks_for_room : Config → Exchange → Bool
+asks_for_room config call = elim config.lines [ None ↦ false | Some file ↦ asks_room file 0 call ]
+
+abbrev pub writes_lines : Config → Exchange → Bool
+writes_lines config call = elim config.lines [ None ↦ false | Some file ↦ on "write" file call && leb (get_or call.request.arguments 1 0) most_at_once ]
+
+-- The answer to a question for room, or to a write, that isn't an error: none in time, or a signal came first.
+abbrev pub gives_no_room : Exchange → Bool
+gives_no_room call = elim call.result [ pos count ↦ eqb count 0 | negsuc _ ↦ not (fails call) ]
+
+abbrev pub lacked_after : (file : ℕ) → Exchange → (lacked : Bool) → Bool
+lacked_after file call lacked =
+  cond (is_named "poll" call.request.name || on "write" file call) (gives_no_room call || lacked) (cond (is_named "epoll_wait" call.request.name || is_named "fcntl_dupfd_cloexec" call.request.name) false lacked)
+
+abbrev pub lacked_since : (file : ℕ) → (lacked : Bool) → List Exchange → Bool
+lacked_since _ lacked [] = lacked
+lacked_since file lacked (call ∷ rest) = lacked_since file (lacked_after file call lacked) rest
+
+-- The server asked for room or wrote since it last waited, and there was none. It has not before it takes its number for the file.
+abbrev pub lacks_room : (lines : Option ℕ) → List Exchange → Bool
+lacks_room lines calls = elim lines [ None ↦ false | Some file ↦ lacked_since file false calls ]
+
 -- Where a call takes a server that is serving, after it and others made `made` calls.
 abbrev pub serve_next : Config → (made : ℕ) → Server → Exchange → Option Stage
 serve_next config made server call =
@@ -731,13 +770,15 @@ serve_next config made server call =
       (cond (not (is_leaving server) && accepts server.listener call) (Some (after_accept made server call))
         (cond (arms_any server.poller (about call) call)
           (Some (serving (record server { now = None })))
+        (cond (asks_for_room config call) (Some (serving (record server { now = None })))
         (elim (peer_at server (about call)) [
-          None ↦ None
+          -- A write there would be one to the client, if a client had the number.
+          None ↦ cond (writes_lines config call) (Some (serving (record server { now = None }))) None
         | Some peer ↦ elim (peer_next config server.time server.poller (about call) peer call) [
             None ↦ None
           | Some later ↦ Some (after_peer server (about call) later call)
           ]
-        ]))))))
+        ])))))))
 
 -- @req REQ-RT-013
 -- The work that a server which is told to stop lets finish while it has time, though the client that asked for it may have gone. Whatever else a server
@@ -762,12 +803,12 @@ HasMore service server = HasTime server.leaving × (is_leaving server ≡ true �
 -- The server waits only once the last call read the clock, and it has turned to all that the wait before reported and to
 -- all whose time was up. So a connection that it may close is closed by then. Then each other one is watched for what the server waits for there, and the wait ends when the
 -- first client's time does, or the time for the first open question. So no client is waited for alone. A client whose request waits
--- for the database is left alone meanwhile.
+-- for the database is left alone meanwhile. If lines are due that had no room, the server `hurries`: it wakes as early as when it rests.
 abbrev pub MayWait : Service → Server → Exchange → Type 0
 MayWait service server call =
-  (now : ℕ) × (server.now ≡ Some now) × HasMore service server
+  (now : ℕ) × (hurries : Bool) × (hurries ≡ true → service.tasks.lacks_room ≡ true) × (server.now ≡ Some now) × HasMore service server
     × (call.request.arguments
-      ≡ [ server.poller, 64, nap server.rests (min (left_of server.leaving now) (min (service.tasks.question_left now) (wait_for service.config now server.peers))) ])
+      ≡ [ server.poller, 64, nap (server.rests || hurries) (min (left_of server.leaving now) (min (service.tasks.question_left now) (wait_for service.config now server.peers))) ])
     × ((file : ℕ) → is_ready server file ≡ true → (is_leaving server || not (eqb file server.listener) ≡ true)
       × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer
@@ -796,7 +837,7 @@ Permits service (serving server) call =
     × (takes_leave server call ≡ true → is_over server ≡ false → IsIdle service.tasks)
     × ((adds sends : Bool) → arms server.poller (about call) adds sends call ≡ true → HasTime server.leaving × service.tasks.may_arm_at (about call) adds sends ≡ true)
     × ((peer : Peer) → peer_at server (about call) ≡ Some peer
-      → reads_signal service.config call || reads_clock call || waits server.poller call || accepts server.listener call || arms_any server.poller (about call) call ≡ false
+      → reads_signal service.config call || reads_clock call || waits server.poller call || accepts server.listener call || (arms_any server.poller (about call) call || asks_for_room service.config call) ≡ false
       → PeerPermits service server.leaving server.time server.poller (about call) peer call)
 Permits _ _ _ = ⊤
 
@@ -880,7 +921,7 @@ IsInTime _ _ = ⊤
 -- As far as a server that has a database claims tasks, they are for sockets of that database.
 abbrev pub AreTasks : Service → Tasks → (calls : List Exchange) → Type 0
 AreTasks service tasks calls =
-  (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
+  (tasks.lacks_room ≡ lacks_room service.config.lines calls) × (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
 
 abbrev pub is_stage_leaving : Stage → Bool
@@ -903,7 +944,7 @@ pub data Steps (service : Service) (start : Stage) (before : List Exchange) : Li
   begun : Steps service start before before start
   stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
-    → (tasks : Tasks) → (tasks ≡ no_tasks) ⊎ AreTasks service tasks calls
+    → (tasks : Tasks) → (tasks ≡ record no_tasks { lacks_room = lacks_room service.config.lines calls }) ⊎ AreTasks service tasks calls
     → Permits (as_of (record service { tasks = tasks }) stage) stage call → Steps service start before (calls ++ [ call ]) later
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
     → Steps service start before calls stage → MayTurn service.config stage → IsInTime stage call → service.asks ≡ true → service.config.database ≡ Some address
