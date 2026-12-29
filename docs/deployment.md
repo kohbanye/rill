@@ -124,7 +124,7 @@ WantedBy=multi-user.target
 
 ## The server's lines
 
-`RILL_LOG` is `events` or `off`, and `off` if it is left out. A program that doesn't read its settings from the environment sets `log` in its `Config`: `Config::defaults()` has `Log::Off`, and an application that `rill new` made has `Log::Events`. The lines look like this:
+`RILL_LOG` is `events` or `off`, and `off` if it is left out. A program that doesn't read its settings from the environment sets `log` in its `Config`: `Config::defaults()` has `Log::Off`, and an application that `rill new` made serves with `Config::defaults().with_log(Log::Events)`. The lines look like this:
 
 ```json
 {"time":"2026-12-29T03:42:40Z","level":"INFO","msg":"listening","port":8080}
