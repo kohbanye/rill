@@ -205,6 +205,28 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 - **Sending again:** a request that PostgreSQL refused for this reason has changed nothing, so the client may send it again. But a 503 can also mean that the answer to the `COMMIT` was lost, and then it may have been done. If doing it twice is harmful, have the client send a key with each request and use `repeat::claim`, as rill-db in [architecture.md](architecture.md#rill-db) says.
 - **One connection:** with `RILL_DB_CONNECTIONS=1` one transaction of the server follows the other, and they don't refuse each other. A request then waits until those before it have their replies, or until its time in line is up. Another server or program on the same tables can still get in the way, and so can what the database still does for a connection that was given up.
 
+### A request that is sent again
+
+`repeat::claim` takes the key of a request, and `finish` keeps its answer. What clients get then is proved once, for every handler that keeps to the steps, in `Repeating` of rill-server. `tests/orders_server` is the example.
+
+**What you write** is a `Walk`, the description of your handler. This is the one for orders:
+
+| Field | Says | For orders |
+|---|---|---|
+| `key`, `request` | what the key is, and what is asked for with it | client and `Idempotency-Key`; the item |
+| `asks` | what the handler may ask by itself in the transaction, also if it gives up | nothing, or one `INSERT` of this order |
+| `does` | what it has done when it keeps an answer | that `INSERT`, which gave the number that is kept |
+| `refuses` | which refusal it gives for which reason that there is no result | 400 for an empty key, 409 while another request is at work, 422 for another item, 503 if no order was made, and another 503 if nobody knows |
+| `result` | the output for a kept answer | the order with that number |
+
+**What you prove** is `Keeps_to`: whatever the database answers, your handler asks and gives only what the `Walk` allows.
+
+**What you get** is `Done_once`, for all requests with one key: at most one of them has acted so that it is committed, all results are equal and went to requests that ask for the same, and each is the result of the one that acted.
+
+The theorem says only as much as your `Walk`. A `does`, `asks` or `refuses` that allows everything also allows a handler that does something else, or always gives up.
+
+**Old keys** are yours to delete, since Rill doesn't know how long your clients send again. Delete a row of `rill_once` only once no client will repeat its request, and tell clients how long that is. A request that comes after the deletion is a new one: it acts again.
+
 ## 9. Where to go on
 
 | For | See |
