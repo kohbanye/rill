@@ -26,6 +26,7 @@ WORKSPACE = "_main"
 REQUIREMENT = re.compile(r"^\| (REQ-[A-Z]+-\d+) \|", re.M)
 SECTION = re.compile(r"^==== (.+) ====\n", re.M)
 ERROR = re.compile(r"^(?=error: )", re.M)
+CAUGHT_LIMIT = re.compile(r"antt: stopped at a definition that it had to unfold, whose body this check was not handed: .*\n+")
 COUNT = re.compile(r"\nfound (\d+) errors?\n\Z")
 ARROW = re.compile(r"^ *--> (\S+?):(\d+):(\d+)$", re.M)
 NOTED = re.compile(r"(?<= at )(\S+?):(\d+):(\d+)$", re.M)
@@ -117,12 +118,14 @@ def reason_in(error, folder):
 
 
 def refusal_in(status, output, folder):
-    """The whole report, with places that stay when other declarations change. None if there is none, or it is cut."""
+    """The whole report, with places that stay when other declarations change. None if there is none, or it is cut.
+
+    With a warm cache, antt may lack a definition's body while it puts an error into words. It says so first, and then reports as always."""
     count = COUNT.search(output)
     if status != REFUSED or count is None:
         return None
     before, *errors = ERROR.split(output[: count.start() + 1])
-    if before.strip() or not errors or len(errors) != int(count.group(1)):
+    if CAUGHT_LIMIT.sub("", before, count=1).strip() or not errors or len(errors) != int(count.group(1)):
         return None
     return "\n".join(sorted(reason_in(error, folder) for error in errors))
 
