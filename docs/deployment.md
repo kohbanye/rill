@@ -9,7 +9,7 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 | Database | `RILL_DB_CONNECTIONS` says how many connections the server may have, 8 if it is left out. With more than one, PostgreSQL may refuse transactions that get in each other's way, and `examples/notes` then answers 503. See [handlers.md](handlers.md#8-several-connections-to-the-database) for how often, and for when one connection is better. |
 | Exit status | 0 if it was told to stop, and did. 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. 3 if it could not ask for the signals because the program had started a thread. No Rill example starts one. |
 | Signals | SIGTERM and SIGINT stop it in order; see [below](#stopping). |
-| Log | It writes none. `Logged` in `rill-web` keeps lines of JSON in memory, and nothing writes them out yet. |
+| Log | With `RILL_LOG=events`, a line of JSON on standard error for each event of the server, such as that it listens or was told to stop. Without it there are none. See [below](#the-servers-lines). |
 
 The exit statuses are those of `examples/configured`, and other programs may choose their own.
 
@@ -102,7 +102,7 @@ StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/configured
-Environment=RILL_PORT=8080
+Environment=RILL_PORT=8080 RILL_LOG=events
 DynamicUser=yes
 Restart=always
 RestartSec=1
@@ -117,16 +117,45 @@ WantedBy=multi-user.target
 
 - These settings leave descriptors 0, 1 and 2 as systemd has them by default, which systemd.exec(5) gives as `/dev/null`, the journal, and the same as 1. So all three are open.
 - `RestartPreventExitStatus` leaves a program with a wrong setting stopped, and one that could not ask for the signals, since starting it again would not help.
-- `TimeoutStopSec` has to be longer than `RILL_STOP_SECONDS`, which are 20 by default. Otherwise systemd kills the program while it still answers.
-- The server has places for 1000 descriptors, its own few included, and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
+- `TimeoutStopSec` has to be longer than `RILL_STOP_SECONDS`, which are 20 by default, and a second more for the last lines of a log. Otherwise systemd kills the program while it still answers.
+- The server has places for 1000 descriptors, its own few included (one more if it writes lines), and closes a connection at once if there is no place for it. `LimitNOFILE` has to be more than that. If descriptors do run out, the server goes on and new clients wait.
 - A connection that Rill closes keeps its place until the client has ended its side, and for `RILL_LINGER_SECONDS` if the client never does. A server that takes many short connections from such clients needs more places: 200 of them a second fill 1000 places in 5 seconds. `Config::places` sets the number, or set `RILL_LINGER_SECONDS` to less. Closing in stages also costs time: on one core at full load, a server that answers one request per connection serves about a tenth fewer connections than one that closes at once. Clients that keep their connections don't pay for it.
 - Nothing limits the memory of all connections together, so set `MemoryMax`.
+
+## The server's lines
+
+`RILL_LOG` is `events` or `off`, and `off` if it is left out. A program that doesn't read its settings from the environment sets `log` in its `Config`: `Config::defaults()` has `Log::Off`, and an application that `rill new` made has `Log::Events`. The lines look like this:
+
+```json
+{"time":"2026-12-29T03:42:40Z","level":"INFO","msg":"listening","port":8080}
+```
+
+| `msg` | `level` | When | What else is in it |
+|---|---|---|---|
+| `listening` | `INFO` | Clients can connect | `port` |
+| `can't accept` | `WARN` | The kernel gives no new client, for lack of descriptors for example. Once, until accepting works again | `errno` |
+| `stopping` | `INFO` | The first SIGTERM or SIGINT came | `open`: the connections that are open |
+| `stopped` | `INFO`, `WARN` or `ERROR` | The server ends | `why`: `all done`, `time is up`, `second signal` or `can't go on`; for the second and third also `open`, the connections that were still open when it last woke |
+| `lines lost` | `WARN` | Lines had no room | `count` |
+
+There is no line for a request yet; the proxy's access log has those. `Logged` in `rill-web` is for an application that wants the lines of its replies in its own journal, where they stay in memory until it takes them. An operator wants the server's.
+
+The server has one thread, so it asks with `poll` whether standard error has room before it writes, and writes at most 4096 bytes at once. Up to 64 KiB of lines wait in memory. What has no room there is lost and counted. If a write fails, the server serves on and tries again with the next line. When it ends, whoever reads the lines has one second to take the rest. So standard error can hold up the server, and with it all clients, only in these cases:
+
+- **A pipe with other writers:** one of them may take the room between the question and the write. Give the server a pipe of its own.
+- **A file on a slow or hung disk:** Linux always says that a file has room, and the write then takes as long as the disk does. The same holds for `O_SYNC`.
+- **A terminal** whose output is stopped, as with Ctrl-S, or that is slow.
+
+The journal of systemd, as in the unit above, and a pipe that only the server writes to are neither. If standard error is a file and the process has a limit for the size of files (`LimitFSIZE`), reaching it ends the process.
+
+With the lines on, the server's first call is `fcntl` with `F_DUPFD_CLOEXEC`: it gets a number of its own for standard error, from 3 on, and closes it in the end. So nothing that the program does with descriptor 2 later can send the lines to somebody else, and if descriptor 2 is closed at the start, the server writes no lines, and serves.
 
 ## Stopping
 
 When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. An application that `rill new` made has 20 as well, as `STOP_SECONDS` in its `src/main.rt`, until it reads its settings from the environment. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
 
 - Whatever runs the server has to give it longer than `RILL_STOP_SECONDS` before it kills it: `TimeoutStopSec` of systemd, or `terminationGracePeriodSeconds` of Kubernetes, which is 30 by default.
+- With `RILL_LOG=events` it may take up to a second more to write its last lines.
 - A second SIGTERM or SIGINT ends it at once, as if the time were up. Two of the same kind that come before the server has read the first count as one, since Linux doesn't queue them (signal(7)). uvicorn does that only for a second SIGINT, so take care that nothing sends SIGTERM twice.
 - SIGTERM lets requests finish, as with uvicorn. nginx uses SIGQUIT for that, and stops at once on SIGTERM.
 - Go's `Shutdown`, uvicorn and nginx have no limit until one is set. Rill has one from the start.
