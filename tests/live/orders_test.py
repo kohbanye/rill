@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
 
-@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021
+@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021, REQ-WEB-030
 """
 
 import contextlib
