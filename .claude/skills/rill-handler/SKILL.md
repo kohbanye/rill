@@ -32,6 +32,7 @@ For every kind, the specification comes first, then its review and a person's ap
 - The table gives only how the request is read. How the output becomes the reply is a separate choice: JSON or a refusal as in `prices`, bytes as in `user_at`, a status as in `is_alive`.
 - From `examples/users`, take the handler only. Its `table`, `app` and proofs have another, longer form: keep those of the template.
 - `User` also takes a label from `main`, as `State`. If yours takes nothing from `main`, leave `State` out of its `Input`, `answer` and `outputs`, and route it in `With` without `Sharing`. If it does, such as a setting, copy `App` with its `Holds` and the `With(Sharing(&app, User))` too, and state in `outputs` what it does with the value. The proof of `main` then also needs the facts of the calls that make the value. If one is `Arc::new`, that is `known.new`, and `Router::new` is `known.new-2`, as in `examples/users/proofs/Lib.antt`.
+- `Named` around `With` puts the statuses of the output into the OpenAPI document. For it a failure needs `NamesStatuses`, as `Refused` in the template has, with each status that `status_of` gives. An output that is a `Status` can't be named: leave `Named` out, or give an output type of its own, as `Done` in `docs/handlers.md`.
 - A part of the path is percent-decoded first, and gets 400 if it has an encoded `/`, whatever it is read as.
 - `rill_web` has the types `Path`, `Query`, `Number` and `Text`. In the specification, `exactly`, `capture`, `get`, `number_at`, `text_at`, `path_argument` and `query_argument` come from `Rattle.rill_web.specs`, and `text_in` from `Rattle.rill_codec.specs`.
 
@@ -73,6 +74,8 @@ For the last five, take the contracts, the code and the proofs from the example 
 | The goal of `answer` stays open though the code is right | The function that it calls has no `ensures`, or `outputs` says something else |
 | The goals of `main` stay open | A fact for a route is missing or in another order, the entries of `table` are in another order, or a `take` is missing or has another number than the handler reads. `Route::get` and its like want the handler to read all captures of the pattern. A handler that reads from the path has `take` twice: in the table, since the router hands on that many, and in its own line, since `With` takes its input from these |
 | A goal of an `impl-crate-…` | The fields are in another order than in the struct, a name is misspelled, or the reader is for another type |
+| `Named` is refused, since `NamesStatuses` or `NamesReplies` is missing | The failure or the output doesn't name its statuses: copy the `NamesStatuses` of the template's `Refused`, or leave `Named` out |
+| The goal of `statuses` or `named_replies` stays open | The list leaves out a status that a value has, or has one that is no failure's, or `exists` doesn't say which values there are |
 | A goal on an overflow | The rule counts without a bound, and the code doesn't: widen the type, or use `checked_…` and refuse |
 
 - Don't weaken the specification, take out a precondition or skip a proof to get a build through. If a goal is false, the code or the rule is wrong: say which.
