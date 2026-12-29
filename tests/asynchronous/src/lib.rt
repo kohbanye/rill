@@ -9,7 +9,7 @@ use rill_db::transaction::{Isolation, begin, commit, has_begun};
 use rill_server::{Config, Link, Question, Told, run_asking};
 use rill_web::{End, Holds, Path, Sharing, State};
 use rill_web::asking::{Asking, Route, Router};
-use rill_web::between::{beside_with, no_wish};
+use rill_web::between::{all_with, beside_with, no_wish};
 use rill_web::channel::{Channel, Ends, Wish, Word as Said};
 use rill_web::scope::{Either, all, beside, part, task};
 use rill_web::asynchronous::{Async, Policy, Replied, Start, Talk};
@@ -645,6 +645,35 @@ pub async fn closes(start: Start<Mutters>) -> Replied<Mutters>
     talk.reply(if matches!(said, Err(Said::Back(back)) if back == number) { 1 } else { 0 })
 }
 
+/// Without a number, commits with 0 and with 3 as the limit, and sends 99. With one, sends to itself and receives at most that often, until it gets
+/// 99, and commits with 1 as the limit after it first sent, and at the end with the number of rounds.
+pub async fn mutters_until_told(start: Start<Mutters>) -> Replied<Mutters>
+    canceled { ⊤ }
+{
+    let (most, mut talk) = start.begin();
+    if most == 0 {
+        let _ = talk.ask(Ok(commit_of(0))).await;
+        let _ = talk.ask(Ok(commit_of(3))).await;
+        let _ = talk.ask(Err(Wish::Send(99))).await;
+        return talk.reply(0);
+    }
+    let mut rounds = 0;
+    for round in 0..most {
+        if rounds < 1000 {
+            rounds += 1;
+        }
+        let _ = talk.ask(Err(Wish::Send(round))).await;
+        if round == 0 {
+            let _ = talk.ask(Ok(commit_of(1))).await;
+        }
+        if let Err(Said::Item(99)) = talk.ask(Err(Wish::Receive)).await {
+            break;
+        }
+    }
+    let _ = talk.ask(Ok(commit_of(rounds))).await;
+    talk.reply(rounds)
+}
+
 fn only_sends() -> Ends
     ensures { result ≡ specs.sends_only }
 {
@@ -659,6 +688,12 @@ fn only_receives() -> Ends
 
 fn sends_and_receives() -> Ends
     ensures { (result.sends ≡ true) × (result.receives ≡ true) }
+{
+    Ends { sends: true, receives: true }
+}
+
+fn has_both_ends() -> Ends
+    ensures { result ≡ specs.has_both_ends }
 {
     Ends { sends: true, receives: true }
 }
@@ -791,6 +826,108 @@ pub async fn beside_one_that_closes(start: Start<Several>) -> Replied<Several>
     talk.reply(yes_or_no(matches!(given, Ok((20, 1)))))
 }
 
+/// Sends its number twice and gives how many the channel took, or without a number receives until nothing more comes, commits with each number that
+/// came as the limit, and gives how many came.
+#[derive(Drop)]
+pub struct Shares;
+
+impl Policy for Shares {
+    type Input = Option<u32>;
+    type Question = Result<Question, Wish<u32>>;
+    type Told = Result<Told, Said<u32>>;
+    type Output = u32;
+
+    ghost asks = { specs.asks_shares };
+}
+
+#[partial]
+pub async fn shares(start: Start<Shares>) -> Replied<Shares>
+    canceled { ⊤ }
+{
+    let (role, mut talk) = start.begin();
+    let mut count = 0;
+    match role {
+        Some(number) => {
+            if let Err(Said::Done) = talk.ask(Err(Wish::Send(number))).await {
+                count = 1;
+            }
+            if let Err(Said::Done) = talk.ask(Err(Wish::Send(number))).await {
+                count += 1;
+            }
+        }
+        None => loop {
+            let Err(Said::Item(number)) = talk.ask(Err(Wish::Receive)).await else {
+                break;
+            };
+            let _ = talk.ask(Ok(commit_of(number))).await;
+            if count < 1000 {
+                count += 1;
+            }
+        },
+    }
+    talk.reply(count)
+}
+
+fn ends_for(role: &Option<u32>) -> Ends
+    ensures { result ≡ specs.ends_for role.now }
+{
+    match role {
+        Some(_) => only_sends(),
+        None => only_receives(),
+    }
+}
+
+fn roles_of(senders: u32) -> Vec<Option<u32>> {
+    let mut roles = Vec::new();
+    for number in 0..senders {
+        roles.push(Some(number));
+    }
+    roles.push(None);
+    roles
+}
+
+/// As many tasks send as it is told at run time, and one receives. The channel has ends for each task, by its place.
+/// @req REQ-RT-007, REQ-RT-009, REQ-RT-012
+#[partial]
+pub async fn shares_among(start: Start<Several>, senders: u32) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let mut ends = Vec::new();
+    let mut tasks = Vec::new();
+    for role in roles_of(senders) {
+        ends.push(ends_for(&role));
+        tasks.push(task(part(|start| shares(start)), role));
+    }
+    let channel = Channel::with_ends(1, ends);
+    let given = all_with(&mut talk, channel, tasks).await;
+    talk.reply(yes_or_no(matches!(given, Ok(counts) if counts.as_slice() == [2, 2, 2, 6])))
+}
+
+fn numbers_of(first: u32, second: u32) -> Vec<u32> {
+    let mut numbers = Vec::new();
+    numbers.push(first);
+    numbers.push(second);
+    numbers
+}
+
+/// The first could go on by itself for 50 rounds. Each question of the second goes out after one turn of the first.
+/// @req REQ-RT-005, REQ-RT-007
+#[partial]
+pub async fn asks_among_all(start: Start<Several>) -> Replied<Several>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let mut ends = Vec::new();
+    let mut tasks = Vec::new();
+    for most in numbers_of(50, 0) {
+        ends.push(has_both_ends());
+        tasks.push(task(part(|start| mutters_until_told(start)), most));
+    }
+    let given = all_with(&mut talk, Channel::with_ends(2, ends), tasks).await;
+    talk.reply(yes_or_no(given.is_ok()))
+}
+
 /// A database that keeps the questions, and begins transactions or not. It answers the first question as it does a `BEGIN`.
 #[derive(Drop)]
 pub struct Database {
@@ -861,6 +998,22 @@ pub fn consult_pipes(database: &mut Database) -> Option<Reply>
     panics_only_if { ⊤ }
 {
     let router = Router::new(Route::get(b"/", Asking(Async::new(|start| pipes(start))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_shares_among(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| shares_among(start, 3))), End));
+    consult(&router, &mut (), &request(), database, 12)
+}
+
+#[partial]
+pub fn consult_asks_among_all(database: &mut Database) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/", Asking(Async::new(|start| asks_among_all(start))), End));
     consult(&router, &mut (), &request(), database, 12)
 }
 
@@ -1125,6 +1278,32 @@ fn pipes_as_told()
     let reply = consult_pipes(&mut database);
     assert!(is_reply(&reply, 200, b"1"));
     assert!(limits_of(&database).as_slice() == [1, 9, 2, 9, 3, 9]);
+}
+
+/// If the first had two turns at once, 1 would come before 0. If its wishes went before questions, it would have had all its rounds before 3.
+/// @req REQ-RT-005, REQ-RT-007
+#[test]
+#[partial]
+fn asks_after_one_turn_of_another()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_asks_among_all(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 1, 3, 2]);
+}
+
+/// Three wait for the one place, and each gets it before another gets it again.
+/// @req REQ-RT-007, REQ-RT-009
+#[test]
+#[partial]
+fn shares_among_three_in_turn()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let reply = consult_shares_among(&mut database);
+    assert!(is_reply(&reply, 200, b"1"));
+    assert!(limits_of(&database).as_slice() == [0, 1, 2, 0, 1, 2]);
 }
 
 /// @req REQ-RT-007

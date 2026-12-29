@@ -5,11 +5,14 @@
 
 use crate::asking::Turn;
 use crate::asynchronous::{Paused, Resumable, Stuck, go_on, waits_for_itself};
-use crate::scope::Task;
+use crate::scope::{Task, next_asking, outputs_of};
 use crate::talk::{Policy, Replied, Start, Talk};
 use rill_spec::Record;
 use std::future::pending;
 use std::marker::PhantomData;
+
+ghost { from native.List use get_elem? };
+ghost { from std.List use map };
 
 /// What tasks share. Each task has a number, from 0, in the order in which the scope was given them.
 pub trait Between: Drop {
@@ -39,7 +42,8 @@ pub trait Between: Drop {
 
     /// Is told that the task `who` is over, maybe more than once.
     fn leave(&mut self, who: usize)
-        ensures { leaves self.old who self.new × knows self.new who };
+        ensures { leaves self.old who self.new × knows self.new who }
+        ensures still { (other : ℕ) → knows self.old other → knows self.new other };
 }
 
 fn note_question<P: Policy>(question: &P::Question)
@@ -62,19 +66,15 @@ fn note_turn<P: Policy, V, O>(turn: &Turn<P::Question, V, O>)
     }
 }
 
-fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
-    middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other: usize, other_asks: bool,
+fn look_at<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
+    middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>,
 ) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
     ensures {
-        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
-          (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows other)
+        specs.Looks (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
-          other_asks middle.old turn middle.new result.0 result.1
+          middle.old turn middle.new result.0 result.1
     }
 {
-    if !other_asks {
-        middle.leave(other);
-    }
     match turn {
         Turn::Poses(question, waiting) => {
             note_question::<A>(&question);
@@ -92,6 +92,22 @@ fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Res
         }
         Turn::Gives(output) => (Turn::Gives(output), false),
     }
+}
+
+fn meet<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
+    middle: &mut M, who: usize, turn: Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, other: usize, other_asks: bool,
+) -> (Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>, bool)
+    ensures {
+        specs.Meets (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows who)
+          (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows other)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          other_asks middle.old turn middle.new result.0 result.1
+    }
+{
+    if !other_asks {
+        middle.leave(other);
+    }
+    look_at(middle, who, turn)
 }
 
 fn still_asks<Q, V, O>(turn: &Turn<Q, V, O>) -> bool
@@ -258,5 +274,148 @@ pub async fn no_wish<P: Policy, R: Resumable, W: Record + Drop, V: Record + Drop
     }
     loop {
         pending::<()>().await;
+    }
+}
+
+/// What one look at the tasks found.
+#[derive(Drop)]
+pub enum Found {
+    /// A task got its wish and went on.
+    Granted,
+    /// This task asks a question that goes out.
+    Asks(usize),
+    /// No task can go on.
+    Nobody,
+}
+
+#[partial]
+#[never_panics]
+fn tell_of_those_over<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Q, V, O>>)
+    ensures told {
+        specs.Is_told_of (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows) (map specs.is_over turns.now) middle.old middle.new
+    }
+    ensures known { (who : ℕ) → get_elem? (map specs.is_over turns.now) who ≡ Some true → M-Between.knows middle.new who }
+{
+    let mut who = 0;
+    while who < turns.len() {
+        if !still_asks(&turns[who]) {
+            middle.leave(who);
+        }
+        who += 1;
+    }
+}
+
+/// Looks at the tasks from the front of `line`, and the first that can go on goes to its end. So of those that can, the one goes on that did so
+/// least lately.
+#[partial]
+#[never_panics]
+fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
+    middle: &mut M, turns: &mut Vec<Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>>, line: &mut Vec<usize>,
+) -> Found
+    requires { specs.Is_line_of (length turns.old) line.old }
+    ensures line { specs.Is_line_of (length turns.old) line.new }
+    ensures finds {
+        specs.Found_first (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          middle.old turns.old middle.new turns.new result
+    }
+    ensures proper { specs.Changes_to_proper Result-Record-2.holds turns.old turns.new }
+{
+    let mut at = 0;
+    while at < line.len() {
+        let who = line[at];
+        if !still_asks(&turns[who]) {
+            at += 1;
+            continue;
+        }
+        note_turn::<A, _, _>(&turns[who]);
+        if asks_outside(&turns[who]) {
+            line.remove(at);
+            line.push(who);
+            return Found::Asks(who);
+        }
+        let turn = turns.remove(who);
+        let (next, moved) = look_at(middle, who, turn);
+        note_turn::<A, _, _>(&next);
+        turns.insert(who, next);
+        if moved {
+            line.remove(at);
+            line.push(who);
+            return Found::Granted;
+        }
+        at += 1;
+    }
+    Found::Nobody
+}
+
+/// Runs tasks with one policy that share `middle` until all are over, and gives what each gave, in the order of `tasks`. It is `Stuck` if one of
+/// them is, or if none can go on, since each that isn't over waits for what is shared. If it is dropped before, all tasks are dropped.
+///
+/// The tasks stand in a line. The first in it that can go on does, by a wish that is granted or a question to the handler's talk, and goes to its
+/// end. So of several that wait for the same, the one that waited longest gets it, and a question goes out after at most one turn of each other task.
+/// This order is tested, and the contract doesn't promise any.
+///
+/// `middle` is for as many tasks as there are, and it is told that a task is over before it grants another wish. The policy says in `asks` which
+/// wishes a task may make, for its input, and `middle` has to allow them for that task, as for `beside_with`.
+/// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
+#[partial]
+#[never_panics]
+pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, R: Resumable>(
+    talk: &mut Talk<P>, middle: M, tasks: Vec<Task<A, R>>,
+) -> Result<Vec<A::Output>, Stuck>
+    requires silent { talk.old.0.1 ≡ None }
+    requires allowed {
+        specs.Lets_all_linked (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
+    }
+    requires for_these_tasks { M-Between.is_for middle (length tasks) }
+    requires policy_fits_middle { (who : ℕ) (task : _) → get_elem? tasks who ≡ Some task → specs.Lets_wish A-Policy.asks task.input.1 (M-Between.lets middle who) }
+    ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
+    ensures over {
+        specs.All_linked_are_over (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
+    }
+    canceled input { talk.new.1 ≡ talk.old.1 }
+    canceled dropped {
+        specs.All_linked_are_dropped (specs.grants M-Between.steps M-Between.blocks M-Between.leaves M-Between.knows)
+          (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ task. task.input.1) (λ task. task.turn) tasks middle (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1
+    }
+{
+    let mut middle = middle;
+    let mut tasks = tasks;
+    let mut turns = Vec::new();
+    let mut line = Vec::new();
+    while tasks.len() > 0 {
+        line.push(turns.len());
+        turns.push(tasks.remove(0).begun());
+    }
+    loop {
+        tell_of_those_over(&mut middle, &turns);
+        match first_that_can(&mut middle, &mut turns, &mut line) {
+            Found::Granted => {}
+            Found::Asks(who) => {
+                let Turn::Poses(question, waiting) = turns.remove(who) else {
+                    unreachable!();
+                };
+                note_question::<A>(&question);
+                let Ok(question) = question else {
+                    unreachable!();
+                };
+                let told = Ok(talk.ask(question).await);
+                note_told::<A>(&told);
+                let next = go_on(waiting, told);
+                note_turn::<A, _, _>(&next);
+                turns.insert(who, next);
+            }
+            Found::Nobody => {
+                return match next_asking(&turns, 0) {
+                    Some(_) => Err(waits_for_itself()),
+                    None => outputs_of(turns),
+                };
+            }
+        }
     }
 }
