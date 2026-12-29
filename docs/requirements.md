@@ -122,8 +122,8 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 
 | ID | Requirement | Method | Target |
 |---|---|---|---|
-| REQ-WEB-001 | A router from method and path to handler, with paths written as `/users/{id}` and `/{*rest}`. | Proof | v1 |
-| REQ-WEB-002 | Conflicting routes fail the build. | Proof | v1 |
+| REQ-WEB-001 | A router from method and path to handler, with paths written as `/users/{id}` and `/{*rest}`. Two routers can be joined into one, which answers as one router with the routes of both, and a router can be put under a prefix of one name: under `/users`, its `/` is `/users`, not `/users/`, and its `/{id}` is `/users/{id}`. | Proof | v1 |
+| REQ-WEB-002 | Conflicting routes fail the build, also where they come from routers that are joined, and so do two routers under the same prefix. | Proof | v1 |
 | REQ-WEB-003 | A matching route calls its handler; a matching path with another method gives 405 with `Allow`, except as REQ-WEB-017 says; anything else gives 404. | Proof | v1 |
 | REQ-WEB-004 | Handlers are plain `async fn`s whose argument types say what to extract: path, query, JSON, state, headers. | Proof | v1 |
 | REQ-WEB-005 | When extraction fails, the handler is not called and a defined 4xx is returned. | Proof | v1 |

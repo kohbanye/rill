@@ -1,0 +1,120 @@
+use core::marker::{Model, PhantomData};
+use rill_http::{Request, Step};
+
+use crate::asking::{here, later, Place, Routes};
+use crate::merged::{below, described_under};
+use crate::openapi::Endpoint;
+
+/// The routes of one table and then those of another, as `Router::merge` joins them.
+/// @req REQ-WEB-002, REQ-WEB-003, REQ-WEB-008, REQ-WEB-009
+#[derive(Drop)]
+pub struct Merged<First, Others>(pub First, pub Others);
+
+impl<First, Others> Model for Merged<First, Others> {
+    ghost Value = { First × Others };
+    ghost Merged = { λ first others. (first, others) };
+}
+
+impl<J, Question, Told, First: Routes<J, Question, Told>, Others: Routes<J, Question, Told>> Routes<J, Question, Told>
+    for Merged<First, Others>
+{
+    type Waiting = Place<First::Waiting, Others::Waiting>;
+
+    ghost table = { λ it. First-Routes.table it.0 ++ Others-Routes.table it.1 };
+    ghost tells = { λ it. First-Routes.tells it.0 ++ Others-Routes.tells it.1 };
+    ghost waits = {
+        λ it method path. specs.placed (not (specs.misses (First-Routes.table it.0) method path)) (First-Routes.waits it.0 method path)
+          (Others-Routes.waits it.1 method path)
+    };
+
+    fn begin(
+        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>> {
+        match self.0.begin(journal, method, path, request) {
+            Some(step) => Some(here(step)),
+            None => match self.1.begin(journal, method, path, request) {
+                None => None,
+                Some(step) => Some(later(step)),
+            },
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting> {
+        match waiting {
+            Place::Here(waiting) => here(self.0.resume(journal, waiting, told)),
+            Place::Later(waiting) => later(self.1.resume(journal, waiting, told)),
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        self.0.methods(path, out);
+        self.1.methods(path, out);
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        self.0.describe(out);
+        self.1.describe(out);
+    }
+}
+
+/// The routes of a table under `/name`, as `Sections::nest` puts them there.
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-009
+#[derive_where(Drop)]
+#[keyed_by(Routes)]
+pub struct Nested<J, Question, Told, T: Routes<J, Question, Told>> {
+    name: Vec<u8>,
+    routes: T,
+    dialogue: PhantomData<(J, Question, Told)>,
+    ghost accepted: { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true },
+}
+
+impl<J, Question, Told, T: Routes<J, Question, Told>> Model for Nested<J, Question, Told, T> {
+    ghost Value = { List ℕ × T };
+    ghost Nested = { λ name routes dialogue. (name, routes) };
+}
+
+impl<J, Question, Told, T: Routes<J, Question, Told>> Nested<J, Question, Told, T> {
+    pub(crate) fn new(name: Vec<u8>, routes: T) -> Nested<J, Question, Told, T>
+        requires { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true }
+        ensures { result ≡ (name, routes) }
+    {
+        Nested { name, routes, dialogue: PhantomData }
+    }
+}
+
+impl<J, Question, Told, T: Routes<J, Question, Told>> Routes<J, Question, Told> for Nested<J, Question, Told, T> {
+    type Waiting = T::Waiting;
+
+    ghost table = { λ it. specs.nested it.0 (T-Routes.table it.1) };
+    ghost tells = { λ it. T-Routes.tells it.1 };
+
+    ghost waits = {
+        λ it method path. elim (specs.below it.0 path) [ None ↦ λ _ _ _ _. ⊥ | Some path ↦ T-Routes.waits it.1 method path ]
+    };
+
+    fn begin(
+        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+    ) -> Option<Step<Question, Self::Waiting>> {
+        match below(self.name.as_slice(), path) {
+            Some(path) => self.routes.begin(journal, method, path.as_slice(), request),
+            None => None,
+        }
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting> {
+        self.routes.resume(journal, waiting, told)
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        match below(self.name.as_slice(), path) {
+            Some(path) => self.routes.methods(path.as_slice(), out),
+            None => {}
+        }
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        let mut endpoints = Vec::new();
+        self.routes.describe(&mut endpoints);
+        described_under(self.name.as_slice(), endpoints, out);
+    }
+}

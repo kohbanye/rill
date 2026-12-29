@@ -1,0 +1,121 @@
+use core::marker::{Model, PhantomData};
+use rill_http::{Reply, Request};
+
+use crate::openapi::Endpoint;
+use crate::router::{owned, same, under, Routes};
+
+/// The routes of one table and then those of another, as `Router::merge` joins them.
+/// @req REQ-WEB-002, REQ-WEB-003, REQ-WEB-009
+#[derive(Drop)]
+pub struct Merged<First, Others>(pub First, pub Others);
+
+impl<First, Others> Model for Merged<First, Others> {
+    ghost Value = { First × Others };
+    ghost Merged = { λ first others. (first, others) };
+}
+
+impl<J, First: Routes<J>, Others: Routes<J>> Routes<J> for Merged<First, Others> {
+    ghost table = { λ it. First-Routes.table it.0 ++ Others-Routes.table it.1 };
+    ghost tells = { λ it. First-Routes.tells it.0 ++ Others-Routes.tells it.1 };
+
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+        match self.0.call(journal, method, path, request) {
+            Some(reply) => Some(reply),
+            None => self.1.call(journal, method, path, request),
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        self.0.methods(path, out);
+        self.1.methods(path, out);
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        self.0.describe(out);
+        self.1.describe(out);
+    }
+}
+
+/// The routes of a table under `/name`, as `Sections::nest` puts them there.
+/// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-009
+#[derive_where(Drop)]
+#[keyed_by(Routes)]
+pub struct Nested<J, T: Routes<J>> {
+    name: Vec<u8>,
+    routes: T,
+    journal: PhantomData<J>,
+    ghost accepted: { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true },
+}
+
+impl<J, T: Routes<J>> Model for Nested<J, T> {
+    ghost Value = { List ℕ × T };
+    ghost Nested = { λ name routes journal. (name, routes) };
+}
+
+impl<J, T: Routes<J>> Nested<J, T> {
+    pub(crate) fn new(name: Vec<u8>, routes: T) -> Nested<J, T>
+        requires { specs.accepted (specs.routes_of (T-Routes.table routes)) ≡ true }
+        ensures { result ≡ (name, routes) }
+    {
+        Nested { name, routes, journal: PhantomData }
+    }
+}
+
+impl<J, T: Routes<J>> Routes<J> for Nested<J, T> {
+    ghost table = { λ it. specs.nested it.0 (T-Routes.table it.1) };
+    ghost tells = { λ it. T-Routes.tells it.1 };
+
+    fn call(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Reply> {
+        match below(self.name.as_slice(), path) {
+            Some(path) => self.routes.call(journal, method, path.as_slice(), request),
+            None => None,
+        }
+    }
+
+    fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>) {
+        match below(self.name.as_slice(), path) {
+            Some(path) => self.routes.methods(path.as_slice(), out),
+            None => {}
+        }
+    }
+
+    fn describe(&self, out: &mut Vec<Endpoint>) {
+        let mut endpoints = Vec::new();
+        self.routes.describe(&mut endpoints);
+        described_under(self.name.as_slice(), endpoints, out);
+    }
+}
+
+/// The path below `name`, as `specs.below` says: that of `/users/7` below `users` is `/7`, and that of `/users` is `/`.
+pub(crate) fn below(name: &[u8], path: &[Vec<u8>]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.below name.now path.now }
+{
+    let Some((first, more)) = path.split_first() else {
+        return None;
+    };
+    if !same(first.as_slice(), name) {
+        return None;
+    }
+    let mut left = Vec::new();
+    if more.is_empty() {
+        left.push(Vec::new());
+        return Some(left);
+    }
+    if more.len() == 1 && more[0].is_empty() {
+        return None;
+    }
+    for segment in more {
+        left.push(owned(segment.as_slice()));
+    }
+    Some(left)
+}
+
+/// Each endpoint with its path under `name`.
+pub(crate) fn described_under(name: &[u8], endpoints: Vec<Endpoint>, out: &mut Vec<Endpoint>)
+    ensures { out.new ≡ out.old ++ specs.endpoints_under name.now endpoints }
+{
+    for endpoint in endpoints {
+        let Endpoint { method, pattern, operation } = endpoint;
+        out.push(Endpoint { method, pattern: under(name, pattern), operation });
+    }
+}
