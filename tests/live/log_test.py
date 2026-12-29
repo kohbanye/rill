@@ -35,8 +35,8 @@ LAST_WAIT = 1
 class Reader:
     """Reads the lines of a server from a pipe, and checks what all of them have."""
 
-    def __init__(self, file):
-        self.file, self.rest, self.since = file, b"", time.time()
+    def __init__(self, file, since):
+        self.file, self.rest, self.since = file, b"", since
 
     def line(self):
         deadline = time.monotonic() + PATIENCE
@@ -79,6 +79,9 @@ CANT_GO_ON = {"level": "ERROR", "msg": "stopped", "why": "can't go on"}
 
 
 class LogTest(CleansUp):
+    def setUp(self):
+        self.begun = time.time()
+
     def pipe(self):
         reading, writing = os.pipe()
         self.addCleanup(self.close, reading)
@@ -103,7 +106,7 @@ class LogTest(CleansUp):
         reading, writing = self.pipe()
         server = self.started(errors=writing, **dict({"LOG": "events"}, **settings))
         os.close(writing)
-        return server, Reader(reading)
+        return server, Reader(reading, self.begun)
 
     def connected(self, server):
         connection = server.connect()
@@ -167,7 +170,7 @@ class LogTest(CleansUp):
         ended = subprocess.run([CONFIGURED], env=environment, stderr=writing, timeout=PATIENCE)
         os.close(writing)
         self.assertEqual(ended.returncode, CANNOT_LISTEN)
-        self.assertEqual(Reader(reading).rest_of_lines(), [CANT_GO_ON])
+        self.assertEqual(Reader(reading, self.begun).rest_of_lines(), [CANT_GO_ON])
 
     def test_tells_once_that_it_cant_accept(self):
         server, reader = self.logged(prepare=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (MOST_DESCRIPTORS, MOST_DESCRIPTORS)))
@@ -175,6 +178,7 @@ class LogTest(CleansUp):
         clients = [self.connected(server) for _ in range(MOST_DESCRIPTORS)]
         self.assertEqual(reader.line(), {"level": "WARN", "msg": "can't accept", "errno": errno.EMFILE})
         self.assertEqual(clients[0].ask(HELLO), ANSWER)
+        self.assertEqual(reader.rest, b"")
         self.assertFalse(select.select([reader.file], [], [], AT_ONCE)[0])
 
     def test_serves_without_a_standard_error(self):
@@ -209,7 +213,7 @@ class LogTest(CleansUp):
         os.close(writing)
         self.assertEqual(self.connected(server).ask(HELLO), ANSWER)
         self.assertEqual(os.read(reading, SMALL_PIPE), b"." * SMALL_PIPE)
-        self.begins(Reader(reading), server)
+        self.begins(Reader(reading, self.begun), server)
 
     def test_goes_on_when_its_reader_goes_and_comes_back(self):
         """The line for the signal finds no reader. It isn't tried again before there is another, and both are written then."""
@@ -222,7 +226,7 @@ class LogTest(CleansUp):
             self.addCleanup(self.close, writing)
             server = self.started(errors=writing, LOG="events")
             os.close(writing)
-            self.begins(Reader(reading), server)
+            self.begins(Reader(reading, self.begun), server)
             os.close(reading)
             idle = self.connected(server)
             self.assertEqual(idle.ask(HELLO), ANSWER)
@@ -238,7 +242,7 @@ class LogTest(CleansUp):
             time.sleep(AT_ONCE)
             again = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             self.addCleanup(self.close, again)
-            reader = Reader(again)
+            reader = Reader(again, self.begun)
             slow.send(HELLO[5:10])
             self.wait_for_input(server, slow)
             time.sleep(AT_ONCE)
