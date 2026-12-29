@@ -12,7 +12,7 @@ If the handler refuses, its reply has a body like this one, as `application/prob
 
 The `type` is the address of one of the sections below. Go by it, not by the `title`. No such body holds anything from the request or the database.
 
-**Some refusals have no body.** They come before the handler runs, so only their status says what is wrong: 400 for an `Idempotency-Key` that is missing, given twice or malformed and for a body that is no JSON, 401 unless one `Authorization` is exactly `Bearer` in this spelling, a space and the key of a client, 413 for a body that is too large, 415 without exactly one `Content-Type` that is `application/json` or with any `Content-Encoding`, even `identity`, and 422 for JSON that is no order. The router's 404 and 405 and what the server refuses by itself have none either. So a client has to be ready for a refusal without a `type`.
+**Some refusals have no body.** They come before the handler runs, so only their status says what is wrong: 400 for an `Idempotency-Key` that is missing, given twice or malformed and for a body that is no JSON, 401 unless there is one `Authorization`, with `Bearer` in any case, one space or more and the key of a client, 413 for a body that is too large, 415 without exactly one `Content-Type` that is `application/json` or with any `Content-Encoding`, even `identity`, and 422 for JSON that is no order. The router's 404 and 405 and what the server refuses by itself have none either. So a client has to be ready for a refusal without a `type`.
 
 **A 500 is different.** It has no body either, but it can come at any time, also after the order was made. Do what [Unknown outcome](#unknown-outcome) says.
 

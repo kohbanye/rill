@@ -72,6 +72,7 @@ class LettersTest(unittest.TestCase):
             self.assert_letter(connection.ask(get(b"x2", b"Bearer b")), "x2", "Ben", "Hi")
             self.assertEqual(connection.ask(get(b"x1", b"Bearer b")), MISSING)
             self.assertEqual(connection.ask(get(b"x3", b"Bearer b")), MISSING)
+            self.assert_letter(connection.ask(get(b"x1", b"bEARER   a")), "x1", "Aiko", "Hello")
 
     def test_answers_both_of_two_tasks_that_ask(self):
         """That a task which waits for an answer isn't passed off as `Stuck`, which would give 503, is only tested, and not proved."""

@@ -156,7 +156,8 @@ class OrdersTest(unittest.TestCase):
                 self.assertEqual(connection.ask(sent(*lines)), UNKNOWN)
             self.assert_kept()
             number = self.assert_made(connection.ask(sent(*fields, key)), "tea")
-            self.assertEqual(self.assert_made(connection.ask(sent(key, *fields)), "tea"), number)
+            for line in (key, b"Authorization: bEARER   a"):
+                self.assertEqual(self.assert_made(connection.ask(sent(line, *fields)), "tea"), number)
         self.assert_kept((number, "Aiko", "tea"))
 
     def test_says_that_a_refusal_is_a_problem(self):
