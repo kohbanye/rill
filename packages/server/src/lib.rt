@@ -20,11 +20,14 @@ mod desk;
 mod lines;
 pub mod link;
 mod marks;
+mod pace;
 mod settings;
 pub mod underway;
 use answering::{Alone, Asking, AtOnce, Stop, converse};
 use desk::{Desk, InLine, dismiss, tend};
 use lines::{Ending, Speaker, open_ones};
+use pace::Pace;
+pub use pace::Rate;
 pub use link::{AskFailure, Link, Question, Told};
 pub use settings::{Fault, Settings};
 
@@ -96,6 +99,8 @@ const DATES_END: u128 = 253402300800;
 ///   once if there is no place for it. Keep it below the limit on descriptors (`ulimit -n`), so that there are some left.
 /// - `reuse_port` lets other processes of the same user, which set it too, listen on the same port. The kernel then deals the
 ///   clients out to them by their addresses, whatever each has to do. Without it, a second server on a taken port can't listen.
+/// - `min_rate` is how fast a client has to take what the server writes, 240 bytes a second and 5 seconds of grace unless something else is set, or
+///   `None` if it may take as long as it likes while some bytes go.
 /// - `log` says which lines the server writes to standard error about itself. With any, it needs one place more, for a descriptor of its own.
 /// - `database` is the address of the database that the application may connect to while the server runs, as a
 ///   `struct sockaddr_in`. Without one it makes no calls of its own.
@@ -109,6 +114,7 @@ pub struct Config {
     pub body_time: u32,
     pub linger_time: u32,
     pub line_time: u32,
+    pub min_rate: Option<Rate>,
     pub places: u32,
     pub reuse_port: bool,
     pub database: Option<[u8; 16]>,
@@ -118,8 +124,8 @@ pub struct Config {
 impl Model for Config {
     ghost Value = { specs.Config };
     ghost Config = {
-        λ limits body_limits max_wait head_time body_time linger_time line_time places reuse_port database log.
-          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { level = log; line_time = line_time }
+        λ limits body_limits max_wait head_time body_time linger_time line_time min_rate places reuse_port database log.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { level = log; line_time = line_time; min_rate = min_rate }
     };
 }
 
@@ -153,6 +159,7 @@ impl Config {
             body_time: 300,
             linger_time: 5,
             line_time: 30,
+            min_rate: Some(Rate { bytes: 240, grace: 5 }),
             places: 1000,
             reuse_port: false,
             database: None,
@@ -166,8 +173,8 @@ impl Config {
     pub fn with_log(self, log: Log) -> Config
         ensures { result ≡ record self { level = log } }
     {
-        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database, log: _ } = self;
-        Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database, log }
+        let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, min_rate, places, reuse_port, database, log: _ } = self;
+        Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, min_rate, places, reuse_port, database, log }
     }
 }
 
@@ -206,6 +213,7 @@ struct Setup {
     body_time: u32,
     linger_time: u32,
     line_time: u32,
+    min_rate: Option<Rate>,
     places: u32,
     reuse_port: bool,
     database: Option<[u8; 16]>,
@@ -217,8 +225,8 @@ struct Setup {
 impl Model for Setup {
     ghost Value = { specs.Config };
     ghost Setup = {
-        λ limits body_limits max_wait head_time body_time linger_time line_time places reuse_port database stops log lines.
-          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops; level = log; lines = lines; line_time = line_time }
+        λ limits body_limits max_wait head_time body_time linger_time line_time min_rate places reuse_port database stops log lines.
+          record (specs.config limits body_limits max_wait head_time body_time linger_time places reuse_port database) { stops = stops; level = log; lines = lines; line_time = line_time; min_rate = min_rate }
     };
 }
 
@@ -241,6 +249,7 @@ impl Setup {
             body_time: config.body_time,
             linger_time: config.linger_time,
             line_time: config.line_time,
+            min_rate: config.min_rate,
             places: config.places,
             reuse_port: config.reuse_port,
             database: config.database,
@@ -426,6 +435,11 @@ struct Connection {
     /// then none have moved, or the server still waits for the same.
     is_still: bool,
     is_over: bool,
+    /// When the server last woke, the client had taken too long for what is written to it, and it has not taken all of that since.
+    is_slow: bool,
+    pace: Pace,
+    /// How many of the bytes in `out` the server has tried to write before.
+    offered: usize,
     /// The server has read from the connection, or written to it, since it woke.
     has_tried: bool,
     has_written: bool,
@@ -459,6 +473,9 @@ impl Connection {
             still_since: None,
             is_still: false,
             is_over: false,
+            is_slow: false,
+            pace: Pace::unhurried(),
+            offered: 0,
             has_tried: false,
             has_written: false,
             waits: None,
@@ -482,9 +499,9 @@ impl Connection {
     }
 
     fn is_late(&self) -> bool
-        ensures { result ≡ self.now.is_still || self.now.is_over }
+        ensures { result ≡ self.now.is_still || self.now.is_over || self.now.is_slow }
     {
-        self.is_still || self.is_over
+        self.is_still || self.is_over || self.is_slow
     }
 
     /// The client has all its replies and has begun no other request.
@@ -508,9 +525,37 @@ impl Connection {
         self.is_late() || is_leaving && self.is_idle()
     }
 
-    fn read_time(&mut self, now: u128)
-        ensures { self.new ≡ specs.time_read now self.old }
+    /// The kernel has not taken all that there was to write.
+    fn waits_for_room(&self) -> bool
+        ensures { result ≡ specs.waits_for_room_at self.now }
     {
+        !self.is_parting && self.offered != 0
+    }
+
+    fn read_pace(&mut self, config: &Setup, now: u128)
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires { specs.IsTimely self.old }
+        ensures { self.new ≡ record self.old { pace = specs.pace_read config.now now self.old } }
+        ensures timely { specs.IsTimely self.new }
+    {
+        let waits = self.waits_for_room();
+        if self.is_parting {
+            self.pace = Pace::unhurried();
+            return;
+        }
+        match config.min_rate {
+            Some(rate) => self.pace.read(rate, waits, now),
+            None => self.pace = Pace::unhurried(),
+        }
+    }
+
+    fn read_time(&mut self, config: &Setup, now: u128)
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires { specs.IsTimely self.old }
+        ensures { self.new ≡ specs.time_read config.now now self.old }
+        ensures timely { specs.IsTimely self.new }
+    {
+        self.read_pace(config, now);
         if self.is_muted {
             self.since = None;
             self.still_since = None;
@@ -522,6 +567,20 @@ impl Connection {
         if self.still_since.is_none() {
             self.still_since = Some(now);
         }
+    }
+
+    /// Notes whether the client's time is up. The server woke at `now`.
+    fn wake(&mut self, config: &Setup, now: u128)
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires { specs.IsTimely self.old }
+        ensures { self.new ≡ specs.awake config.now now self.old }
+    {
+        self.read_time(config, now);
+        self.is_still = !self.is_muted && is_too_still(config, self, now);
+        self.is_over = !self.is_muted && is_too_long(config, self, now);
+        self.is_slow = !self.is_muted && is_too_slow(config, self, now);
+        self.has_tried = false;
+        self.has_written = false;
     }
 }
 
@@ -605,12 +664,24 @@ fn file_of(events: &[u8], index: usize) -> u32
     u32::from_le_bytes([events[at], events[at + 1], events[at + 2], events[at + 3]])
 }
 
+/// The time at the rate is over, if there is one, for a client whose `pace` was read at `now`.
+fn is_too_slow(config: &Setup, connection: &Connection, now: u128) -> bool
+    requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires { specs.IsTimely connection.now }
+    ensures { result ≡ specs.is_past_rate config.now connection.now now }
+{
+    match config.min_rate {
+        Some(rate) => connection.waits_for_room() && connection.pace.is_behind(rate, now),
+        None => false,
+    }
+}
+
 /// Writes as much of `out` as the client takes. Returns whether the connection goes on.
 fn write_out(file: u32, connection: &mut Connection) -> bool
     requires { 0 < length connection.old.out }
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → specs.IsUsable config connection.new }
     ensures tried { connection.new.has_tried ≡ true }
-    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → specs.TurnsTo config server file peer → specs.Relates config callers served (specs.in_farewell server.time peer) connection.old
@@ -635,7 +706,9 @@ fn write_out(file: u32, connection: &mut Connection) -> bool
     connection.has_tried = true;
     connection.has_written = true;
     connection.is_muted = false;
-    match io::write(file, connection.out.as_slice()) {
+    let offered = connection.offered;
+    let count = connection.out.len().saturating_sub(offered);
+    let goes_on = match io::write(file, connection.out.as_slice()) {
         Ok(0) => {
             connection.is_spent = true;
             false
@@ -646,13 +719,17 @@ fn write_out(file: u32, connection: &mut Connection) -> bool
             connection.still_since = None;
             connection.is_over = false;
             connection.is_still = false;
+            connection.is_slow = connection.is_slow && written < offered;
             true
         }
         Err(error) => {
             connection.is_spent = error.0 != EINTR && error.0 != EAGAIN;
             !connection.is_spent
         }
-    }
+    };
+    connection.offered = connection.out.len();
+    connection.pace.offer(count, connection.offered != 0);
+    goes_on
 }
 
 /// Has epoll watch for room to write if `out` holds bytes, for nothing if all that waits here is a request for the database, and for input
@@ -695,6 +772,7 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
             connection.still_since = None;
             connection.is_still = false;
             connection.is_over = false;
+            connection.is_slow = false;
         }
     } else if connection.is_unwatched || writes != connection.writes {
         if linux::epoll_ctl_mod(poller, EPOLL_CTL_MOD, file, Some(&event(writes, file))) != 0 {
@@ -712,7 +790,7 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
 fn send(file: u32, connection: &mut Connection) -> bool
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → specs.IsUsable config connection.new }
     ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
-    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     ensures quiet { connection.old.out ≡ [] → connection.new ≡ connection.old }
     ensures same { (connection.new.is_behind ≡ connection.old.is_behind) × (connection.new.waits ≡ connection.old.waits) }
     ensures unwatched {
@@ -780,7 +858,7 @@ fn flush(is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) 
     ensures stays { result ≡ true → is_leaving && specs.is_idle connection.new ≡ false }
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → result ≡ true → specs.IsSaid config connection.new }
     ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
-    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     ensures quiet { connection.old.out ≡ [] → connection.new.has_tried ≡ connection.old.has_tried }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
@@ -877,7 +955,7 @@ fn catch_up<J, H: Consult<J, Question, Told>>(
     ensures usable { specs.IsUsable config.now connection.new }
     ensures awaited { specs.IsAwaitedIn (H-Consult.waits handler.now) asking.new }
     ensures tried { (connection.new.has_tried ≡ connection.old.has_tried) × (connection.new.has_written ≡ connection.old.has_written) }
-    ensures late { connection.old.is_still || connection.old.is_over ≡ false → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     ensures unwatched {
         (connection.new.is_muted ≡ connection.old.is_muted) × (connection.new.is_unwatched ≡ connection.old.is_unwatched)
     }
@@ -962,7 +1040,7 @@ fn take_input<J, H: Consult<J, Question, Told>>(
 /// Returns whether the connection goes on, to send the rest of that answer.
 /// @req REQ-HTTP-022, REQ-HTTP-024
 fn give_up(moment: &Moment, is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) -> bool
-    requires { (connection.old.is_still || connection.old.is_over ≡ true) × (connection.old.has_tried ≡ true) × (connection.old.is_muted ≡ false) }
+    requires { (connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ true) × (connection.old.has_tried ≡ true) × (connection.old.is_muted ≡ false) }
     ensures sound { (config : specs.Config) → specs.IsSaid config connection.old → result ≡ true → specs.IsSound config connection.new }
     ensures in_time { result ≡ true → specs.is_overdue is_leaving connection.new ≡ false }
     always io {
@@ -995,6 +1073,7 @@ fn give_up(moment: &Moment, is_leaving: bool, poller: u32, file: u32, connection
     connection.still_since = None;
     connection.is_over = false;
     connection.is_still = false;
+    connection.is_slow = false;
     flush(is_leaving, poller, file, connection)
 }
 
@@ -1053,7 +1132,7 @@ fn attend<J, H: Consult<J, Question, Told>>(
 fn part(poller: u32, file: u32, connection: &mut Connection) -> bool
     ensures sound { (config : specs.Config) → specs.is_config config ≡ true → result ≡ true → specs.IsSound config connection.new }
     ensures parts { result ≡ true → connection.new.is_parting ≡ true }
-    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → server.poller ≡ poller → specs.TurnsTo config server file peer → (connection.old.is_spent ≡ true → specs.is_ready server file ≡ false)
@@ -1088,7 +1167,7 @@ fn discard(file: u32, connection: &mut Connection) -> bool
     requires { connection.old.has_tried ≡ false }
     ensures parts { connection.new.is_parting ≡ connection.old.is_parting }
     ensures sound { (config : specs.Config) → specs.IsSound config connection.old → result ≡ true → specs.IsSound config connection.new }
-    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over ≡ false }
+    ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → specs.TurnsTo config server file peer → specs.Lingers peer connection.old
@@ -1332,19 +1411,28 @@ fn attend_late<J, H: Consult<J, Question, Told>>(
 /// How many milliseconds are left until the client's time is up, rounded up.
 fn patience(config: &Setup, connection: &Connection, now: u128) -> u128
     requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires valid { specs.is_config config.now ≡ true }
     requires { specs.IsTimely connection.now }
     ensures { result ≡ specs.time_left config.now connection.now now }
 {
     if connection.is_muted {
         return LONGEST_WAIT as u128;
     }
-    if is_too_still(config, connection, now) || is_too_long(config, connection, now) {
+    if is_too_still(config, connection, now) || is_too_long(config, connection, now) || is_too_slow(config, connection, now) {
         return 0;
     }
     let mut latest = connection.still_since.unwrap_or(now) + config.max_wait as u128 * SECOND;
     let deadline = connection.since.unwrap_or(now) + time_for(config, connection) as u128 * SECOND;
     if connection.is_parting || !connection.writes && deadline < latest {
         latest = deadline;
+    }
+    if let Some(rate) = config.min_rate {
+        if connection.waits_for_room() {
+            let slow = connection.pace.slow_from(rate, now);
+            if slow < latest {
+                latest = slow;
+            }
+        }
     }
     (latest - now + 999999) / 1000000
 }
@@ -1353,15 +1441,16 @@ fn patience(config: &Setup, connection: &Connection, now: u128) -> u128
 /// @req REQ-HTTP-023
 fn wait_for(config: &Setup, places: &mut Vec<Option<Connection>>, now: u128) -> u32
     requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
+    requires valid { specs.is_config config.now ≡ true }
     requires sound { specs.AllSound config.now places.old }
-    ensures { places.new ≡ specs.in_each (specs.time_read now) places.old }
+    ensures { places.new ≡ specs.in_each (specs.time_read config.now now) places.old }
     ensures wait { result ≡ specs.shortest config.now now places.old }
 {
     let mut wait = LONGEST_WAIT as u128;
     let mut place = 0;
     while place < places.len() {
         if let Some(connection) = &mut places[place] {
-            connection.read_time(now);
+            connection.read_time(config, now);
             let left = patience(config, connection, now);
             if left < wait {
                 wait = left;
@@ -1384,11 +1473,7 @@ fn wake(config: &Setup, places: &mut Vec<Option<Connection>>, now: u128) -> usiz
     let mut place = 0;
     while place < places.len() {
         if let Some(connection) = &mut places[place] {
-            connection.read_time(now);
-            connection.is_still = !connection.is_muted && is_too_still(config, connection, now);
-            connection.is_over = !connection.is_muted && is_too_long(config, connection, now);
-            connection.has_tried = false;
-            connection.has_written = false;
+            connection.wake(config, now);
             count += 1;
         }
         place += 1;
@@ -2236,9 +2321,9 @@ pub fn run<J, H: Respond<J>>(handler: &H, journal: &mut J, port: u16) -> u8
 fn reads_with_the_default_limits()
     panics_only_if { ⊤ }
 {
-    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, places, reuse_port, database: _, log: _ } = Config::defaults();
+    let Config { limits, body_limits, max_wait, head_time, body_time, linger_time, line_time, min_rate, places, reuse_port, database: _, log: _ } = Config::defaults();
     assert!(limits.max_head_bytes == 16384 && limits.max_request_line == 8192);
     assert!(limits.max_field_bytes == 8192 && limits.max_fields == 100);
     assert!(body_limits.max_body == 2097152 && body_limits.max_chunked == 4259840);
-    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && line_time == 30 && places == 1000 && !reuse_port);
+    assert!(max_wait == 60 && head_time == 60 && body_time == 300 && linger_time == 5 && line_time == 30 && min_rate.is_some() && places == 1000 && !reuse_port);
 }

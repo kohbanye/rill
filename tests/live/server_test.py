@@ -320,6 +320,72 @@ class WithShortTimes(ServerTest):
             self.assertEqual(other.end(), [])
 
 
+class WithAMinimumRate(ServerTest):
+    """@req REQ-HTTP-022"""
+
+    rate = 1_000_000
+    count = 16
+    body = bytes(2 << 20)
+    settings = dict(MIN_RATE=rate, GRACE_SECONDS=1)
+
+    def takes(self, rate, delay=0.0, seconds=60):
+        """How many whole responses a client gets that has asked for more than the kernel holds and takes them at this rate after a delay,
+        and whether the server closed the connection before that many seconds were over."""
+        received, taken, is_closed = [], 0, False
+        with self.server.connect() as connection, ThreadPoolExecutor(1) as sender:
+            connection.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+            connection.send(post(self.body))
+            size = len(self.whole_response(connection.socket))
+
+            def ask():
+                with contextlib.suppress(OSError):
+                    connection.send(post(self.body) * self.count)
+
+            sending, ends = sender.submit(ask), time.monotonic() + seconds
+            time.sleep(delay)
+            started = time.monotonic()
+            while taken < size * self.count and not is_closed and time.monotonic() < ends:
+                time.sleep(max(0, taken / rate - (time.monotonic() - started)))
+                try:
+                    piece = connection.socket.recv(1 << 14)
+                except ConnectionResetError:
+                    piece = b""
+                is_closed = not piece
+                received.append(piece)
+                taken += len(piece)
+            with contextlib.suppress(OSError):
+                connection.socket.shutdown(socket.SHUT_RDWR)
+            sending.result()
+        return len(re.findall(rb"HTTP/1\.1 200 [^\0]*\r\n\r\nPOST /\n\0{%d}" % len(self.body), b"".join(received))), is_closed
+
+    def whole_response(self, client):
+        received = bytearray()
+        while received.count(b"\0") < len(self.body):
+            piece = client.recv(1 << 14)
+            self.assertTrue(piece)
+            received += piece
+        return received
+
+    def test_drops_a_client_that_goes_on_taking_too_little(self):
+        responses, is_closed = self.takes(self.rate / 4)
+        self.assertTrue(is_closed)
+        self.assertLess(responses, self.count)
+
+    def test_keeps_a_client_that_takes_enough_after_a_short_delay(self):
+        self.assertEqual(self.takes(self.rate * 2, delay=0.8), (self.count, False))
+
+
+class WithoutAMinimumRate(WithAMinimumRate):
+    settings = dict(MIN_RATE=0, GRACE_SECONDS=1)
+
+    test_drops_a_client_that_goes_on_taking_too_little = None
+    test_keeps_a_client_that_takes_enough_after_a_short_delay = None
+
+    def test_keeps_a_client_that_takes_little(self):
+        _, is_closed = self.takes(self.rate / 4, seconds=40)
+        self.assertFalse(is_closed)
+
+
 class WithLongerLinger(ServerTest):
     """@req REQ-HTTP-021"""
 

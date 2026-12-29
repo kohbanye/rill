@@ -1,0 +1,84 @@
+use crate::SECOND;
+use std::marker::Model;
+
+/// How fast a client has to take what the server writes: so many `bytes` a second, up to 2^31 - 1. It has at least `grace` seconds, up to as many, from
+/// when the kernel took only a part of what there was.
+/// @req REQ-HTTP-022
+#[derive(Clone, Copy, Drop)]
+pub struct Rate {
+    pub bytes: u32,
+    pub grace: u32,
+}
+
+impl Model for Rate {
+    ghost Value = { specs.Rate };
+    ghost Rate = { λ bytes grace. record { bytes = bytes; grace = grace } };
+}
+
+/// How a client takes its bytes. `until` is a time multiplied by `Rate::bytes`.
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Pace {
+    counted: u64,
+    until: u128,
+    waits_since: Option<u128>,
+}
+
+impl Model for Pace {
+    ghost Value = { specs.Pace };
+    ghost Pace = { λ counted until waits_since. record { counted = counted; until = until; waits_since = waits_since } };
+}
+
+impl Pace {
+    pub(crate) fn unhurried() -> Pace
+        ensures { result ≡ specs.unhurried }
+    {
+        Pace { counted: 0, until: 0, waits_since: None }
+    }
+
+    /// The server offers `count` bytes more. `waits` says whether something is left then.
+    pub(crate) fn offer(&mut self, count: usize, waits: bool)
+        ensures { self.new ≡ specs.after_offer self.old count waits }
+    {
+        self.counted = self.counted.saturating_add(count as u64);
+        if !waits {
+            self.waits_since = None;
+        }
+    }
+
+    pub(crate) fn read(&mut self, rate: Rate, waits: bool, now: u128)
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires { specs.IsTimelyPace self.old }
+        ensures { self.new ≡ specs.paced_at rate self.old waits now }
+        ensures timely { specs.IsTimelyPace self.new }
+    {
+        let reached = now * rate.bytes as u128;
+        let start = if self.until < reached { reached } else { self.until };
+        let until = start + self.counted as u128 * SECOND;
+        let latest = reached + u64::MAX as u128 * SECOND;
+        self.until = if latest < until { latest } else { until };
+        self.counted = 0;
+        self.waits_since = if waits { Some(self.waits_since.unwrap_or(now)) } else { None };
+    }
+
+    pub(crate) fn is_behind(&self, rate: Rate, now: u128) -> bool
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires { specs.IsTimelyPace self.now }
+        ensures { result ≡ specs.is_behind rate self.now now }
+    {
+        self.until <= now * rate.bytes as u128 && self.waits_since.unwrap_or(now) + rate.grace as u128 * SECOND <= now
+    }
+
+    /// The first time at which it `is_behind`.
+    pub(crate) fn slow_from(&self, rate: Rate, now: u128) -> u128
+        requires { now < 2 ^ 64 * 10 ^ 9 }
+        requires some { 1 ≤ rate.bytes }
+        requires { specs.IsTimelyPace self.now }
+        ensures { result ≡ specs.slow_from rate self.now now }
+        ensures { result < 2 ^ 127 }
+        ensures in_time { specs.is_behind rate self.now now ≡ false → now < result }
+    {
+        let paid = (self.until + (rate.bytes - 1) as u128) / rate.bytes as u128;
+        let graced = self.waits_since.unwrap_or(now) + rate.grace as u128 * SECOND;
+        if paid < graced { graced } else { paid }
+    }
+}
