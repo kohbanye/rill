@@ -1,0 +1,131 @@
+-- @req REQ-HTTP-010, REQ-WEB-004, REQ-WEB-008
+-- What a handler may do that gives its reply in pieces.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, length, not, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from Rattle.rill_http.specs.Connection use Reply, Request, Sending, are_bytes, in_one, dated_reply, in_pieces, is_framed
+from Rattle.rill_http.specs.Date use Time, dated
+from Rattle.rill_http.specs.Dialogue use Awaits, Move, Moves, asks, replies
+from Rattle.rill_http.specs.Pieces use Length, Opening, fits_whole, is_opening, is_short
+from Rattle.rill_http.specs.Response use ResponseHead
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between
+
+-- What a handler asks before it replies: something of the database, or that the server takes a part of the reply.
+pub data Ask : Type 0 where
+  of_database : (question : Question) → Ask
+  -- The reply begins with this head.
+  to_open : (opening : Opening) → Ask
+  to_give : (piece : Bytes) → Ask
+  -- The rest won't come. The server closes the connection, and the handler doesn't go on.
+  to_break : Ask
+
+pub data Feedback : Type 0 where
+  from_database : (told : Told) → Feedback
+  -- There is room for another piece. It doesn't say that the client has got the last one, or that it was sent.
+  room : Feedback
+
+abbrev pub Story : Type 0
+Story = List (Ask × Feedback)
+
+abbrev pub opening_in : Story → Option Opening
+opening_in [] = None
+opening_in ((to_open opening, _) ∷ _) = Some opening
+opening_in (_ ∷ rest) = opening_in rest
+
+abbrev pub pieces_in : Story → List Bytes
+pieces_in [] = []
+pieces_in ((to_give piece, _) ∷ rest) = piece ∷ pieces_in rest
+pieces_in (_ ∷ rest) = pieces_in rest
+
+abbrev pub is_fresh_opening : Option Opening → Opening → Bool
+is_fresh_opening None opening = is_opening opening && is_short opening.length []
+is_fresh_opening (Some _) _ = false
+
+abbrev pub fits_opening : Option Opening → (pieces : List Bytes) → Bool
+fits_opening None _ = false
+fits_opening (Some opening) pieces = is_short opening.length pieces && are_bytes pieces
+
+abbrev pub is_begun_in : Story → Bool
+is_begun_in before = elim (opening_in before) [ None ↦ false | Some _ ↦ true ]
+
+-- The reply can be framed, and its body is bytes.
+abbrev pub IsWhole : Reply → Type 0
+IsWhole reply = (is_framed reply ≡ true) × (all (between 0 255) reply.body ≡ true)
+
+-- @req REQ-HTTP-010
+-- What a handler may do next: open the reply once, and give pieces and break off only after that. The last piece comes with the reply, whose head is the one that was opened, and
+-- then all the content is there. If its length was stated, its last byte comes with the reply too: once the client has that, it has a whole response, so the connection may have to
+-- close or go on to the next request, and it is too late to break off. So content that is known to be empty isn't opened, but goes in one.
+abbrev pub Fits_next : Story → Move Ask → Type 0
+Fits_next _ (asks (of_database _)) = ⊤
+Fits_next before (asks (to_open opening)) = is_fresh_opening (opening_in before) opening ≡ true
+Fits_next before (asks (to_give piece)) = fits_opening (opening_in before) (pieces_in before ++ [ piece ]) ≡ true
+Fits_next before (asks to_break) = is_begun_in before ≡ true
+Fits_next before (replies reply) =
+  elim (opening_in before) as (λ _. Type 0) [
+    None ↦ IsWhole reply
+  | Some opening ↦ (reply.head ≡ opening.head) × (fits_whole opening.length (pieces_in before ++ [ reply.body ]) ≡ true) × (are_bytes (pieces_in before ++ [ reply.body ]) ≡ true)
+  ]
+
+-- @req REQ-HTTP-010, REQ-WEB-008
+-- What the contract of such a handler says of each step that it gives back, after `before`. So one that does anything else fails the build.
+abbrev pub Gives_step : {Journal Waiting : Type 0} → Moves Journal Ask Feedback → Awaits Ask Feedback Waiting → Request → (before : Story) → Step Ask Waiting Reply → (first last : Journal) → Type 0
+Gives_step moves waits request before (Asks ask waiting) first last = moves first request before (asks ask) last × waits waiting request before ask × Fits_next before (asks ask)
+Gives_step moves _ request before (Replies reply) first last = moves first request before (replies reply) last × Fits_next before (replies reply)
+
+-- How a request ends for the handler.
+pub data Conclusion : Type 0 where
+  with_reply : (reply : Reply) → Conclusion
+  broken_off : Conclusion
+
+abbrev pub dated_opening : Time → Opening → Opening
+dated_opening time opening = record opening { head = dated time opening.head }
+
+-- @req REQ-HTTP-020
+-- A reply that goes in pieces has the date of the moment at which its head was given.
+abbrev pub sending_of : (says_close : Bool) → Time → Option Opening → (pieces : List Bytes) → Conclusion → Sending
+sending_of _ time None _ (with_reply reply) = in_one (dated_reply time reply)
+sending_of says_close time (Some opening) pieces (with_reply reply) = in_pieces says_close (dated_opening time opening) (pieces ++ [ reply.body ]) false
+sending_of says_close time (Some opening) pieces broken_off = in_pieces says_close (dated_opening time opening) pieces true
+-- `Fits_next` excludes this one.
+sending_of _ time None _ broken_off = in_one (dated_reply time (record { head = record { status = 500; reason = []; fields = [] }; body = [] }))
+
+-- ---- Handlers that only ask the database
+
+-- The story of such a handler, if it is one.
+abbrev pub asked_only : Story → Option (List (Question × Told))
+asked_only [] = Some []
+asked_only ((of_database question, from_database told) ∷ rest) = elim (asked_only rest) [ None ↦ None | Some more ↦ Some ((question, told) ∷ more) ]
+asked_only (_ ∷ _) = None
+
+abbrev pub Moves_after : {Journal : Type 0} → Moves Journal Question Told → Journal → Request → Option (List (Question × Told)) → Move Ask → Journal → Type 0
+Moves_after moves before request (Some told) (asks (of_database question)) after = moves before request told (asks question) after
+Moves_after moves before request (Some told) (replies reply) after = moves before request told (replies reply) after
+Moves_after _ _ _ _ _ _ = ⊥
+
+-- What it does, as the server sees it: it asks the database and gives its whole reply at once.
+abbrev pub whole : {Journal : Type 0} → Moves Journal Question Told → Moves Journal Ask Feedback
+whole moves before request story move after = Moves_after moves before request (asked_only story) move after
+
+abbrev pub Waits_after : {Waiting : Type 0} → Awaits Question Told Waiting → Waiting → Request → Option (List (Question × Told)) → Ask → Type 0
+Waits_after waits waiting request (Some told) (of_database question) = waits waiting request told question
+Waits_after _ _ _ _ _ = ⊥
+
+abbrev pub whole_waits : {Waiting : Type 0} → Awaits Question Told Waiting → Awaits Ask Feedback Waiting
+whole_waits waits waiting request story ask = Waits_after waits waiting request (asked_only story) ask
+
+abbrev pub IsAskedOnly : Story → Type 0
+IsAskedOnly story = (told : List (Question × Told)) × (asked_only story ≡ Some told)
+
+abbrev pub IsPlainMove : Move Ask → Type 0
+IsPlainMove (asks (of_database _)) = ⊤
+IsPlainMove (asks (to_open _)) = ⊥
+IsPlainMove (asks (to_give _)) = ⊥
+IsPlainMove (asks to_break) = ⊥
+IsPlainMove (replies _) = ⊤
+
+-- A handler that gives its whole reply at once. The server as it is now serves only these: what it would do for a reply in pieces is stated in the account, and not written yet.
+abbrev pub OnlyAsks : {Journal : Type 0} → Moves Journal Ask Feedback → Type 0
+OnlyAsks {Journal} moves =
+  (first : Journal) (request : Request) (before : Story) (move : Move Ask) (last : Journal) → moves first request before move last → IsAskedOnly before × IsPlainMove move
