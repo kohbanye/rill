@@ -10,6 +10,7 @@ use crate::talk::{Policy, Replied, Start, Talk};
 use rill_spec::Record;
 use std::future::pending;
 use std::marker::PhantomData;
+use std::mem::replace;
 
 ghost { from native.List use get_elem? };
 ghost { from std.List use map };
@@ -50,12 +51,20 @@ pub trait Between: Drop {
         ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old who wish word self.new }
         ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old who wish };
 
-    /// Is told where the task `who` stands. A scope says it of each task, in the order of their numbers, before it grants a wish or sends a question out.
-    /// To say again what is known changes nothing.
+    /// Is told where the task `who` stands. A scope says it of each task, in the order of their numbers, before the first turn. Before each later turn,
+    /// before a question goes out and before the scope ends, it says at least what changed.
+    ///
+    /// To say again what is known changes nothing, and a granted wish leaves what is known of all other tasks as it was. So a scope may leave out what
+    /// is known. Don't count these calls, such as in a `Cell`, which no contract sees: how many there are is not promised.
     fn stands(&mut self, who: usize, standing: Standing<&Self::Wish>)
         ensures noted { notes self.old who (specs.standing_in standing) self.new × knows self.new who (specs.standing_in standing) }
         ensures again { knows self.old who (specs.standing_in standing) → self.new ≡ self.old }
-        ensures still { (other : ℕ) (there : _) → (other ≡ who → ⊥) → knows self.old other there → knows self.new other there };
+        ensures still { (other : ℕ) (there : _) → (other ≡ who → ⊥) → knows self.old other there → knows self.new other there }
+        ensures known { (now : Self) (other : ℕ) (there : _) → knows now other there → notes now other there now }
+        ensures kept {
+            (before after : Self) (taker other : ℕ) (wish : Self-Wish) (word : Self-Word) (there : _) → (other ≡ taker → ⊥) → steps before taker wish word after
+              → knows before other there → knows after other there
+        };
 }
 
 fn note_question<P: Policy>(question: &P::Question)
@@ -107,7 +116,8 @@ fn look_at<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = 
 }
 
 fn tell<M: Between, Q, V, O>(middle: &mut M, who: usize, turn: &Turn<Result<Q, M::Wish>, V, O>)
-    ensures { specs.Is_noted (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) who (specs.standing_of turn.now) middle.old middle.new }
+    ensures noted { specs.Is_noted (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) who (specs.standing_of turn.now) middle.old middle.new }
+    ensures lawful { specs.Keeps_what_it_knows (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) }
 {
     middle.stands(who, match turn {
         Turn::Poses(Err(wish), _) => Standing::Wishes(wish),
@@ -297,8 +307,8 @@ pub async fn no_wish<P: Policy, R: Resumable, W: Record + Drop, V: Record + Drop
 /// What one look at the tasks found.
 #[derive(Drop)]
 pub enum Found {
-    /// A task got its wish and went on.
-    Granted,
+    /// This task got its wish and went on.
+    Granted(usize),
     /// This task asks a question that goes out.
     Asks(usize),
     /// No task can go on.
@@ -316,6 +326,19 @@ fn tell_of_all<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Result<Q, M
     while who < turns.len() {
         tell(middle, who, &turns[who]);
         who += 1;
+    }
+}
+
+/// Tells of every task at the start, and then only of the one that had the last turn: of the others, what is known still holds.
+#[partial]
+#[never_panics]
+fn tell_of_last<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Result<Q, M::Wish>, V, O>>, last: Option<usize>)
+    requires { specs.Knew_but (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) last (map specs.standing_of turns.now) middle.old }
+    ensures told { specs.Is_told_of (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) (map specs.standing_of turns.now) middle.old middle.new }
+{
+    match last {
+        None => tell_of_all(middle, turns),
+        Some(who) => tell(middle, who, &turns[who]),
     }
 }
 
@@ -348,14 +371,14 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
             line.push(who);
             return Found::Asks(who);
         }
-        let turn = turns.remove(who);
+        let turn = replace(&mut turns[who], Turn::Gives(Err(waits_for_itself())));
         let (next, moved) = look_at(middle, who, turn);
         note_turn::<A, _, _>(&next);
-        turns.insert(who, next);
+        turns[who] = next;
         if moved {
             line.remove(at);
             line.push(who);
-            return Found::Granted;
+            return Found::Granted(who);
         }
         at += 1;
     }
@@ -369,12 +392,13 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
 /// end. So of several that wait for the same, the one that waited longest gets it, and a question goes out after at most one turn of each other task.
 /// This order is tested, and the contract doesn't promise any.
 ///
-/// `middle` is for as many tasks as there are, and before each turn it is told where every task stands, in the order of their numbers. As a
-/// turn changes that for one task only, `middle` learns of wishes in the order in which they are made, and of the first ones in the order of `tasks`. The policy says in `asks` which
+/// `middle` is for as many tasks as there are, and before each turn it knows where every task stands. At the start it is told of each, in the order
+/// of their numbers. As a turn changes that for one task only, `middle` learns of wishes in the order in which they are made, and of the first ones in the order of `tasks`. The policy says in `asks` which
 /// wishes a task may make, for its input, and `middle` has to allow them for that task, as for `beside_with`.
 ///
-/// The work grows with the third power of the number of tasks. 100 tasks that share a channel or a semaphore take 3 to 4 ms, and 1000 take 2 to 4 s,
-/// in which the server answers nobody else. If the number of tasks comes from a request, refuse a large one before calling this.
+/// The work grows with about the square of the number of tasks, as each turn looks for the first that can go on. 100 tasks that share a channel or a
+/// semaphore take 0.5 ms, and 1000 take 30 to 40 ms, in which the server answers nobody else. If the number of tasks comes from a request, refuse a
+/// large one before calling this.
 /// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
 #[partial]
 #[never_panics]
@@ -410,10 +434,11 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
         line.push(turns.len());
         turns.push(tasks.remove(0).begun());
     }
+    let mut last = None;
     loop {
-        tell_of_all(&mut middle, &turns);
+        tell_of_last(&mut middle, &turns, last);
         match first_that_can(&mut middle, &mut turns, &mut line) {
-            Found::Granted => {}
+            Found::Granted(who) => last = Some(who),
             Found::Asks(who) => {
                 let Turn::Poses(question, waiting) = turns.remove(who) else {
                     unreachable!();
@@ -427,6 +452,7 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
                 let next = go_on(waiting, told);
                 note_turn::<A, _, _>(&next);
                 turns.insert(who, next);
+                last = Some(who);
             }
             Found::Nobody => {
                 return match next_asking(&turns, 0) {
