@@ -110,13 +110,20 @@ class LogTest(CleansUp):
         self.addCleanup(connection.socket.close)
         return connection
 
+    def begins(self, reader, server):
+        """Checks the first line. Before it comes one for each start that failed since another process took the port first."""
+        line = reader.line()
+        while line == CANT_GO_ON:
+            line = reader.line()
+        self.assertEqual(line, listening(server))
+
     def stop(self, server, status=0):
         server.process.send_signal(signal.SIGTERM)
         self.assertEqual(server.process.wait(PATIENCE), status)
 
     def test_tells_when_it_listens_and_stops(self):
         server, reader = self.logged()
-        self.assertEqual(reader.line(), listening(server))
+        self.begins(reader, server)
         client = self.connected(server)
         self.assertEqual(client.ask(HELLO), ANSWER)
         self.stop(server)
@@ -139,7 +146,8 @@ class LogTest(CleansUp):
         slow.send(HELLO[:5])
         self.wait_for_input(server, slow)
         self.stop(server)
-        self.assertEqual(reader.rest_of_lines(), [listening(server), stopping(1), cut_short("time is up", 1)])
+        self.begins(reader, server)
+        self.assertEqual(reader.rest_of_lines(), [stopping(1), cut_short("time is up", 1)])
 
     def test_tells_of_a_second_signal(self):
         server, reader = self.logged()
@@ -147,7 +155,8 @@ class LogTest(CleansUp):
         slow.send(HELLO[:5])
         self.wait_for_input(server, slow)
         server.process.send_signal(signal.SIGTERM)
-        self.assertEqual([reader.line(), reader.line()], [listening(server), stopping(1)])
+        self.begins(reader, server)
+        self.assertEqual(reader.line(), stopping(1))
         self.stop(server)
         self.assertEqual(reader.rest_of_lines(), [cut_short("second signal", 1)])
 
@@ -162,7 +171,7 @@ class LogTest(CleansUp):
 
     def test_tells_once_that_it_cant_accept(self):
         server, reader = self.logged(prepare=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (MOST_DESCRIPTORS, MOST_DESCRIPTORS)))
-        self.assertEqual(reader.line(), listening(server))
+        self.begins(reader, server)
         clients = [self.connected(server) for _ in range(MOST_DESCRIPTORS)]
         self.assertEqual(reader.line(), {"level": "WARN", "msg": "can't accept", "errno": errno.EMFILE})
         self.assertEqual(clients[0].ask(HELLO), ANSWER)
@@ -200,10 +209,10 @@ class LogTest(CleansUp):
         os.close(writing)
         self.assertEqual(self.connected(server).ask(HELLO), ANSWER)
         self.assertEqual(os.read(reading, SMALL_PIPE), b"." * SMALL_PIPE)
-        self.assertEqual(Reader(reading).line(), listening(server))
+        self.begins(Reader(reading), server)
 
     def test_goes_on_when_its_reader_goes_and_comes_back(self):
-        """The line for the signal finds no reader, and is written with the next one."""
+        """The line for the signal finds no reader. It isn't tried again before there is another, and both are written then."""
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "lines")
             os.mkfifo(path)
@@ -213,7 +222,7 @@ class LogTest(CleansUp):
             self.addCleanup(self.close, writing)
             server = self.started(errors=writing, LOG="events")
             os.close(writing)
-            self.assertEqual(Reader(reading).line(), listening(server))
+            self.begins(Reader(reading), server)
             os.close(reading)
             idle = self.connected(server)
             self.assertEqual(idle.ask(HELLO), ANSWER)
@@ -230,7 +239,11 @@ class LogTest(CleansUp):
             again = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
             self.addCleanup(self.close, again)
             reader = Reader(again)
-            slow.send(HELLO[5:])
+            slow.send(HELLO[5:10])
+            self.wait_for_input(server, slow)
+            time.sleep(AT_ONCE)
+            self.assertRaises(BlockingIOError, os.read, again, 1)
+            slow.send(HELLO[10:])
             self.assertEqual(slow.response(), LAST_ANSWER)
             slow.socket.close()
             self.assertEqual(server.process.wait(PATIENCE), 0)
@@ -238,7 +251,7 @@ class LogTest(CleansUp):
 
     def test_ends_in_order_without_its_reader(self):
         server, reader = self.logged()
-        self.assertEqual(reader.line(), listening(server))
+        self.begins(reader, server)
         os.close(reader.file)
         self.assertEqual(self.connected(server).ask(HELLO), ANSWER)
         self.stop(server)
