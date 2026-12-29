@@ -1,0 +1,106 @@
+-- @req REQ-HTTP-010, REQ-HTTP-003
+-- How the server writes a response whose content it gets in pieces.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, length, ltb, not, true, ℕ, ◌%◌, ◌&&◌, ◌+◌, ◌++◌, ◌/◌, ◌∷◌, ◌||◌
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.rill_http.specs.BodyFraming use chunked_coding, is_http10
+from Rattle.rill_http.specs.Head use Field, RequestHead, render_fields
+from Rattle.rill_http.specs.Response use ResponseHead, closing, head_lines, is_bodiless, is_response_head, joined, single_spaces
+from Rattle.rill_spec.specs.Bytes use Bytes, crlf
+
+-- What is known of the length of the content when the response begins.
+pub data Length : Type 0 where
+  known : (size : ℕ) → Length
+  unknown : Length
+
+pub record Opening : Type 0 where
+  pub head : ResponseHead
+  pub length : Length
+
+-- RFC 9110 §15.3.5, §15.3.6 and §15.4.5: a 204, a 205 and a 304 have no content, so there is nothing to give in pieces.
+abbrev pub is_opening : Opening → Bool
+is_opening opening = is_response_head opening.head && not (is_bodiless opening.head.status || eqb opening.head.status 205)
+
+-- ---- Chunks (RFC 9112 §7.1)
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit value = cond (ltb value 10) (48 + value) (87 + value)
+
+abbrev pub hex_within : (fuel n : ℕ) → Bytes
+hex_within zero n = [ hex_digit n ]
+hex_within (suc fuel) n = cond (ltb n 16) [] (hex_within fuel (n / 16)) ++ [ hex_digit (n % 16) ]
+
+abbrev pub hexadecimal : ℕ → Bytes
+hexadecimal n = hex_within n n
+
+-- An empty piece writes nothing: as a chunk it would end the content.
+abbrev pub chunk : Bytes → Bytes
+chunk [] = []
+chunk (first ∷ rest) = hexadecimal (length (first ∷ rest)) ++ crlf ++ (first ∷ rest) ++ crlf
+
+-- `0`, and no trailer section.
+abbrev pub last_chunk : Bytes
+last_chunk = [ 48 ] ++ crlf ++ crlf
+
+-- ---- Where the content ends (RFC 9112 §6.3)
+
+pub data Cut : Type 0 where
+  by_length : Cut
+  in_chunks : Cut
+  -- The end of the connection is the end of the content. So a client can't tell content that was broken off from whole content (RFC 9112 §8).
+  to_the_end : Cut
+
+-- RFC 9112 §6.1: no Transfer-Encoding in the response to an HTTP/1.0 request. The server closes the connection after each of those anyway (REQ-HTTP-009).
+abbrev pub cut_for : RequestHead → Length → Cut
+cut_for _ (known _) = by_length
+cut_for request unknown = cond (is_http10 request) to_the_end in_chunks
+
+-- "Transfer-Encoding: chunked"
+abbrev pub chunked_field : Field
+chunked_field = record { name = [ 84, 114, 97, 110, 115, 102, 101, 114, 45, 69, 110, 99, 111, 100, 105, 110, 103 ]; value = chunked_coding }
+
+-- "Content-Length"
+abbrev pub stated_length : ℕ → Field
+stated_length size = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ]; value = of_natural size }
+
+abbrev pub cut_fields : RequestHead → Length → List Field
+cut_fields _ (known size) = [ stated_length size ]
+cut_fields request unknown = cond (is_http10 request) [] [ chunked_field ]
+
+abbrev pub opening_fields : (is_closing : Bool) → RequestHead → Length → List Field
+opening_fields is_closing request stated = cut_fields request stated ++ cond is_closing [ closing ] []
+
+-- The head, up to the empty line. The response to a HEAD request has no content, so it is written as a whole one and never like this.
+abbrev pub render_opening : (is_closing : Bool) → RequestHead → Opening → Bytes
+render_opening is_closing request opening =
+  let fields = opening_fields is_closing request opening.length in
+  head_lines opening.head ++ render_fields fields (single_spaces fields) ++ crlf
+
+abbrev pub written_piece : Cut → Bytes → Bytes
+written_piece in_chunks piece = chunk piece
+written_piece _ piece = piece
+
+abbrev pub written_pieces : Cut → List Bytes → Bytes
+written_pieces _ [] = []
+written_pieces cut (piece ∷ rest) = written_piece cut piece ++ written_pieces cut rest
+
+abbrev pub written_end : Cut → Bytes
+written_end in_chunks = last_chunk
+written_end _ = []
+
+-- Whether more of the content may come after these pieces, and whether they may be all of it. Content of a stated length ends with its last byte, wherever that comes from. So as
+-- long as the response is open, a byte of it is missing.
+abbrev pub is_short : Length → List Bytes → Bool
+is_short (known size) pieces = ltb (length (joined pieces)) size
+is_short unknown _ = true
+
+abbrev pub fits_whole : Length → List Bytes → Bool
+fits_whole (known size) pieces = eqb (length (joined pieces)) size
+fits_whole unknown _ = true
+
+-- What is written of a response of which these pieces have come and no end.
+abbrev pub written_so_far : (is_closing : Bool) → RequestHead → Opening → (pieces : List Bytes) → Bytes
+written_so_far is_closing request opening pieces = render_opening is_closing request opening ++ written_pieces (cut_for request opening.length) pieces
+
+abbrev pub written_whole : (is_closing : Bool) → RequestHead → Opening → (pieces : List Bytes) → Bytes
+written_whole is_closing request opening pieces = written_so_far is_closing request opening pieces ++ written_end (cut_for request opening.length)

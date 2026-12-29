@@ -1,0 +1,220 @@
+-- @req REQ-HTTP-010
+-- What the server writes in chunks reads back as the pieces, and no part of it does (RFC 9112 §7.1 and §8).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, inl, inr, leb, length, ltb, refl, true, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌/◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≤◌
+from std.List use append-nil, append_assoc
+from std.Logic use ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.rill_http.specs.Authority use is_hexdig
+from Rattle.rill_http.specs.Dechunking use
+  ChunkError, ChunkState, ChunkStep, Dechunked, bad_chunks, chunk_data, chunk_step, data_cr, data_lf, dechunk, dechunk_from, dechunked, fail, final_lf, finish, hex_value, keep, more_chunks, move, size, size_lf,
+  size_start, trailer_start
+from Rattle.rill_http.specs.Lemmas.Conversing use dechunked-within
+from Rattle.rill_http.specs.Lemmas.Grows use length_append
+from Rattle.rill_http.specs.Lemmas.Stable use bool-cases, dechunk-extends
+from Rattle.rill_http.specs.Pieces use chunk, hex_digit, hex_within, hexadecimal, in_chunks, last_chunk, written_pieces
+from Rattle.rill_http.specs.Response use joined
+from Rattle.rill_spec.specs.Bytes use Bytes, crlf
+
+twenty-six : hexadecimal 26 ≡ [ 49, 97 ]
+twenty-six = refl
+
+one-chunk : chunk [ 104, 105 ] ≡ [ 50, 13, 10, 104, 105, 13, 10 ]
+one-chunk = refl
+
+-- @req REQ-HTTP-010
+an-empty-piece-writes-nothing : chunk [] ≡ []
+an-empty-piece-writes-nothing = refl
+
+reads-digit : (value : ℕ) → value < 16 → (is_hexdig (hex_digit value) ≡ true) × (hex_value (hex_digit value) ≡ value)
+reads-digit value small = by (ltb value 10) refl
+  where
+    by : (is_decimal : Bool) → ltb value 10 ≡ is_decimal → (is_hexdig (hex_digit value) ≡ true) × (hex_value (hex_digit value) ≡ value)
+    by true is = (grind (is, small), grind (is, small))
+    by false is = (grind (is, small), grind (is, small))
+
+mod _ (limit wire_limit : ℕ) where
+  -- After these bytes the decoder stands there, whatever comes next.
+  abbrev Goes : (state : ChunkState) (body : Bytes) (used : ℕ) (bytes : Bytes) (next : ChunkState) (kept : Bytes) (counted : ℕ) → Type 0
+  Goes state body used bytes next kept counted =
+    (rest : Bytes) → dechunk_from limit wire_limit state body used (bytes ++ rest) ≡ dechunk_from limit wire_limit next kept counted rest
+
+  then : (state middle next : ChunkState) (body between kept : Bytes) (used read counted : ℕ) (one other : Bytes)
+      → Goes state body used one middle between read → Goes middle between read other next kept counted → Goes state body used (one ++ other) next kept counted
+  then _ _ _ _ _ _ _ _ _ one other first second rest = ap (dechunk_from limit wire_limit _ _ _) (append_assoc one other rest) ∙ first (other ++ rest) ∙ second rest
+
+  moves : (state next : ChunkState) (body : Bytes) (used byte : ℕ) → used < wire_limit → chunk_step limit (length body) state byte ≡ move next → Goes state body used [ byte ] next body (suc used)
+  moves _ _ _ used _ within stepped _ = let fresh : leb wire_limit used ≡ false = grind within in rw (fresh, stepped) refl
+
+  keeps : (state next : ChunkState) (body : Bytes) (used byte : ℕ) → used < wire_limit → chunk_step limit (length body) state byte ≡ keep next
+      → Goes state body used [ byte ] next (body ++ [ byte ]) (suc used)
+  keeps _ _ _ used _ within stepped _ = let fresh : leb wire_limit used ≡ false = grind within in rw (fresh, stepped) refl
+
+  first-digit : (body : Bytes) (used value : ℕ) → value < 16 → used < wire_limit → length body + value ≤ limit → Goes size_start body used [ hex_digit value ] (size value) body (suc used)
+  first-digit body used value small within fits =
+    let (is_digit, reads) = reads-digit value small in
+    let room : leb (length body + (0 * 16 + value)) limit ≡ true = grind fits in
+    let same : 0 * 16 + value ≡ value = omega in
+    moves size_start (size value) body used (hex_digit value) within (rw (is_digit, reads, room) (ap (λ read. move (size read)) same))
+
+  next-digit : (body : Bytes) (used before value : ℕ) → value < 16 → used < wire_limit → length body + (before * 16 + value) ≤ limit
+      → Goes (size before) body used [ hex_digit value ] (size (before * 16 + value)) body (suc used)
+  next-digit body used before value small within fits =
+    let (is_digit, reads) = reads-digit value small in
+    let room : leb (length body + (before * 16 + value)) limit ≡ true = grind fits in
+    moves (size before) (size (before * 16 + value)) body used (hex_digit value) within (rw (is_digit, reads, room) refl)
+
+  digits : (fuel n : ℕ) (body : Bytes) (used : ℕ) → n ≤ fuel → used + length (hex_within fuel n) ≤ wire_limit → length body + n ≤ limit
+      → Goes size_start body used (hex_within fuel n) (size n) body (used + length (hex_within fuel n))
+  digits zero n body used small within fits =
+    subst (λ counted. Goes size_start body used (hex_within zero n) (size n) body counted) omega (first-digit body used n omega omega fits)
+  digits (suc fuel) n body used small within fits = by (digits fuel (n / 16) body used) (ltb n 16) refl
+    where
+      ending : n / 16 * 16 + n % 16 ≡ n
+      ending = omega
+
+      by : (n / 16 ≤ fuel → used + length (hex_within fuel (n / 16)) ≤ wire_limit → length body + n / 16 ≤ limit
+              → Goes size_start body used (hex_within fuel (n / 16)) (size (n / 16)) body (used + length (hex_within fuel (n / 16))))
+        → (is_one : Bool) → ltb n 16 ≡ is_one → Goes size_start body used (hex_within (suc fuel) n) (size n) body (used + length (hex_within (suc fuel) n))
+      by _ true one =
+        let last : n % 16 ≡ n = grind one in
+        let small : n < 16 = grind one in
+        let written : hex_within (suc fuel) n ≡ [ hex_digit n ] = rw (one, last) refl in
+        let room : used + 1 ≤ wire_limit = subst (λ bytes. used + length bytes ≤ wire_limit) written within in
+        subst (λ bytes. Goes size_start body used bytes (size n) body (used + length bytes)) (sym written)
+          (subst (λ counted. Goes size_start body used [ hex_digit n ] (size n) body counted) omega (first-digit body used n small omega fits))
+      by earlier false more =
+        let written : hex_within (suc fuel) n ≡ hex_within fuel (n / 16) ++ [ hex_digit (n % 16) ] = rw more refl in
+        let longer = length_append (hex_within fuel (n / 16)) [ hex_digit (n % 16) ] in
+        let room : used + length (hex_within fuel (n / 16) ++ [ hex_digit (n % 16) ]) ≤ wire_limit = subst (λ bytes. used + length bytes ≤ wire_limit) written within in
+        let read = used + length (hex_within fuel (n / 16)) in
+        let first = earlier (omega only small) (omega only (room, longer)) (omega only fits) in
+        let last = next-digit body read (n / 16) (n % 16) (omega only refl) (omega only (room, longer)) (omega only fits) in
+        let both = then size_start (size (n / 16)) (size (n / 16 * 16 + n % 16)) body body body used read (suc read) (hex_within fuel (n / 16)) [ hex_digit (n % 16) ] first last in
+        subst (λ bytes. Goes size_start body used bytes (size n) body (used + length bytes)) (sym written)
+          (subst (λ counted. Goes size_start body used (hex_within fuel (n / 16) ++ [ hex_digit (n % 16) ]) (size n) body counted) (omega only longer)
+            (subst (λ value. Goes size_start body used (hex_within fuel (n / 16) ++ [ hex_digit (n % 16) ]) (size value) body (suc read)) ending both))
+
+  line-ends : (value : ℕ) (body : Bytes) (used : ℕ) → suc used < wire_limit → Goes (size (suc value)) body used crlf (chunk_data (suc value)) body (suc (suc used))
+  line-ends value body used within =
+    let some : eqb (suc value) 0 ≡ false = grind in
+    then (size (suc value)) (size_lf (suc value)) (chunk_data (suc value)) body body body used (suc used) (suc (suc used)) [ 13 ] [ 10 ]
+      (moves (size (suc value)) (size_lf (suc value)) body used 13 omega refl) (moves (size_lf (suc value)) (chunk_data (suc value)) body (suc used) 10 within (rw some refl))
+
+  data-ends : (body : Bytes) (used : ℕ) → suc used < wire_limit → Goes data_cr body used crlf size_start body (suc (suc used))
+  data-ends body used within =
+    then data_cr data_lf size_start body body body used (suc used) (suc (suc used)) [ 13 ] [ 10 ]
+      (moves data_cr data_lf body used 13 omega refl) (moves data_lf size_start body (suc used) 10 within refl)
+
+  content : (first : ℕ) (rest body : Bytes) (used : ℕ) → used + length (first ∷ rest) ≤ wire_limit
+      → Goes (chunk_data (length (first ∷ rest))) body used (first ∷ rest) data_cr (body ++ (first ∷ rest)) (used + length (first ∷ rest))
+  content first [] body used within =
+    subst (λ counted. Goes (chunk_data 1) body used [ first ] data_cr (body ++ [ first ]) counted) omega (keeps (chunk_data 1) data_cr body used first omega refl)
+  content first (second ∷ rest) body used within =
+    let more : eqb (length (first ∷ second ∷ rest)) 1 ≡ false = grind in
+    let fewer : length (first ∷ second ∷ rest) - 1 ≡ length (second ∷ rest) = omega in
+    let one = keeps (chunk_data (length (first ∷ second ∷ rest))) (chunk_data (length (second ∷ rest))) body used first omega
+      (rw more (ap (λ left. keep (chunk_data left)) fewer)) in
+    let others = content second rest (body ++ [ first ]) (suc used) omega in
+    let whole = then (chunk_data (length (first ∷ second ∷ rest))) (chunk_data (length (second ∷ rest))) data_cr body (body ++ [ first ]) (body ++ [ first ] ++ (second ∷ rest))
+      used (suc used) (suc used + length (second ∷ rest)) [ first ] (second ∷ rest) one others in
+    subst (λ kept. Goes (chunk_data (length (first ∷ second ∷ rest))) body used (first ∷ second ∷ rest) data_cr kept (used + length (first ∷ second ∷ rest))) (append_assoc body [ first ] (second ∷ rest))
+      (subst (λ counted. Goes (chunk_data (length (first ∷ second ∷ rest))) body used (first ∷ second ∷ rest) data_cr (body ++ [ first ] ++ (second ∷ rest)) counted) omega whole)
+
+  stands : (body : Bytes) (used : ℕ) → Goes size_start body used [] size_start (body ++ []) (used + 0)
+  stands body used rest =
+    let same : used ≡ used + 0 = omega in
+    ap (λ kept. dechunk_from limit wire_limit size_start kept used rest) (sym (append-nil body)) ∙ ap (λ counted. dechunk_from limit wire_limit size_start (body ++ []) counted rest) same
+
+  reads-chunk : (piece body : Bytes) (used : ℕ) → used + length (chunk piece) ≤ wire_limit → length body + length piece ≤ limit
+      → Goes size_start body used (chunk piece) size_start (body ++ piece) (used + length (chunk piece))
+  reads-chunk [] body used _ _ = stands body used
+  reads-chunk (first ∷ rest) body used within fits =
+    let piece = first ∷ rest in
+    let line = hexadecimal (length piece) in
+    let one = length_append line crlf in
+    let two = length_append (line ++ crlf) piece in
+    let three = length_append (line ++ crlf ++ piece) crlf in
+    let at_line = used + length line in
+    let at_data = suc (suc at_line) in
+    let at_end = at_data + length piece in
+    let first_part = digits (length piece) (length piece) body used omega (omega only (within, one, two, three)) fits in
+    let second = then size_start (size (length piece)) (chunk_data (length piece)) body body body used at_line at_data line crlf first_part (line-ends (length rest) body at_line (omega only (within, one, two, three))) in
+    let third = then size_start (chunk_data (length piece)) data_cr body body (body ++ piece) used at_data at_end (line ++ crlf) piece second (content first rest body at_data (omega only (within, one, two, three))) in
+    let fourth = then size_start data_cr size_start body (body ++ piece) (body ++ piece) used at_end (suc (suc at_end)) (line ++ crlf ++ piece) crlf third
+      (data-ends (body ++ piece) at_end (omega only (within, one, two, three))) in
+    subst (λ counted. Goes size_start body used (chunk piece) size_start (body ++ piece) counted) (omega only (one, two, three)) fourth
+
+  reads-pieces : (pieces : List Bytes) (body : Bytes) (used : ℕ) → used + length (written_pieces in_chunks pieces) ≤ wire_limit → length body + length (joined pieces) ≤ limit
+      → Goes size_start body used (written_pieces in_chunks pieces) size_start (body ++ joined pieces) (used + length (written_pieces in_chunks pieces))
+  reads-pieces [] body used _ _ = stands body used
+  reads-pieces (piece ∷ pieces) body used within fits =
+    let whole = length_append (chunk piece) (written_pieces in_chunks pieces) in
+    let bodies = length_append piece (joined pieces) in
+    let grown = length_append body piece in
+    let read = used + length (chunk piece) in
+    let one = reads-chunk piece body used (omega only (within, whole)) (omega only (fits, bodies)) in
+    let others = reads-pieces pieces (body ++ piece) read (omega only (within, whole)) (omega only (fits, bodies, grown)) in
+    let both = then size_start size_start size_start body (body ++ piece) (body ++ piece ++ joined pieces) used read (read + length (written_pieces in_chunks pieces)) (chunk piece) (written_pieces in_chunks pieces) one others in
+    subst (λ kept. Goes size_start body used (written_pieces in_chunks (piece ∷ pieces)) size_start kept (used + length (written_pieces in_chunks (piece ∷ pieces)))) (append_assoc body piece (joined pieces))
+      (subst (λ counted. Goes size_start body used (written_pieces in_chunks (piece ∷ pieces)) size_start (body ++ piece ++ joined pieces) counted) (omega only whole) both)
+
+  reads-last : (body : Bytes) (used : ℕ) (rest : Bytes) → used + 5 ≤ wire_limit → length body ≤ limit
+      → dechunk_from limit wire_limit size_start body used (last_chunk ++ rest) ≡ dechunked body (used + 5)
+  reads-last body used rest within fits =
+    let zeroth = first-digit body used 0 omega omega omega in
+    let first = moves (size 0) (size_lf 0) body (suc used) 13 omega refl in
+    let second = moves (size_lf 0) trailer_start body (suc (suc used)) 10 omega refl in
+    let third = moves trailer_start final_lf body (suc (suc (suc used))) 13 omega refl in
+    let fresh : leb wire_limit (suc (suc (suc (suc used)))) ≡ false = grind within in
+    let counted : suc (suc (suc (suc (suc used)))) ≡ used + 5 = omega in
+    zeroth (13 ∷ 10 ∷ 13 ∷ 10 ∷ rest) ∙ first (10 ∷ 13 ∷ 10 ∷ rest) ∙ second (13 ∷ 10 ∷ rest) ∙ third (10 ∷ rest) ∙ rw fresh (ap (dechunked body) counted)
+
+  -- @req REQ-HTTP-010
+  -- A client that reads all gets the pieces, and knows where they end.
+  pub reads-back : (pieces : List Bytes) (more : Bytes) → length (written_pieces in_chunks pieces ++ last_chunk) ≤ wire_limit → length (joined pieces) ≤ limit
+      → dechunk limit wire_limit (written_pieces in_chunks pieces ++ last_chunk ++ more) ≡ dechunked (joined pieces) (length (written_pieces in_chunks pieces ++ last_chunk))
+  reads-back pieces more within fits =
+    let whole = length_append (written_pieces in_chunks pieces) last_chunk in
+    let counted : 0 + length (written_pieces in_chunks pieces) ≡ length (written_pieces in_chunks pieces) = omega in
+    ap (dechunk limit wire_limit) (append_assoc (written_pieces in_chunks pieces) last_chunk more)
+      ∙ reads-pieces pieces [] 0 (omega only (within, whole)) (omega only fits) (last_chunk ++ more)
+      ∙ ap (λ counted. dechunk_from limit wire_limit size_start (joined pieces) counted (last_chunk ++ more)) counted
+      ∙ reads-last (joined pieces) (length (written_pieces in_chunks pieces)) more (omega only (within, whole)) fits
+      ∙ ap (dechunked (joined pieces)) (sym whole)
+
+  stays-bad : (state : ChunkState) (body : Bytes) (used : ℕ) (input more : Bytes) (error : ChunkError) → dechunk_from limit wire_limit state body used input ≡ bad_chunks error
+      → dechunk_from limit wire_limit state body used (input ++ more) ≡ bad_chunks error
+  stays-bad _ _ _ [] _ _ found = absurd (cc found)
+  stays-bad state body used (byte ∷ rest) more error found =
+    elim (bool-cases (leb wire_limit used)) [
+      | inl over ↦ rw over (rw over at found)
+      | inr fresh ↦ by (λ next kept counted. stays-bad next kept counted rest more error) fresh (chunk_step limit (length body) state byte) refl
+    ]
+    where
+      by : ((next : ChunkState) (kept : Bytes) (counted : ℕ) → dechunk_from limit wire_limit next kept counted rest ≡ bad_chunks error
+              → dechunk_from limit wire_limit next kept counted (rest ++ more) ≡ bad_chunks error)
+        → leb wire_limit used ≡ false → (step : ChunkStep) → chunk_step limit (length body) state byte ≡ step
+        → dechunk_from limit wire_limit state body used (byte ∷ rest ++ more) ≡ bad_chunks error
+      by later fresh (move next) stepped = rw (fresh, stepped) (later next body (suc used) (rw (fresh, stepped) at found))
+      by later fresh (keep next) stepped = rw (fresh, stepped) (later next (body ++ [ byte ]) (suc used) (rw (fresh, stepped) at found))
+      by later fresh finish stepped = absurd (cc (rw (fresh, stepped) at found))
+      by later fresh (fail _) stepped = rw (fresh, stepped) (rw (fresh, stepped) at found)
+
+  -- @req REQ-HTTP-010
+  -- Wherever it is cut off before its last byte, a client still waits for more. So it never takes a part for the whole.
+  pub cut-off-waits : (pieces : List Bytes) (front : Bytes) (byte : ℕ) (back : Bytes) → length (written_pieces in_chunks pieces ++ last_chunk) ≤ wire_limit → length (joined pieces) ≤ limit
+      → front ++ (byte ∷ back) ≡ written_pieces in_chunks pieces ++ last_chunk → dechunk limit wire_limit front ≡ more_chunks
+  cut-off-waits pieces front byte back within fits same = by (dechunk limit wire_limit front) refl
+    where
+      whole : dechunk limit wire_limit (front ++ (byte ∷ back)) ≡ dechunked (joined pieces) (length (written_pieces in_chunks pieces ++ last_chunk))
+      whole = ap (dechunk limit wire_limit) (same ∙ sym (append-nil (written_pieces in_chunks pieces ++ last_chunk))) ∙ reads-back pieces [] within fits
+
+      by : (found : Dechunked) → dechunk limit wire_limit front ≡ found → dechunk limit wire_limit front ≡ more_chunks
+      by more_chunks is = is
+      by (dechunked body used) is =
+        let extended = dechunk-extends limit wire_limit size_start [] 0 front (byte ∷ back) body used is in
+        let counted : used ≡ length (written_pieces in_chunks pieces ++ last_chunk) = cc (sym extended ∙ whole) in
+        let read = dechunked-within limit wire_limit size_start [] 0 front body used is in
+        absurd (omega only (counted, read, ap length same, length_append front (byte ∷ back)))
+      by (bad_chunks error) is = absurd (cc (sym (stays-bad size_start [] 0 front (byte ∷ back) error is) ∙ whole))
