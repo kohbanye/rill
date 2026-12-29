@@ -219,11 +219,12 @@ impl Setup {
 struct Leaving {
     until: u128,
     is_over: bool,
+    is_told_again: bool,
 }
 
 impl Model for Leaving {
     ghost Value = { specs.Leaving };
-    ghost Leaving = { λ until is_over. record { until = until; is_over = is_over } };
+    ghost Leaving = { λ until is_over is_told_again. record { until = until; is_over = is_over; is_told_again = is_told_again } };
 }
 
 /// Of `shutdown`: the server writes no more.
@@ -1545,11 +1546,12 @@ fn hear(stops: &Stops, leaving: &mut Option<Leaving>, is_resting: &mut bool, is_
         }
         if let Some(told) = leaving {
             told.is_over = true;
+            told.is_told_again = true;
             return true;
         }
         *is_first = true;
         let Some(now) = read_clock() else { return false };
-        *leaving = Some(Leaving { until: now + stops.time as u128 * SECOND, is_over: false });
+        *leaving = Some(Leaving { until: now + stops.time as u128 * SECOND, is_over: false, is_told_again: false });
         *is_resting = false;
         unsafe { linux::close(listener) };
     }
@@ -1866,7 +1868,7 @@ pub fn run_asking<J, H: Consult<J, Question, Told>>(config: &Config, handler: &H
           × specs.HaveLinks links.new io.new × specs.AreSameLinks links.old links.new × specs.AreConfigured links.new config.now.database
     }
 {
-    listen_on_with(&Setup::new(config, None), handler, journal, links, port)
+    listen_on_with(&Setup::new(config, None, None), handler, journal, links, port, &mut Speaker::new())
 }
 
 /// Serves until one of the signals comes, as `serve_until_stopped` says. `signals` come from `stop_signals`: a subscription to other signals looks the same to a contract. The server closes their descriptor, and opens one of its own,
@@ -1895,7 +1897,7 @@ fn run_until_stopped<J, H: Consult<J, Question, Told>>(
     if opened < 0 || opened > 0x7fff_ffff {
         return 1;
     }
-    let code = listen_on_with(&Setup::new(config, Some(Stops { signals: opened as u32, time })), handler, journal, links, port);
+    let code = listen_on_with(&Setup::new(config, Some(Stops { signals: opened as u32, time }), None), handler, journal, links, port, &mut Speaker::new());
     unsafe { linux::close(opened as u32) };
     code
 }
@@ -1950,9 +1952,9 @@ fn has_no_number(error: &io::Error) -> bool
     }
 }
 
-fn listen_on_with<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &H, journal: &mut J, links: &mut Vec<Link>, port: u16) -> u8
+fn listen_on_with<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &H, journal: &mut J, links: &mut Vec<Link>, port: u16, speaker: &mut Speaker) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires fits { length links.old + specs.least_places config.now.stops ≤ config.now.places }
+    requires fits { length links.old + specs.least_places config.now.stops config.now.level ≤ config.now.places }
     requires configured { specs.AreConfigured links.old config.now.database }
     requires alike { specs.AreAlike links.old }
     requires unopened { specs.AllUnopened links.old }
@@ -1969,19 +1971,19 @@ fn listen_on_with<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &H,
     }
 {
     if links.len() > 0 {
-        listen_and_serve(config, handler, journal, links, port)
+        listen_and_serve(config, handler, journal, links, port, speaker)
     } else {
         let handler = Alone(handler);
-        let code = listen_and_serve(config, &handler, journal, links, port);
+        let code = listen_and_serve(config, &handler, journal, links, port, speaker);
         let Alone(_) = handler;
         code
     }
 }
 
 /// As `listen_on_with`, for a handler that has no questions if there is no database.
-fn listen_and_serve<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &H, journal: &mut J, links: &mut Vec<Link>, port: u16) -> u8
+fn listen_and_serve<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &H, journal: &mut J, links: &mut Vec<Link>, port: u16, speaker: &mut Speaker) -> u8
     requires valid { specs.is_config config.now ≡ true }
-    requires fits { length links.old + specs.least_places config.now.stops ≤ config.now.places }
+    requires fits { length links.old + specs.least_places config.now.stops config.now.level ≤ config.now.places }
     requires configured { specs.AreConfigured links.old config.now.database }
     requires alike { specs.AreAlike links.old }
     requires unopened { specs.AllUnopened links.old }
@@ -2013,7 +2015,7 @@ fn listen_and_serve<J, H: Consult<J, Question, Told>>(config: &Setup, handler: &
     let mut has_left = false;
     if linux::epoll_ctl_add(poller, EPOLL_CTL_ADD, listener, Some(&event(false, listener))) == 0 && watch_signals(&config.stops, poller) {
         places = no_places(config.places as usize);
-        has_left = serve(config, handler, journal, &mut leaving, &mut desk, listener, poller, &mut places);
+        has_left = serve(config, handler, journal, &mut leaving, &mut desk, listener, poller, &mut places, speaker, port);
     }
     desk.let_go(links);
     if has_left {
