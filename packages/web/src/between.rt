@@ -5,7 +5,7 @@
 
 use crate::asking::Turn;
 use crate::asynchronous::{Paused, Resumable, Stuck, go_on, waits_for_itself};
-use crate::scope::{Task, next_asking, outputs_of};
+use crate::scope::{Task, line_up, outputs_of};
 use crate::talk::{Policy, Replied, Start, Talk};
 use rill_spec::Record;
 use std::future::pending;
@@ -46,10 +46,11 @@ pub trait Between: Drop {
     /// What the task may wish, as this is at the start.
     ghost lets: { Self → ℕ → Self-Wish → Type 0 };
 
-    /// Grants the wish of the task `who`, or gives it back. A scope passes on only what `lets` allowed at the start, and nothing here checks that.
+    /// Grants the wish of the task `who`, or gives it back if there is no step that grants it. A scope passes on only what `lets` allowed at the start, and nothing here checks that.
     fn grant(&mut self, who: usize, wish: Self::Wish) -> Result<Self::Word, Self::Wish>
         ensures granted { (word : Self-Word) → result ≡ Ok word → steps self.old who wish word self.new }
-        ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old who wish };
+        ensures waits { (same : Self-Wish) → result ≡ Err same → (same ≡ wish) × (self.new ≡ self.old) × blocks self.old who wish }
+        ensures cannot { (same : Self-Wish) → result ≡ Err same → (word : Self-Word) (after : Self) → steps self.old who wish word after → ⊥ };
 
     /// Is told where the task `who` stands. A scope says it of each task, in the order of their numbers, before the first turn. Before each later turn,
     /// before a question goes out and before the scope ends, it says at least what changed.
@@ -135,12 +136,6 @@ fn tell_of_both<M: Between, Q, V, O, W, N>(middle: &mut M, left: &Turn<Result<Q,
     tell(middle, 1, right);
 }
 
-fn still_asks<Q, V, O>(turn: &Turn<Q, V, O>) -> bool
-    ensures { result ≡ specs.is_asking turn.now }
-{
-    matches!(turn, Turn::Poses(_, _))
-}
-
 fn asks_outside<Q, W, V, O>(turn: &Turn<Result<Q, W>, V, O>) -> bool
     ensures { result ≡ specs.asks_outside turn.now }
 {
@@ -160,7 +155,7 @@ fn asks_outside<Q, W, V, O>(turn: &Turn<Result<Q, W>, V, O>) -> bool
 ///
 /// A wish that a task gave up in the poll that made it, by dropping the future of `ask`, never reaches `middle`. The scope polls the task again
 /// only with the answer; if the task drops the future then without polling it, the wish was granted, and the task can't wish or ask anything more.
-/// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
 #[partial]
 #[never_panics]
 pub async fn beside_with<P: Policy, M: Between, A: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, B: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, R: Resumable, S: Resumable>(
@@ -342,15 +337,15 @@ fn tell_of_last<M: Between, Q, V, O>(middle: &mut M, turns: &Vec<Turn<Result<Q, 
     }
 }
 
-/// Looks at the tasks from the front of `line`, and the first that can go on goes to its end. So of those that can, the one goes on that did so
-/// least lately.
+/// Looks at the tasks in the queue from its front, and takes out the first that can go on. The others keep their places.
 #[partial]
 #[never_panics]
 fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Question = Result<Q, M::Wish>, Told = Result<T, M::Word>>, R: Resumable>(
     middle: &mut M, turns: &mut Vec<Turn<Result<Q, M::Wish>, Paused<A, R>, Result<A::Output, Stuck>>>, line: &mut Vec<usize>,
 ) -> Found
-    requires { specs.Is_line_of (length turns.old) line.old }
-    ensures line { specs.Is_line_of (length turns.old) line.new }
+    requires { specs.Is_run_queue None turns.old line.old }
+    ensures queue { specs.Is_run_queue (specs.chosen result) turns.new line.new }
+    ensures first { specs.Takes_first (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows) middle.old turns.old (specs.chosen result) line.old line.new }
     ensures finds {
         specs.Found_first (specs.grants M-Between.steps M-Between.blocks M-Between.notes M-Between.knows)
           (specs.rules Result-Record-2.read Result-Record-2.holds Result-Record-3.read Result-Record-3.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
@@ -361,14 +356,9 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
     let mut at = 0;
     while at < line.len() {
         let who = line[at];
-        if !still_asks(&turns[who]) {
-            at += 1;
-            continue;
-        }
         note_turn::<A, _, _>(&turns[who]);
         if asks_outside(&turns[who]) {
             line.remove(at);
-            line.push(who);
             return Found::Asks(who);
         }
         let turn = replace(&mut turns[who], Turn::Gives(Err(waits_for_itself())));
@@ -377,7 +367,6 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
         turns[who] = next;
         if moved {
             line.remove(at);
-            line.push(who);
             return Found::Granted(who);
         }
         at += 1;
@@ -388,9 +377,9 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
 /// Runs tasks with one policy that share `middle` until all are over, and gives what each gave, in the order of `tasks`. It is `Stuck` if one of
 /// them is, or if none can go on, since each that isn't over waits for what is shared. If it is dropped before, all tasks are dropped.
 ///
-/// The tasks stand in a line. The first in it that can go on does, by a wish that is granted or a question to the handler's talk, and goes to its
-/// end. So of several that wait for the same, the one that waited longest gets it, and a question goes out after at most one turn of each other task.
-/// This order is tested, and the contract doesn't promise any.
+/// The tasks that aren't over stand in a queue. The first in it that can go on does, by a wish that is granted or a question to the handler's talk,
+/// and goes to its end, unless it is over then. So of several that wait for the same, the one that waited longest gets it, and a question goes out
+/// after at most one turn of each other task. The functions that keep the queue promise this order in their contracts, and this one doesn't.
 ///
 /// `middle` is for as many tasks as there are, and before each turn it knows where every task stands. At the start it is told of each, in the order
 /// of their numbers. As a turn changes that for one task only, `middle` learns of wishes in the order in which they are made, and of the first ones in the order of `tasks`. The policy says in `asks` which
@@ -399,7 +388,7 @@ fn first_that_can<M: Between, Q: Record + Drop, T: Record + Drop, A: Policy<Ques
 /// The work grows with about the square of the number of tasks, as each turn looks for the first that can go on. 100 tasks that share a channel or a
 /// semaphore take 0.5 ms, and 1000 take 30 to 40 ms, in which the server answers nobody else. If the number of tasks comes from a request, refuse a
 /// large one before calling this.
-/// @req REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-007, REQ-RT-008, REQ-RT-011
 #[partial]
 #[never_panics]
 pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Question, M::Wish>, Told = Result<P::Told, M::Word>>, R: Resumable>(
@@ -431,11 +420,13 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
     let mut turns = Vec::new();
     let mut line = Vec::new();
     while tasks.len() > 0 {
-        line.push(turns.len());
+        let who = turns.len();
         turns.push(tasks.remove(0).begun());
+        line_up(&turns, &mut line, Some(who));
     }
     let mut last = None;
     loop {
+        line_up(&turns, &mut line, last);
         tell_of_last(&mut middle, &turns, last);
         match first_that_can(&mut middle, &mut turns, &mut line) {
             Found::Granted(who) => last = Some(who),
@@ -455,10 +446,10 @@ pub async fn all_with<P: Policy, M: Between, A: Policy<Question = Result<P::Ques
                 last = Some(who);
             }
             Found::Nobody => {
-                return match next_asking(&turns, 0) {
-                    Some(_) => Err(waits_for_itself()),
-                    None => outputs_of(turns),
-                };
+                if line.len() > 0 {
+                    return Err(waits_for_itself());
+                }
+                return outputs_of(turns);
             }
         }
     }

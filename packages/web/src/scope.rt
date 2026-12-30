@@ -109,6 +109,7 @@ pub fn part<P: Policy, F: Future<Output = Replied<P>> + Drop, H: Fn(Start<P>) ->
 }
 
 /// Starts a part, which runs at once until it asks or is over. Only a scope takes it further.
+/// @req REQ-RT-001
 pub fn task<P: Policy, S: Startable<P>>(handler: S, input: P::Input) -> Task<P, S::Running>
     ensures { result.input.1 ≡ input }
     ensures began {
@@ -134,7 +135,7 @@ fn asks<Q, W, O>(turn: &Turn<Q, W, O>) -> bool
 /// Runs two tasks until both are over, and gives what both gave. It is `Stuck` if one of them is.
 ///
 /// If it is dropped before, both tasks are dropped.
-/// @req REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
 #[partial]
 #[never_panics]
 pub async fn beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, B: Policy<Question = P::Question, Told = P::Told>, R: Resumable, S: Resumable>(
@@ -199,28 +200,29 @@ pub async fn beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>
     }
 }
 
-fn asking_from<Q, W, O>(turns: &Vec<Turn<Q, W, O>>, from: usize) -> Option<usize>
-    ensures some { (at : ℕ) → result ≡ Some at → specs.Asks_at turns.now at }
-    ensures none { result ≡ None → specs.Every (λ turn. specs.is_asking turn ≡ false) (drop from turns.now) }
+/// Takes the first out of the queue. Its turn is now.
+fn next_in_line<Q, W, O>(turns: &Vec<Turn<Q, W, O>>, line: &mut Vec<usize>) -> Option<usize>
+    requires { specs.Is_run_queue None turns.now line.old }
+    ensures queue { specs.Is_run_queue result turns.now line.new }
+    ensures takes { specs.Takes_next result turns.now line.old line.new }
 {
-    let mut at = from;
-    while at < turns.len() {
-        if asks(&turns[at]) {
-            return Some(at);
-        }
-        at += 1;
+    if line.len() == 0 {
+        return None;
     }
-    None
+    Some(line.remove(0))
 }
 
-/// The next that asks from `from` on, or else the first that asks.
-pub(crate) fn next_asking<Q, W, O>(turns: &Vec<Turn<Q, W, O>>, from: usize) -> Option<usize>
-    ensures some { (at : ℕ) → result ≡ Some at → specs.Asks_at turns.now at }
-    ensures none { result ≡ None → specs.Every (λ turn. specs.is_asking turn ≡ false) turns.now }
+/// Puts the task that ran at the end of the queue, unless it is over.
+pub(crate) fn line_up<Q, W, O>(turns: &Vec<Turn<Q, W, O>>, line: &mut Vec<usize>, ran: Option<usize>)
+    requires { specs.Is_run_queue ran turns.now line.old }
+    requires is_there { (who : ℕ) → ran ≡ Some who → who < length turns.now }
+    ensures queue { specs.Is_run_queue None turns.now line.new }
+    ensures order { specs.Is_put_back ran turns.now line.old line.new }
 {
-    match asking_from(turns, from) {
-        Some(at) => Some(at),
-        None => asking_from(turns, 0),
+    if let Some(who) = ran {
+        if asks(&turns[who]) {
+            line.push(who);
+        }
     }
 }
 
@@ -242,7 +244,8 @@ pub(crate) fn outputs_of<Q: Drop, W: Drop, O: Drop>(turns: Vec<Turn<Q, W, Result
 /// Runs tasks with one policy until all are over, and gives what each gave, in the order of `tasks`. It is `Stuck` if one of them is.
 ///
 /// If it is dropped before, all tasks are dropped. `Either` makes one type of two kinds of parts.
-/// @req REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
+/// The tasks take turns: the one that asked goes to the end of a queue, unless it is over.
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
 #[partial]
 #[never_panics]
 pub async fn all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R: Resumable>(talk: &mut Talk<P>, tasks: Vec<Task<A, R>>) -> Result<Vec<A::Output>, Stuck>
@@ -267,19 +270,21 @@ pub async fn all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R
 {
     let mut tasks = tasks;
     let mut turns = Vec::new();
+    let mut line = Vec::new();
     while tasks.len() > 0 {
+        let who = turns.len();
         turns.push(tasks.remove(0).begun());
+        line_up(&turns, &mut line, Some(who));
     }
-    let mut next = 0;
-    while let Some(at) = next_asking(&turns, next) {
-        let Turn::Poses(question, waiting) = turns.remove(at) else {
+    while let Some(who) = next_in_line(&turns, &mut line) {
+        let Turn::Poses(question, waiting) = turns.remove(who) else {
             unreachable!();
         };
         let _ = question.record();
         let told = talk.ask(question).await;
         let _ = told.record();
-        turns.insert(at, go_on(waiting, told));
-        next = at + 1;
+        turns.insert(who, go_on(waiting, told));
+        line_up(&turns, &mut line, Some(who));
     }
     outputs_of(turns)
 }
