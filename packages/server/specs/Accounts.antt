@@ -1,7 +1,7 @@
 from Prim.Native.Nat use ℕ, min, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.rill_server.specs.Consulting use
-  Caller, Concluded, Consults, NoneInLine, OnlyGive, Rules, Spare, Trials, asks_on, count_in_line, count_opening, has_closed, has_open, has_ready, has_given, in_line,
-  is_asking, may_come_free, most_resumed, opens, rests
+  HoldsWorking, Caller, Concluded, Consults, NoneInLine, OnlyGive, Rules, Spare, Trials, asks_on, count_in_line, count_opening, has_closed, has_open, has_ready, has_given, in_line,
+  is_asking, is_hopeful, most_resumed, opens, rests
 from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
 from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, clock_answer, is_empty, longest_wait, reads_clock, stopping_on
 from Rattle.rill_server.specs.Tending use
@@ -15,11 +15,11 @@ from Rattle.rill_db.specs.Opening use is_speaking, is_working
 from Rattle.rill_http.specs.Connection use Sending, in_one, Answered, Converses, Gives_on, PlacedOpenings, PlacedReplies, Request, Sending, in_one, continue_response
 from Rattle.rill_http.specs.Date use Time
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
-from Rattle.rill_http.specs.Interleaving use told_with
+from Rattle.rill_http.specs.Interleaving use Talk, told_with
 from Rattle.rill_http.specs.Pieces use Opening
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
 from Rattle.rill_server.specs.Asides use AsidesOf, stop_signals, watching_signals
-from Rattle.rill_server.specs.Streaming use Ask, Conclusion, Feedback, Story, dated_opening, opening_in, pieces_in, room, sending_of
+from Rattle.rill_server.specs.Streaming use to_open, Ask, Conclusion, Feedback, Story, dated_opening, opening_in, pieces_in, room, sending_of
 from Rattle.rill_server.specs.Loop use
   Comes_to, HasHeard, lacks_room, HasTime, Peer, Permits, Stage, about, asking, closing, is_descriptor, is_late, is_leaving, is_over, is_stage_leaving, next, parts, peer_at, serving, takes_leave, times_of, waits, writes_some
 from Rattle.rill_server.specs.Conversations use on
@@ -311,9 +311,16 @@ abbrev pub wants_another : Waiting_ones → List Spare → Bool
 wants_another callers free = has_closed free && not (has_open free) && ltb (count_opening free) (count_in_line callers)
 
 -- @req REQ-HTTP-025
+-- Every connection that failed under a handler that gives its reply is closed.
+abbrev pub NoneFailed : Waiting_ones → Type 0
+NoneFailed [] = ⊤
+NoneFailed (caller ∷ rest) = elim caller.turned as (λ _. Type 0) [ has_given link ↦ HoldsWorking link | _ ↦ ⊤ ] × NoneFailed rest
+
+-- @req REQ-HTTP-025
 -- While a request asks on a connection, one more is opened for each in line. After an attempt that failed none is opened for a second, and
 -- then one at a time until one has succeeded. While no request asks, one is opened at a time, and none before the next wait once all in line
--- are told of a failure. `MayEnter` allows none while the time of a request in line is up: that one is turned away first.
+-- are told of a failure. `MayEnter` allows none while the time of a request in line is up: that one is turned away first,
+-- nor while a handler that gives its reply still has a connection that failed.
 abbrev pub may_enter : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → List Spare → Trials → Bool
 may_enter poller calls callers free trials =
   wants_another callers free && has_ready free && elim trials.refusal [ None ↦ true | Some _ ↦ false ]
@@ -334,7 +341,7 @@ pause_left calls callers free trials now =
 abbrev pub IsLineHeld : (links : List Link) → (poller : ℕ) → (calls : List Exchange) → (free : List Spare) → Trials → Waiting_ones → Type 0
 IsLineHeld links poller calls free trials callers =
   NoneInLine callers
-    ⊎ ((links ≡ [] → ⊥) × (has_open free ≡ false) × (may_come_free callers free ≡ true) × (trials.refusal ≡ None)
+    ⊎ ((links ≡ [] → ⊥) × (has_open free ≡ false) × (is_hopeful callers free ≡ true) × (trials.refusal ≡ None)
       × (may_enter poller calls callers free trials ≡ false))
 
 abbrev pub poller_of : Stage → ℕ
@@ -386,23 +393,30 @@ MayTurnAway config calls stage callers free trials joined_at =
     × (has_open free ≡ false) × (trials.refusal ≡ None)
     × ((seen : Views) × AreTrue (poller_of stage) calls seen × AllTended seen callers × AllEntering trials.has_computed seen free)
 
+-- @req REQ-HTTP-010
+-- After its head no byte of a reply is unsent when the handler goes on. So the client has the head of a slow reply early, and a reply is never
+-- broken off while its head could still say that the connection closes.
+abbrev pub room_after : Ask → ℕ
+room_after (to_open _) = 1
+room_after _ = most_unsent
+
 -- @req REQ-HTTP-010, REQ-HTTP-026
--- The client takes the response, and fewer than `most_unsent` bytes of what there is for it are unsent.
-abbrev pub HasRoom : Config → Waiting_ones → Finished_ones → Stage → Place → Type 0
-HasRoom config callers finished (serving server) place =
-  (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at) × (peer.is_spent ≡ false) × (peer.is_parting ≡ false) × (is_late peer ≡ false)
+-- The client takes the response, and fewer than `room_after` bytes of what there is for it are unsent.
+abbrev pub HasRoom : Config → Waiting_ones → Finished_ones → Stage → Talk Place Ask Feedback → Type 0
+HasRoom config callers finished (serving server) talk =
+  (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ talk.place.accepted_at) × (peer.is_spent ≡ false) × (peer.is_parting ≡ false) × (is_late peer ≡ false)
     × (written : Bytes)
-    × Gives_on config.limits config.body_limits (from_served (served_of finished) place.accepted_at) (openings_of callers place.accepted_at) peer.input place.start written
-    × (length written < length peer.output + most_unsent)
+    × Gives_on config.limits config.body_limits (from_served (served_of finished) talk.place.accepted_at) (openings_of callers talk.place.accepted_at) peer.input talk.place.start written
+    × (length written < length peer.output + room_after talk.question)
 HasRoom _ _ _ _ _ = ⊥
 
 -- @req REQ-HTTP-010, REQ-HTTP-025
--- The handlers that have given a piece have a client, and none of them could go on, unless it did so as often as it may before the server waits.
-abbrev pub AllHeld : (room_for : Place → Type 0) → Stage → Waiting_ones → Type 0
+-- The handlers that have given a piece have a client and no connection that failed, and none of them could go on, unless it did so as often as it may before the server waits.
+abbrev pub AllHeld : (room_for : Talk Place Ask Feedback → Type 0) → Stage → Waiting_ones → Type 0
 AllHeld _ _ [] = ⊤
 AllHeld room_for stage (caller ∷ rest) =
   elim caller.turned as (λ _. Type 0) [
-    has_given _ ↦ HasConnection stage caller.talk.place × (room_for caller.talk.place → caller.resumed ≡ most_resumed)
+    has_given link ↦ HasConnection stage caller.talk.place × HoldsWorking link × (room_for caller.talk → caller.resumed ≡ most_resumed)
   | _ ↦ ⊤
   ] × AllHeld room_for stage rest
 
@@ -414,7 +428,7 @@ is_held_back (caller ∷ rest) = elim caller.turned [ has_given _ ↦ eqb caller
 -- @req REQ-HTTP-025
 -- All is done for the requests that wait that has to be done before the server waits. It is done before the server reads the clock for
 -- that, since the application does nothing between that reading and the wait.
-abbrev pub HasTended : Config → (links : List Link) → (calls : List Exchange) → Views → Stage → Waiting_ones → (room_for : Place → Type 0) → (free : List Spare) → Trials → Type 0
+abbrev pub HasTended : Config → (links : List Link) → (calls : List Exchange) → Views → Stage → Waiting_ones → (room_for : Talk Place Ask Feedback → Type 0) → (free : List Spare) → Trials → Type 0
 HasTended config links calls seen stage callers room_for free trials =
   IsLineHeld links (poller_of stage) calls free trials callers × IsLinePresent stage callers × AllTended seen callers × AllHeld room_for stage callers
     × AllEntering trials.has_computed seen free × NoneOverdue config (poller_of stage) calls callers
@@ -535,7 +549,8 @@ rules_of config links = record {
   MayWork = λ calls stage trials opened_at entrance.
     (trials.has_computed ≡ false) × (GivesNew calls → (entered (poller_of stage) calls opened_at entrance).is_due ≡ false);
   MayEnter = λ calls stage callers free trials.
-    IsServing stage × IsLineLive stage callers × NoneOverdue config (poller_of stage) calls callers × (may_enter (poller_of stage) calls callers free trials ≡ true);
+    IsServing stage × IsLineLive stage callers × NoneOverdue config (poller_of stage) calls callers × NoneFailed callers
+      × (may_enter (poller_of stage) calls callers free trials ≡ true);
   is_fresh = λ calls stage since. not (has_waited_since (poller_of stage) since calls);
   has_waited = λ stage call. waits (poller_of stage) call;
   MayPose = MayPose;
