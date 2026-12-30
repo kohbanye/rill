@@ -89,7 +89,9 @@ impl TcpStream {
 
 ### rill-runtime (planned)
 
-Per-core executor with the task states `idle`, `scheduled`, `running`, `running_notified` and `done`. Its invariants are REQ-RT-003 to REQ-RT-005. A cross-core inbox is a mutex-protected queue plus an eventfd, and tasks are woken only after the lock is released, as Rattle's leveled locks require. Timers are a binary heap whose earliest deadline becomes the `epoll_wait` timeout. Shutdown starts from a signalfd, closes listeners, finishes in-flight requests with `Connection: close`, and closes what remains at the deadline.
+Today the tasks of one request run in the scopes of `rill-web`. `all` and `all_with` keep a queue of the tasks that aren't over, blocked ones too, and give the turn to the first in it that can go on when they look (REQ-RT-003, REQ-RT-004). No `Waker` is behind that. Tasks that outlive a request, or that are woken from outside, would need the executor that is planned here.
+
+Per-core executor with the task states `idle`, `scheduled`, `running`, `running_notified` and `done`, which queues only woken tasks. A cross-core inbox is a mutex-protected queue plus an eventfd, and tasks are woken only after the lock is released, as Rattle's leveled locks require. Timers are a binary heap whose earliest deadline becomes the `epoll_wait` timeout. Shutdown starts from a signalfd, closes listeners, finishes in-flight requests with `Connection: close`, and closes what remains at the deadline.
 
 ### rill-http
 
