@@ -1,12 +1,14 @@
 -- @req REQ-DB-007
 -- What a client gets that sends its order again: two requests of one client whose `Idempotency-Key` fields are the same have one key, and all
 -- orders that requests with one key tell of are told in the same bytes. Then an example of two requests, which shows that the premises can hold.
-from RattleGenerated.Prelude use [], Err, List, None, Ok, Option, Result, Some, false, inl, inr, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, inl, inr, take, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from Rattle.orders_server.specs use
-  Told, asked, asks_order, buys, gives_order, key_for, order_of, ordering, reply_of, ReadsOrder
+  Told, asked, asks_order, buys, gives_order, key_for, key_wanted, order_of, ordered_exists, ordering, orders_once, orders_path, post, reply_of, signed_in, table,
+  ReadsOrder
 from Rattle.orders_server.specs.Lemmas.Once use Ordered, keeps-order, orders-once
 from Rattle.orders_server.types use Made, Order, Refused
-from Rattle.rill_codec.specs use default_limits
+from Rattle.rill_codec.specs use Decodes, default_limits
+from Rattle.rill_codec.types use json-Json as Json, json-DecodeError as DecodeError
 from Rattle.rill_db.specs.Hex use bytea, hex
 from Rattle.rill_db.specs.Once use find_text, held_tag, new_tag
 from Rattle.rill_db.specs.Repeat use attempt, first_question, keep_arguments, keep_text, spelled_key, take_text
@@ -16,12 +18,17 @@ from Rattle.rill_db.types use
   Idle, Open, ReadCommitted, Table, replies-Column as Column, replies-Status as Status, repeat-Hold as Hold
 from Rattle.rill_http.specs.BodyFraming use values_named
 from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Asked_on, Awaits, Concludes, Move, Moves, Tells as Answers, asks, replies
 from Rattle.rill_server.specs.Lemmas.Repeating use same-for-all
-from Rattle.rill_server.specs.Repeating use Among, One_key, Stands, Tells, Turns, claims, finishes, stands_of
+from Rattle.rill_server.specs.Repeating use Among, Asked_after, One_key, Stands, Tells, Turns, claims, finishes, stands_of
+from Rattle.rill_server.types use link-Question as Question
 from Rattle.rill_spec.specs use ascii
 from Rattle.rill_spec.specs.Bytes use Bytes
-from Rattle.rill_web.specs use ReadsJson, bad_request, both, idempotency_key, key_in, read_or, single_of, then_reads
-from std.Path use ap, sym, ◌∙◌
+from Rattle.rill_web.specs use
+  ReadsJson, are_challenges, argument_of, bad_request, client_error, coding_refused, guarded_moves, idempotency_key, is_given, is_partial_put, is_typed_json, is_uncached, is_uncoded,
+  kept_private, key_in, part_refused, read_or, refuses, result_exists, result_reply, single_of, status_reply, taken_count, then_reads, typed_moves, unauthorized
+from Rattle.rill_web.types use asynchronous-Stuck as Stuck
+from std.Path use ap, subst, sym, ◌∙◌
 
 -- The key that a request was read with is the one in its field.
 key-read : (read : Option Bytes) (second : Result Order Reply → Type 0) (chosen : Bytes) (order : Order)
@@ -49,6 +56,120 @@ pub one-reply : (key : Bytes) (requests : List Ordered) (turns : One_key orderin
 one-reply key requests turns one other among among_other made made_again is is_other =
   ap reply_of ((orders-once key requests turns).1 one other among among_other (Ok made) (Ok made_again) is is_other refl refl).1
 
+-- The handler of the only route.
+abbrev pub orders_route : List Bytes → Moves ⊤ Question Told
+orders_route = λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. orders_once who (take (taken_count 0) captures))
+
+pub the-only-route : table {Journal = ⊤} ≡ (record { method = post; pattern = orders_path }, orders_route) ∷ []
+the-only-route = refl
+
+admitted : (who : Bytes) (captures : List Bytes) (request : Request) (turns : Turns) (move : Move Question) → signed_in request.head ≡ Some who
+  → orders_route captures tt request turns move tt → orders_once who (take (taken_count 0) captures) tt request turns move tt
+admitted who captures request turns move is allowed =
+  (subst (λ (found : Option Bytes). elim found as (λ _. Type 0) [
+      None ↦ (are_challenges key_wanted ≡ true) × refuses (unauthorized key_wanted) turns tt move tt
+    | Some who ↦ orders_once who (take (taken_count 0) captures) tt request turns move tt × is_uncached move
+    ]) is allowed).0
+
+decoded-once : (input : Bytes) (one other : Json) → Decodes default_limits input (Ok one) → Decodes default_limits input (Ok other) → one ≡ other
+decoded-once _ one other (_, complete) ((is, within), _) = let same : Ok one ≡ Ok other = complete other is within in cc same
+
+order-read : (request : Request) (order : Order) → ReadsJson default_limits order_of request (Ok order)
+  → (value : Json) × Decodes default_limits request.body (Ok value) × (order_of value ≡ Some order)
+order-read request order = go (is_partial_put request.head) (is_typed_json request.head.fields) (is_uncoded request.head.fields)
+  where
+    of : (found : Option Order) → Ok order ≡ elim found [ None ↦ Err (status_reply 422) | Some argument ↦ Ok argument ] → found ≡ Some order
+    of None is = absurd (cc is)
+    of (Some _) is = cc is
+
+    go : (partial is_typed plain : Bool) → cond partial (Ok order ≡ Err part_refused)
+        (cond is_typed
+          (cond plain ((decoded : Result Json DecodeError) × Decodes default_limits request.body decoded × (Ok order ≡ argument_of order_of decoded))
+            (Ok order ≡ Err coding_refused))
+          (Ok order ≡ Err (status_reply 415)))
+      → (value : Json) × Decodes default_limits request.body (Ok value) × (order_of value ≡ Some order)
+    go true _ _ is = absurd (cc is)
+    go false false _ is = absurd (cc is)
+    go false true false is = absurd (cc is)
+    go false true true (Err _, _, is) = absurd (cc is)
+    go false true true (Ok value, decodes, is) = (value, decodes, of (order_of value) is)
+
+read-parts : (key : Option Bytes) (request : Request) (chosen : Bytes) (order : Order)
+  → then_reads (read_or bad_request key) (ReadsJson default_limits order_of request) (Ok (chosen, order))
+  → (key ≡ Some chosen) × ReadsJson default_limits order_of request (Ok order)
+read-parts None _ _ _ is = absurd (cc is)
+read-parts (Some _) _ _ _ (Err _, _, is) = absurd (cc is)
+read-parts (Some _) request _ order (Ok next, reads, is) =
+  let same_order : next ≡ order = cc is in
+  (cc is, subst (λ order. ReadsJson default_limits order_of request (Ok order)) same_order reads)
+
+-- A request is read in one way only.
+read-once : (request : Request) (one other : Bytes × Order) → ReadsOrder request (Ok one) → ReadsOrder request (Ok other) → one ≡ other
+read-once request (chosen, order) (chosen_too, order_too) reads reads_too =
+  let key = single_of key_in None (values_named idempotency_key request.head.fields) in
+  let mine = read-parts key request chosen order reads in
+  let too = read-parts key request chosen_too order_too reads_too in
+  let (value, decodes, is) = order-read request order mine.1 in
+  let (value_too, decodes_too, is_too) = order-read request order_too too.1 in
+  let same_key : chosen ≡ chosen_too = cc (mine.0, too.0) in
+  let same_value : order_of value ≡ order_of value_too = ap order_of (decoded-once request.body value value_too decodes decodes_too) in
+  let same_order : order ≡ order_too = cc (is, is_too, same_value) in
+  λ i. (same_key i, same_order i)
+
+-- What the handler does next once the request is read, or its refusal if it can't be.
+abbrev Next_move : (who : Bytes) → Request → Turns → Move Question → Type 0
+Next_move who request turns move =
+  ((read : Bytes × Order) × ReadsOrder request (Ok read)
+    × typed_moves {Journal = ⊤} {Output = Result (Result Made Refused) Stuck} (result_exists ordered_exists (λ _. ⊤) (λ _. 500)) (result_reply reply_of (λ _. 500))
+        (λ before question after. (after ≡ before) × asks_order (who, read) turns question)
+        (λ before output after. (after ≡ before) × is_given (gives_order (who, read) turns) output) tt move tt)
+    ⊎ ((turns ≡ []) × ((rejection : Reply) × (move ≡ replies rejection) × (client_error rejection ≡ true)))
+
+next-move : (who : Bytes) (captures : List Bytes) (request : Request) (turns : Turns) (move : Move Question)
+  → orders_once who captures tt request turns move tt → Next_move who request turns move
+next-move _ _ _ _ _ (Ok read, reads, (_, moves)) = inl (read, reads, moves)
+next-move _ _ _ _ _ (Err rejection, _, (_, (none, is, refuses, _))) = inr (none, (kept_private rejection, is, refuses))
+
+asks-as-read : (who : Bytes) (request : Request) (turns : Turns) (question : Question) (read : Bytes × Order) → ReadsOrder request (Ok read)
+  → Next_move who request turns (asks question) → asks_order (who, read) turns question
+asks-as-read who request turns question read reads (inl (one, reads_one, (_, may))) =
+  subst (λ read. asks_order (who, read) turns question) (read-once request one read reads_one reads) may
+asks-as-read _ _ _ _ _ _ (inr (_, (_, is, _))) = absurd (cc is)
+
+asked-as-read : {Source Waiting : Type 0} (waits : Awaits Question Told Waiting) (tells : Answers Source Question Told) (who : Bytes) (captures : List Bytes)
+  (request : Request) (read : Bytes × Order) → signed_in request.head ≡ Some who → ReadsOrder request (Ok read) → (before more : Turns) (first last : ⊤ × Source)
+  → Asked_on (orders_route captures) waits tells request before more first last → Asked_after ordering asks_order gives_order (who, read) before more
+asked-as-read _ _ _ _ _ _ _ _ _ [] _ _ _ = tt
+asked-as-read waits tells who captures request read is reads before ((question, told) ∷ more) _ last (journal, source, asks_it, _, later) =
+  ( asks-as-read who request before question read reads
+      (next-move who (take (taken_count 0) captures) request before (asks question) (admitted who captures request before (asks question) is asks_it.0)),
+    asked-as-read waits tells who captures request read is reads (before ++ (question, told) ∷ []) more (journal, source) last later )
+
+-- What a signed-in client is told in the end: the output of a request as `Once` counts it, with its own key, item, questions and answers; or a 4xx
+-- before anything was asked, as the request can't be read; or 500, which the contract of an `async fn` handler always allows.
+abbrev pub Comes_to : (who : Bytes) → Request → Turns → Reply → Type 0
+Comes_to who request turns reply =
+  ((served : Ordered) × (read : Bytes × Order) × (output : Result Made Refused)
+    × ReadsOrder request (Ok read) × (served.input ≡ (who, read)) × (served.turns ≡ turns) × (served.output ≡ Some output) × (reply ≡ reply_of output))
+    ⊎ (((turns ≡ []) × (client_error reply ≡ true)) ⊎ (reply ≡ status_reply 500))
+
+-- @req REQ-DB-007
+-- Every whole dialogue that the route allows is of this form. So what `orders-once` and `one-reply` say of requests, they say of dialogues.
+pub each-dialogue : {Source Waiting : Type 0} (waits : Awaits Question Told Waiting) (tells : Answers Source Question Told) (who : Bytes) (captures : List Bytes)
+  (request : Request) (turns : Turns) (reply : Reply) (first last : ⊤ × Source) → signed_in request.head ≡ Some who
+  → Concludes (orders_route captures) waits tells request turns reply first last → Comes_to who request turns reply
+each-dialogue waits tells who captures request turns reply first last is (journal, asked_on, replied, _) =
+  go (next-move who (take (taken_count 0) captures) request turns (replies reply) (admitted who captures request turns (replies reply) is replied))
+  where
+    go : Next_move who request turns (replies reply) → Comes_to who request turns reply
+    go (inl (read, reads, (Ok output, _, (_, gives), gives_reply))) =
+      inl ( record { input = (who, read); turns = turns; output = Some output;
+              has_asked = asked-as-read waits tells who captures request read is reads [] turns first (journal, last.1) asked_on; has_given = gives },
+            read, output, reads, refl, refl, refl, gives_reply )
+    go (inl (_, _, (Err _, _, _, gives_reply))) = inr (inr gives_reply)
+    go (inr (none, (rejection, same, refuses_it))) =
+      let as_is : reply ≡ rejection = cc same in inr (inl (none, ap client_error as_is ∙ refuses_it))
+
 -- Aiko orders tea twice with one key. The first request makes order 7, and the second one is told of it.
 abbrev pub tea : Order
 tea = record { item = ascii "tea" }
@@ -62,29 +183,35 @@ key_once = spelled_key (key_for (ascii "Aiko") chosen_once)
 abbrev pub told_rows : (columns : List Column) → (rows : List (List (Option Bytes))) → (tag : Bytes) → Status → Told
 told_rows columns rows tag status = Ok (Table (record { columns = columns; rows = rows; tag = tag; is_cut = false }), status)
 
+abbrev pub turn_column : List Column
+turn_column = record { name = ascii "turn"; type_id = 25 } ∷ []
+
+abbrev pub row_columns : List Column
+row_columns = record { name = ascii "request"; type_id = 25 } ∷ record { name = ascii "answer"; type_id = 25 } ∷ []
+
 abbrev pub begun : Told
 begun = told_rows [] [] begin_tag Open
 
 abbrev pub free : Told
-free = told_rows [] ((Some (ascii "t") ∷ []) ∷ []) (ascii "SELECT 1") Open
+free = told_rows (record { name = ascii "free"; type_id = 16 } ∷ []) ((Some (ascii "t") ∷ []) ∷ []) (ascii "SELECT 1") Open
 
 abbrev pub taken : Told
-taken = told_rows [] ((Some (ascii "5") ∷ []) ∷ []) new_tag Open
+taken = told_rows turn_column ((Some (ascii "5") ∷ []) ∷ []) new_tag Open
 
 abbrev pub bought : Told
 bought = told_rows (record { name = ascii "id"; type_id = 25 } ∷ []) ((Some (ascii "7") ∷ []) ∷ []) new_tag Open
 
 abbrev pub kept : Told
-kept = told_rows [] ((Some (hex (ascii "tea")) ∷ Some (hex (ascii "7")) ∷ []) ∷ []) (ascii "UPDATE 1") Open
+kept = told_rows row_columns ((Some (hex (ascii "tea")) ∷ Some (hex (ascii "7")) ∷ []) ∷ []) (ascii "UPDATE 1") Open
 
 abbrev pub committed : Told
 committed = told_rows [] [] commit_text Idle
 
 abbrev pub held : Told
-held = told_rows [] [] held_tag Open
+held = told_rows turn_column [] held_tag Open
 
 abbrev pub found_it : Told
-found_it = told_rows [] ((Some (hex (ascii "tea")) ∷ Some (hex (ascii "7")) ∷ []) ∷ []) (ascii "SELECT 1") Open
+found_it = told_rows row_columns ((Some (hex (ascii "tea")) ∷ Some (hex (ascii "7")) ∷ []) ∷ []) (ascii "SELECT 1") Open
 
 abbrev pub undone : Told
 undone = told_rows [] [] rollback_text Idle

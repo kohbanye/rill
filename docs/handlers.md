@@ -216,7 +216,7 @@ Don't weaken the specification to close a goal, unless it was wrong. `dev` gives
 | `key`, `request` | what the key is, and what is asked for with it | client and `Idempotency-Key`; the item |
 | `asks` | what the handler may ask by itself in the transaction, also if it gives up | nothing, or one `INSERT` of this order |
 | `does` | what it has done when it keeps an answer | that `INSERT`, which gave the number that is kept |
-| `refuses` | which refusal it gives for which reason that there is no result | 400 for an empty key, 409 while another request is at work, 422 for another item, 503 if no order was made, and another 503 if nobody knows |
+| `refuses` | which refusal it gives for which reason that there is no result | 400 for an empty key, 409 while another request is at work, 422 for another item or for one that can't be stored, 503 if no order was made, and another 503 if nobody knows |
 | `result` | the output for a kept answer | the order with that number |
 
 **What you prove** is `Keeps_to`: whatever the database answers, your handler asks and gives only what the `Walk` allows.
