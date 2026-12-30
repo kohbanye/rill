@@ -10,8 +10,9 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String
 from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
 from RattleGuarantees.Calls use is_named
-from Rattle.rill_http.specs.Connection use Answered, Converses, PlacedReplies, Request, Times, continue_response
+from Rattle.rill_http.specs.Connection use Answered, Converses, Gives_on, PlacedReplies, Request, Times, continue_response
 from Rattle.rill_http.specs.Date use Time, is_among
+from Rattle.rill_http.specs.Pieces use Opening
 from Rattle.rill_http.specs.Turns use Begins
 from Rattle.rill_server.specs.Asides use HasOutside, IsAside, makes
 from Rattle.rill_server.specs.Conversations use
@@ -421,11 +422,20 @@ abbrev pub Answered_all : Service → Peer → Type 0
 Answered_all service peer =
   Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output false
 
--- What the server has written, and then `pending`, is right for what it has read, and answers every complete request there.
+-- @req REQ-HTTP-010
+-- `written` is all that there is for the client until the application gives more of a response that has begun.
+abbrev pub Continues : Service → Peer → (written : Bytes) → Type 0
+Continues service peer written =
+  (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start)
+    × Gives_on service.config.limits service.config.body_limits (replies_to service peer) (service.openings peer.accepted_at) peer.input start written
+
+-- What the server has written, and then `pending`, is right for what it has read, and answers every complete request there, or all of them that it can before
+-- a response that has begun is whole.
 abbrev pub Owes : Service → Peer → (pending : Bytes) → Type 0
 Owes service peer pending =
-  (closes : Bool)
-    × Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input (peer.output ++ pending) closes
+  ((closes : Bool)
+    × Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input (peer.output ++ pending) closes)
+    ⊎ Continues service peer (peer.output ++ pending)
 
 -- @req REQ-HTTP-026
 -- What the server has written, and then `pending`, answers the first requests that it has read, and nothing of a later one.
@@ -496,12 +506,12 @@ Matches service leaving peer false = GoesOnFor service leaving peer × (peer.far
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
 -- The conversation is over: the client ended its input, or a call on the connection failed; the server has said that it
--- closes; it has written a 408; or the client's time is up while it leaves the server's bytes unread, or before
+-- closes, and has nothing left that it had offered; it has written a 408; or the client's time is up while it leaves the server's bytes unread, or before
 -- it began another request.
 abbrev pub IsDone : Service → Peer → Type 0
 IsDone service peer =
   (peer.is_spent ≡ true)
-    ⊎ Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output true
+    ⊎ ((peer.unsent ≡ []) × Converses service.config.limits service.config.body_limits (replies_to service peer) (times_of peer) peer.input peer.output true)
     ⊎ (peer.farewell ≡ Some [])
     ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
 
@@ -525,13 +535,15 @@ abbrev pub MayPart : Service → Option Leaving → Peer → Type 0
 MayPart service leaving peer = (peer.is_spent ≡ false) × HasTime leaving × (IsDone service peer ⊎ IsDismissed service leaving peer)
 
 -- @req REQ-HTTP-025
--- The client has all the responses to the requests before the one that waits for the database, and at most a `100 Continue` for that.
+-- The client has all the responses to the requests before the one that waits, and at most a `100 Continue` for that. If the response to that one has begun, it has all that there is
+-- of it too.
 abbrev pub HasSentBefore : Service → Peer → Type 0
 HasSentBefore service peer =
-  (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start) × (request : Request)
+  Continues service peer peer.output
+    ⊎ ((service.tasks.has_begun peer.accepted_at ≡ false) × (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start) × (request : Request)
     × Begins service.config.limits service.config.body_limits peer.input start request × (written : Bytes)
     × Answered service.config.limits service.config.body_limits (replies_to service peer) peer.input start written
-    × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response))
+    × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response)))
 
 -- @req REQ-HTTP-021
 -- What a call needs on a connection on which the server has shut down writing (RFC 9112 §9.6). It is closed once the client has ended its side, a call
@@ -960,6 +972,17 @@ AreTasks service tasks calls =
   (tasks.lacks_room ≡ lacks_room service.config.lines calls) × (service.asks ≡ true) × (address : Bytes) × (service.config.database ≡ Some address)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
 
+-- @req REQ-HTTP-010
+-- Without a database a request waits only while its response is open. Then the server doesn't look for anything else to do, or it doesn't wait at all.
+abbrev pub AreGiving : Service → Tasks → (calls : List Exchange) → Type 0
+AreGiving service tasks calls =
+  (tasks.lacks_room ≡ lacks_room service.config.lines calls)
+    × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ false)
+    × ((connection start : ℕ) → tasks.waits_at connection ≡ Some start
+      → (tasks.has_begun connection ≡ true) × (request : Request) × (says_close : Bool) × (opening : Opening) × (pieces : List Bytes)
+        × service.openings connection start request says_close opening pieces)
+    × ((now : ℕ) → (tasks.question_left now ≡ longest_wait) ⊎ ((tasks.question_left now ≡ 0) × IsUnderway tasks))
+
 abbrev pub is_stage_leaving : Stage → Bool
 is_stage_leaving (serving server) = is_leaving server
 is_stage_leaving _ = false
@@ -970,17 +993,19 @@ is_stage_leaving _ = false
 abbrev pub as_of : Service → Stage → Service
 as_of service stage = record service {
   replies = λ connection input readings start request reply is_last.
-    (is_last ≡ true → is_stage_leaving stage ≡ true) × service.replies connection input readings start request reply is_last
+    (is_last ≡ true → is_stage_leaving stage ≡ true) × service.replies connection input readings start request reply is_last;
+  openings = λ connection start request says_close opening pieces.
+    (says_close ≡ true → is_stage_leaving stage ≡ true) × service.openings connection start request says_close opening pieces
 }
 
 -- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
 -- `Permits` allow, or are calls of the application in between, which the server knows nothing of. This does not say what the server has to
--- do for requests that wait for the database: `Runs` does. A server without a database has none.
+-- do for requests that wait for the database or for room to give more of their replies, nor that it does so before it waits: `Runs` does.
 pub data Steps (service : Service) (start : Stage) (before : List Exchange) : List Exchange → Stage → Type 0 where
   begun : Steps service start before before start
   stepped : (calls : List Exchange) (stage later : Stage) (call : Exchange)
     → Steps service start before calls stage → next service.config (length calls) stage call ≡ Some later
-    → (tasks : Tasks) → (tasks ≡ record no_tasks { lacks_room = lacks_room service.config.lines calls }) ⊎ AreTasks service tasks calls
+    → (tasks : Tasks) → (tasks ≡ record no_tasks { lacks_room = lacks_room service.config.lines calls }) ⊎ AreTasks service tasks calls ⊎ AreGiving service tasks calls
     → Permits (as_of (record service { tasks = tasks }) stage) stage call → Steps service start before (calls ++ [ call ]) later
   aside : (calls : List Exchange) (stage : Stage) (call : Exchange) (address : Bytes)
     → Steps service start before calls stage → MayTurn service.config stage → IsInTime stage call → service.asks ≡ true → service.config.database ≡ Some address
