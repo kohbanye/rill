@@ -34,6 +34,7 @@ pub mod scope;
 pub mod notify;
 pub mod oneshot;
 pub mod semaphore;
+pub mod timed;
 mod running;
 mod sections;
 mod sharing;
@@ -66,6 +67,7 @@ pub use rill_spec::{Mark, Record};
 pub use sections::Sections;
 pub use sharing::{Holds, Sharing, State, Supplied};
 pub use state::{Client, History, Machine, Shared};
+pub use timed::{Late, Timed};
 pub use versioned::{Revalidated, RevalidatedWaiting, Storage, Versioned};
 
 #[cfg(test)]
@@ -2588,4 +2590,170 @@ fn explains_the_refusals_of_the_layers_inside()
     assert!(stale.head.status == 412 && says_problem(&stale, b"{\"title\":\"Precondition Failed\",\"status\":412}"));
     let same = service.respond(&mut (), &asking_with(b"GET", b"/page", one(b"If-None-Match", b"\"v1\"")));
     assert!(same.head.status == 304 && same.body.is_empty());
+}
+
+/// A question that is only a number, with a limit unless `seconds` is 0.
+#[cfg(test)]
+#[derive(Drop)]
+struct Hurried {
+    number: u64,
+    seconds: u32,
+}
+
+#[cfg(test)]
+#[derive(Drop)]
+enum Word {
+    Number(u64),
+    Expired(u32),
+}
+
+#[cfg(test)]
+impl rill_http::HasLimit for Hurried {
+    ghost limit = { λ it. cond (eqb it.seconds 0) None (Some it.seconds) };
+    ghost bare = { λ it. record it { seconds = 0 } };
+    ghost within = { λ seconds it. record it { seconds = cond (eqb it.seconds 0) seconds (min seconds it.seconds) } };
+
+    fn within(self, seconds: u32) -> Hurried {
+        let sooner = if self.seconds == 0 || seconds < self.seconds { seconds } else { self.seconds };
+        Hurried { number: self.number, seconds: sooner }
+    }
+}
+
+#[cfg(test)]
+impl rill_http::MayExpire for Word {
+    ghost expired = { λ word. elim word [ types.Expired seconds ↦ Some seconds | _ ↦ None ] };
+
+    fn expired(&self) -> Option<u32> {
+        match self {
+            Word::Expired(seconds) => Some(*seconds),
+            Word::Number(_) => None,
+        }
+    }
+}
+
+/// Doubles numbers, and has the first one ready so many seconds after it was asked.
+#[cfg(test)]
+#[derive(Drop)]
+struct Slowly(u32);
+
+#[cfg(test)]
+impl Source<Hurried, Word> for Slowly {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: Hurried) -> Word {
+        if question.seconds != 0 && question.seconds <= self.0 {
+            return Word::Expired(self.0);
+        }
+        Word::Number(question.number.wrapping_mul(2))
+    }
+}
+
+/// Asks for the double of a number, and replies 500 if it is told that a time is up.
+#[cfg(test)]
+#[derive(Drop)]
+struct Patient;
+
+#[cfg(test)]
+impl<J> rill_http::Consult<J, Hurried, Word> for Patient {
+    type Waiting = ();
+
+    ghost moves = { λ _ before _ _ _ after. after ≡ before };
+    ghost waits = { λ _ _ _ _ _. ⊤ };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> rill_http::Step<Hurried, ()> {
+        rill_http::Step::Asks(Hurried { number: 21, seconds: 0 }, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Word) -> rill_http::Step<Hurried, ()> {
+        match told {
+            Word::Number(_) => rill_http::Step::Replies(Status::ok().into_reply()),
+            Word::Expired(_) => rill_http::Step::Replies(Status::internal_server_error().into_reply()),
+        }
+    }
+}
+
+#[cfg(test)]
+fn status_after<H: rill_http::Consult<(), Hurried, Word>>(handler: &H, seconds: u32) -> u16
+    panics_only_if { ⊤ }
+{
+    match consult(handler, &mut (), &request(b"GET", b"/"), &mut Slowly(seconds), 1) {
+        Some(reply) => reply.head.status,
+        None => 0,
+    }
+}
+
+/// @req REQ-RT-006, REQ-WEB-013
+#[test]
+fn replies_with_its_status_once_the_time_is_up()
+    panics_only_if { ⊤ }
+{
+    let timed = Timed::new(Patient, 5, Status::service_unavailable());
+    assert!(status_after(&timed, 4) == 200);
+    assert!(status_after(&timed, 5) == 503);
+    assert!(status_after(&Patient, 5) == 200);
+}
+
+/// Asks with a limit of its own, and once more whenever that is over.
+#[cfg(test)]
+#[derive(Drop)]
+struct Persistent;
+
+#[cfg(test)]
+impl<J> rill_http::Consult<J, Hurried, Word> for Persistent {
+    type Waiting = ();
+
+    ghost moves = { λ _ before _ _ _ after. after ≡ before };
+    ghost waits = { λ _ _ _ _ _. ⊤ };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> rill_http::Step<Hurried, ()> {
+        rill_http::Step::Asks(Hurried { number: 21, seconds: 2 }, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: Word) -> rill_http::Step<Hurried, ()> {
+        match told {
+            Word::Number(_) => rill_http::Step::Replies(Status::ok().into_reply()),
+            Word::Expired(_) => rill_http::Step::Asks(Hurried { number: 21, seconds: 2 }, ()),
+        }
+    }
+}
+
+/// Says after each question that two seconds more have passed.
+#[cfg(test)]
+#[derive(Drop)]
+struct Passing(u32);
+
+#[cfg(test)]
+impl Source<Hurried, Word> for Passing {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: Hurried) -> Word {
+        self.0 = self.0.saturating_add(2);
+        Word::Expired(self.0)
+    }
+}
+
+/// @req REQ-RT-006, REQ-WEB-013
+#[test]
+fn cuts_off_a_handler_that_asks_again_with_a_shorter_limit()
+    panics_only_if { ⊤ }
+{
+    let timed = Timed::new(Persistent, 5, Status::service_unavailable());
+    let reply = consult(&timed, &mut (), &request(b"GET", b"/"), &mut Passing(0), 3);
+    assert!(reply.is_some_and(|reply| reply.head.status == 503));
+    assert!(consult(&timed, &mut (), &request(b"GET", b"/"), &mut Passing(0), 2).is_none());
+}
+
+/// @req REQ-RT-006, REQ-WEB-013
+#[test]
+fn the_first_limit_to_be_over_replies()
+    panics_only_if { ⊤ }
+{
+    let inside = Timed::new(Timed::new(Patient, 3, Status::conflict()), 5, Status::service_unavailable());
+    let outside = Timed::new(Timed::new(Patient, 5, Status::service_unavailable()), 3, Status::conflict());
+    let same = Timed::new(Timed::new(Patient, 5, Status::conflict()), 5, Status::service_unavailable());
+    assert!(status_after(&inside, 2) == 200);
+    assert!(status_after(&inside, 3) == 409);
+    assert!(status_after(&inside, 5) == 503);
+    assert!(status_after(&outside, 3) == 409);
+    assert!(status_after(&same, 5) == 503);
 }

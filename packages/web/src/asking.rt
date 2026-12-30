@@ -17,19 +17,25 @@ use crate::router::{
     asked_path, capture_into, copy_pattern, matches, missed, owned, pattern, same, split_captures, with_bytes, End, Segment,
 };
 
+ghost { from Rattle.rill_http.types use Asks, Replies };
 ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Goes_on, Moves };
 
 /// What a handler may do, from the segments that its pattern captured, as `rill_http::Consult` has it for one that is given
 /// every request. A handler is given exactly `reads` captures, the first that its route captured. `resume` is given none: a
 /// handler keeps what it needs of them in `Waiting`, and `waits` says so.
 /// @req REQ-WEB-003, REQ-WEB-004, REQ-WEB-008, REQ-WEB-009
-pub trait Handle<J, Question, Told>: Drop {
+pub trait Handle<level l, J, Question, Told>: Drop {
     type Waiting: Drop;
 
     ghost moves: { Self → List (List ℕ) → Moves J Question Told };
     ghost waits: { Self → List (List ℕ) → Awaits Question Told Self-Waiting };
     ghost reads: { ℕ };
     ghost tells: { specs.Telling } = { specs.tells_nothing };
+
+    /// As for `Ask`: how what it keeps came about, and what became of it.
+    ghost Origin: { Type 0 } = { ⊤ };
+    ghost came_about: { Self → Origin → Self-Waiting → Type l } = { λ _ _ _. Unit {l} };
+    ghost leaves: { Self → Self-Waiting → Told → specs.Reply → Type l } = { λ _ _ _ _. Unit {l} };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Handle.reads };
@@ -39,7 +45,8 @@ pub trait Handle<J, Question, Told>: Drop {
         ensures {
             specs.Steps_on (Self-Handle.moves self.now captures.now) (Self-Handle.waits self.now captures.now) request.now []
               result journal.old journal.new
-        };
+        }
+        ensures began { (question : Question) (waiting : Self-Waiting) → result ≡ Asks question waiting → (origin : Self-Handle.Origin) × Self-Handle.came_about self.now origin waiting };
 
     fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
         requires {
@@ -51,7 +58,12 @@ pub trait Handle<J, Question, Told>: Drop {
               → Self-Handle.waits self.now captures waiting request before question
               → specs.Steps_on (Self-Handle.moves self.now captures) (Self-Handle.waits self.now captures) request
                   (before ++ [ (question, told) ]) result journal.old journal.new
-        };
+        }
+        ensures went_on {
+            (origin : Self-Handle.Origin) → Self-Handle.came_about self.now origin waiting
+              → (question : Question) (after : Self-Waiting) → result ≡ Asks question after → Self-Handle.came_about self.now origin after
+        }
+        ensures left { (reply : specs.Reply) → result ≡ Replies reply → Self-Handle.leaves self.now waiting told reply };
 
     /// Tells OpenAPI what the handler reads. By default it tells nothing. `tells` says what it adds to the
     /// description.
@@ -427,7 +439,7 @@ pub enum Turn<Question, Waiting, Output> {
 /// `poses` says which question it may ask and `outputs` what it may give, for its input and the request, after the questions
 /// that it has asked so far and what it was told. `waits` says what it keeps while a question is open.
 /// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007, REQ-WEB-008
-pub trait Ask<J, Question, Told>: Drop {
+pub trait Ask<level l, J, Question, Told>: Drop {
     type Input: Drop;
     type Output: IntoReply;
     type Waiting: Drop;
@@ -440,11 +452,19 @@ pub trait Ask<J, Question, Told>: Drop {
     };
     ghost waits: { Self → Self-Input → Awaits Question Told Self-Waiting };
 
+    /// How what it keeps came about: the call with this input began at this origin, which stays the same from question to question.
+    ghost Origin: { Type 0 } = { ⊤ };
+    ghost came_about: { Self → Self-Input → Origin → Self-Waiting → Type l } = { λ _ _ _ _. Unit {l} };
+
+    /// What became of what it kept, once it was told this and gave this output.
+    ghost leaves: { Self → Self-Waiting → Told → Self-Output → Type l } = { λ _ _ _ _. Unit {l} };
+
     fn begin(&self, journal: &mut J, input: Self::Input, request: &Request) -> Turn<Question, Self::Waiting, Self::Output>
         ensures {
             specs.Turns_on (Self-Ask.poses self.now input request.now) (Self-Ask.outputs self.now input request.now)
               (Self-Ask.waits self.now input) request.now [] result journal.old journal.new
         }
+        ensures began { (question : Question) (waiting : Self-Waiting) → result ≡ types.Poses question waiting → (origin : Self-Ask.Origin) × Self-Ask.came_about self.now input origin waiting }
         ensures ready { Self-Output-IntoReply.ready };
 
     fn resume(
@@ -460,6 +480,11 @@ pub trait Ask<J, Question, Told>: Drop {
               → specs.Turns_on (Self-Ask.poses self.now input request) (Self-Ask.outputs self.now input request)
                   (Self-Ask.waits self.now input) request (before ++ [ (question, told) ]) result journal.old journal.new
         }
+        ensures went_on {
+            (input : Self-Input) (origin : Self-Ask.Origin) → Self-Ask.came_about self.now input origin waiting
+              → (question : Question) (after : Self-Waiting) → result ≡ types.Poses question after → Self-Ask.came_about self.now input origin after
+        }
+        ensures left { (output : Self-Output) → result ≡ types.Gives output → Self-Ask.leaves self.now waiting told output }
         ensures ready { Self-Output-IntoReply.ready };
 }
 
@@ -483,6 +508,9 @@ impl<J, Question, Told, I: Extract, H: Ask<J, Question, Told, Input = I>> Handle
     ghost waits = {
         λ handler. specs.asking_waits I-Extract.taken I-Extract.extracts (H-Ask.waits handler)
     };
+    ghost Origin = { I × H-Ask.Origin };
+    ghost came_about = { λ handler (input, origin). H-Ask.came_about handler input origin };
+    ghost leaves = { λ handler waiting told. specs.asking_leaves H-Output-IntoReply.reply_of (H-Ask.leaves handler waiting told) };
 
     fn reads() -> usize {
         I::taken()
@@ -524,7 +552,7 @@ fn step<Question, Waiting, Output: IntoReply>(turn: Turn<Question, Waiting, Outp
 /// same one each time. Its replies are kept from
 /// caches, as those of `rill_web::Protected`.
 /// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
-pub trait Protected<J, Question, Told>: Drop {
+pub trait Protected<level l, J, Question, Told>: Drop {
     type Access: Access;
     type Waiting: Drop;
 
@@ -534,6 +562,11 @@ pub trait Protected<J, Question, Told>: Drop {
     ghost tells: { specs.Telling } = { specs.tells_nothing };
     ghost moves: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → Moves J Question Told };
     ghost waits: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → Awaits Question Told Self-Waiting };
+
+    /// As for `Ask`: how what it keeps came about, from the call for this principal on, and what became of it.
+    ghost Origin: { Type 0 } = { ⊤ };
+    ghost came_about: { Self → Self-Access-Principal → Origin → Self-Waiting → Type l } = { λ _ _ _ _. Unit {l} };
+    ghost leaves: { Self → Self-Waiting → Told → specs.Reply → Type l } = { λ _ _ _ _. Unit {l} };
 
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Protected.reads };
@@ -561,6 +594,7 @@ pub trait Protected<J, Question, Told>: Drop {
               (Self-Protected.waits self.now control.now who.now captures.now)
               request.now [] result journal.old journal.new
         }
+        ensures began { (question : Question) (waiting : Self-Waiting) → result ≡ Asks question waiting → (origin : Self-Protected.Origin) × Self-Protected.came_about self.now who.now origin waiting }
         ensures uncached { specs.gives_uncached result };
 
     fn resume(
@@ -587,6 +621,11 @@ pub trait Protected<J, Question, Told>: Drop {
               → specs.Steps_on (Self-Protected.moves self.now control.now who captures) (Self-Protected.waits self.now control.now who captures) request
                   (before ++ [ (question, told) ]) result journal.old journal.new
         }
+        ensures went_on {
+            (who : Self-Access-Principal) (origin : Self-Protected.Origin) → Self-Protected.came_about self.now who origin waiting
+              → (question : Question) (after : Self-Waiting) → result ≡ Asks question after → Self-Protected.came_about self.now who origin after
+        }
+        ensures left { (reply : specs.Reply) → result ≡ Replies reply → Self-Protected.leaves self.now waiting told reply }
         ensures uncached { specs.gives_uncached result };
 
     /// Tells OpenAPI what the handler reads. By default it tells nothing. `tells` says what it adds to the
@@ -643,6 +682,9 @@ impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Tol
             (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures)
             (λ who. H-Protected.waits guard.1 guard.0 who captures)
     };
+    ghost Origin = { H-Access-Principal × H-Protected.Origin };
+    ghost came_about = { λ guard (who, origin). H-Protected.came_about guard.1 who origin };
+    ghost leaves = { λ guard. H-Protected.leaves guard.1 };
 
     fn reads() -> usize {
         H::reads()
@@ -676,6 +718,10 @@ pub(crate) fn guarded<J, Question, Told, H: Protected<J, Question, Told>>(
             (λ who. H-Access-Access.permits control.now who (H-Protected.operation handler.now) captures.now)
             (λ who. H-Protected.waits handler.now control.now who captures.now))
           request.now [] result journal.old journal.new
+    }
+    ensures began {
+        (question : Question) (waiting : H-Waiting) → result ≡ Asks question waiting
+          → (who : H-Access-Principal) × (origin : H-Protected.Origin) × H-Protected.came_about handler.now who origin waiting
     }
 {
     match control.authenticate(&request.head) {
