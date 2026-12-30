@@ -25,7 +25,7 @@ Say in one sentence for each endpoint what it answers, with which status, and wh
 | Asks the database | `examples/notes`: the `async fn`s `list` and `add` with their policies `List` and `Add`, in `Asking(Async::new(..))` | `async_moves` in `table` |
 | Lets only some clients in | `examples/notice`: `Editor`, which reads the token with `Bearer::of`, `Change` in `Secured`, in a group that is `Behind` the `Editor` | `behind`, with one `SecuredEntry` for each route |
 | Lets only some clients in, and asks the database for them | `tests/letters`: `Read` in `Secured` of `rill_web::asking` | `asking_behind`, with one `SecuredEntry` for each route |
-| Changes something once, however often a client sends the request | `tests/orders_server`: `order`, with `Header<IdempotencyKey>` and rill-db's `repeat::claim` | `async_protected_moves` in `orders_once`, with `claimed` and `finished` |
+| Changes something once, however often a client sends the request | `tests/orders_server`: `order`, with `Header<IdempotencyKey>` and rill-db's `repeat::claim` | `async_protected_moves` in `orders_once`, with `claimed` and `finished`; that a repeated request gets the first one's result: `ordering`, and `keeps-order` in `lemmas/Once.antt` |
 
 For every kind, the specification comes first, then its review and a person's approval, then the code: steps 1 to 4. The names in steps 2 and 5 to 7 are those of the first six kinds, which are an `Answer` in `With`. For these:
 

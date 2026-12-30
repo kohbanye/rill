@@ -1,0 +1,261 @@
+-- @req REQ-DB-007
+-- The order handler keeps to the steps of `Repeating`, whatever the database answers, so all requests with one key make one order at most, and
+-- each number that they give is that of this order.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, eqb, false, inl, inr, length, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.orders_server.specs use
+  Next, Turns, acts, asked, asks_order, buys, claimed, finished, first_number, gives_back, gives_order, goes_on, heard, is_committed, keeps, number_in, order_next, ordering,
+  uncommitted, without_acting, first as first_claim
+from Rattle.orders_server.types use Busy, EmptyKey, Made, Order, OtherItem, Refused, Unmade
+from Rattle.rill_db.specs.Repeat use claiming_led, claiming_told, finishing_led, finishing_told, first_question
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use is_query, rollback_text
+from Rattle.rill_db.types use
+  Acts, Asks, Committed, Differs, Ended, Ends, NotStored, Repeats, RolledBack, StillRuns, Unclaimed, Unknown, Unresolved, once-Finished as Finished,
+  repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold, repeat-Outcome as Outcome, repeat-Step as Step
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.specs.Repeating use
+  Asked_after, Claims_with, Done_once, Finishes_with, Holds_after, Is_output_of, Keeps_to, MayGive, One_key, Served, Stands, acts as acting, all_heard, answer_kept, answer_repeated, claims, finishes, not_kept, owed, reason_at, gives_back as giving_back
+from Rattle.rill_server.specs.Lemmas.Repeating use done-once
+from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev Input : Type 0
+Input = Bytes × (Bytes × Order)
+
+abbrev Output : Type 0
+Output = Result Made Refused
+
+-- Each question is the next one of what is left to do after the turns before it.
+abbrev Asked_by : (next : Turns → Next) → Turns → Type 0
+Asked_by _ [] = ⊤
+Asked_by next ((question, told) ∷ more) = (next [] ≡ inl question) × Asked_by (λ rest. next ((question, told) ∷ rest)) more
+
+asked-by : (input : Input) (earlier turns : Turns) (next : Turns → Next) → ((rest : Turns) → order_next input (earlier ++ rest) ≡ next rest)
+  → Asked_after ordering asks_order gives_order input earlier turns → Asked_by next turns
+asked-by _ _ [] _ _ _ = tt
+asked-by input earlier ((question, told) ∷ more) next leads (now, later) =
+  ( sym (leads []) ∙ ap (order_next input) (append-nil earlier) ∙ now,
+    asked-by input (earlier ++ (question, told) ∷ []) more (λ rest. next ((question, told) ∷ rest))
+      (λ rest. ap (order_next input) (append_assoc earlier ((question, told) ∷ []) rest) ∙ leads ((question, told) ∷ rest)) later )
+
+-- What a claim that was told all this leads to.
+abbrev After_claim : (who item : Bytes) → Step Claiming Outcome → Next
+After_claim who item (Ends outcome) = goes_on who item outcome []
+After_claim _ _ (Asks wanted _) = inl (asked wanted)
+
+abbrev Claimed_by : (who item : Bytes) → Step Claiming Outcome → Turns → Type 0
+Claimed_by who item step turns =
+  (Claims_with step turns × (claimed step turns (goes_on who item) ≡ After_claim who item (claiming_led step (all_heard turns))))
+    ⊎ ((claim rest : Turns) × (hold : Hold) × (claim ++ rest ≡ turns) × Claims_with step claim × (claiming_led step (all_heard claim) ≡ Ends (Acts hold))
+      × Asked_by (acts who item hold) rest × (claimed step (claim ++ rest) (goes_on who item) ≡ acts who item hold rest))
+
+claimed-by : (who item : Bytes) (step : Step Claiming Outcome) (turns : Turns) → Asked_by (λ rest. claimed step rest (goes_on who item)) turns
+  → Claimed_by who item step turns
+claimed-by _ _ (Ends _) [] _ = inl (tt, refl)
+claimed-by _ _ (Asks _ _) [] _ = inl (tt, refl)
+claimed-by _ _ (Ends (Acts hold)) (turn ∷ more) by = inr ([], turn ∷ more, hold, refl, tt, refl, by, refl)
+claimed-by _ _ (Ends (Repeats _)) (_ ∷ _) (by, _) = absurd (cc by)
+claimed-by _ _ (Ends Differs) (_ ∷ _) (by, _) = absurd (cc by)
+claimed-by _ _ (Ends StillRuns) (_ ∷ _) (by, _) = absurd (cc by)
+claimed-by _ _ (Ends (Unclaimed _)) (_ ∷ _) (by, _) = absurd (cc by)
+claimed-by who item (Asks wanted claiming) ((question, told) ∷ more) (by, later) = go (claimed-by who item (claiming_told claiming (heard told)) more later)
+  where
+    same : question ≡ asked wanted
+    same = cc by
+
+    go : Claimed_by who item (claiming_told claiming (heard told)) more → Claimed_by who item (Asks wanted claiming) ((question, told) ∷ more)
+    go (inl (with, leads)) = inl ((same, with), leads)
+    go (inr (claim, rest, hold, is, with, led, asks, leads)) =
+      inr ((question, told) ∷ claim, rest, hold, ap (λ turns. (question, told) ∷ turns) is, (same, with), led, asks, leads)
+
+abbrev Told_end : (item id : Bytes) → Finished → Next
+Told_end item id end = inr (cond (is_committed end) (Ok (record { id = id; item = item })) (Err (uncommitted end)))
+
+abbrev After_finish : (item id : Bytes) → Step Finishing Finished → Next
+After_finish item id (Ends end) = Told_end item id end
+After_finish _ _ (Asks wanted _) = inl (asked wanted)
+
+finished-by : (item id : Bytes) (step : Step Finishing Finished) (turns : Turns) → Asked_by (λ rest. finished step rest (Told_end item id)) turns
+  → Finishes_with step turns × (finished step turns (Told_end item id) ≡ After_finish item id (finishing_led step (all_heard turns)))
+finished-by _ _ (Ends _) [] _ = (tt, refl)
+finished-by _ _ (Asks _ _) [] _ = (tt, refl)
+finished-by _ _ (Ends _) (_ ∷ _) (by, _) = absurd (cc by)
+finished-by item id (Asks wanted finishing) ((question, told) ∷ more) (by, later) =
+  let (with, leads) = finished-by item id (finishing_told finishing (heard told)) more later in
+  ((cc by, with), leads)
+
+-- The handler's own part, on what is left to do after the turns.
+abbrev Keeps : (input : Input) → Turns → Next → Type 0
+Keeps input turns next =
+  (stands : Stands ordering input turns) × ((output : Output) → next ≡ inr output → MayGive ordering stands output)
+    × elim (owed ordering stands) as (λ _. Type 0) [ None ↦ ⊤ | Some answer ↦ next ≡ inr (ordering.result (ordering.request input) answer) ]
+
+abbrev Gives_at_claim : Input → Step Claiming Outcome → Output → Type 0
+Gives_at_claim input step output =
+  elim step as (λ _. Type 0) [
+    Ends outcome ↦ Is_output_of ordering input (reason_at ordering outcome) (answer_repeated ordering outcome) output
+  | Asks _ _ ↦ ⊥
+  ]
+
+at-claim : (who chosen : Bytes) (order : Order) (step : Step Claiming Outcome) (output : Output) → After_claim who order.item step ≡ inr output
+  → Gives_at_claim (who, (chosen, order)) step output
+at-claim _ _ _ (Asks _ _) _ is = absurd (cc is)
+at-claim _ _ _ (Ends (Acts _)) _ is = absurd (cc is)
+at-claim _ _ order (Ends (Repeats id)) output is =
+  let given : output ≡ Ok (record { id = id; item = order.item }) = cc is in
+  (given, ap (ordering.is_result) given)
+at-claim _ _ _ (Ends Differs) output is = let given : output ≡ Err OtherItem = cc is in (given, ap (ordering.is_result) given)
+at-claim _ _ _ (Ends StillRuns) output is = let given : output ≡ Err Busy = cc is in (given, ap (ordering.is_result) given)
+at-claim _ _ _ (Ends (Unclaimed _)) output is = let given : output ≡ Err Unmade = cc is in (given, ap (ordering.is_result) given)
+
+abbrev Owed_at_claim : (who item : Bytes) → Step Claiming Outcome → Type 0
+Owed_at_claim who item step =
+  elim (elim step as (λ _. Option Bytes) [ Ends outcome ↦ answer_repeated ordering outcome | Asks _ _ ↦ None ]) as (λ _. Type 0) [
+    None ↦ ⊤
+  | Some id ↦ After_claim who item step ≡ inr (Ok (record { id = id; item = item }))
+  ]
+
+owed-at-claim : (who item : Bytes) (step : Step Claiming Outcome) → Owed_at_claim who item step
+owed-at-claim _ _ (Asks _ _) = tt
+owed-at-claim _ _ (Ends (Acts _)) = tt
+owed-at-claim _ _ (Ends (Repeats _)) = refl
+owed-at-claim _ _ (Ends Differs) = tt
+owed-at-claim _ _ (Ends StillRuns) = tt
+owed-at-claim _ _ (Ends (Unclaimed _)) = tt
+
+abbrev Gives_at_end : Input → (id : Bytes) → Step Finishing Finished → Output → Type 0
+Gives_at_end input id step output =
+  elim step as (λ _. Type 0) [
+    Ends end ↦ Is_output_of ordering input (not_kept end) (answer_kept ordering id end) output
+  | Asks _ _ ↦ ⊥
+  ]
+
+at-end : (who chosen : Bytes) (order : Order) (id : Bytes) (step : Step Finishing Finished) (output : Output) → After_finish order.item id step ≡ inr output
+  → Gives_at_end (who, (chosen, order)) id step output
+at-end _ _ _ _ (Asks _ _) _ is = absurd (cc is)
+at-end _ _ order id (Ends (Ended Committed)) output is =
+  let given : output ≡ Ok (record { id = id; item = order.item }) = cc is in
+  (given, ap (ordering.is_result) given)
+at-end _ _ _ _ (Ends (Ended (RolledBack why))) output is =
+  let given : output ≡ Err (uncommitted (Ended (RolledBack why))) = cc is in (given, ap (ordering.is_result) given)
+at-end _ _ _ _ (Ends (Ended (Unresolved why))) output is =
+  let given : output ≡ Err (uncommitted (Ended (Unresolved why))) = cc is in (given, ap (ordering.is_result) given)
+at-end _ _ _ _ (Ends (Ended (Unknown why))) output is =
+  let given : output ≡ Err (uncommitted (Ended (Unknown why))) = cc is in (given, ap (ordering.is_result) given)
+at-end _ _ _ _ (Ends (NotStored why)) output is =
+  let given : output ≡ Err (uncommitted (NotStored why)) = cc is in (given, ap (ordering.is_result) given)
+
+abbrev Owed_at_end : (item id : Bytes) → Step Finishing Finished → Type 0
+Owed_at_end item id step =
+  elim (elim step as (λ _. Option Bytes) [ Ends end ↦ answer_kept ordering id end | Asks _ _ ↦ None ]) as (λ _. Type 0) [
+    None ↦ ⊤
+  | Some kept ↦ After_finish item id step ≡ inr (Ok (record { id = kept; item = item }))
+  ]
+
+owed-at-end : (item id : Bytes) (step : Step Finishing Finished) → Owed_at_end item id step
+owed-at-end _ _ (Asks _ _) = tt
+owed-at-end _ _ (Ends (Ended Committed)) = refl
+owed-at-end _ _ (Ends (Ended (RolledBack _))) = tt
+owed-at-end _ _ (Ends (Ended (Unresolved _))) = tt
+owed-at-end _ _ (Ends (Ended (Unknown _))) = tt
+owed-at-end _ _ (Ends (NotStored _)) = tt
+
+-- What is owed, of a step that comes to the same.
+owed-so : {next after : Next} (item : Bytes) (owes : Option Bytes) → next ≡ after
+  → elim owes as (λ _. Type 0) [ None ↦ ⊤ | Some id ↦ after ≡ inr (Ok (record { id = id; item = item })) ]
+  → elim owes as (λ _. Type 0) [ None ↦ ⊤ | Some id ↦ next ≡ inr (Ok (record { id = id; item = item })) ]
+owed-so _ None _ _ = tt
+owed-so _ (Some _) same is = same ∙ is
+
+is-query : (who item : Bytes) (question : Question) → question ≡ buys who item → is_query question.statement.text ≡ true
+is-query _ _ _ same = ap (λ question. is_query question.statement.text) same
+
+abbrev After_buying : (item : Bytes) → Hold → Result Bytes Refused → Turns → Next
+After_buying item hold (Ok id) turns = keeps item hold id turns
+After_buying _ _ (Err reason) turns = gives_back reason turns
+
+mod _ (who chosen : Bytes) (order : Order) (claim : Turns) (hold : Hold)
+  (holds : Holds_after ordering (who, (chosen, order)) claim hold) where
+  abbrev Now : Input
+  Now = (who, (chosen, order))
+
+  bought : (question : Question) (told : Told) (more : Turns) (made : Result Bytes Refused) → number_in told ≡ made → question ≡ buys who order.item
+    → Asked_by (After_buying order.item hold made) more
+    → Keeps Now (claim ++ (question, told) ∷ more) (After_buying order.item hold made more)
+  bought question told more (Ok id) is same asks =
+    let (with, leads) = finished-by order.item id (first_question hold id) more asks in
+    ( finishes claim ((question, told) ∷ []) more hold id holds (is-query who order.item question same, tt)
+        (inr (told, ap (λ question. (question, told) ∷ []) same)) (told, ap (λ question. (question, told) ∷ []) same, is) with,
+      λ output gives. at-end who chosen order id (finishing_led (first_question hold id) (all_heard more)) output (sym leads ∙ gives),
+      owed-so order.item (elim (finishing_led (first_question hold id) (all_heard more)) as (λ _. Option Bytes) [ Ends end ↦ answer_kept ordering id end | Asks _ _ ↦ None ]) leads
+        (owed-at-end order.item id (finishing_led (first_question hold id) (all_heard more))) )
+  bought question told [] (Err reason) is same _ =
+    ( acting claim ((question, told) ∷ []) hold holds (is-query who order.item question same, tt) (inr (told, ap (λ question. (question, told) ∷ []) same)),
+      λ _ gives. absurd (cc gives), tt )
+  bought question told ((last, answer) ∷ []) (Err reason) is same (asks, _) =
+    let back : asked (statement rollback_text []) ≡ last = cc asks in
+    subst (λ last. Keeps Now (claim ++ (question, told) ∷ (last, answer) ∷ []) (inr (Err reason))) back
+      ( giving_back claim ((question, told) ∷ []) hold answer holds (is-query who order.item question same, tt)
+          (inr (told, ap (λ question. (question, told) ∷ []) same)),
+        λ output gives.
+          let given : output ≡ Err reason = cc gives in
+          ((told, reason, ap (λ question. (question, told) ∷ []) same, is, given), ap (ordering.is_result) given),
+        tt )
+  bought _ _ (_ ∷ _ ∷ _) (Err _) _ _ (_, (asks, _)) = absurd (cc asks)
+
+  held : (rest : Turns) → Asked_by (acts who order.item hold) rest → Keeps Now (claim ++ rest) (acts who order.item hold rest)
+  held [] _ = (acting claim [] hold holds tt (inl refl), λ _ gives. absurd (cc gives), tt)
+  held ((question, told) ∷ more) (asks, later) = go (number_in told) refl later
+    where
+      go : (made : Result Bytes Refused) → number_in told ≡ made
+        → Asked_by (λ rest. acts who order.item hold ((question, told) ∷ rest)) more
+        → Keeps Now (claim ++ (question, told) ∷ more) (acts who order.item hold ((question, told) ∷ more))
+      go made is later =
+        subst (λ (after : Turns → Next). Keeps Now (claim ++ (question, told) ∷ more) (after more)) (sym (same made is))
+          (bought question told more made is (cc asks) (subst (λ (after : Turns → Next). Asked_by after more) (same made is) later))
+        where
+          same : (made : Result Bytes Refused) → number_in told ≡ made
+            → (λ rest. acts who order.item hold ((question, told) ∷ rest)) ≡ After_buying order.item hold made
+          same (Ok _) is = λ i rest. elim (is i) [ Ok id ↦ keeps order.item hold id rest | Err reason ↦ gives_back reason rest ]
+          same (Err _) is = λ i rest. elim (is i) [ Ok id ↦ keeps order.item hold id rest | Err reason ↦ gives_back reason rest ]
+
+claimed-so : (who chosen : Bytes) (order : Order) (turns : Turns) → Claimed_by who order.item (first_claim who chosen order.item) turns
+  → Keeps (who, (chosen, order)) turns (claimed (first_claim who chosen order.item) turns (goes_on who order.item))
+claimed-so who chosen order [] (inl (with, _)) = (claims [] with, λ _ gives. absurd (cc gives), tt)
+claimed-so who chosen order (turn ∷ more) (inl (with, leads)) =
+  ( claims (turn ∷ more) with,
+    λ output gives. at-claim who chosen order (claiming_led (first_claim who chosen order.item) (all_heard (turn ∷ more))) output (sym leads ∙ gives),
+    owed-so order.item
+      (elim (claiming_led (first_claim who chosen order.item) (all_heard (turn ∷ more))) as (λ _. Option Bytes) [ Ends outcome ↦ answer_repeated ordering outcome | Asks _ _ ↦ None ]) leads
+      (owed-at-claim who order.item (claiming_led (first_claim who chosen order.item) (all_heard (turn ∷ more)))) )
+claimed-so who chosen order turns (inr (claim, rest, hold, is, with, led, asks, leads)) =
+  subst (λ turns. Keeps (who, (chosen, order)) turns (claimed (first_claim who chosen order.item) turns (goes_on who order.item))) is
+    (subst (Keeps (who, (chosen, order)) (claim ++ rest)) (sym leads) (held who chosen order claim hold (with, led) rest asks))
+
+abbrev Next_if : (is_empty : Bool) → Input → Turns → Next
+Next_if is_empty (who, (chosen, order)) turns =
+  cond is_empty (inr (Err EmptyKey)) (claimed (first_claim who chosen order.item) turns (goes_on who order.item))
+
+-- @req REQ-DB-007
+pub keeps-order : Keeps_to ordering asks_order gives_order
+keeps-order (who, (chosen, order)) turns asks =
+  go (eqb (length chosen) 0) refl turns
+    (asked-by (who, (chosen, order)) [] turns (Next_if (eqb (length chosen) 0) (who, (chosen, order))) (λ _. refl) asks)
+  where
+    go : (is_empty : Bool) → eqb (length chosen) 0 ≡ is_empty → (turns : Turns) → Asked_by (Next_if is_empty (who, (chosen, order))) turns
+      → Keeps (who, (chosen, order)) turns (Next_if is_empty (who, (chosen, order)) turns)
+    go true is [] _ =
+      (claims [] tt, λ output gives. let given : output ≡ Err EmptyKey = cc gives in ((is, given), ap (ordering.is_result) given), tt)
+    go true _ (_ ∷ _) (asks, _) = absurd (cc asks)
+    go false _ turns asks = claimed-so who chosen order turns (claimed-by who order.item (first_claim who chosen order.item) turns asks)
+
+abbrev pub Ordered : Type 0
+Ordered = Served ordering asks_order gives_order
+
+-- @req REQ-DB-007
+pub orders-once : (key : Bytes) (requests : List Ordered) (turns : One_key ordering asks_order gives_order keeps-order key None requests)
+  → Done_once ordering asks_order gives_order keeps-order key requests turns
+orders-once = done-once ordering asks_order gives_order keeps-order
