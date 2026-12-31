@@ -1,11 +1,13 @@
 -- @req REQ-DB-007
 -- What a client gets that sends its order again: two requests of one client whose `Idempotency-Key` fields are the same have one key, and all
--- orders that requests with one key tell of are told in the same bytes. Then an example of two requests, which shows that the premises can hold.
-from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, inl, inr, take, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+-- orders that requests with one key tell of are told in the same bytes. Then an example of three requests, which shows that the premises can hold: the first
+-- one runs out of time while the database commits, and the others get its order.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, inl, inr, leb, take, refl, true, ⊤, ◌||◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from Rattle.orders_server.specs use
-  Told, asked, asks_order, buys, gives_order, key_for, key_wanted, order_of, ordered_exists, ordering, orders_once, orders_path, post, reply_of, signed_in, table,
+  Told, Waits, asked, asks_in_time, asks_order, buys, gives_in_time, gives_order, is_up, key_for, key_wanted, late, order_of, ordered_exists, ordering, ordering_in_time, orders_once, orders_path, post, reply_of, signed_in, table, time_limit,
   ReadsOrder
-from Rattle.orders_server.specs.Lemmas.Once use Ordered, keeps-order, orders-once
+from Rattle.orders_server.specs.Lemmas.Once use Ordered, keeps-in-its-time, orders-once
 from Rattle.orders_server.types use Made, Order, Refused
 from Rattle.rill_codec.specs use Decodes, default_limits
 from Rattle.rill_codec.types use json-Json as Json, json-DecodeError as DecodeError
@@ -18,16 +20,20 @@ from Rattle.rill_db.types use
   Idle, Open, ReadCommitted, Table, replies-Column as Column, replies-Status as Status, repeat-Hold as Hold
 from Rattle.rill_http.specs.BodyFraming use values_named
 from Rattle.rill_http.specs.Connection use Reply, Request
-from Rattle.rill_http.specs.Dialogue use Asked_on, Awaits, Concludes, Move, Moves, Tells as Answers, asks, replies
+from Rattle.rill_http.specs.Dialogue use Asked_on, Asks_after, Awaits, Concludes, Move, Moves, Tells as Answers, asks, replies, sooner
 from Rattle.rill_server.specs.Lemmas.Repeating use same-for-all
+from Rattle.rill_server.specs.Lemmas.Repeating_in_time use asked-by-own
+from Rattle.rill_server.specs.Link use asked_within, expired_by, limit_of_question
+from Rattle.rill_server.specs.Repeating_in_time use Own_turns, is_late, sent, was_late
 from Rattle.rill_server.specs.Repeating use Among, Asked_after, One_key, Stands, Tells, Turns, claims, finishes, stands_of
-from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_server.types use TimeUp, link-Question as Question
 from Rattle.rill_spec.specs use ascii
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_web.specs use
   ReadsJson, are_challenges, argument_of, bad_request, client_error, coding_refused, guarded_moves, idempotency_key, is_given, is_partial_put, is_typed_json, is_uncached, is_uncoded,
-  kept_private, key_in, part_refused, read_or, refuses, result_exists, result_reply, single_of, status_reply, taken_count, then_reads, typed_moves, unauthorized
-from Rattle.rill_web.types use asynchronous-Stuck as Stuck
+  kept_private, is_over, key_in, timed_moves, part_refused, read_or, refuses, result_exists, result_reply, single_of, status_reply, taken_count, then_reads, typed_moves, unauthorized
+from Rattle.rill_web.specs.Timed use Asked_so, In_time, May_ask, sent_within, was_up
+from Rattle.rill_web.types use asynchronous-Stuck as Stuck, timed-Late as Late
 from std.Path use ap, subst, sym, ◌∙◌
 
 -- The key that a request was read with is the one in its field.
@@ -49,27 +55,37 @@ one-key who first again chosen chosen_again order order_again same reads reads_a
   let chosen_same : chosen ≡ chosen_again = cc both_read in
   ap (λ chosen. spelled_key (key_for who chosen)) chosen_same
 
+-- What the route gives for each output of the handler in its limit.
+abbrev pub reply_in_time : Result (Result Made Refused) (Late ℕ) → Reply
+reply_in_time (Ok output) = reply_of output
+reply_in_time (Err given) = status_reply given.status
+
 -- @req REQ-DB-007
-pub one-reply : (key : Bytes) (requests : List Ordered) (turns : One_key ordering asks_order gives_order keeps-order key None requests)
-  → (one other : Ordered) → Among ordering asks_order gives_order keeps-order one requests → Among ordering asks_order gives_order keeps-order other requests
-  → (made made_again : Made) → one.output ≡ Some (Ok made) → other.output ≡ Some (Ok made_again) → reply_of (Ok made) ≡ reply_of (Ok made_again)
+pub one-reply : (key : Bytes) (requests : List Ordered) (turns : One_key ordering_in_time asks_in_time gives_in_time keeps-in-its-time key None requests)
+  → (one other : Ordered) → Among ordering_in_time asks_in_time gives_in_time keeps-in-its-time one requests
+  → Among ordering_in_time asks_in_time gives_in_time keeps-in-its-time other requests
+  → (made made_again : Made) → one.output ≡ Some (Ok (Ok made)) → other.output ≡ Some (Ok (Ok made_again)) → reply_of (Ok made) ≡ reply_of (Ok made_again)
 one-reply key requests turns one other among among_other made made_again is is_other =
-  ap reply_of ((orders-once key requests turns).1 one other among among_other (Ok made) (Ok made_again) is is_other refl refl).1
+  ap reply_in_time ((orders-once key requests turns).1 one other among among_other (Ok (Ok made)) (Ok (Ok made_again)) is is_other refl refl).1
 
--- The handler of the only route.
-abbrev pub orders_route : List Bytes → Moves ⊤ Question Told
-orders_route = λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. orders_once who (take (taken_count 0) captures))
+mod _ {Waiting : Type 0} (keeping : Waits Waiting) where
+  abbrev pub in_its_time : (who : Bytes) → List Bytes → Moves ⊤ Question Told
+  in_its_time who captures = timed_moves is_up (asked_within time_limit) 504 (orders_once who (take (taken_count 0) captures)) (keeping who captures)
 
-pub the-only-route : table {Journal = ⊤} ≡ (record { method = post; pattern = orders_path }, orders_route) ∷ []
-the-only-route = refl
+  -- The handler of the only route.
+  abbrev pub orders_route : List Bytes → Moves ⊤ Question Told
+  orders_route = λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. in_its_time who captures)
 
-admitted : (who : Bytes) (captures : List Bytes) (request : Request) (turns : Turns) (move : Move Question) → signed_in request.head ≡ Some who
-  → orders_route captures tt request turns move tt → orders_once who (take (taken_count 0) captures) tt request turns move tt
-admitted who captures request turns move is allowed =
-  (subst (λ (found : Option Bytes). elim found as (λ _. Type 0) [
-      None ↦ (are_challenges key_wanted ≡ true) × refuses (unauthorized key_wanted) turns tt move tt
-    | Some who ↦ orders_once who (take (taken_count 0) captures) tt request turns move tt × is_uncached move
-    ]) is allowed).0
+  pub the-only-route : table {Journal = ⊤} keeping ≡ (record { method = post; pattern = orders_path }, orders_route) ∷ []
+  the-only-route = refl
+
+  admitted : (who : Bytes) (captures : List Bytes) (request : Request) (turns : Turns) (move : Move Question) → signed_in request.head ≡ Some who
+    → orders_route captures tt request turns move tt → in_its_time who captures tt request turns move tt
+  admitted who captures request turns move is allowed =
+    (subst (λ (found : Option Bytes). elim found as (λ _. Type 0) [
+        None ↦ (are_challenges key_wanted ≡ true) × refuses (unauthorized key_wanted) turns tt move tt
+      | Some who ↦ in_its_time who captures tt request turns move tt × is_uncached move
+      ]) is allowed).0
 
 decoded-once : (input : Bytes) (one other : Json) → Decodes default_limits input (Ok one) → Decodes default_limits input (Ok other) → one ≡ other
 decoded-once _ one other (_, complete) ((is, within), _) = let same : Ok one ≡ Ok other = complete other is within in cc same
@@ -136,41 +152,127 @@ asks-as-read who request turns question read reads (inl (one, reads_one, (_, may
   subst (λ read. asks_order (who, read) turns question) (read-once request one read reads_one reads) may
 asks-as-read _ _ _ _ _ _ (inr (_, (_, is, _))) = absurd (cc is)
 
-asked-as-read : {Source Waiting : Type 0} (waits : Awaits Question Told Waiting) (tells : Answers Source Question Told) (who : Bytes) (captures : List Bytes)
-  (request : Request) (read : Bytes × Order) → signed_in request.head ≡ Some who → ReadsOrder request (Ok read) → (before more : Turns) (first last : ⊤ × Source)
-  → Asked_on (orders_route captures) waits tells request before more first last → Asked_after ordering asks_order gives_order (who, read) before more
-asked-as-read _ _ _ _ _ _ _ _ _ [] _ _ _ = tt
-asked-as-read waits tells who captures request read is reads before ((question, told) ∷ more) _ last (journal, source, asks_it, _, later) =
-  ( asks-as-read who request before question read reads
-      (next-move who (take (taken_count 0) captures) request before (asks question) (admitted who captures request before (asks question) is asks_it.0)),
-    asked-as-read waits tells who captures request read is reads (before ++ (question, told) ∷ []) more (journal, source) last later )
-
--- What a signed-in client is told in the end: the output of a request as `Once` counts it, with its own key, item, questions and answers; or a 4xx
--- before anything was asked, as the request can't be read; or 500, which the contract of an `async fn` handler always allows.
-abbrev pub Comes_to : (who : Bytes) → Request → Turns → Reply → Type 0
-Comes_to who request turns reply =
-  ((served : Ordered) × (read : Bytes × Order) × (output : Result Made Refused)
-    × ReadsOrder request (Ok read) × (served.input ≡ (who, read)) × (served.turns ≡ turns) × (served.output ≡ Some output) × (reply ≡ reply_of output))
-    ⊎ (((turns ≡ []) × (client_error reply ≡ true)) ⊎ (reply ≡ status_reply 500))
-
--- @req REQ-DB-007
--- Every whole dialogue that the route allows is of this form. So what `orders-once` and `one-reply` say of requests, they say of dialogues.
-pub each-dialogue : {Source Waiting : Type 0} (waits : Awaits Question Told Waiting) (tells : Answers Source Question Told) (who : Bytes) (captures : List Bytes)
-  (request : Request) (turns : Turns) (reply : Reply) (first last : ⊤ × Source) → signed_in request.head ≡ Some who
-  → Concludes (orders_route captures) waits tells request turns reply first last → Comes_to who request turns reply
-each-dialogue waits tells who captures request turns reply first last is (journal, asked_on, replied, _) =
-  go (next-move who (take (taken_count 0) captures) request turns (replies reply) (admitted who captures request turns (replies reply) is replied))
+-- The two packages say the same of a limit, each in its own words.
+over-is-late : (told : Told) → is_up told ≡ is_late time_limit told
+over-is-late (Ok _) = refl
+over-is-late (Err failure) = by (expired_by failure)
   where
-    go : Next_move who request turns (replies reply) → Comes_to who request turns reply
-    go (inl (read, reads, (Ok output, _, (_, gives), gives_reply))) =
-      inl ( record { input = (who, read); turns = turns; output = Some output;
-              has_asked = asked-as-read waits tells who captures request read is reads [] turns first (journal, last.1) asked_on; has_given = gives },
-            read, output, reads, refl, refl, refl, gives_reply )
-    go (inl (_, _, (Err _, _, _, gives_reply))) = inr (inr gives_reply)
-    go (inr (none, (rejection, same, refuses_it))) =
-      let as_is : reply ≡ rejection = cc same in inr (inl (none, ap client_error as_is ∙ refuses_it))
+    by : (expired : Option ℕ) → is_over time_limit expired ≡ elim expired [ None ↦ false | Some passed ↦ leb time_limit passed ]
+    by None = refl
+    by (Some _) = refl
 
--- Aiko orders tea twice with one key. The first request makes order 7, and the second one is told of it.
+up-is-late : (turns : Turns) → was_up is_up turns ≡ was_late time_limit turns
+up-is-late [] = refl
+up-is-late ((_, told) ∷ more) = ap (λ now. now || was_up is_up more) (over-is-late told) ∙ ap (λ later. is_late time_limit told || later) (up-is-late more)
+
+sent-is-sent : (own : Turns) → sent_within (asked_within time_limit) own ≡ sent time_limit own
+sent-is-sent [] = refl
+sent-is-sent ((question, told) ∷ more) = ap (λ rest. (asked_within time_limit question, told) ∷ rest) (sent-is-sent more)
+
+mod _ {Waiting : Type 0} (keeping : Waits Waiting) (who : Bytes) (captures : List Bytes) (request : Request) where
+  abbrev May : Turns → Question → Type 0
+  May = May_ask {Journal = ⊤} (orders_once who (take (taken_count 0) captures)) (keeping who captures) request
+
+  abbrev Asks_next : (own : Turns) → Question → Type 0
+  Asks_next own question =
+    (asked : Question) × (question ≡ asked_within time_limit asked)
+      × Asks_after {Journal = ⊤} (orders_once who (take (taken_count 0) captures)) (keeping who captures) request own asked tt tt
+
+  may-ask : (read : Bytes × Order) → ReadsOrder request (Ok read) → (before : Turns) (question : Question) → May before question → asks_order (who, read) before question
+  may-ask read reads before question (_, _, (moved, _)) =
+    asks-as-read who request before question read reads (next-move who (take (taken_count 0) captures) request before (asks question) moved)
+
+  asked-own : (read : Bytes × Order) → ReadsOrder request (Ok read) → (before own : Turns) → Asked_so May before own
+    → Asked_after ordering asks_order gives_order (who, read) before own
+  asked-own _ _ _ [] _ = tt
+  asked-own read reads before ((question, told) ∷ more) (may, later) =
+    (may-ask read reads before question may, asked-own read reads (before ++ (question, told) ∷ []) more later)
+
+  own-turns : (read : Bytes × Order) → ReadsOrder request (Ok read) → (turns own : Turns) → was_up is_up turns ≡ false
+    → sent_within (asked_within time_limit) own ≡ turns → Asked_so May [] own → Own_turns time_limit late ordering asks_order gives_order (who, read) turns own
+  own-turns read reads turns own in_time same asked = (sym (up-is-late turns) ∙ in_time, sym (sent-is-sent own) ∙ same, asked-own read reads [] own asked)
+
+  -- A question of the route is one that the handler asks, in the limit.
+  asked-in-time : (turns : Turns) (question : Question) → in_its_time keeping who captures tt request turns (asks question) tt
+    → In_time is_up (asked_within time_limit) May turns (λ own. Asks_next own question)
+  asked-in-time turns question = by (was_up is_up turns)
+    where
+      by : {In : Type 0} (is : Bool) → cond is ((asks question ≡ replies (status_reply 504)) × (tt ≡ tt)) In → In
+      by true (never, _) = absurd (cc never)
+      by false moved = moved
+
+  asked-as-read : {Source : Type 0} {Another : Type 0} (waits : Awaits Question Told Another) (tells : Answers Source Question Told)
+    (read : Bytes × Order) → signed_in request.head ≡ Some who → ReadsOrder request (Ok read) → (before more : Turns) (first last : ⊤ × Source)
+    → Asked_on (orders_route keeping captures) waits tells request before more first last
+    → Asked_after ordering_in_time asks_in_time gives_in_time (who, read) before more
+  asked-as-read _ _ _ _ _ _ [] _ _ _ = tt
+  asked-as-read waits tells read is reads before ((question, told) ∷ more) _ last (journal, source, asks_it, _, later) =
+    let (in_time, own, same, asked, (wanted, goes, asks_own)) = asked-in-time before question (admitted keeping who captures request before (asks question) is asks_it.0) in
+    ( (own, own-turns read reads before own in_time same asked, wanted, goes, may-ask read reads own wanted (tt, tt, asks_own)),
+      asked-as-read waits tells read is reads (before ++ (question, told) ∷ []) more (journal, source) last later )
+
+  -- Once anything was asked, the request has been read.
+  read-before-asking : {Source : Type 0} {Another : Type 0} (waits : Awaits Question Told Another) (tells : Answers Source Question Told)
+    → signed_in request.head ≡ Some who → (turns : Turns) (first last : ⊤ × Source) → Asked_on (orders_route keeping captures) waits tells request [] turns first last
+    → was_up is_up turns ≡ true → (read : Bytes × Order) × ReadsOrder request (Ok read)
+  read-before-asking _ _ _ [] _ _ _ never = absurd (cc never)
+  read-before-asking _ _ is ((question, _) ∷ _) _ _ (_, _, asks_it, _, _) _ =
+    let (_, own, _, _, (wanted, _, asks_own)) = asked-in-time [] question (admitted keeping who captures request [] (asks question) is asks_it.0) in
+    go wanted (next-move who (take (taken_count 0) captures) request own (asks wanted) asks_own.0)
+    where
+      go : {own : Turns} (wanted : Question) → Next_move who request own (asks wanted) → (read : Bytes × Order) × ReadsOrder request (Ok read)
+      go _ (inl (read, reads, _)) = (read, reads)
+      go _ (inr (_, (_, never, _))) = absurd (cc never)
+
+  -- What a signed-in client is told in the end: the output of a request as `Once` counts it, with its own key, item, questions and answers, also if that is that
+  -- its time is up; or a 4xx before anything was asked, as the request can't be read; or 500, which the contract of an `async fn` handler always allows.
+  abbrev pub Comes_to : Turns → Reply → Type 0
+  Comes_to turns reply =
+    ((served : Ordered) × (read : Bytes × Order) × (output : Result (Result Made Refused) (Late ℕ))
+      × ReadsOrder request (Ok read) × (served.input ≡ (who, read)) × (served.turns ≡ turns) × (served.output ≡ Some output) × (reply ≡ reply_in_time output))
+      ⊎ (((turns ≡ []) × (client_error reply ≡ true)) ⊎ (reply ≡ status_reply 500))
+
+  -- What the route may reply after these turns, by whether the time was up.
+  abbrev Replies_at : Turns → Reply → (up : Bool) → Type 0
+  Replies_at turns reply up =
+    cond up ((◌≡◌ {A = Move Question} (replies reply) (replies (status_reply 504))) × (tt ≡ tt))
+      (In_time is_up (asked_within time_limit) May turns (λ own. orders_once {Journal = ⊤} who (take (taken_count 0) captures) tt request own (replies reply) tt))
+
+  -- @req REQ-DB-007, REQ-RT-006
+  -- Every whole dialogue that the route allows is of this form. So what `orders-once` and `one-reply` say of requests, they say of dialogues.
+  pub each-dialogue : {Source : Type 0} {Another : Type 0} (waits : Awaits Question Told Another) (tells : Answers Source Question Told) (turns : Turns) (reply : Reply)
+    (first last : ⊤ × Source) → signed_in request.head ≡ Some who → Concludes (orders_route keeping captures) waits tells request turns reply first last
+    → Comes_to turns reply
+  each-dialogue {Source} waits tells turns reply first last is (journal, asked_on, replied, _) =
+    by (was_up is_up turns) refl (admitted keeping who captures request turns (replies reply) is replied)
+    where
+      asked_by : (read : Bytes × Order) → ReadsOrder request (Ok read) → Asked_after ordering_in_time asks_in_time gives_in_time (who, read) [] turns
+      asked_by read reads = asked-as-read waits tells read is reads [] turns first (journal, last.1) asked_on
+
+      none-sent : (own : Turns) → own ≡ [] → sent_within (asked_within time_limit) own ≡ turns → turns ≡ []
+      none-sent own none same = sym same ∙ ap (sent_within (asked_within time_limit)) none
+
+      go : (own : Turns) → was_up is_up turns ≡ false → sent_within (asked_within time_limit) own ≡ turns → Asked_so May [] own
+        → Next_move who request own (replies reply) → Comes_to turns reply
+      go own in_time same asked (inl (read, reads, (Ok output, _, (_, gives), gives_reply))) =
+        inl ( record { input = (who, read); turns = turns; output = Some (Ok output); has_asked = asked_by read reads;
+                has_given = (own, own-turns read reads turns own in_time same asked, gives) },
+              read, Ok output, reads, refl, refl, refl, gives_reply )
+      go _ _ _ _ (inl (_, _, (Err _, _, _, gives_reply))) = inr (inr gives_reply)
+      go own _ same _ (inr (none, (rejection, as_is, refuses_it))) =
+        let is_rejection : reply ≡ rejection = cc as_is in inr (inl (none-sent own none same, ap client_error is_rejection ∙ refuses_it))
+
+      by : (up : Bool) → was_up is_up turns ≡ up
+        → Replies_at turns reply up → Comes_to turns reply
+      by true is_so (gives_reply, _) =
+        let (read, reads) = read-before-asking waits tells is turns first (journal, last.1) asked_on is_so in
+        inl ( record { input = (who, read); turns = turns; output = Some (Err late); has_asked = asked_by read reads; has_given = (sym (up-is-late turns) ∙ is_so, refl) },
+              read, Err late, reads, refl, refl, refl, cc gives_reply )
+      by false _ (in_time, own, same, asked, replied) =
+        go own in_time same asked (next-move who (take (taken_count 0) captures) request own (replies reply) replied)
+
+-- Aiko orders tea three times with one key. The first request makes order 7, but the time is up before the database has said that it is committed, and Aiko gets
+-- a 504. The others are told of the order.
 abbrev pub tea : Order
 tea = record { item = ascii "tea" }
 
@@ -204,8 +306,8 @@ bought = told_rows (record { name = ascii "id"; type_id = 25 } ∷ []) ((Some (a
 abbrev pub kept : Told
 kept = told_rows row_columns ((Some (hex (ascii "tea")) ∷ Some (hex (ascii "7")) ∷ []) ∷ []) (ascii "UPDATE 1") Open
 
-abbrev pub committed : Told
-committed = told_rows [] [] commit_text Idle
+abbrev pub not_told : Told
+not_told = Err (TimeUp 5 true)
 
 abbrev pub held : Told
 held = told_rows turn_column [] held_tag Open
@@ -228,7 +330,7 @@ abbrev pub own_first : Turns
 own_first = (buys (ascii "Aiko") (ascii "tea"), bought) ∷ []
 
 abbrev pub last_first : Turns
-last_first = (asked (statement keep_text (keep_arguments hold_once (ascii "7"))), kept) ∷ (asked (statement commit_text []), committed) ∷ []
+last_first = (asked (statement keep_text (keep_arguments hold_once (ascii "7"))), kept) ∷ (asked (statement commit_text []), not_told) ∷ []
 
 abbrev pub turns_first : Turns
 turns_first = asks_for taken ++ own_first ++ last_first
@@ -241,42 +343,68 @@ order_seven = record { id = ascii "7"; item = ascii "tea" }
 
 abbrev pub first_request : Ordered
 first_request = record {
-  input = (ascii "Aiko", (chosen_once, tea)); turns = turns_first; output = Some (Ok order_seven);
-  has_asked = (refl, (refl, (refl, (refl, (refl, (refl, tt)))))); has_given = refl }
+  input = (ascii "Aiko", (chosen_once, tea)); turns = sent time_limit turns_first; output = Some (Err late);
+  has_asked = asked-by-own time_limit late ordering asks_order gives_order (ascii "Aiko", (chosen_once, tea)) turns_first (refl, (refl, (refl, (refl, (refl, (refl, tt)))))) refl;
+  has_given = (refl, refl) }
 
-abbrev pub second_request : Ordered
-second_request = record {
-  input = (ascii "Aiko", (chosen_once, tea)); turns = claims_again; output = Some (Ok order_seven);
-  has_asked = (refl, (refl, (refl, (refl, (refl, tt))))); has_given = refl }
+abbrev pub later_request : Ordered
+later_request = record {
+  input = (ascii "Aiko", (chosen_once, tea)); turns = sent time_limit claims_again; output = Some (Ok (Ok order_seven));
+  has_asked = asked-by-own time_limit late ordering asks_order gives_order (ascii "Aiko", (chosen_once, tea)) claims_again (refl, (refl, (refl, (refl, (refl, tt))))) refl;
+  has_given = (claims_again, (refl, refl, (refl, (refl, (refl, (refl, (refl, tt)))))), refl) }
 
 abbrev pub row_once : Option (Bytes × Option Bytes)
 row_once = Some (ascii "tea", Some (ascii "7"))
 
-abbrev stands_first : Stands ordering first_request.input turns_first
+abbrev stands_first : Stands ordering_in_time first_request.input (sent time_limit turns_first)
 stands_first =
-  finishes (asks_for taken) own_first last_first hold_once (ascii "7") ((refl, (refl, (refl, tt))), refl) (refl, tt) (inr (bought, refl)) (bought, refl, refl) (refl, (refl, tt))
+  finishes (sent time_limit (asks_for taken)) (sent time_limit own_first) (sent time_limit last_first) hold_once (ascii "7")
+    (((refl, refl), ((refl, refl), ((refl, refl), tt))), refl) (refl, tt) (own_first, refl, inr (bought, refl)) (own_first, refl, (bought, refl, refl))
+    ((refl, refl), ((refl, refl), tt))
 
-abbrev stands_second : Stands ordering second_request.input claims_again
-stands_second = claims claims_again (refl, (refl, (refl, (refl, (refl, tt)))))
+abbrev stands_later : Stands ordering_in_time later_request.input (sent time_limit claims_again)
+stands_later = claims (sent time_limit claims_again) ((refl, refl), ((refl, refl), ((refl, refl), ((refl, refl), ((refl, refl), tt)))))
 
-tells_first : Tells ordering stands_first None row_once
-tells_first = ((tt, (tt, ((λ is. absurd (cc is)), tt))), (refl, (tt, (refl, refl))))
+tells_first : Tells ordering_in_time stands_first None row_once
+tells_first = ((tt, (tt, ((λ is. absurd (cc is)), tt))), (refl, (tt, inr (refl, refl))))
 
-tells_second : Tells ordering stands_second row_once row_once
-tells_second = ((tt, (tt, ((λ is. absurd (cc is)), ((refl, refl), (tt, tt))))), refl)
+tells_later : Tells ordering_in_time stands_later row_once row_once
+tells_later = ((tt, (tt, ((λ is. absurd (cc is)), ((refl, refl), (tt, tt))))), refl)
 
--- @req REQ-DB-007
--- PostgreSQL can tell two requests just that, one after the other.
-pub two-requests : One_key ordering asks_order gives_order keeps-order key_once None (first_request ∷ second_request ∷ [])
-two-requests =
+told_later : Tells ordering_in_time (stands_of ordering_in_time asks_in_time gives_in_time keeps-in-its-time later_request) row_once row_once
+told_later =
+  same-for-all ordering_in_time later_request.input (sent time_limit claims_again) stands_later
+    (stands_of ordering_in_time asks_in_time gives_in_time keeps-in-its-time later_request) row_once row_once tells_later
+
+-- @req REQ-DB-007, REQ-RT-006
+-- PostgreSQL can tell three requests just that, one after the other.
+pub three-requests : One_key ordering_in_time asks_in_time gives_in_time keeps-in-its-time key_once None (first_request ∷ later_request ∷ later_request ∷ [])
+three-requests =
   ( refl,
     ( row_once,
-      same-for-all ordering first_request.input turns_first stands_first (stands_of ordering asks_order gives_order keeps-order first_request) None row_once tells_first,
-      ( refl,
-        ( row_once,
-          same-for-all ordering second_request.input claims_again stands_second (stands_of ordering asks_order gives_order keeps-order second_request) row_once row_once
-            tells_second,
-          tt ) ) ) )
+      same-for-all ordering_in_time first_request.input (sent time_limit turns_first) stands_first
+        (stands_of ordering_in_time asks_in_time gives_in_time keeps-in-its-time first_request) None row_once tells_first,
+      (refl, (row_once, told_later, (refl, (row_once, told_later, tt)))) ) )
 
-pub both-get-it : first_request.output ≡ second_request.output
-both-get-it = refl
+mod _ {Waiting : Type 0} (keeping : Waits Waiting) (captures : List Bytes) (request : Request) (is_aiko : signed_in request.head ≡ Some (ascii "Aiko")) where
+  -- @req REQ-DB-007
+  -- A 503 is what a client gets whose order was refused. When the time is up during the `COMMIT`, that would be a promise that nobody can give.
+  pub refuses-a-503-out-of-time : orders_route keeping captures tt request (sent time_limit turns_first) (replies (status_reply 503)) tt → ⊥
+  refuses-a-503-out-of-time allowed =
+    let (is_504, _) = admitted keeping (ascii "Aiko") captures request (sent time_limit turns_first) (replies (status_reply 503)) is_aiko allowed in
+    absurd (cc is_504)
+
+  -- @req REQ-RT-006
+  refuses-later : (own : Question) → 50 ≡ (asked_within time_limit own).seconds → ⊥
+  refuses-later own same = by (limit_of_question own) same
+    where
+      by : (limit : Option ℕ) → 50 ≡ sooner time_limit limit → ⊥
+      by None never = absurd (omega never)
+      by (Some _) never = absurd (omega never)
+
+  -- @req REQ-RT-006
+  pub refuses-to-ask-for-longer : (question : Question) → question.seconds ≡ 50 → orders_route keeping captures tt request [] (asks question) tt → ⊥
+  refuses-to-ask-for-longer question is_long allowed =
+    let (_, _, _, _, (own, goes, _)) = asked-in-time keeping (ascii "Aiko") captures request [] question
+      (admitted keeping (ascii "Aiko") captures request [] (asks question) is_aiko allowed) in
+    refuses-later own (sym is_long ∙ ap (λ (question : Question). question.seconds) goes)

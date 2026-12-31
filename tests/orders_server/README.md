@@ -14,7 +14,9 @@ The `type` is the address of one of the sections below. Go by it, not by the `ti
 
 **Some refusals have no body.** They come before the handler runs, so only their status says what is wrong: 400 for an `Idempotency-Key` that is missing, given twice or malformed and for a body that is no JSON, 401 unless there is one `Authorization`, with `Bearer` in any case, one space or more and the key of a client, 413 for a body that is too large, 415 without exactly one `Content-Type` that is `application/json` or with any `Content-Encoding`, even `identity`, and 422 for JSON that is no order. The router's 404 and 405 and what the server refuses by itself have none either. So a client has to be ready for a refusal without a `type`.
 
-**A 500 is different.** It has no body either, but it can come at any time, also after the order was made. Do what [Unknown outcome](#unknown-outcome) says.
+**A 504 and a 500 are different.** They have no body either, but the order may have been made. A 504 says that the time of the request was up, 5 seconds after its first question to the database, and it can come while the database keeps the order. A 500 can come at any time. After both, do what [Unknown outcome](#unknown-outcome) says: send the same request again with the same `Idempotency-Key`, and you get the order if it was made, or it is made now, but never twice. While the database is still at work on the first request, you get [Busy](#busy).
+
+Only an order that was made is kept with its key. A refusal, a 500 or a 504 isn't, so the same request can succeed later. Some services differ: [Stripe](https://docs.stripe.com/api/idempotent_requests), for example, keeps the first reply in its API v1 and gives it again, also if that is a 500.
 
 ## Empty key
 

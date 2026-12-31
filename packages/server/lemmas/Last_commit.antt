@@ -1,0 +1,130 @@
+-- @req REQ-DB-007
+-- What is assumed of PostgreSQL after a `COMMIT` that was never sent, that nothing is committed (`TellsEnd` in `Once` of rill-db), holds for good only if
+-- nothing sends one later on the same connection. A handler that is told `TimeUp` with `was_asked = false` could: its transaction is still open. But one that keeps to the steps
+-- of `Repeating` never asks anything after its `COMMIT`, so it is the last word on the transaction, and the server closes a connection whose
+-- transaction is still open when the request ends.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use [], Bool, Err, None, Option, Some, false, refl, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.rill_db.specs.Hex use bytea
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Once use find_text
+from Rattle.rill_db.specs.Repeat use attempt, claiming_at, claiming_told, entered, first_question, left_with, take_text, told_at, tried, unbegun
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use Told as Heard, begin_text, commit_text
+from Rattle.rill_db.types use
+  Acts, Asks, Beginning, Busy, Ends, Entered, Free, Leaving, Looking, NotEntered, Present, ReadCommitted, RepeatableRead, Serializable, StillRuns, Taking, Trying, Unclaimed,
+  Untried, once-Failure as Failure, repeat-Claiming as Claiming, repeat-Entry as Entry, repeat-Hold as Hold, repeat-Outcome as Outcome, repeat-Place as Place, repeat-Step as Step,
+  repeat-Trial as Trial, transaction-Isolation as Isolation
+from Rattle.rill_server.specs.Lemmas.Repeating use left-by-finish, no-commit
+from Rattle.rill_server.specs.Link use Told
+from Rattle.rill_server.specs.Repeating use Acts_with, Claims_with, Finishes_with, Stands, Turns, Walk, acts, claims, finishes, first, gives_back, heard
+from Rattle.rill_server.types use TimeUp, link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub commits : Question → Bool
+commits question = is_text commit_text question.statement.text
+
+-- Nothing is asked after a `COMMIT`.
+abbrev pub Commits_last : Turns → Type 0
+Commits_last [] = ⊤
+Commits_last (_ ∷ []) = ⊤
+Commits_last ((question, _) ∷ next ∷ more) = (commits question ≡ false) × Commits_last (next ∷ more)
+
+abbrev Commits_never : Turns → Type 0
+Commits_never [] = ⊤
+Commits_never ((question, _) ∷ more) = (commits question ≡ false) × Commits_never more
+
+never-is-last : (turns : Turns) → Commits_never turns → Commits_last turns
+never-is-last [] _ = tt
+never-is-last (_ ∷ []) _ = tt
+never-is-last (_ ∷ next ∷ more) (here, later) = (here, never-is-last (next ∷ more) later)
+
+never-then-last : (earlier later : Turns) → Commits_never earlier → Commits_last later → Commits_last (earlier ++ later)
+never-then-last [] _ _ last = last
+never-then-last (_ ∷ []) [] _ _ = tt
+never-then-last (_ ∷ []) (_ ∷ _) (here, _) last = (here, last)
+never-then-last (_ ∷ next ∷ more) later (here, never) last = (here, never-then-last (next ∷ more) later never last)
+
+abbrev Asks_no_commit : Step Claiming Outcome → Type 0
+Asks_no_commit (Asks wanted _) = is_text commit_text wanted.text ≡ false
+Asks_no_commit (Ends _) = ⊤
+
+mod _ (key request : Bytes) where
+  begun-so : (it : Option Failure)
+    → Asks_no_commit (elim it [ None ↦ Asks (attempt key) (claiming_at key request Trying) | Some failure ↦ Ends (Unclaimed failure) ])
+  begun-so None = refl
+  begun-so (Some _) = tt
+
+  tried-so : (it : Trial) → Asks_no_commit (elim it [
+      Free ↦ Asks (statement take_text (Some key ∷ Some (bytea request) ∷ [])) (claiming_at key request Taking)
+    | Busy ↦ left_with key request StillRuns
+    | Untried failure ↦ left_with key request (Unclaimed failure)
+    ])
+  tried-so Free = refl
+  tried-so Busy = refl
+  tried-so (Untried _) = refl
+
+  entered-so : (it : Entry) → Asks_no_commit (elim it [
+      Entered turn ↦ Ends (Acts (record { key = key; request = request; turn = turn }))
+    | Present ↦ Asks (statement find_text (Some key ∷ [])) (claiming_at key request Looking)
+    | NotEntered failure ↦ left_with key request (Unclaimed failure)
+    ])
+  entered-so (Entered _) = tt
+  entered-so Present = refl
+  entered-so (NotEntered _) = refl
+
+  told-so : (place : Place) (told : Heard) → Asks_no_commit (told_at key request place told)
+  told-so Beginning told = begun-so (unbegun told)
+  told-so Trying told = tried-so (tried told)
+  told-so Taking told = entered-so (entered told)
+  told-so Looking _ = refl
+  told-so (Leaving _) _ = tt
+
+claims-never : (step : Step Claiming Outcome) (turns : Turns) → Asks_no_commit step → Claims_with step turns → Commits_never turns
+claims-never _ [] _ _ = tt
+claims-never (Asks _ claiming) ((_, told) ∷ more) none ((same, _), with) =
+  ( ap (λ wanted. is_text commit_text wanted.text) same ∙ none,
+    claims-never (claiming_told claiming (heard told)) more (told-so claiming.key claiming.request claiming.place (heard told)) with )
+claims-never (Ends _) (_ ∷ _) _ never = absurd never
+
+begins-so : (isolation : Isolation) → is_text commit_text (begin_text isolation) ≡ false
+begins-so ReadCommitted = refl
+begins-so RepeatableRead = refl
+begins-so Serializable = refl
+
+mod _ {Input Output : Type 0} (walk : Walk Input Output) where
+  acts-never : (own : Turns) → Acts_with own → Commits_never own
+  acts-never [] _ = tt
+  acts-never ((question, _) ∷ more) (queries, later) = (no-commit walk question.statement.text queries, acts-never more later)
+
+  finishes-last : (hold : Hold) (answer : Bytes) (last : Turns) → Finishes_with (first_question hold answer) last → Commits_last last
+  finishes-last _ _ [] _ = tt
+  finishes-last _ _ (_ ∷ []) _ = tt
+  finishes-last hold answer ((keep, stored) ∷ turn ∷ rest) follows =
+    let (none, _) = left-by-finish walk hold answer keep stored rest turn None follows in
+    subst (λ rest. Commits_last ((keep, stored) ∷ turn ∷ rest)) (sym none) (ap (λ wanted. is_text commit_text wanted.text) follows.0.0, tt)
+
+  -- @req REQ-DB-007
+  pub commits-last : {input : Input} {turns : Turns} → Stands walk input turns → Commits_last turns
+  commits-last {input} (claims turns with) = never-is-last turns (claims-never (first walk input) turns (begins-so walk.isolation) with)
+  commits-last {input} (acts claimed own _ (with, _) only _) =
+    never-then-last claimed own (claims-never (first walk input) claimed (begins-so walk.isolation) with) (never-is-last own (acts-never own only))
+  commits-last {input} (gives_back claimed own _ question told (with, _) only _ _) =
+    never-then-last claimed (own ++ (question, told) ∷ []) (claims-never (first walk input) claimed (begins-so walk.isolation) with)
+      (never-then-last own ((question, told) ∷ []) (acts-never own only) tt)
+  commits-last {input} (finishes claimed own last hold answer (with, _) only _ _ follows) =
+    never-then-last claimed (own ++ last) (claims-never (first walk input) claimed (begins-so walk.isolation) with)
+      (never-then-last own last (acts-never own only) (finishes-last hold answer last follows))
+
+  -- @req REQ-DB-007, REQ-RT-006
+  -- The time was up before `COMMIT` was sent, the connection still works, and the handler asks it again. No handler that keeps to the steps does, so
+  -- the premise is never applied to such a run, in which the row could be committed after all.
+  pub no-second-commit : {input : Input} (claimed : Turns) (one again : Question) (seconds : ℕ) (told : Told) → commits one ≡ true
+    → Stands walk input (claimed ++ (one, Err (TimeUp seconds false)) ∷ (again, told) ∷ []) → ⊥
+  no-second-commit claimed one again seconds told is stands = go claimed (commits-last stands)
+    where
+      go : (before : Turns) → Commits_last (before ++ (one, Err (TimeUp seconds false)) ∷ (again, told) ∷ []) → ⊥
+      go [] (never, _) = absurd (cc (is, never))
+      go (_ ∷ []) (_, (never, _)) = absurd (cc (is, never))
+      go (_ ∷ next ∷ more) (_, later) = go (next ∷ more) later

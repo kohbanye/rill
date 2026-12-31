@@ -229,7 +229,7 @@ A handler that opens its reply and gives the content [in pieces](#10-a-reply-in-
 | `key`, `request` | what the key is, and what is asked for with it | client and `Idempotency-Key`; the item |
 | `asks` | what the handler may ask by itself in the transaction, also if it gives up | nothing, or one `INSERT` of this order |
 | `does` | what it has done when it keeps an answer | that `INSERT`, which gave the number that is kept |
-| `refuses` | which refusal it gives for which reason that there is no result | 400 for an empty key, 409 while another request is at work, 422 for another item or for one that can't be stored, 503 if no order was made, and another 503 if nobody knows |
+| `refuses` | which refusal it gives for which reason that there is no result, `out_of_time` too if it sets `seconds` on its questions | 400 for an empty key, 409 while another request is at work, 422 for another item or for one that can't be stored, 503 if no order was made, and another 503 if nobody knows |
 | `result` | the output for a kept answer | the order with that number |
 
 **What you prove** is `Keeps_to`: whatever the database answers, your handler asks and gives only what the `Walk` allows.
@@ -237,6 +237,13 @@ A handler that opens its reply and gives the content [in pieces](#10-a-reply-in-
 **What you get** is `Done_once`, for all requests with one key: at most one of them has acted so that it is committed, all results are equal and went to requests that ask for the same, and each is the result of the one that acted.
 
 The theorem says only as much as your `Walk`. A `does`, `asks` or `refuses` that allows everything also allows a handler that does something else, or always gives up.
+
+**With a time limit,** put the handler into a [`Timed`](#9-a-time-limit), as `tests/orders_server` does. You prove `Keeps_to` of the handler alone, and that it asks one question at a time (`Asks_one`), which is one line for an `async fn`. `Keeps_in_time` in `Repeating_in_time` then gives `Keeps_to`, and so `Done_once`, for the handler in its limit.
+
+- **What a client can know:** if its time was up, not whether the work was done. The `COMMIT` may have been sent, and the database may still carry it out. So choose a status for `Timed` that says so, such as `Status::gateway_timeout()`, and that none of your refusals has which say that nothing was done. Tell clients to send the same request again with the same key. They get the kept answer, or the work is done then, but never twice. While the database is still at work on the first request, they get what you give for `StillRuns`.
+- **If a question has `seconds` of its own,** pass `AskFailure::TimeUp` on to `tell` as `QueryFailure::Lost` if `was_asked` is true, and as `QueryFailure::Over` if it is false, as `heard` says. After `Over`, `finish` ends with `Unknown(Over)`: the `COMMIT` was not sent, and nothing is kept, as long as you don't send another.
+
+**Only what was committed is kept.** The reply to a request that kept nothing isn't, where some services give a first 500 again. But a client can't tell from a 500 whether something was kept, since one can come after the `COMMIT` too. So after a 500, as after a 504, it should send the same request again with the same key, and not with a new one: it gets the kept answer, or the work is done then.
 
 **Old keys** are yours to delete, since Rill doesn't know how long your clients send again. Delete a row of `rill_once` only once no client will repeat its request, and tell clients how long that is. A request that comes after the deletion is a new one: it acts again.
 

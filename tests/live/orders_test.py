@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of `orders_server`, which does once what a request with an `Idempotency-Key` asks for. Build //tests/orders_server first.
 
-@req REQ-DB-001, REQ-DB-007, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021, REQ-WEB-030
+@req REQ-DB-001, REQ-DB-007, REQ-RT-006, REQ-WEB-007, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-014, REQ-WEB-021, REQ-WEB-030
 """
 
 import contextlib
@@ -32,6 +32,7 @@ def problem(status, section, title):
 UNREADABLE = Response(400, False, b"")
 UNKNOWN = Response(401, False, b"")
 NO_ORDER = Response(422, False, b"")
+LATE = Response(504, False, b"")
 EMPTY_KEY = problem(400, "empty-key", "The Idempotency-Key is empty")
 RUNS = problem(409, "busy", "Another request is at work")
 OTHER_ITEM = problem(422, "other-item", "The Idempotency-Key was used for another item")
@@ -231,6 +232,38 @@ class OrdersTest(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline)
                     answer = connection.ask(order("tea", b'"k1"'))
                 self.assert_kept((self.assert_made(answer, "tea"), "Aiko", "tea"))
+
+    def wait_for_transactions(self):
+        deadline = time.monotonic() + PATIENCE
+        while self.database.ask("SELECT count(*) FROM pg_stat_activity WHERE usename = 'orders' AND state <> 'idle'") != "0":
+            self.assertLess(time.monotonic(), deadline)
+
+    def test_makes_an_order_once_though_its_time_is_up_during_the_commit(self):
+        """A deferred trigger holds the `COMMIT` up until the client has its 504. PostgreSQL commits it all the same, and the client gets the order that is there."""
+        self.database.ask(
+            "CREATE OR REPLACE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(7); RETURN NULL; END $$",
+            "CREATE CONSTRAINT TRIGGER lingers AFTER INSERT ON purchase DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()",
+        )
+        with self.serving() as server, server.connect() as connection:
+            with self.database.holding("SELECT pg_advisory_xact_lock(7)"):
+                self.assertEqual(connection.ask(order("tea", b'"k1"')), LATE)
+                self.assertEqual(self.database.ask("SELECT query FROM pg_stat_activity WHERE usename = 'orders' AND wait_event_type = 'Lock'"), "COMMIT")
+                self.assertEqual(connection.ask(order("tea", b'"k1"')), RUNS)
+            self.wait_for_transactions()
+            self.assertEqual(self.database.ask("SELECT count(*) FROM purchase"), "1")
+            number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+        self.assert_kept((number, "Aiko", "tea"))
+
+    def test_makes_no_order_if_its_time_is_up_before_the_commit(self):
+        """The request that is sent again makes the order, since nothing is kept of the first one."""
+        with self.serving() as server, server.connect() as connection:
+            with self.database.holding("LOCK TABLE purchase"):
+                self.assertEqual(connection.ask(order("tea", b'"k1"')), LATE)
+                self.assertEqual(connection.ask(order("tea", b'"k1"')), RUNS)
+            self.wait_for_transactions()
+            self.assertEqual(self.database.ask("SELECT (SELECT count(*) FROM purchase) + (SELECT count(*) FROM rill_once)"), "0")
+            number = self.assert_made(connection.ask(order("tea", b'"k1"')), "tea")
+        self.assert_kept((number, "Aiko", "tea"))
 
     def test_makes_the_order_that_runs_when_its_client_ends_its_input(self):
         """@req REQ-HTTP-010
