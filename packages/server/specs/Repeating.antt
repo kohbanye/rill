@@ -10,10 +10,10 @@ from Rattle.rill_db.specs.Repeat use
 from Rattle.rill_db.specs.Tables use statement
 from Rattle.rill_db.specs.Transaction use Told as Heard, begin_text, is_query, rollback_text
 from Rattle.rill_db.types use
-  Acts, Asks, Differs, Ends, Over, Repeats, StillRuns, Unclaimed, once-Finished as Finished, repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold,
+  Acts, Asks, Differs, Ends, Lost, Over, Repeats, StillRuns, TimedOut, Unclaimed, once-Finished as Finished, repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold,
   repeat-Key as Key, repeat-Outcome as Outcome, repeat-Step as Step, table-Statement as Statement, transaction-Isolation as Isolation
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.types use Failed, link-Question as Question
+from Rattle.rill_server.types use Failed, TimeUp, link-Question as Question
 from Rattle.rill_spec.specs.Bytes use Bytes
 
 -- The questions of a request with their answers, the first one first.
@@ -24,23 +24,42 @@ Turns = List (Question × Told)
 abbrev pub asked : Statement → Question
 asked wanted = record { statement = wanted; limit = 0; seconds = 0 }
 
--- What `claim` is told of a question that the server could not ask.
+-- The question of a step, whatever its time limit is, which a `Timed` sets or the handler itself. The limit is left out on purpose. If the time is
+-- up, that is one more way to lose an answer, and what follows of the requests holds with it.
+abbrev pub Asks_for : Question → Statement → Type 0
+Asks_for question wanted = (question.statement ≡ wanted) × (question.limit ≡ 0)
+
+-- What `claim` and `finish` are told. An answer that wasn't there in time is a lost one if the question may have been sent, so nobody knows what
+-- the database did. `Over` says that nothing of the question was sent.
 abbrev pub heard : Told → Heard
 heard (Ok answer) = Ok answer
 heard (Err (Failed reason)) = Err reason
+heard (Err (TimeUp _ true)) = Err (Lost TimedOut)
 heard (Err _) = Err Over
 
 abbrev pub all_heard : Turns → List Heard
 all_heard [] = []
 all_heard ((_, told) ∷ more) = heard told ∷ all_heard more
 
+abbrev pub is_time_up : Told → Bool
+is_time_up (Err (TimeUp _ _)) = true
+is_time_up _ = false
+
+-- The last thing told is that the time is up.
+abbrev pub ends_out_of_time : Turns → Bool
+ends_out_of_time [] = false
+ends_out_of_time ((_, told) ∷ []) = is_time_up told
+ends_out_of_time (_ ∷ next ∷ more) = ends_out_of_time (next ∷ more)
+
 -- Why there is no result: nothing was asked, the claim ended without the key, the handler gave up after these questions of its own, or it could
--- not finish, so that nothing is kept or nobody knows.
+-- not finish, so that nothing is kept or nobody knows. Or the time was up, at any question. Then the client can't tell whether the work was kept. If
+-- it repeats the request with the same key, that is one more request of `Done_once`.
 pub data Reason : Type 0 where
   unasked : Reason
   not_claimed : Outcome → Reason
   gave_up : (own : Turns) → Reason
   not_kept : Finished → Reason
+  out_of_time : Reason
 
 -- What an application says of its handler: the key and what is asked for, as each input has them, and its results. `result` is what is given to
 -- the first request when it has acted, and to each later one that is told the first one's answer, so it depends on nothing else. `is_result`
@@ -60,12 +79,12 @@ pub record Walk (Input Output : Type 0) : Type 1 where
 
 abbrev pub Claims_with : Step Claiming Outcome → Turns → Type 0
 Claims_with _ [] = ⊤
-Claims_with (Asks wanted claiming) ((question, told) ∷ more) = (question ≡ asked wanted) × Claims_with (claiming_told claiming (heard told)) more
+Claims_with (Asks wanted claiming) ((question, told) ∷ more) = Asks_for question wanted × Claims_with (claiming_told claiming (heard told)) more
 Claims_with (Ends _) (_ ∷ _) = ⊥
 
 abbrev pub Finishes_with : Step Finishing Finished → Turns → Type 0
 Finishes_with _ [] = ⊤
-Finishes_with (Asks wanted finishing) ((question, told) ∷ more) = (question ≡ asked wanted) × Finishes_with (finishing_told finishing (heard told)) more
+Finishes_with (Asks wanted finishing) ((question, told) ∷ more) = Asks_for question wanted × Finishes_with (finishing_told finishing (heard told)) more
 Finishes_with (Ends _) (_ ∷ _) = ⊥
 
 -- What the request itself does. SELECT, INSERT, UPDATE and DELETE neither commit nor roll back.
@@ -86,21 +105,21 @@ mod _ {Input Output : Type 0} (walk : Walk Input Output) where
     acts : (claimed own : Turns) (hold : Hold) → Holds_after input claimed hold → Acts_with own → walk.asks input own → Stands input (claimed ++ own)
     finishes : (claimed own last : Turns) (hold : Hold) (answer : Bytes) → Holds_after input claimed hold → Acts_with own → walk.asks input own
       → walk.does input own answer → Finishes_with (first_question hold answer) last → Stands input (claimed ++ (own ++ last))
-    gives_back : (claimed own : Turns) (hold : Hold) (told : Told) → Holds_after input claimed hold → Acts_with own → walk.asks input own
-      → Stands input (claimed ++ (own ++ (asked (statement rollback_text []), told) ∷ []))
+    gives_back : (claimed own : Turns) (hold : Hold) (question : Question) (told : Told) → Holds_after input claimed hold → Acts_with own
+      → walk.asks input own → Asks_for question (statement rollback_text []) → Stands input (claimed ++ (own ++ (question, told) ∷ []))
 
   abbrev pub claimed_in : {input : Input} {turns : Turns} → Stands input turns → Turns
   claimed_in (claims turns _) = turns
   claimed_in (acts claimed _ _ _ _ _) = claimed
   claimed_in (finishes claimed _ _ _ _ _ _ _ _ _) = claimed
-  claimed_in (gives_back claimed _ _ _ _ _ _) = claimed
+  claimed_in (gives_back claimed _ _ _ _ _ _ _ _) = claimed
 
   -- The answer that it was to keep.
   abbrev pub Has_kept : {input : Input} {turns : Turns} → Stands input turns → (answer : Bytes) → Type 0
   Has_kept (claims _ _) _ = ⊥
   Has_kept (acts _ _ _ _ _ _) _ = ⊥
   Has_kept (finishes _ _ _ _ kept _ _ _ _ _) answer = kept ≡ answer
-  Has_kept (gives_back _ _ _ _ _ _ _) _ = ⊥
+  Has_kept (gives_back _ _ _ _ _ _ _ _ _) _ = ⊥
 
   abbrev pub led_to : {input : Input} {turns : Turns} → Stands input turns → Step Claiming Outcome
   led_to {input} stands = claiming_led (first input) (all_heard (claimed_in stands))
@@ -126,25 +145,30 @@ mod _ {Input Output : Type 0} (walk : Walk Input Output) where
   owed (acts _ _ _ _ _ _) = None
   owed (finishes _ _ last hold answer _ _ _ _ _) =
     elim (finishing_led (first_question hold answer) (all_heard last)) [ Ends finished ↦ answer_kept answer finished | Asks _ _ ↦ None ]
-  owed (gives_back _ _ _ _ _ _ _) = None
+  owed (gives_back _ _ _ _ _ _ _ _ _) = None
 
   -- A request gives an output before it asks anything, once its claim has ended, or while or after it acts. So one that was told of an earlier
   -- answer gives that, and one that was told that its own is committed gives its own. Any other output is no result, and the application says
   -- which it is.
-  abbrev pub MayGive : {input : Input} {turns : Turns} → Stands input turns → Output → Type 0
-  MayGive {input} (claims [] _) output = Is_output_of input unasked None output
-  MayGive {input} (claims (turn ∷ more) _) output =
+  abbrev pub Fits_end : {input : Input} {turns : Turns} → Stands input turns → Output → Type 0
+  Fits_end {input} (claims [] _) output = Is_output_of input unasked None output
+  Fits_end {input} (claims (turn ∷ more) _) output =
     elim (claiming_led (first input) (all_heard (turn ∷ more))) as (λ _. Type 0) [
       Ends outcome ↦ Is_output_of input (reason_at outcome) (answer_repeated outcome) output
     | Asks _ _ ↦ ⊥
     ]
-  MayGive {input} (acts _ own _ _ _ _) output = Is_output_of input (gave_up own) None output
-  MayGive {input} (finishes _ _ last hold answer _ _ _ _ _) output =
+  Fits_end {input} (acts _ own _ _ _ _) output = Is_output_of input (gave_up own) None output
+  Fits_end {input} (finishes _ _ last hold answer _ _ _ _ _) output =
     elim (finishing_led (first_question hold answer) (all_heard last)) as (λ _. Type 0) [
       Ends finished ↦ Is_output_of input (not_kept finished) (answer_kept answer finished) output
     | Asks _ _ ↦ ⊥
     ]
-  MayGive {input} (gives_back _ own _ _ _ _ _) output = Is_output_of input (gave_up own) None output
+  Fits_end {input} (gives_back _ own _ _ _ _ _ _ _) output = Is_output_of input (gave_up own) None output
+
+  -- Or it gives up at a question for which the time was up, wherever that was.
+  abbrev pub MayGive : {input : Input} {turns : Turns} → Stands input turns → Output → Type 0
+  MayGive {input} {turns} stands output =
+    Fits_end stands output ⊎ ((ends_out_of_time turns ≡ true) × Is_output_of input out_of_time None output)
 
   -- What is committed for the key after the request, if `row` was before. It is what its own `COMMIT` left, by what the `UPDATE` before that and
   -- the `COMMIT` itself were answered (`TellsFinishing` in `Repeat` of rill-db). If it asked for no `COMMIT`, nothing changes: a transaction
@@ -166,7 +190,7 @@ mod _ {Input Output : Type 0} (walk : Walk Input Output) where
   Leaves (finishes _ _ (_ ∷ []) _ _ _ _ _ _ _) _ next = next ≡ None
   Leaves (finishes _ _ (stored ∷ ended ∷ more) hold answer _ _ _ _ _) _ next =
     TellsFinishing false hold.request next (Err Over) (first_question hold answer) (all_heard (stored ∷ ended ∷ more))
-  Leaves (gives_back _ _ _ _ _ _ _) _ next = next ≡ None
+  Leaves (gives_back _ _ _ _ _ _ _ _ _) _ next = next ≡ None
 
   -- The premise about PostgreSQL, as in `Repeat` of rill-db: what it tells a request whose turn it is, and what is committed after it.
   -- `stands` is one way to see the turns, and there can be others: the `UPDATE` that stores the answer may count as one of the handler's own
@@ -187,11 +211,13 @@ mod _ {Input Output : Type 0} (walk : Walk Input Output) where
     -- @req REQ-DB-007
     -- What an application proves of its handler: whatever it is told, it keeps to the steps, does what the application says, and gives the
     -- result that the database told it of, if it told one, and a refusal for the reason otherwise. The last part says that `Gives_so` doesn't
-    -- leave out that result.
+    -- leave out that result, unless the time is up and it gives a refusal for that.
     abbrev pub Keeps_to : Type 0
     Keeps_to = (input : Input) (turns : Turns) → Asked_after input [] turns
       → (stands : Stands input turns) × ((output : Output) → Gives_so input turns output → MayGive stands output)
-        × elim (owed stands) as (λ _. Type 0) [ None ↦ ⊤ | Some answer ↦ Gives_so input turns (walk.result (walk.request input) answer) ]
+        × elim (owed stands) as (λ _. Type 0) [ None ↦ ⊤ | Some answer ↦
+            Gives_so input turns (walk.result (walk.request input) answer)
+              ⊎ ((ends_out_of_time turns ≡ true) × (output : Output) × Gives_so input turns output × Is_output_of input out_of_time None output) ]
 
     -- A request as the server's account has it. It has no output if it was let go before it gave one. A question that was open then is one of the
     -- turns, as one that got no answer: the database may have done what it asks.

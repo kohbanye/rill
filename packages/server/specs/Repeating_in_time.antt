@@ -1,0 +1,79 @@
+-- @req REQ-DB-007, REQ-RT-006
+-- A handler that keeps to the steps of `Repeating`, in a `Timed` of rill-web. Its questions go out with the limit, and once the time is up it is
+-- dropped, wherever it stands, and the client gets the output that the application chose for that. So an application proves `Keeps_to` of the
+-- handler alone, and `Keeps_in_time` says that it holds with the limit too.
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, false, leb, true, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.rill_db.specs.Once use KeyRow
+from Rattle.rill_server.specs.Link use Told, asked_within, expired_by
+from Rattle.rill_server.specs.Repeating use
+  Asked_after, Has_kept, Keeps_to, Reason, Stands, Tells, Turns, Walk, gave_up, out_of_time
+from Rattle.rill_server.types use link-Question as Question
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- What was told is that so many seconds have passed, and the limit isn't longer.
+abbrev pub is_late : (seconds : ℕ) → Told → Bool
+is_late _ (Ok _) = false
+is_late seconds (Err failure) = elim (expired_by failure) [ None ↦ false | Some passed ↦ leb seconds passed ]
+
+abbrev pub was_late : (seconds : ℕ) → Turns → Bool
+was_late _ [] = false
+was_late seconds ((_, told) ∷ more) = is_late seconds told || was_late seconds more
+
+-- The questions as they go out, for those that the handler asked.
+abbrev pub sent : (seconds : ℕ) → Turns → Turns
+sent _ [] = []
+sent seconds ((question, told) ∷ more) = (asked_within seconds question, told) ∷ sent seconds more
+
+abbrev pub sent_reason : (seconds : ℕ) → Reason → Reason
+sent_reason seconds (gave_up own) = gave_up (sent seconds own)
+sent_reason _ reason = reason
+
+mod _ {Input Output Late : Type 0} (seconds : ℕ) (late : Late) where
+  -- The same requests with the same results. `late` is no result, and only a request that is out of time gets it. Its work may be kept all the same. So the
+  -- application has to choose a reply for it that doesn't say that nothing was done, and that no refusal which says so looks like.
+  abbrev pub timed_walk : Walk Input Output → Walk Input (Result Output Late)
+  timed_walk walk = record {
+    key = walk.key;
+    request = walk.request;
+    isolation = walk.isolation;
+    refuses = λ input reason output. elim output as (λ _. Type 0) [
+        Ok given ↦ (own : Reason) × (sent_reason seconds own ≡ reason) × walk.refuses input own given
+      | Err given ↦ (reason ≡ out_of_time) × (given ≡ late)
+      ];
+    asks = λ input turns. (own : Turns) × (sent seconds own ≡ turns) × walk.asks input own;
+    does = λ input turns answer. (own : Turns) × (sent seconds own ≡ turns) × walk.does input own answer;
+    result = λ request answer. Ok (walk.result request answer);
+    is_result = λ output. elim output [ Ok given ↦ walk.is_result given | Err _ ↦ false ] }
+
+  mod _ (walk : Walk Input Output) (Asks_so : Input → Turns → Question → Type 0) (Gives_so : Input → Turns → Output → Type 0) where
+    -- The time was not up, and these are the handler's own questions behind the ones that went out.
+    abbrev pub Own_turns : Input → (turns own : Turns) → Type 0
+    Own_turns input turns own = (was_late seconds turns ≡ false) × (sent seconds own ≡ turns) × Asked_after walk Asks_so Gives_so input [] own
+
+    abbrev pub Asks_in_time : Input → Turns → Question → Type 0
+    Asks_in_time input turns question =
+      (own : Turns) × Own_turns input turns own × (asked : Question) × (question ≡ asked_within seconds asked) × Asks_so input own asked
+
+    abbrev pub Gives_in_time : Input → Turns → Result Output Late → Type 0
+    Gives_in_time input turns (Ok output) = (own : Turns) × Own_turns input turns own × Gives_so input own output
+    Gives_in_time input turns (Err given) = (was_late seconds turns ≡ true) × (given ≡ late)
+
+    -- Two questions that differ in their limits alone can go out as the same, and then the turns wouldn't tell which one the handler asked. One
+    -- that a function of its turns gives, as that of an `async fn`, has no such choice.
+    abbrev pub Asks_one : Type 0
+    Asks_one = (input : Input) (turns : Turns) (one other : Question) → Asks_so input turns one → Asks_so input turns other
+      → asked_within seconds one ≡ asked_within seconds other → one ≡ other
+
+    -- @req REQ-DB-007, REQ-RT-006
+    -- What holds with the limit. So `Done_once` does too, for all requests with one key, those that ran out of time and those that repeat one.
+    abbrev pub Keeps_in_time : Type 0
+    Keeps_in_time = Asks_one → Keeps_to walk Asks_so Gives_so → Keeps_to (timed_walk walk) Asks_in_time Gives_in_time
+
+-- @req REQ-DB-007
+-- What a request leaves for the key, whatever it was told and also if it ran out of time: what was there before, or, if that was nothing, the answer that it
+-- was to keep. So the next one that takes the key or looks it up acts itself or finds that answer, and never finds half of the work. While PostgreSQL is
+-- still at work on the first one, a repeat is told `StillRuns`.
+abbrev pub Leaves_whole : {Input Output : Type 0} → Walk Input Output → Type 0
+Leaves_whole {Input} walk = (input : Input) (turns : Turns) (stands : Stands walk input turns) (row next : KeyRow) → Tells walk stands row next
+  → (next ≡ row) ⊎ ((answer : Bytes) × (row ≡ None) × Has_kept walk stands answer × (next ≡ Some (walk.request input, Some answer)))

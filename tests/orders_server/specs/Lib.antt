@@ -18,11 +18,13 @@ from Rattle.rill_db.types use
   repeat-Claiming as Claiming, repeat-Finishing as Finishing, repeat-Hold as Hold, repeat-Key as Key, repeat-Outcome as Outcome, repeat-Step as Step, row-Field as Field,
   table-Statement as Statement
 from Rattle.rill_http.specs.Connection use Reply, Request
-from Rattle.rill_http.specs.Dialogue use Moves
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
 from Rattle.rill_http.specs.Head use RequestHead
 pub from Rattle.rill_server.specs use is_config
 pub from Rattle.rill_server.specs.Repeating use Turns, asked, heard
-from Rattle.rill_server.specs.Repeating use Reason, Walk, gave_up, not_claimed, not_kept, unasked
+from Rattle.rill_server.specs.Repeating use Reason, Walk, gave_up, not_claimed, not_kept, out_of_time, unasked
+from Rattle.rill_server.specs.Repeating_in_time use Asks_in_time, Gives_in_time, timed_walk
+from Rattle.rill_server.specs.Link use asked_within, expired_by
 from Rattle.rill_server.specs use
   AreEnding, Config, Dealings, Fault, HaveEnded, IsRunning_on_port, Kept, OnlyAsides, Runs_on_port, Settings, Told, consulting, links_of, places_for, unsaid
 from Rattle.rill_server.types use Failed, link-Link as Link, link-Question as Question
@@ -30,7 +32,8 @@ from Rattle.rill_spec.specs use ascii
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_web.specs use
   MovesTable, Pattern, ReadsJson, async_protected_moves, bearer_of, guarded_moves, header_argument, idempotency_key, filled, is_written, json_reply, key_in, literal, problem_type,
-  routes_moves, single_of, status_reply, taken_count, then_reads
+  is_over, routes_moves, single_of, status_reply, taken_count, then_reads, timed_moves
+from Rattle.rill_web.types use timed-Late as Late
 from Rattle.std.specs.System.Io use Exchange
 
 abbrev pub item_from : List (Option Json) → Option Order
@@ -208,6 +211,7 @@ refuses_order (_, (_, order)) (not_claimed outcome) output = output ≡ without_
 refuses_order (who, (_, order)) (gave_up own) output =
   (told : Told) × (reason : Refused) × (own ≡ (buys who order.item, told) ∷ []) × (number_in told ≡ Err reason) × (output ≡ Err reason)
 refuses_order _ (not_kept finished) output = output ≡ Err (uncommitted finished)
+refuses_order _ out_of_time _ = ⊥
 
 -- @req REQ-DB-007
 -- What the order handler is for `Repeating` of rill-server. In its transaction it asks for one order at most, for this client and this item, and
@@ -222,6 +226,24 @@ ordering = record {
   does = λ (who, (_, order)) own number. (told : Told) × (own ≡ (buys who order.item, told) ∷ []) × (number_in told ≡ Ok number);
   result = λ item number. Ok (record { id = number; item = item });
   is_result = λ output. elim output [ Ok _ ↦ true | Err _ ↦ false ] }
+
+-- @req REQ-RT-006, REQ-DB-007
+-- An order has this many seconds from its first question on. Then its client gets a 504, which no other reply is, and which says that nobody knows
+-- whether there is an order.
+abbrev pub time_limit : ℕ
+time_limit = 5
+
+abbrev pub late : Late ℕ
+late = record { status = 504 }
+
+abbrev pub ordering_in_time : Walk (Bytes × (Bytes × Order)) (Result (Result Made Refused) (Late ℕ))
+ordering_in_time = timed_walk time_limit late ordering
+
+abbrev pub asks_in_time : Bytes × (Bytes × Order) → Turns → Question → Type 0
+asks_in_time = Asks_in_time time_limit late ordering asks_order gives_order
+
+abbrev pub gives_in_time : Bytes × (Bytes × Order) → Turns → Result (Result Made Refused) (Late ℕ) → Type 0
+gives_in_time = Gives_in_time time_limit late ordering asks_order gives_order
 
 -- @req REQ-WEB-010
 -- Who is signed in: the only `Authorization`, wherever it stands, has the token of one of two clients.
@@ -262,48 +284,70 @@ orders_once =
   async_protected_moves (λ _ request. ReadsOrder request)
     ordered_exists reply_of asks_order gives_order
 
--- Whoever isn't signed in gets a 401, and whoever is may order.
-abbrev pub table : {Journal : Type 0} → MovesTable Journal Question Told
-table =
-  [ ( record { method = post; pattern = orders_path }
-    , λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None) (λ who. orders_once who (take (taken_count 0) captures)) ) ]
+-- What the handler keeps while it waits for the database, by who asks. Only the program itself has a name for it.
+abbrev pub Waits : (Waiting : Type 0) → Type 1
+Waits Waiting = (who : Bytes) → (captures : List Bytes) → Awaits Question Told Waiting
 
-abbrev pub orders : Dealings (Kept ⊤)
-orders = consulting (routes_moves table) unsaid
+abbrev pub is_up : Told → Bool
+is_up told = is_over time_limit (elim told [ Ok _ ↦ None | Err failure ↦ expired_by failure ])
+
+-- Whoever isn't signed in gets a 401, and whoever is may order, in time.
+abbrev pub table : {Journal Waiting : Type 0} → Waits Waiting → MovesTable Journal Question Told
+table waits =
+  [ ( record { method = post; pattern = orders_path }
+    , λ captures. guarded_moves signed_in (λ _ _. true) (λ _. key_wanted) (λ _ _. None)
+        (λ who. timed_moves is_up (asked_within time_limit) late.status (orders_once who (take (taken_count 0) captures)) (waits who captures)) ) ]
+
+abbrev pub orders : {Waiting : Type 0} → Waits Waiting → Dealings (Kept ⊤)
+orders waits = consulting (routes_moves (table waits)) unsaid
 
 abbrev pub for_database : Config → Database → Config
 for_database config database = record config { database = Some (socket_address database.server) }
 
+-- These hold with what the handler keeps, whatever that is.
+abbrev pub Whatever_waits : ((Waiting : Type 0) → Waits Waiting → Type 0) → Type 1
+Whatever_waits holds = (Waiting : Type 0) × (waits : Waits Waiting) × holds Waiting waits
+
 -- The server stopped, with the connections `left`, of which `ends` then says what was done.
-abbrev pub Stopped : Config → (port : ℕ) → Database → (ends : List Link → (before calls : List Exchange) → Type 0) → (before calls : List Exchange) → Type 0
-Stopped config port database ends before calls =
+abbrev pub Stopped : {Waiting : Type 0} → Waits Waiting → Config → (port : ℕ) → Database → (ends : List Link → (before calls : List Exchange) → Type 0)
+  → (before calls : List Exchange) → Type 0
+Stopped waits config port database ends before calls =
   (between : List Exchange) × (left : List Link)
-    × Runs_on_port (for_database config database) orders port before between (tt, links_of database) (tt, left) 1
+    × Runs_on_port (for_database config database) (orders waits) port before between (tt, links_of database) (tt, left) 1
     × ends left between calls × OnlyAsides (socket_address database.server) between calls
 
 -- @req REQ-APP-002, REQ-APP-003
 -- It serves its clients, and takes leave of the database once it no longer can.
-abbrev pub Serves : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
-Serves config port database before calls =
-  IsRunning_on_port (for_database config database) orders port before calls (tt, links_of database)
-    ⊎ Stopped config port database AreEnding before calls
+abbrev pub Serving : {Waiting : Type 0} → Waits Waiting → Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
+Serving waits config port database before calls =
+  IsRunning_on_port (for_database config database) (orders waits) port before calls (tt, links_of database)
+    ⊎ Stopped waits config port database AreEnding before calls
 
-abbrev pub HasServed : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 0
-HasServed config port database = Stopped config port database HaveEnded
+abbrev pub Serves : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 1
+Serves config port database before calls = Whatever_waits (λ _ waits. Serving waits config port database before calls)
+
+abbrev pub HasServed : Config → (port : ℕ) → Database → (before calls : List Exchange) → Type 1
+HasServed config port database before calls = Whatever_waits (λ _ waits. Stopped waits config port database HaveEnded before calls)
 
 -- The connections to the database take places that clients could have. The listener, epoll, the standard streams and a client need six more, and one for the lines if there are any.
 abbrev pub has_room : Config → Database → Bool
 has_room config database = leb (database.connections + 6 + places_for config.level) config.places
 
+abbrev pub Runs_with : {Waiting : Type 0} → Waits Waiting → Result Settings Fault → Result Database DatabaseFault → List Exchange → Type 0
+Runs_with waits (Ok settings) (Ok database) calls = cond (has_room settings.config database) (Serving waits settings.config settings.port database [] calls) (calls ≡ [])
+Runs_with _ _ _ calls = calls ≡ []
+
 -- @req REQ-APP-002, REQ-APP-003
 -- What it may have done at any time, given what the environment says. It does nothing if a setting is wrong.
-abbrev pub Runs : Result Settings Fault → Result Database DatabaseFault → List Exchange → Type 0
-Runs (Ok settings) (Ok database) calls = cond (has_room settings.config database) (Serves settings.config settings.port database [] calls) (calls ≡ [])
-Runs _ _ calls = calls ≡ []
+abbrev pub Runs : Result Settings Fault → Result Database DatabaseFault → List Exchange → Type 1
+Runs settings database calls = Whatever_waits (λ _ waits. Runs_with waits settings database calls)
+
+abbrev pub Exits_with : {Waiting : Type 0} → Waits Waiting → Result Settings Fault → Result Database DatabaseFault → (status : ℕ) → List Exchange → Type 0
+Exits_with waits (Ok settings) (Ok database) status calls =
+  cond (has_room settings.config database) ((status ≡ 1) × Stopped waits settings.config settings.port database HaveEnded [] calls) ((status ≡ 2) × (calls ≡ []))
+Exits_with _ _ _ status calls = (status ≡ 2) × (calls ≡ [])
 
 -- @req REQ-APP-002, REQ-APP-003
 -- Status 1 is that of a server that could not listen, or no longer. Status 2 is that of a wrong setting.
-abbrev pub Exits : Result Settings Fault → Result Database DatabaseFault → (status : ℕ) → List Exchange → Type 0
-Exits (Ok settings) (Ok database) status calls =
-  cond (has_room settings.config database) ((status ≡ 1) × HasServed settings.config settings.port database [] calls) ((status ≡ 2) × (calls ≡ []))
-Exits _ _ status calls = (status ≡ 2) × (calls ≡ [])
+abbrev pub Exits : Result Settings Fault → Result Database DatabaseFault → (status : ℕ) → List Exchange → Type 1
+Exits settings database status calls = Whatever_waits (λ _ waits. Exits_with waits settings database status calls)
