@@ -1,0 +1,216 @@
+-- @req REQ-DB-003
+-- Whether the database has the table of a schema, as an application may ask before it serves. The answer holds for the moment at which it is given: a table can be changed later, and
+-- then a result that doesn't fit is still refused when it is read. It doesn't say that the session's user may read the table or write to it.
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, not, true, ℕ, ℤ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌
+from RattleIntegers.Integer use pos
+from Rattle.core.specs.Numbers.Decimal use of_natural
+from Rattle.rill_db.specs.Columns use From_cells, row_read
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Rows use all_read, are_columns, are_fitting, column, holds_kind, is_canonical
+from Rattle.rill_db.specs.Tables use has_name, quoted, statement
+from Rattle.rill_db.specs.Query use ask
+from Rattle.rill_db.specs.Session use AnsweredIn
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.types use
+  Boolean, Idle, Integer, Rejected, Table, Text, query-Answer as Answer, query-Question as Question, replies-Status as Status, session-Session as Session, wire-QueryFailure as QueryFailure, replies-Column as Column, replies-Detail as Detail, row-Field as Field, table-Statement as Statement
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- What the catalogue says of a column.
+pub record Described : Type 0 where
+  pub name : Bytes
+  -- The type that the server tells with a result: for a domain that is the one under it.
+  pub type_id : ℕ
+  -- No row has NULL there: the column is `NOT NULL`, and the server has checked the rows that were there before (PostgreSQL 18, `pg_constraint.convalidated`). A domain that is
+  -- `NOT NULL` isn't enough: its column can still get a NULL, from a subquery without a row for one (`CREATE DOMAIN`, notes).
+  pub is_filled : Bool
+  -- An `INSERT` can't give it a value: it is `GENERATED ALWAYS`.
+  pub is_generated : Bool
+  -- An `INSERT` has to give it a value: it is `NOT NULL`, or its domain or one under that is, and the database has none for it, by a default of the column or of its own domain, as an identity
+  -- or by a generation expression. What value the database has isn't looked at: a row is refused if `DEFAULT nullif(1, 1)` gives it NULL.
+  pub needs_value : Bool
+
+pub data Unfitness : Type 0 where
+  -- There is no such table on the session's `search_path`, or it is a view or a foreign table, or has no column at all.
+  no_table : Unfitness
+  no_column : (name : Bytes) → Unfitness
+  -- The field has no room for NULL, and the column may be NULL.
+  may_be_null : (name : Bytes) → Unfitness
+  always_generated : (name : Bytes) → Unfitness
+  -- The schema doesn't name this column, so no row could be added.
+  not_in_schema : (name : Bytes) → Unfitness
+  other_type : (name : Bytes) (type_id : ℕ) → Unfitness
+
+abbrev pub first_of : Option Unfitness → Option Unfitness → Option Unfitness
+first_of None later = later
+first_of (Some fault) _ = Some fault
+
+abbrev pub described_as : List Described → (name : Bytes) → Option Described
+described_as [] _ = None
+described_as (one ∷ rest) name = cond (is_text one.name name) (Some one) (described_as rest name)
+
+abbrev pub fault_of : Field → Option Described → Option Unfitness
+fault_of field None = Some (no_column field.name)
+fault_of field (Some one) =
+  cond (holds_kind field.kind one.type_id)
+    (cond one.is_generated (Some (always_generated field.name)) (cond (field.may_be_null || one.is_filled) None (Some (may_be_null field.name))))
+    (Some (other_type field.name one.type_id))
+
+abbrev pub fault_in_fields : List Field → List Described → Option Unfitness
+fault_in_fields [] _ = None
+fault_in_fields (field ∷ fields) described = first_of (fault_of field (described_as described field.name)) (fault_in_fields fields described)
+
+-- Other columns are no fault as long as a row can be added without them, so that a table may get a column before the program that uses it is started.
+abbrev pub fault_beside : List Field → List Described → Option Unfitness
+fault_beside _ [] = None
+fault_beside fields (one ∷ rest) = cond (one.needs_value && not (has_name fields one.name)) (Some (not_in_schema one.name)) (fault_beside fields rest)
+
+abbrev pub fault_in_table : List Field → List Described → Option Unfitness
+fault_in_table _ [] = Some no_table
+fault_in_table fields (one ∷ rest) = first_of (fault_in_fields fields (one ∷ rest)) (fault_beside fields (one ∷ rest))
+
+pub data Verdict : Type 0 where
+  agrees : Verdict
+  misfits : (fault : Unfitness) → Verdict
+  -- The database didn't say what the table is, but refused the question for this reason, or gave no reason, or its answer isn't one to go by. So nothing is known of the table.
+  unanswered : (details : List Detail) → Verdict
+
+-- All is asked in one statement, whose columns are those of one table in one state of the catalogue. The server looks up the name apart from that, in the newest state. So it is assumed that
+-- the statement is asked outside of a transaction, and that no other table gets the name just then.
+abbrev pub compared : List Field → List Described → Verdict
+compared fields described = elim (fault_in_table fields described) [ None ↦ agrees | Some fault ↦ misfits fault ]
+
+-- What a row of the answer says: a value for each field of `Described`, in their order.
+abbrev pub catalogue_columns : List Field
+catalogue_columns = [
+  column [ 110, 97, 109, 101 ] Text false,
+  column [ 116, 121, 112, 101, 95, 105, 100 ] Integer false,
+  column [ 105, 115, 95, 102, 105, 108, 108, 101, 100 ] Boolean false,
+  column [ 105, 115, 95, 103, 101, 110, 101, 114, 97, 116, 101, 100 ] Boolean false,
+  column [ 110, 101, 101, 100, 115, 95, 118, 97, 108, 117, 101 ] Boolean false
+]
+
+abbrev pub described_with : Bytes → ℤ → Bool → Bool → Bool → Option Described
+described_with name (pos type_id) is_filled is_generated needs_value =
+  Some (record { name = name; type_id = type_id; is_filled = is_filled; is_generated = is_generated; needs_value = needs_value })
+described_with _ _ _ _ _ = None
+
+abbrev pub described_by : List (Option Bytes) → Option Described
+described_by values = elim (row_read catalogue_columns described_with values) [ None ↦ None | Some described ↦ described ]
+
+-- An answer says what the table is only if it has the columns that were asked for and is whole, and no transaction is open, since one can see a table as it was long before. `status` is what
+-- the server told with the answer.
+abbrev pub verdict : List Field → Answer → (status : Status) → Verdict
+verdict fields (Table table) Idle =
+  cond (not table.is_cut && are_columns catalogue_columns table.columns)
+    (elim (all_read described_by table.rows) [ None ↦ unanswered [] | Some described ↦ compared fields described ])
+    (unanswered [])
+verdict _ (Rejected details _) _ = unanswered details
+verdict _ _ _ = unanswered []
+
+-- A line for an operator, without the name of the table.
+abbrev pub unfitness_line : Unfitness → Bytes
+unfitness_line no_table = [ 110, 111, 32, 115, 117, 99, 104, 32, 116, 97, 98, 108, 101, 10 ]
+-- `no such column:`
+unfitness_line (no_column name) = [ 110, 111, 32, 115, 117, 99, 104, 32, 99, 111, 108, 117, 109, 110, 58, 32 ] ++ name ++ [ 10 ]
+-- `column is always generated:`
+unfitness_line (always_generated name) = [ 99, 111, 108, 117, 109, 110, 32, 105, 115, 32, 97, 108, 119, 97, 121, 115, 32, 103, 101, 110, 101, 114, 97, 116, 101, 100, 58, 32 ] ++ name ++ [ 10 ]
+-- `column may be NULL:`
+unfitness_line (may_be_null name) = [ 99, 111, 108, 117, 109, 110, 32, 109, 97, 121, 32, 98, 101, 32, 78, 85, 76, 76, 58, 32 ] ++ name ++ [ 10 ]
+-- `column needs a value and is not in the schema:`
+unfitness_line (not_in_schema name) = [ 99, 111, 108, 117, 109, 110, 32, 110, 101, 101, 100, 115, 32, 97, 32, 118, 97, 108, 117, 101, 32, 97, 110, 100, 32, 105, 115, 32, 110, 111, 116, 32, 105, 110, 32, 116, 104, 101, 32, 115, 99, 104, 101, 109, 97, 58, 32 ] ++ name ++ [ 10 ]
+-- `column has type 25: `
+unfitness_line (other_type name type_id) = [ 99, 111, 108, 117, 109, 110, 32, 104, 97, 115, 32, 116, 121, 112, 101, 32 ] ++ of_natural type_id ++ [ 58, 32 ] ++ name ++ [ 10 ]
+
+-- ---- What is asked
+
+-- `$1` is the name in double quotes, which `to_regclass` looks up as a query's table is (§9.27). The text can be read in `catalogue_text` of src/catalogue.rt, whose contract says that it is
+-- this one.
+abbrev pub catalogue_text : Bytes
+catalogue_text =
+  [ 83, 69, 76, 69, 67, 84, 32, 97, 46, 97, 116, 116, 110, 97, 109, 101, 58, 58, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 116, 101, 120, 116, 32, 65, 83, 32,
+    34, 110, 97, 109, 101, 34, 44, 32, 117, 110, 100, 101, 114, 46, 98, 97, 115, 101, 58, 58, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 105, 110, 116, 56, 32,
+    65, 83, 32, 34, 116, 121, 112, 101, 95, 105, 100, 34, 44, 32, 97, 46, 97, 116, 116, 110, 111, 116, 110, 117, 108, 108, 32, 65, 78, 68, 32, 78, 79, 84, 32, 69, 88,
+    73, 83, 84, 83, 32, 40, 83, 69, 76, 69, 67, 84, 32, 49, 32, 70, 82, 79, 77, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 99, 111, 110, 115,
+    116, 114, 97, 105, 110, 116, 32, 110, 32, 87, 72, 69, 82, 69, 32, 110, 46, 99, 111, 110, 114, 101, 108, 105, 100, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103,
+    95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 97, 46, 97, 116, 116, 114, 101, 108, 105, 100, 32, 65, 78, 68, 32, 110, 46, 99, 111, 110, 116, 121, 112, 101, 32,
+    79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 39, 110, 39, 32, 65, 78, 68, 32, 78, 79, 84, 32, 110, 46, 99, 111,
+    110, 118, 97, 108, 105, 100, 97, 116, 101, 100, 32, 65, 78, 68, 32, 97, 46, 97, 116, 116, 110, 117, 109, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99,
+    97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 65, 78, 89, 32, 40, 110, 46, 99, 111, 110, 107, 101, 121, 41, 41, 32, 65, 83, 32, 34, 105, 115, 95, 102, 105, 108, 108,
+    101, 100, 34, 44, 32, 40, 97, 46, 97, 116, 116, 105, 100, 101, 110, 116, 105, 116, 121, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108,
+    111, 103, 46, 61, 41, 32, 39, 97, 39, 41, 32, 79, 82, 32, 40, 97, 46, 97, 116, 116, 103, 101, 110, 101, 114, 97, 116, 101, 100, 32, 79, 80, 69, 82, 65, 84, 79, 82,
+    40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 60, 62, 41, 32, 39, 39, 41, 32, 65, 83, 32, 34, 105, 115, 95, 103, 101, 110, 101, 114, 97, 116, 101, 100, 34,
+    44, 32, 40, 97, 46, 97, 116, 116, 110, 111, 116, 110, 117, 108, 108, 32, 79, 82, 32, 117, 110, 100, 101, 114, 46, 114, 101, 102, 117, 115, 101, 115, 95, 110, 117,
+    108, 108, 41, 32, 65, 78, 68, 32, 78, 79, 84, 32, 97, 46, 97, 116, 116, 104, 97, 115, 100, 101, 102, 32, 65, 78, 68, 32, 40, 97, 46, 97, 116, 116, 105, 100, 101,
+    110, 116, 105, 116, 121, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 39, 39, 41, 32, 65, 78, 68, 32, 116,
+    46, 116, 121, 112, 100, 101, 102, 97, 117, 108, 116, 32, 73, 83, 32, 78, 85, 76, 76, 32, 65, 83, 32, 34, 110, 101, 101, 100, 115, 95, 118, 97, 108, 117, 101, 34, 32,
+    70, 82, 79, 77, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 99, 108, 97, 115, 115, 32, 99, 32, 74, 79, 73, 78, 32, 112, 103, 95, 99, 97, 116,
+    97, 108, 111, 103, 46, 112, 103, 95, 97, 116, 116, 114, 105, 98, 117, 116, 101, 32, 97, 32, 79, 78, 32, 97, 46, 97, 116, 116, 114, 101, 108, 105, 100, 32, 79, 80,
+    69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 99, 46, 111, 105, 100, 32, 74, 79, 73, 78, 32, 112, 103, 95, 99, 97, 116,
+    97, 108, 111, 103, 46, 112, 103, 95, 116, 121, 112, 101, 32, 116, 32, 79, 78, 32, 116, 46, 111, 105, 100, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99,
+    97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 97, 46, 97, 116, 116, 116, 121, 112, 105, 100, 32, 67, 82, 79, 83, 83, 32, 74, 79, 73, 78, 32, 76, 65, 84, 69, 82, 65,
+    76, 32, 40, 87, 73, 84, 72, 32, 82, 69, 67, 85, 82, 83, 73, 86, 69, 32, 116, 121, 112, 101, 115, 32, 65, 83, 32, 40, 83, 69, 76, 69, 67, 84, 32, 116, 46, 111, 105,
+    100, 44, 32, 116, 46, 116, 121, 112, 116, 121, 112, 101, 44, 32, 116, 46, 116, 121, 112, 98, 97, 115, 101, 116, 121, 112, 101, 44, 32, 116, 46, 116, 121, 112, 110,
+    111, 116, 110, 117, 108, 108, 32, 85, 78, 73, 79, 78, 32, 65, 76, 76, 32, 83, 69, 76, 69, 67, 84, 32, 100, 46, 111, 105, 100, 44, 32, 100, 46, 116, 121, 112, 116,
+    121, 112, 101, 44, 32, 100, 46, 116, 121, 112, 98, 97, 115, 101, 116, 121, 112, 101, 44, 32, 100, 46, 116, 121, 112, 110, 111, 116, 110, 117, 108, 108, 32, 70, 82,
+    79, 77, 32, 116, 121, 112, 101, 115, 32, 74, 79, 73, 78, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 112, 103, 95, 116, 121, 112, 101, 32, 100, 32, 79, 78,
+    32, 100, 46, 111, 105, 100, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 116, 121, 112, 101, 115, 46, 116,
+    121, 112, 98, 97, 115, 101, 116, 121, 112, 101, 41, 32, 83, 69, 76, 69, 67, 84, 32, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 109, 97, 120, 40, 116, 121,
+    112, 101, 115, 46, 111, 105, 100, 41, 32, 70, 73, 76, 84, 69, 82, 32, 40, 87, 72, 69, 82, 69, 32, 116, 121, 112, 101, 115, 46, 116, 121, 112, 116, 121, 112, 101, 32,
+    79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 60, 62, 41, 32, 39, 100, 39, 41, 32, 65, 83, 32, 98, 97, 115, 101, 44, 32, 112,
+    103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 98, 111, 111, 108, 95, 111, 114, 40, 116, 121, 112, 101, 115, 46, 116, 121, 112, 110, 111, 116, 110, 117, 108, 108, 41,
+    32, 65, 83, 32, 114, 101, 102, 117, 115, 101, 115, 95, 110, 117, 108, 108, 32, 70, 82, 79, 77, 32, 116, 121, 112, 101, 115, 41, 32, 117, 110, 100, 101, 114, 32, 87,
+    72, 69, 82, 69, 32, 99, 46, 111, 105, 100, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 112, 103, 95, 99,
+    97, 116, 97, 108, 111, 103, 46, 116, 111, 95, 114, 101, 103, 99, 108, 97, 115, 115, 40, 36, 49, 41, 32, 65, 78, 68, 32, 99, 46, 114, 101, 108, 107, 105, 110, 100,
+    32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 61, 41, 32, 65, 78, 89, 32, 40, 39, 123, 114, 44, 112, 125, 39, 41, 32, 65,
+    78, 68, 32, 97, 46, 97, 116, 116, 110, 117, 109, 32, 79, 80, 69, 82, 65, 84, 79, 82, 40, 112, 103, 95, 99, 97, 116, 97, 108, 111, 103, 46, 62, 41, 32, 48, 32, 65,
+    78, 68, 32, 78, 79, 84, 32, 97, 46, 97, 116, 116, 105, 115, 100, 114, 111, 112, 112, 101, 100 ]
+
+abbrev pub asks_catalogue : (table : Bytes) → Statement
+asks_catalogue table = statement catalogue_text [ Some (quoted table) ]
+
+-- A program asks it as any other statement, and learns the verdict, or that there was no answer.
+abbrev pub checks : (table : Bytes) → Result (Bytes × Question) ⊤
+checks table = ask (asks_catalogue table).text (asks_catalogue table).arguments 0
+
+abbrev pub Checked : (old new : Session) → (table : Bytes) → List Field → (before after : List Exchange) → Result Verdict QueryFailure → Type 0
+Checked old new table fields before after result =
+  (told : Result (Answer × Status) QueryFailure) × AnsweredIn old new 0 before after (checks table) told
+    × (result ≡ elim told [ Ok (answer, status) ↦ Ok (verdict fields answer status) | Err failure ↦ Err failure ])
+
+-- ---- What follows
+
+-- A value that the described column can have: NULL only if it may be NULL, and a text only as the server writes one of this kind.
+abbrev pub can_hold : List Described → Field → Option Bytes → Bool
+can_hold described field None = elim (described_as described field.name) [ None ↦ true | Some one ↦ not one.is_filled ]
+can_hold _ field (Some text) = is_canonical field.kind text
+
+abbrev pub can_be_row : List Described → List Field → List (Option Bytes) → Bool
+can_be_row _ [] [] = true
+can_be_row described (field ∷ fields) (value ∷ values) = can_hold described field value && can_be_row described fields values
+can_be_row _ _ _ = false
+
+-- The columns of a `select`, with the types that the catalogue has for them.
+abbrev pub Are_told : List Described → List Field → List Column → Type 0
+Are_told _ [] [] = ⊤
+Are_told described (field ∷ fields) (column ∷ columns) =
+  (column.name ≡ field.name) × ((one : Described) × (described_as described field.name ≡ Some one) × (column.type_id ≡ one.type_id)) × Are_told described fields columns
+Are_told _ _ _ = ⊥
+
+-- A `select` of the described table gives the schema's columns, and each row that the description allows can be read, as a derived `Row` reads the values of this package. A type with a
+-- `Value` of its own may still refuse a value. That a later `select` has the described columns and only such rows, as long as nobody changes the table, is what we assume of the server. It isn't so
+-- if a table that inherits from this one, and isn't a partition of it, has NULL there.
+abbrev pub Reads_every_row : Type 1
+Reads_every_row =
+  (fields : List Field) (described : List Described) → compared fields described ≡ agrees
+    → ((columns : List Column) → Are_told described fields columns → are_columns fields columns ≡ true)
+      × ((values : List (Option Bytes)) → can_be_row described fields values ≡ true
+        → (are_fitting fields values ≡ true) × ((A : Type 0) (row : From_cells fields A) → (one : A) × (row_read fields row values ≡ Some one)))
+
+-- Each column that an `insert` leaves out may be NULL or gets a value from the database, and it names none that takes no value. The server may still refuse the row: for a constraint, a
+-- privilege, a partitioned table without a partition for it, a default that gives NULL, an integer that is out of a narrower type's range, or a NULL where only the schema has room for one.
+abbrev pub Lets_rows_in : Type 0
+Lets_rows_in =
+  (fields : List Field) (described : List Described) → compared fields described ≡ agrees
+    → ((earlier later : List Described) (one : Described) → described ≡ earlier ++ one ∷ later → one.needs_value ≡ true → has_name fields one.name ≡ true)
+      × ((earlier later : List Field) (field : Field) → fields ≡ earlier ++ field ∷ later
+        → (one : Described) × (described_as described field.name ≡ Some one) × (one.is_generated ≡ false))

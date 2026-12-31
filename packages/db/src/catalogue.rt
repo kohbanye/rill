@@ -1,0 +1,274 @@
+use crate::login::is_text;
+use crate::query::Answer;
+use crate::replies::{Detail, Status};
+use crate::row::{columns_are, holds_kind, next_value, Field};
+use crate::value::Kind;
+use crate::session::Session;
+use crate::settings::about;
+use crate::table::{prepared, Statement, Table};
+use crate::wire::QueryFailure;
+use std::marker::Model;
+
+#[derive(Drop)]
+struct Described {
+    name: String,
+    type_id: usize,
+    is_filled: bool,
+    is_generated: bool,
+    needs_value: bool,
+}
+
+impl Model for Described {
+    ghost Value = { specs.Described };
+    ghost Described = {
+        λ name type_id is_filled is_generated needs_value.
+          record { name = name; type_id = type_id; is_filled = is_filled; is_generated = is_generated; needs_value = needs_value }
+    };
+}
+
+/// Why a table of the database is not that of a schema. The first fault is told, with the name of its column.
+/// @req REQ-DB-003
+#[derive(Drop)]
+pub enum Unfitness {
+    /// No table of this name is on the session's `search_path`, or it is a view or a foreign table, or has no column.
+    NoTable,
+    NoColumn(String),
+    /// The column has a type of another kind: this one, by its number in `pg_type`.
+    OtherType(String, usize),
+    /// `GENERATED ALWAYS`, so an `insert` would be refused.
+    AlwaysGenerated(String),
+    /// The column is not `NOT NULL`, or that is not validated, and the field is not an `Option`.
+    MayBeNull(String),
+    /// The database has this column, the schema doesn't, and an `insert` without a value for it would be refused.
+    NotInSchema(String),
+}
+
+impl Model for Unfitness {
+    ghost Value = { specs.Unfitness };
+    ghost NoTable = { specs.no_table };
+    ghost NoColumn = { λ name. specs.no_column name };
+    ghost OtherType = { λ name type_id. specs.other_type name type_id };
+    ghost AlwaysGenerated = { λ name. specs.always_generated name };
+    ghost MayBeNull = { λ name. specs.may_be_null name };
+    ghost NotInSchema = { λ name. specs.not_in_schema name };
+}
+
+impl Unfitness {
+    /// A line for an operator, which names the column but not the table. The name is given as it is, so it may hold control characters or line feeds.
+    /// @req REQ-DB-003
+    pub fn message(&self) -> Vec<u8>
+        ensures { result ≡ specs.unfitness_line self.now }
+    {
+        match self {
+            Unfitness::NoTable => b"no such table\n".to_vec(),
+            Unfitness::NoColumn(name) => about(b"no such column: ", name.as_bytes()),
+            Unfitness::AlwaysGenerated(name) => about(b"column is always generated: ", name.as_bytes()),
+            Unfitness::MayBeNull(name) => about(b"column may be NULL: ", name.as_bytes()),
+            Unfitness::NotInSchema(name) => about(b"column needs a value and is not in the schema: ", name.as_bytes()),
+            Unfitness::OtherType(name, type_id) => {
+                let mut line = b"column has type ".to_vec();
+                line.extend_from_slice(type_id.to_string().as_bytes());
+                line.extend_from_slice(b": ");
+                line.extend_from_slice(name.as_bytes());
+                line.push(b'\n');
+                line
+            }
+        }
+    }
+}
+
+/// @req REQ-DB-003
+#[derive(Drop)]
+pub enum Verdict {
+    Agrees,
+    Misfits(Unfitness),
+    /// The database refused the question, with these details. Without details, its answer isn't one to go by: it is not to `asks_catalogue`, or was cut by a limit, or a
+    /// transaction is open. Nothing is known of the table, so this is no fault of it.
+    Unanswered(Vec<Detail>),
+}
+
+impl Model for Verdict {
+    ghost Value = { specs.Verdict };
+    ghost Agrees = { specs.agrees };
+    ghost Misfits = { λ fault. specs.misfits fault };
+    ghost Unanswered = { λ details. specs.unanswered details };
+}
+
+/// @req REQ-DB-003
+fn catalogue_text() -> &'static str
+    ensures { result.now ≡ specs.catalogue_text }
+{
+    "SELECT a.attname::pg_catalog.text AS \"name\", under.base::pg_catalog.int8 AS \"type_id\", \
+     a.attnotnull AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint n WHERE n.conrelid OPERATOR(pg_catalog.=) a.attrelid \
+     AND n.contype OPERATOR(pg_catalog.=) 'n' AND NOT n.convalidated AND a.attnum OPERATOR(pg_catalog.=) ANY (n.conkey)) AS \"is_filled\", \
+     (a.attidentity OPERATOR(pg_catalog.=) 'a') OR (a.attgenerated OPERATOR(pg_catalog.<>) '') AS \"is_generated\", \
+     (a.attnotnull OR under.refuses_null) AND NOT a.atthasdef AND (a.attidentity OPERATOR(pg_catalog.=) '') AND t.typdefault IS NULL AS \"needs_value\" \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid \
+     JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
+     CROSS JOIN LATERAL (WITH RECURSIVE types AS (SELECT t.oid, t.typtype, t.typbasetype, t.typnotnull UNION ALL \
+     SELECT d.oid, d.typtype, d.typbasetype, d.typnotnull FROM types JOIN pg_catalog.pg_type d ON d.oid OPERATOR(pg_catalog.=) types.typbasetype) \
+     SELECT pg_catalog.max(types.oid) FILTER (WHERE types.typtype OPERATOR(pg_catalog.<>) 'd') AS base, pg_catalog.bool_or(types.typnotnull) AS refuses_null FROM types) under \
+     WHERE c.oid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1) AND c.relkind OPERATOR(pg_catalog.=) ANY ('{r,p}') \
+     AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped"
+}
+
+/// Asks what the database's table `T` is. `verdict` reads the answer. Ask it without a limit, and outside of a transaction.
+/// @req REQ-DB-002, REQ-DB-003
+pub fn asks_catalogue<T: Table>() -> Statement
+    ensures { result ≡ specs.asks_catalogue T-Table.name }
+{
+    let mut name = String::from("\"");
+    name.push_str(T::name());
+    name.push_str("\"");
+    let mut arguments = Vec::new();
+    arguments.push(Some(name));
+    prepared(catalogue_text(), arguments)
+}
+
+fn catalogue_columns() -> Vec<Field>
+    ensures { result ≡ specs.catalogue_columns }
+{
+    let mut columns = Vec::new();
+    columns.push(Field { name: String::from("name"), kind: Kind::Text, may_be_null: false });
+    columns.push(Field { name: String::from("type_id"), kind: Kind::Integer, may_be_null: false });
+    columns.push(Field { name: String::from("is_filled"), kind: Kind::Boolean, may_be_null: false });
+    columns.push(Field { name: String::from("is_generated"), kind: Kind::Boolean, may_be_null: false });
+    columns.push(Field { name: String::from("needs_value"), kind: Kind::Boolean, may_be_null: false });
+    columns
+}
+
+fn described_by(values: Vec<Option<Vec<u8>>>) -> Option<Described>
+    ensures { result ≡ specs.described_by values }
+{
+    let mut left = values.into_iter();
+    let name = next_value::<String>(&mut left)?;
+    let type_id = next_value::<i64>(&mut left)?;
+    let is_filled = next_value::<bool>(&mut left)?;
+    let is_generated = next_value::<bool>(&mut left)?;
+    let needs_value = next_value::<bool>(&mut left)?;
+    if left.next().is_some() || type_id < 0 {
+        return None;
+    }
+    Some(Described { name, type_id: type_id as usize, is_filled, is_generated, needs_value })
+}
+
+fn all_described(rows: Vec<Vec<Option<Vec<u8>>>>) -> Option<Vec<Described>>
+    ensures { result ≡ specs.all_read specs.described_by rows }
+{
+    let mut described = Vec::new();
+    for row in rows {
+        described.push(described_by(row)?);
+    }
+    Some(described)
+}
+
+fn fault_of(field: &Field, described: &[Described]) -> Option<Unfitness>
+    ensures { result ≡ specs.fault_of field.now (specs.described_as described.now field.now.name) }
+{
+    for one in described {
+        if is_text(one.name.as_bytes(), field.name.as_bytes()) {
+            return if !holds_kind(field.kind, one.type_id) {
+                Some(Unfitness::OtherType(field.name.clone(), one.type_id))
+            } else if one.is_generated {
+                Some(Unfitness::AlwaysGenerated(field.name.clone()))
+            } else if field.may_be_null || one.is_filled {
+                None
+            } else {
+                Some(Unfitness::MayBeNull(field.name.clone()))
+            };
+        }
+    }
+    Some(Unfitness::NoColumn(field.name.clone()))
+}
+
+fn fault_in_fields(fields: &[Field], described: &[Described]) -> Option<Unfitness>
+    ensures { result ≡ specs.fault_in_fields fields.now described.now }
+{
+    for field in fields {
+        if let Some(fault) = fault_of(field, described) {
+            return Some(fault);
+        }
+    }
+    None
+}
+
+fn has_name(fields: &[Field], name: &str) -> bool
+    ensures { result ≡ specs.has_name fields.now name.now }
+{
+    for field in fields {
+        if is_text(field.name.as_bytes(), name.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fault_beside(fields: &[Field], described: &[Described]) -> Option<Unfitness>
+    ensures { result ≡ specs.fault_beside fields.now described.now }
+{
+    for one in described {
+        if one.needs_value && !has_name(fields, one.name.as_str()) {
+            return Some(Unfitness::NotInSchema(one.name.clone()));
+        }
+    }
+    None
+}
+
+fn compared(fields: &[Field], described: &[Described]) -> Verdict
+    ensures { result ≡ specs.compared fields.now described.now }
+{
+    if described.is_empty() {
+        return Verdict::Misfits(Unfitness::NoTable);
+    }
+    if let Some(fault) = fault_in_fields(fields, described) {
+        return Verdict::Misfits(fault);
+    }
+    match fault_beside(fields, described) {
+        Some(fault) => Verdict::Misfits(fault),
+        None => Verdict::Agrees,
+    }
+}
+
+/// What the answer to `asks_catalogue::<T>()` says of the table `T`, and the status that came with it. The answer doesn't name its table, so one for another table can't be told
+/// from it.
+/// @req REQ-DB-003
+pub fn verdict<T: Table>(answer: Answer, status: Status) -> Verdict
+    ensures { result ≡ specs.verdict T-Row.columns answer status }
+{
+    match (answer, status) {
+        (Answer::Table(table), Status::Idle) => {
+            if table.is_cut || !columns_are(catalogue_columns().as_slice(), table.columns.as_slice()) {
+                return Verdict::Unanswered(Vec::new());
+            }
+            match all_described(table.rows) {
+                None => Verdict::Unanswered(Vec::new()),
+                Some(described) => compared(T::columns().as_slice(), described.as_slice()),
+            }
+        }
+        (Answer::Rejected(details, _), _) => Verdict::Unanswered(details),
+        _ => Verdict::Unanswered(Vec::new()),
+    }
+}
+
+impl Session {
+    /// Whether the database has the table `T` as its schema says. Then `typed` reads each of its rows if `T` derives `Row` and its fields have the types of this package, and an
+    /// `insert` leaves out nothing that is needed. A type with a `Value` of its own may still refuse a value.
+    ///
+    /// This is asked before a program serves, once for each table. It is `Unanswered` in a transaction. It holds for that moment: whoever changes the table later changes the
+    /// answer, and `typed` still refuses what doesn't fit then. If another table gets the name just as this is asked, the answer may be wrong.
+    ///
+    /// Columns that only the database has are no fault as long as an `insert` can leave them out, so that a table can get a column before the program that
+    /// uses it is started. For the same reason a column that is `NOT NULL` is no fault where the schema has an `Option`, though the database refuses a `None` there.
+    /// Constraints, privileges, triggers, row-level security, the values of defaults and whether a partition takes a row are not looked at.
+    /// Tables that inherit from this one may have NULL where it has none, and `select` gives their rows too.
+    /// @req REQ-DB-001, REQ-DB-003
+    #[partial]
+    #[never_panics]
+    pub fn check<T: Table>(&mut self) -> Result<Verdict, QueryFailure>
+        always io { specs.Own (λ calls. specs.AsksIn self.old io.old calls (specs.checks T-Table.name)) io.log }
+        ensures io { specs.Checked self.old self.new T-Table.name T-Row.columns io.old io.new result }
+    {
+        let (answer, status) = self.ask(&asks_catalogue::<T>(), 0)?;
+        Ok(verdict::<T>(answer, status))
+    }
+}
