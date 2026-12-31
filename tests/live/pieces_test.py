@@ -654,7 +654,9 @@ class WithDatabase(PiecesTest):
                         wire.send(request(path) + request(b"/chunks"))
                         self.assert_reply(wire, before)
                         self.wait_until(lambda: self.waiting_for_the_lock() == 1, "the question for row 3")
-                        self.database.stop()
+                        holder, waiter = (int(self.database.ask(
+                            "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND {}".format(so))) for so in ("granted", "NOT granted"))
+                        self.database.stop_with_one_last(holder, [waiter])
                         got, ended = wire.to_the_end()
                     print("\n{} with the database stopped after row 2: then {!r}, {}".format(path.decode(), got, ended))
                     self.assertEqual(got, b"")

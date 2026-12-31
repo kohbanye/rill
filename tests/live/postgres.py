@@ -140,6 +140,21 @@ class Postgres:
             raise
         self.reserve()
 
+    def stop_with_one_last(self, last, others):
+        """Stops, but the session with the process `last` keeps its locks until the `others` have ended. By itself PostgreSQL ends them in any order,
+        so one that waits for a lock may get it."""
+        try:
+            os.kill(last, signal.SIGSTOP)
+            self.process.send_signal(signal.SIGINT)
+            deadline = time.monotonic() + PATIENCE
+            while any(Path("/proc/{}".format(other)).exists() for other in others):
+                if time.monotonic() > deadline:
+                    raise RuntimeError("a session does not end\n" + self.last_logged(2000))
+                time.sleep(0.01)
+        finally:
+            os.kill(last, signal.SIGCONT)
+        self.stop()
+
     def remove(self):
         with uninterrupted():
             try:

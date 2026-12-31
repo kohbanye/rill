@@ -108,8 +108,10 @@ def first_response(written, method):
     is_empty = status in (100, 204)
     if status not in (100, 200, 204) and not 400 <= status <= 599:
         raise BadResponse("unexpected status {}".format(status))
-    if stated is not None and (is_empty or (status, method) == (200, b"HEAD") or not re.fullmatch(rb"\d{1,9}", stated)):
+    if stated is not None and (is_empty or not re.fullmatch(rb"\d{1,9}", stated)):
         raise BadResponse("unusable Content-Length {!r}".format(lines))
+    if stated is not None and (status, method, int(stated)) == (200, b"HEAD", 0):
+        raise BadResponse("a length for content that the application may have left out {!r}".format(lines))
     if stated is None and not is_empty and method != b"HEAD":
         raise BadResponse("no Content-Length {!r}".format(lines))
     length = 0 if is_empty or method == b"HEAD" else int(stated)
