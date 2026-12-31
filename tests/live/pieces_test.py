@@ -583,6 +583,11 @@ class WithDatabase(PiecesTest):
     def waiting_for_the_lock(self):
         return int(self.database.ask("SELECT count(*) FROM pg_stat_activity WHERE usename = 'pieces' AND wait_event_type = 'Lock'"))
 
+    def assert_asks_on(self):
+        last_question = lambda: self.database.ask("SELECT max(query_start) FROM pg_stat_activity WHERE usename = 'pieces'")
+        asked = last_question()
+        self.wait_until(lambda: last_question() > asked, "another question")
+
     def holding(self, number):
         return self.database.holding("SELECT pg_advisory_lock({})".format(number))
 
@@ -729,9 +734,41 @@ class WithDatabase(PiecesTest):
         self.assert_reply(silent, OPENED)
         silent.socket.shutdown(socket.SHUT_WR)
         self.assertTrue(silent.quiet(2))
-        last_question = lambda: self.database.ask("SELECT max(query_start) FROM pg_stat_activity WHERE usename = 'pieces'")
-        asked = last_question()
-        self.wait_until(lambda: last_question() > asked, "another question")
+        self.assert_asks_on()
+        self.assertTrue(silent.quiet())
+
+    def test_6_stops_a_silent_handler_whose_client_ends_its_input_where_that_counts(self):
+        """@req REQ-HTTP-010"""
+        server = self.serving(connections=1, HALF_CLOSE=0)
+        for unread in (b"", request(b"/nothing"), request(b"/nothing") * 100):
+            for pause in (0, 0.003, 0.03, 0.3):
+                for closes in (False, True):
+                    with self.subTest(unread=len(unread), pause=pause, closes=closes):
+                        silent = self.wire(server)
+                        silent.send(request(b"/silent"))
+                        self.assert_reply(silent, OPENED)
+                        silent.send(unread)
+                        time.sleep(pause)
+                        left = time.monotonic()
+                        if closes:
+                            silent.leave(by_reset=False)
+                        else:
+                            silent.socket.shutdown(socket.SHUT_WR)
+                            self.assert_end(silent, b"", how=("fin", "reset"))
+                        other = self.wire(server)
+                        other.send(request(b"/rows"))
+                        self.assert_reply(other, WHOLE_ROWS)
+                        self.assertLess(time.monotonic() - left, 5)
+        self.assertEqual(self.database.ask("SELECT count(*) FROM pg_stat_activity WHERE usename = 'pieces' AND state LIKE 'idle in transaction%'").strip(), "0")
+
+    def test_6_goes_on_with_a_silent_handler_whose_client_stays_where_an_end_counts(self):
+        """@req REQ-HTTP-010"""
+        server = self.serving(connections=1, HALF_CLOSE=0)
+        silent = self.wire(server)
+        silent.send(request(b"/silent"))
+        self.assert_reply(silent, OPENED)
+        self.assertTrue(silent.quiet(2))
+        self.assert_asks_on()
         self.assertTrue(silent.quiet())
 
     def test_7_finishes_rows_when_told_to_stop(self):
