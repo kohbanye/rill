@@ -13,7 +13,7 @@ ghost { from Rattle.rill_db.specs.Pool use Departs, is_ready as is_usable };
 ghost { from Rattle.rill_db.specs.Session use socket_address as address_at };
 
 /// What a handler asks the database: `limit` rows at most, or all of them if it is 0. If `seconds` is not 0, the handler is told
-/// `AskFailure::TimeUp` once so many have passed since its first question, unless its reply has begun.
+/// `AskFailure::TimeUp` once so many have passed since its first question, or since this one once its reply has begun.
 #[derive(Drop)]
 pub struct Question {
     pub statement: Statement,
@@ -25,18 +25,22 @@ pub struct Question {
 pub enum AskFailure {
     /// The server has no database.
     NoDatabase,
-    /// The client left before the request had a connection to the database. Nothing was or will be asked for the request, and nobody
-    /// gets its reply.
+    /// The server noticed that the client left before the request had a connection to the database for this question. It was not
+    /// asked, nor will later ones of the request be, and nobody gets its reply. While a request waits, the server doesn't look whether its client is still there, so the
+    /// questions of one that has left may be asked all the same.
     ClientLeft,
-    /// The connection that the request waited for could not be opened. Nothing was or will be asked for the request: its next questions
-    /// fail in the same way.
+    /// The connection that the request waited for could not be opened. The question was not asked, and the next ones of the request
+    /// fail in the same way. What came of its earlier questions stays as it is.
     NotOpened(OpenFailure),
-    /// No connection to the database came free for the request within `Config::line_time`. Nothing was or will be asked for the request: its next
-    /// questions fail in the same way.
+    /// No connection to the database came free for the request within `Config::line_time`. The question was not asked, and the next ones
+    /// of the request fail in the same way. What came of its earlier questions stays as it is.
     NoneFree,
-    /// The time of the question was up before the answer was there. So many whole seconds have passed since the request's first question. If
-    /// it was sent, the database may still do what was asked, and the later questions of the request fail.
-    TimeUp { seconds: u32 },
+    /// The time of the question was up before the answer was there. So many whole seconds have passed since the request's first question,
+    /// or since this one once its reply has begun.
+    /// `was_asked` speaks of this question alone. If it is false, nothing of the question was sent, and what came of the earlier ones stays as it
+    /// is. If it is true, at least a part may have been sent. The database may still do what was asked, and the later questions of the
+    /// request fail.
+    TimeUp { seconds: u32, was_asked: bool },
     /// It would begin a transaction in another, or end one where there is none. It was not asked.
     OutOfPlace,
     Failed(QueryFailure),
@@ -60,7 +64,7 @@ impl MayExpire for AskFailure {
 
     fn expired(&self) -> Option<u32> {
         match self {
-            AskFailure::TimeUp { seconds } => Some(*seconds),
+            AskFailure::TimeUp { seconds, was_asked: _ } => Some(*seconds),
             _ => None,
         }
     }
@@ -71,8 +75,9 @@ pub type Told = Result<(Answer, Status), AskFailure>;
 /// One of the server's connections to the database. It is opened when a request that asks something needs it, and again for a later one if
 /// `clear` closed it after an earlier one. It has no `Drop`: `close` ends it.
 ///
-/// All questions of one request go to the same connection, and once it has its reply, another request may get that connection. So what
-/// one request changes for the session, itself or by a trigger, holds for some later ones and not for others: settings such as
+/// All questions of a request that gets a whole reply go to the same connection, and once it has its reply, another request may get that
+/// connection. A request whose reply goes in pieces gives the connection back with the head and with each piece, unless a transaction is open
+/// there. Then another request may use it before the next question, which may also go to another connection. So what one request changes for the session, itself or by a trigger, holds for some later ones and not for others: settings such as
 /// `search_path`, the role, temporary tables, advisory locks and `LISTEN`.
 pub struct Link {
     server: Server,
@@ -122,7 +127,7 @@ impl Link {
     /// - Transactions of several requests may be open at once, so they can wait for each other's locks, and the database may refuse one
     ///   with a serialization failure or a deadlock.
     ///
-    /// With `RILL_DB_CONNECTIONS=1`, one request after the other has the connection, and what a request changes for the session reaches
+    /// With `RILL_DB_CONNECTIONS=1`, one request after the other has the connection, or takes turns with others between the pieces of its reply, and what a request changes for the session reaches
     /// every later one until the server has to connect again. Then transactions of this server meet only after a connection was given up,
     /// such as when its time was over: the database may still work on what it was asked there while the next request asks.
     /// @req REQ-WEB-004, REQ-NFR-007, REQ-HTTP-025
@@ -167,6 +172,23 @@ impl Link {
     {
         match &self.session {
             Some(session) => !session.is_over(),
+            None => false,
+        }
+    }
+
+    /// Whether a transaction is open on the connection, or one that has failed.
+    /// @req REQ-DB-004
+    pub(crate) fn is_amid(&self) -> bool
+        ensures { result ≡ specs.is_amid self.now }
+    {
+        match &self.session {
+            Some(session) => {
+                !session.is_over()
+                    && match session.status() {
+                        Status::Idle => false,
+                        _ => true,
+                    }
+            }
             None => false,
         }
     }

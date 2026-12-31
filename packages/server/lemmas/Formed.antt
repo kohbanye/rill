@@ -1,0 +1,146 @@
+-- @req REQ-HTTP-010
+-- Until a reply has begun, a handler has given no piece of one.
+from Rattle.rill_server.specs.Streaming use Ask, Feedback, Story, Fits_next, fits_opening, is_fresh_opening, of_database, opening_in, pieces_in, to_break, to_give, to_open
+from Rattle.rill_http.specs.Pieces use Opening, is_short
+from Rattle.rill_http.specs.Dialogue use asks
+from Rattle.rill_server.specs.Loop use Stage
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use None, Option, Some, ⊤
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
+from Rattle.rill_http.specs.Interleaving use told_with
+from Rattle.rill_server.specs.Accounts use Done, Finished_ones, Waiting_ones, Place, rules_of
+from Rattle.rill_server.specs.Consulting use
+  Caller, back_among, is_giving, is_in_line, rested,
+  gets_room, is_dropped, parts_with, is_late_in_line, runs_out, is_told_late, has_nobody_to_tell_late, Consults, Spare, Trials, asks_more, calls_own, cuts_entrance, gives_up, has_nobody_to_answer, has_nobody_to_ask, hears, hears_entrance, is_leaving_entrance, is_letting_go,
+  is_midway, is_refused, is_turned_away, begins_asking, leaves_entrance, leaves_line, lets_go, looks_at, none_asked, concludes, concludes_unasked, starts_to_enter, tells,
+  tells_entrance, works_on_entrance
+from Rattle.rill_server.specs.Conversations use Config
+from Rattle.rill_server.specs.Lemmas.Sockets use Each, each-in, each-last, each-out
+from Rattle.rill_server.specs.Lemmas.Stories use asking-nothing, breaking, giving-one, opening-one
+from Rattle.rill_server.types use link-Link as Link
+from Rattle.std.specs.System.Io use Exchange
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A reply that has not begun has no piece, and more of the content of one that has may still come.
+abbrev pub IsFormed : Story → Type 0
+IsFormed story =
+  (opening_in story ≡ None → pieces_in story ≡ []) × ((opening : Opening) → opening_in story ≡ Some opening → is_short opening.length (pieces_in story) ≡ true)
+
+abbrev pub Well : Caller Place Done → Type 0
+Well caller = (answer : Feedback) → IsFormed (caller.talk.told ++ [ (caller.talk.question, answer) ])
+
+both-held : (one other : Bool) → one && other ≡ true → (one ≡ true) × (other ≡ true)
+both-held true true _ = (refl, refl)
+both-held true false never = absurd (cc never)
+both-held false _ never = absurd (cc never)
+
+formed-empty : IsFormed []
+formed-empty = ((λ _. refl), λ _ never. absurd (cc never))
+
+short-same : {one other : Story} → opening_in other ≡ opening_in one → pieces_in other ≡ pieces_in one → IsFormed one → IsFormed other
+short-same opens pieces formed =
+    ((λ none. pieces ∙ formed.0 (sym opens ∙ none)),
+     λ opening is. ap (is_short opening.length) pieces ∙ formed.1 opening (sym opens ∙ is))
+
+pub formed-next : (told : Story) (ask : Ask) → IsFormed told → Fits_next told (asks ask) → (answer : Feedback) → IsFormed (told ++ [ (ask, answer) ])
+formed-next told (of_database question) formed _ answer =
+    let (opens, pieces) = asking-nothing told question answer in short-same {one = told} {other = told ++ [ (of_database question, answer) ]} opens pieces formed
+formed-next told (to_open wanted) formed fits answer = by (opening_in told) refl
+  where
+    by : (found : Option Opening) → opening_in told ≡ found → IsFormed (told ++ [ (to_open wanted, answer) ])
+    by (Some _) is = absurd (cc (sym is, subst (λ found. is_fresh_opening found wanted ≡ true) is fits))
+    by None none =
+        let new = opening-one told wanted answer none in
+        let (_, short) = both-held _ _ (subst (λ found. is_fresh_opening found wanted ≡ true) none fits) in
+        ((λ never. absurd (cc (sym never ∙ new.0))),
+         λ opening is.
+           let same : wanted ≡ opening = cc (sym new.0 ∙ is) in
+           ap (is_short opening.length) (new.1 ∙ formed.0 none) ∙ subst (λ (it : Opening). is_short it.length [] ≡ true) same short)
+formed-next told (to_give piece) formed fits answer = by (opening_in told) refl
+  where
+    by : (found : Option Opening) → opening_in told ≡ found → IsFormed (told ++ [ (to_give piece, answer) ])
+    by None none = absurd (cc (subst (λ found. fits_opening found (pieces_in told ++ [ piece ]) ≡ true) none fits))
+    by (Some op) has =
+        let new = giving-one told piece answer in
+        let (short, _) = both-held _ _ (subst (λ found. fits_opening found (pieces_in told ++ [ piece ]) ≡ true) has fits) in
+        ((λ never. absurd (cc (sym never ∙ new.0 ∙ has))),
+         λ opening is.
+           let same : op ≡ opening = cc (sym has ∙ sym new.0 ∙ is) in
+           ap (is_short opening.length) new.1 ∙ subst (λ (it : Opening). is_short it.length (pieces_in told ++ [ piece ]) ≡ true) same short)
+formed-next told to_break formed _ answer =
+    let (opens, pieces) = breaking told answer in short-same {one = told} {other = told ++ [ (to_break, answer) ]} opens pieces formed
+
+mod _ {Journal Waiting : Type 0} {config : Config} {moves : Moves Journal Ask Feedback} {waits_for : Awaits Ask Feedback Waiting} {links : List Link} {start : Stage}
+    {before : List Exchange} {first : Journal} where
+  rested-formed : (callers : Waiting_ones) (waited : Bool) → Each Well callers → Each Well (cond waited (rested callers) callers)
+  rested-formed callers true all = on callers all
+    where
+      on : (callers : Waiting_ones) → Each Well callers → Each Well (rested callers)
+      on [] _ = tt
+      on (_ ∷ rest) (here, more) = (here, on rest more)
+  rested-formed _ false all = all
+
+  back-formed : (earlier later : Waiting_ones) (caller : Caller Place Done) → Well caller → Each Well (earlier ++ later) → Each Well (back_among earlier caller later)
+  back-formed earlier later caller here others = by (is_in_line caller.turned) (is_giving caller.turned)
+    where
+      by : (lined giving : Bool) → Each Well (cond lined (earlier ++ later ++ [ caller ]) (cond giving (caller ∷ (earlier ++ later)) (earlier ++ caller ∷ later)))
+      by true _ = each-last Well (earlier ++ later) caller others here
+      by false true = (here, others)
+      by false false = each-in Well earlier later here others
+
+  pub formed : {callers : Waiting_ones} {finished : Finished_ones} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+      → Consults moves waits_for links (rules_of config links) first before start callers finished last free trials calls stage → Each Well callers
+  formed (none_asked _) = tt
+  formed (calls_own callers _ _ _ _ _ _ _ _ runs _ _ _) = rested-formed callers _ (formed runs)
+  formed (concludes_unasked _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _) = formed runs
+  formed (begins_asking callers _ _ _ _ _ _ _ _ _ ask _ runs _ _ _ so _) =
+      back-formed [] callers _ (formed-next [] ask formed-empty so.1) (formed runs)
+  formed (starts_to_enter _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (hears_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (tells_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (works_on_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (cuts_entrance _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (looks_at _ _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _ _) = formed runs
+  formed (is_refused earlier later _ _ _ _ _ stage _ _ _ _ _ _ runs _ _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (leaves_line earlier later _ _ _ _ _ _ stage _ _ _ _ _ _ _ _ _ runs _ _ _ _ _ _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (has_nobody_to_ask earlier later _ _ _ _ _ stage _ _ _ _ _ runs _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (is_late_in_line earlier later _ _ _ _ _ stage _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (runs_out earlier later _ _ _ _ _ stage _ _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (is_told_late earlier later _ _ _ _ _ stage _ _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (has_nobody_to_tell_late earlier later _ _ _ _ _ stage _ _ _ _ _ runs _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (hears earlier later _ _ _ _ _ _ stage _ _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (tells earlier later _ _ _ _ _ _ stage _ _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (gives_up earlier later _ _ _ _ _ stage _ _ _ _ _ _ _ runs _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (has_nobody_to_answer earlier later _ _ _ _ _ stage _ _ _ _ _ runs _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (is_turned_away earlier later _ _ _ _ _ stage _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (asks_more earlier later _ _ _ _ _ _ _ talk _ _ _ _ answer ask _ runs _ so _) =
+      let (here, others) = each-out Well earlier later (formed runs) in
+      back-formed earlier later _ (formed-next (told_with talk answer) ask (here answer) so.1) others
+  formed (gets_room earlier later _ _ _ _ _ stage _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (is_dropped earlier later _ _ _ _ _ _ stage _ _ _ _ _ _ runs _ _ _ _ _) =
+      (each-out Well _ _ (formed runs)).1
+  formed (parts_with earlier later _ _ _ _ _ _ stage _ _ _ _ _ _ runs _ _ _ _ _) =
+      let (here, others) = each-out Well _ _ (formed runs) in each-in Well _ _ here others
+  formed (concludes earlier later _ _ _ _ _ _ _ stage _ _ _ _ _ _ _ _ runs _ _ _ _) =
+      (each-out Well _ _ (formed runs)).1
+  formed (lets_go earlier later _ _ _ _ _ _ stage caller _ runs _ _ _ _) =
+      (each-out Well _ _ (formed runs)).1
+  formed (leaves_entrance _ _ _ _ _ _ _ _ _ _ _ _ runs _ _ _) = formed runs
+  formed (is_midway callers _ _ _ _ _ _ stage runs _ _ _) = formed runs
+  formed (is_letting_go earlier later _ _ _ _ _ _ stage caller runs _ _ _ _) = formed runs
+  formed (is_leaving_entrance callers _ _ _ _ _ _ _ stage _ _ runs _ _ _) = formed runs
