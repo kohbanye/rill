@@ -520,11 +520,25 @@ impl Connection {
         self.out.len() == 0 && (self.is_ending || is_leaving && !self.waits.is_some() && !begins(self.buffer.as_slice()))
     }
 
-    /// The server doesn't wait for this client any longer.
+    /// The server doesn't wait again before it turns to this client.
     fn is_overdue(&self, is_leaving: bool) -> bool
         ensures { result ≡ specs.is_overdue is_leaving self.now }
     {
-        self.is_late() || is_leaving && self.is_idle()
+        self.is_late() || self.withholds() || is_leaving && self.is_idle()
+    }
+
+    /// There is more to write, and the kernel has taken all that it was offered.
+    fn has_unoffered(&self) -> bool
+        ensures { result ≡ specs.has_unoffered_at self.now }
+    {
+        !(self.is_parting || self.is_muted) && self.writes && self.offered == 0
+    }
+
+    /// The server has not offered that since it woke.
+    fn withholds(&self) -> bool
+        ensures { result ≡ specs.withholds self.now }
+    {
+        self.has_unoffered() && !self.has_written
     }
 
     /// The kernel has not taken all that there was to write.
@@ -792,6 +806,7 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
 fn send(file: u32, connection: &mut Connection) -> bool
     ensures sound { (config : specs.Config) → specs.IsUsable config connection.old → specs.IsUsable config connection.new }
     ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
+    ensures written { specs.is_empty connection.old.out ≡ false → connection.new.has_written ≡ true }
     ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     ensures quiet { connection.old.out ≡ [] → connection.new ≡ connection.old }
     ensures same { (connection.new.is_behind ≡ connection.old.is_behind) × (connection.new.waits ≡ connection.old.waits) }
@@ -862,6 +877,7 @@ fn flush(is_leaving: bool, poller: u32, file: u32, connection: &mut Connection) 
     ensures tried { specs.is_empty connection.old.out ≡ false → connection.new.has_tried ≡ true }
     ensures late { connection.old.is_still || connection.old.is_over || connection.old.is_slow ≡ false → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     ensures quiet { connection.old.out ≡ [] → connection.new.has_tried ≡ connection.old.has_tried }
+    ensures offered { result ≡ true → specs.withholds connection.new ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
           → server.poller ≡ poller → specs.TurnsTo config server file peer
@@ -964,6 +980,10 @@ fn catch_up<J, H: Stream<J>>(
         (connection.new.is_muted ≡ connection.old.is_muted) × (connection.new.is_unwatched ≡ connection.old.is_unwatched)
     }
     ensures up_to_date { specs.is_empty connection.new.out ≡ true → connection.new.is_behind ≡ false }
+    ensures written {
+        (specs.is_empty connection.old.out ≡ false → connection.old.has_written ≡ true) → (connection.old.is_behind ≡ true → connection.old.has_written ≡ true)
+          → specs.is_empty connection.new.out ≡ false → connection.new.has_written ≡ true
+    }
     ensures runs {
         (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served) (free : specs.Idle)
             (calls : List Exchange) (server : specs.Server) (file : ℕ) (peer : specs.Peer)
@@ -1000,6 +1020,7 @@ fn take_input<J, H: Stream<J>>(
         (connection.new.is_muted ≡ connection.old.is_muted) × (connection.new.is_unwatched ≡ connection.old.is_unwatched)
     }
     ensures up_to_date { asking.new ≡ None ⊎ (connection.new.is_behind ≡ false) }
+    ensures behind { result ≡ true → specs.is_empty connection.new.out ≡ true → connection.new.is_behind ≡ false }
     ensures free { asking.new ≡ None → connection.new.waits ≡ None }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (seen : specs.Sight) (callers : specs.Waiting_ones) (served : List specs.Served)
@@ -1172,7 +1193,7 @@ fn part(poller: u32, file: u32, connection: &mut Connection) -> bool
 fn discard(file: u32, connection: &mut Connection) -> bool
     requires { connection.old.has_tried ≡ false }
     ensures parts { connection.new.is_parting ≡ connection.old.is_parting }
-    ensures sound { (config : specs.Config) → specs.IsSound config connection.old → result ≡ true → specs.IsSound config connection.new }
+    ensures sound { (config : specs.Config) → specs.IsSound config connection.old → connection.old.is_parting ≡ true → result ≡ true → specs.IsSound config connection.new }
     ensures in_time { result ≡ true → connection.new.is_still || connection.new.is_over || connection.new.is_slow ≡ false }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
@@ -1417,7 +1438,7 @@ fn attend_late<J, H: Stream<J>>(
     }
 }
 
-/// How many milliseconds are left until the client's time is up, rounded up.
+/// How many milliseconds are left until the client's time is up, rounded up. None are if the server has yet to offer what it has for the client.
 fn patience(config: &Setup, connection: &Connection, now: u128) -> u128
     requires now_is_timely { now < 2 ^ 64 * 10 ^ 9 }
     requires valid { specs.is_config config.now ≡ true }
@@ -1427,7 +1448,11 @@ fn patience(config: &Setup, connection: &Connection, now: u128) -> u128
     if connection.is_muted {
         return LONGEST_WAIT as u128;
     }
-    if is_too_still(config, connection, now) || is_too_long(config, connection, now) || is_too_slow(config, connection, now) {
+    if connection.has_unoffered()
+        || is_too_still(config, connection, now)
+        || is_too_long(config, connection, now)
+        || is_too_slow(config, connection, now)
+    {
         return 0;
     }
     let mut latest = connection.still_since.unwrap_or(now) + config.max_wait as u128 * SECOND;

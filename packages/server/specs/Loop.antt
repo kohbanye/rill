@@ -188,6 +188,12 @@ too_long config peer now =
 abbrev pub waits_for_room : Peer → Bool
 waits_for_room peer = not peer.is_parting && not (is_empty peer.unsent)
 
+-- @req REQ-HTTP-022
+-- The server has more for the client, and the kernel has taken all that it was offered before. So it isn't room that the server waits for: its next wait takes no time, and then it
+-- writes, whatever that wait reported.
+abbrev pub has_unoffered : Peer → Bool
+has_unoffered peer = peer.writes && is_empty peer.unsent
+
 abbrev pub paced : Config → Peer → (now : ℕ) → Pace
 paced config peer now = elim config.min_rate [ None ↦ unhurried | Some rate ↦ paced_at rate peer.pace (waits_for_room peer) now ]
 
@@ -198,14 +204,14 @@ too_slow config peer now = elim config.min_rate [ None ↦ false | Some rate ↦
 abbrev pub slow_at : Config → Peer → (now latest : ℕ) → ℕ
 slow_at config peer now latest = elim config.min_rate [ None ↦ latest | Some rate ↦ cond (waits_for_room peer) (min latest (slow_from rate (paced config peer now) now)) latest ]
 
--- How many milliseconds are left until the client's time is up, rounded up.
+-- How many milliseconds are left until the client's time is up, rounded up. None are if the server has yet to offer what it has for the client.
 abbrev pub patience : Config → Peer → (now : ℕ) → ℕ
 patience config peer now =
   let still = first_reading peer.still_since now + config.max_wait * 10 ^ 9 in
   let since = first_reading peer.since now in
   let latest = cond peer.is_parting (parts_at config since) (cond peer.writes still (min still (deadline config peer.input since))) in
   cond peer.is_muted longest_wait
-    (cond (too_still config peer now || too_long config peer now || too_slow config peer now) 0 ((slow_at config peer now latest - now + 999999) / 1000000))
+    (cond (has_unoffered peer || too_still config peer now || too_long config peer now || too_slow config peer now) 0 ((slow_at config peer now latest - now + 999999) / 1000000))
 
 -- How long the server waits: until the first client's time is up, or as long as `epoll_wait` can.
 abbrev pub wait_for : Config → (now : ℕ) → List (Option Peer) → ℕ
@@ -557,13 +563,13 @@ PartingPermits leaving poller file peer call =
     × (mutes poller file call ≡ false)
     × (is_named "close" call.request.name ≡ true → (peer.is_spent ≡ true) ⊎ ((peer.is_over ≡ true) × (peer.has_read ≡ true)) ⊎ IsTimeUp leaving)
 
--- What a call needs before that. The server waits for room to write only once it has tried to write. It closes a connection without more only if the
+-- What a call needs before that. A write offers at least one byte. The server waits for room to write only once it has tried to write. It closes a connection without more only if the
 -- client has ended its side, a call on it has failed, or the server's time is up.
 abbrev pub TalkingPermits : Service → Option Leaving → Time → (poller file : ℕ) → Peer → Exchange → Type 0
 TalkingPermits service leaving time poller file peer call =
   (watches "epoll_ctl_add" 1 poller file false call ≡ true → peer.is_spent ≡ false)
     × (reads call ≡ true → MayRead service leaving peer)
-    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × MayWrite service leaving time peer bytes)
+    × (writes_some call ≡ true → (bytes : Bytes) × (call.request.sent ≡ [ bytes ]) × (is_empty bytes ≡ false) × MayWrite service leaving time peer bytes)
     × (watches "epoll_ctl_mod" 3 poller file true call ≡ true → (peer.is_spent ≡ false) × (peer.has_written ≡ true) × Matches service leaving peer true)
     × (watches "epoll_ctl_mod" 3 poller file false call ≡ true → (peer.is_spent ≡ false) × Matches service leaving peer false)
     × (mutes poller file call ≡ true → HasTime leaving × (peer.is_spent ≡ false) × HasSentBefore service peer)
@@ -836,12 +842,13 @@ IsLeft service peer = (peer.is_muted ≡ true) × HasSentBefore service peer
 abbrev pub HasMore : Service → Server → Type 0
 HasMore service server = HasTime server.leaving × (is_leaving server ≡ true → (is_deserted server.peers ≡ false) ⊎ IsUnderway service.tasks)
 
--- The server waits for nothing from this client but what epoll watches there, or the client is left alone.
+-- The server waits for nothing from this client but what epoll watches there, or the client is left alone. If it has bytes there that it has not offered, it has written since
+-- it last woke, so it doesn't wait twice without a write.
 abbrev pub IsPatient : Service → Option Leaving → Peer → Type 0
 IsPatient service leaving peer =
   (peer.is_spent ≡ false) × (peer.is_watched ≡ true)
     × (IsLeft service peer
-      ⊎ ((peer.is_unwatched ≡ false) × (is_late peer ≡ false) × cond peer.is_parting (peer.writes ≡ false) (Matches service leaving peer peer.writes)))
+      ⊎ ((peer.is_unwatched ≡ false) × (is_late peer ≡ false) × (has_unoffered peer ≡ true → peer.has_written ≡ true) × cond peer.is_parting (peer.writes ≡ false) (Matches service leaving peer peer.writes)))
 
 -- @req REQ-HTTP-022
 -- Nothing is left to do but to wait.

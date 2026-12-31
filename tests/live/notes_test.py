@@ -584,6 +584,48 @@ class NotesTest(unittest.TestCase):
             self.assert_lists(alone, [])
 
 
+class RepliesOfSeveralRoundsTest(unittest.TestCase):
+    """The replies to the requests of one read take more than 64 KiB. So the server makes the last of them only once the others are written.
+
+    @req REQ-HTTP-022
+    """
+
+    refused = b"X /notes HTTP/1.1\r\nHost:a\r\n\r\n"
+    rate, grace, slack = 1_000_000, 2, 15
+
+    def closed_after(self, taken_per_second):
+        """The seconds until the server ends the connection of a client that asks for more than the kernel holds and takes this much. None if it doesn't."""
+        server = Server(NOTES, MIN_RATE=self.rate, GRACE_SECONDS=self.grace, DB_PORT=1, DB_USER="nobody")
+        self.addCleanup(server.stop)
+        with socket.socket() as client:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2304)
+            client.connect(("127.0.0.1", server.port))
+            client.setblocking(False)
+            port, taken = client.getsockname()[1], 0
+            requests, started = memoryview(self.refused * 200_000), time.monotonic()
+            while time.monotonic() - started < self.grace + self.slack:
+                with contextlib.suppress(BlockingIOError, ConnectionError):
+                    requests = requests[client.send(requests):]
+                with contextlib.suppress(BlockingIOError, ConnectionError):
+                    taken += len(client.recv(max(0, int((time.monotonic() - started) * taken_per_second) - taken)))
+                if server.held(port) is None:
+                    seconds = time.monotonic() - started
+                    with server.connect() as another:
+                        another.send(self.refused)
+                        self.assertEqual(another.response().status, 405)
+                    return seconds
+                time.sleep(0.02)
+        return None
+
+    def test_a_client_that_takes_nothing_is_dropped(self):
+        seconds = self.closed_after(0)
+        self.assertIsNotNone(seconds)
+        self.assertGreaterEqual(seconds, self.grace)
+
+    def test_a_client_that_takes_too_little_is_dropped(self):
+        self.assertIsNotNone(self.closed_after(self.rate / 100))
+
+
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     unittest.main()
