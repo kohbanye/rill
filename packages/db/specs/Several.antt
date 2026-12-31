@@ -1,0 +1,116 @@
+-- @req REQ-DB-006
+-- What `Transitions` says, for requests with any number of SERIALIZABLE transactions, one after the other, such as one that tries again after PostgreSQL
+-- refused it, or that writes down an outcome once its work is committed. PostgreSQL's order is of transactions and knows nothing of requests. So others can stand
+-- between two transactions of one request, and nothing here says that a request does all it does at once, or that the second finds what the first one left.
+from RattleGenerated.Prelude use [], Bool, List, None, Option, Some, cond, false, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use suc
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Transaction use commit_text, is_query, rollback_text
+from Rattle.rill_db.specs.Transitions use Answered, Asked, Fate, Gone, Leaves, Meaning, Runs, Stepped, Transacted, Visit, began, fate_told, if_last, is_serializable, left_open
+from Rattle.rill_db.types use Idle
+
+-- The server said that the connection is in no transaction any more.
+abbrev pub is_outside : Answered → Bool
+is_outside (Some (_, Idle)) = true
+is_outside _ = false
+
+abbrev pub alone : Option Transacted → Option (List Transacted)
+alone None = None
+alone (Some transacted) = Some (transacted ∷ [])
+
+abbrev pub then_others : Transacted → Option (List Transacted) → Option (List Transacted)
+then_others _ None = None
+then_others transacted (Some others) = Some (transacted ∷ others)
+
+abbrev pub into_first : (Asked × Answered) → Option (List Transacted) → Option (List Transacted)
+into_first turn (Some ((turns, fate) ∷ others)) = Some ((turn ∷ turns, fate) ∷ others)
+into_first _ _ = None
+
+-- A transaction that ended here. More may come only if the server said that it is over. Otherwise a second `BEGIN` could come to stand in the first transaction,
+-- and what is taken for the first one's rollback would be committed with the second.
+abbrev pub ended : Fate → Answered → List (Asked × Answered) → Option Asked → (others : Option (List Transacted)) → Option (List Transacted)
+ended fate answered more pending others = cond (is_outside answered) (then_others ([], fate) others) (alone (if_last more pending fate))
+
+abbrev pub transactions_from : (is_within : Bool) → List (Asked × Answered) → Option Asked → Option (List Transacted)
+transactions_from false [] None = Some []
+transactions_from false [] (Some asked) = cond (is_serializable asked) (Some (([], Gone) ∷ [])) None
+transactions_from false ((asked, answered) ∷ more) pending =
+  cond (is_serializable asked)
+    (cond (began answered) (transactions_from true more pending) (ended Gone answered more pending (transactions_from false more pending)))
+    None
+transactions_from true [] pending = alone (left_open pending)
+transactions_from true (((statement, limit), answered) ∷ more) pending =
+  cond (is_text commit_text statement.text) (ended (fate_told answered) answered more pending (transactions_from false more pending))
+    (cond (is_text rollback_text statement.text) (ended Gone answered more pending (transactions_from false more pending))
+      (cond (is_query statement.text) (into_first ((statement, limit), answered) (transactions_from true more pending)) None))
+
+-- The transactions of a visit in the order in which it asked for them, if each is as `transaction_in` has the only one, and nothing is asked outside of them. One
+-- that was begun and never asked to commit is gone, also if the request was let go or its time was up. If nobody told how a `COMMIT` ended, that transaction is
+-- unclear. Neither changes what is said of those before it.
+abbrev pub transactions_in : Visit → Option (List Transacted)
+transactions_in (turns, pending) = transactions_from false turns pending
+
+-- Which transaction of which request it is, counted from 0.
+abbrev pub Item : Type 0 → Type 0
+Item Input = (Input × ℕ) × Transacted
+
+abbrev pub numbered : {Input : Type 0} → Input → (place : ℕ) → List Transacted → List (Item Input)
+numbered _ _ [] = []
+numbered input place (transacted ∷ more) = ((input, place), transacted) ∷ numbered input (suc place) more
+
+abbrev pub and_those : {A : Type 0} → Option (List A) → Option (List A) → Option (List A)
+and_those (Some first) (Some more) = Some (first ++ more)
+and_those _ _ = None
+
+abbrev pub items_in : {Input : Type 0} → List (Input × Visit) → Option (List (Item Input))
+items_in [] = Some []
+items_in ((input, visit) ∷ more) = and_those (elim (transactions_in visit) [ None ↦ None | Some several ↦ Some (numbered input 0 several) ]) (items_in more)
+
+-- `order` has each of these once, and nothing else. Two that are equal are two.
+abbrev pub Orders : {A : Type 0} → (these order : List A) → Type 0
+Orders these [] = these ≡ []
+Orders {A} these (one ∷ more) = (before after : List A) × (these ≡ before ++ one ∷ after) × Orders (before ++ after) more
+
+-- The transactions in this order, each of which leaves what it would leave alone, from what the one before left.
+abbrev pub In_turn : {State Input : Type 0} → Meaning State → (Holds : State → Type 0) → (now : State) → (order : List (Item Input)) → (last : State) → Type 0
+In_turn _ _ now [] last = last ≡ now
+In_turn means Holds now ((_, transacted) ∷ more) last =
+  (next : _) × Leaves means now transacted next × Holds next × In_turn means Holds next more last
+
+-- The premise about the server, as `One_by_one` is for requests with one transaction each, with all that is said there. The order is one of all transactions of
+-- all visits. Nothing is assumed of where two transactions of one request stand in it, not even that the first comes before the second: PostgreSQL's
+-- documentation promises no order of time. And nothing is assumed at all if one of the visits asks anything else.
+abbrev pub Serially : {State Input : Type 0} → Meaning State → (Holds : State → Type 0) → (now : State) → List (Input × Visit)
+  → (order : List (Item Input)) → (last : State) → Type 0
+Serially means Holds now visits order last = elim (items_in visits) [ None ↦ ⊤ | Some items ↦ Orders items order × In_turn means Holds now order last ]
+
+-- What an application shows of one transaction: that it is a step if it runs alone, whatever others have done since the one before it.
+abbrev pub Right_one : {State : Type 0} → Meaning State → (Holds Invariant : State → Type 0) → (Step : (now next : State) → Type 0) → Transacted → Type 0
+Right_one means Holds Invariant Step transacted =
+  (transacted.1 ≡ Gone → ⊥) → (now next : _) → Invariant now → Holds next → Runs means now transacted.0 next → Step now next × Invariant next
+
+abbrev pub Right_from : {State Input : Type 0} → Meaning State → (Holds Invariant : State → Type 0) → (Steps : Input × ℕ → (now next : State) → Type 0)
+  → Input → (place : ℕ) → List Transacted → Type 0
+Right_from _ _ _ _ _ _ [] = ⊤
+Right_from means Holds Invariant Steps input place (transacted ∷ more) =
+  Right_one means Holds Invariant (Steps (input, place)) transacted × Right_from means Holds Invariant Steps input (suc place) more
+
+abbrev pub Each_right : {State Input : Type 0} → Meaning State → (Holds Invariant : State → Type 0) → (Steps : Input × ℕ → (now next : State) → Type 0)
+  → List (Input × Visit) → Type 0
+Each_right _ _ _ _ [] = ⊤
+Each_right means Holds Invariant Steps ((input, visit) ∷ more) =
+  ((several : List Transacted) × (transactions_in visit ≡ Some several) × Right_from means Holds Invariant Steps input 0 several)
+    × Each_right means Holds Invariant Steps more
+
+-- What follows: each committed transaction is a step, once, at its own place among all others. One that is gone changes nothing, one of unclear fate did one or the
+-- other, and the invariant holds after each, so also between two transactions of one request.
+abbrev pub Goes_in_turn : {State Input : Type 0} → (Invariant : State → Type 0) → (Steps : Input × ℕ → (now next : State) → Type 0)
+  → (now : State) → (order : List (Item Input)) → (last : State) → Type 0
+Goes_in_turn _ _ now [] last = last ≡ now
+Goes_in_turn Invariant Steps now ((who, transacted) ∷ more) last =
+  (next : _) × Stepped (Steps who) (Some transacted) now next × Invariant next × Goes_in_turn Invariant Steps next more last
+
+abbrev pub All_go_right : {State Input : Type 0} → (Invariant : State → Type 0) → (Steps : Input × ℕ → (now next : State) → Type 0)
+  → (now : State) → List (Input × Visit) → (order : List (Item Input)) → (last : State) → Type 0
+All_go_right {Input = Input} Invariant Steps now visits order last =
+  (items : List (Item Input)) × (items_in visits ≡ Some items) × Orders items order × Goes_in_turn Invariant Steps now order last
