@@ -28,7 +28,9 @@ NOTES = ROOT / "bazel-bin/examples/notes/notes"
 MOST_NOTES = 100
 LIST = b"GET /notes HTTP/1.1\r\nHost: a\r\n\r\n"
 HEALTH = b"GET /health HTTP/1.1\r\nHost: a\r\n\r\n"
+ASK_READY = b"GET /ready HTTP/1.1\r\nHost: a\r\n\r\n"
 ADDED = Response(204, False, b"")
+IS_READY = Response(204, False, b"")
 UNAVAILABLE = Response(503, False, b"")
 FULL = Response(409, False, b"")
 WAIT = 2
@@ -499,6 +501,37 @@ class NotesTest(unittest.TestCase):
         finally:
             if self.database.process.poll() is not None:
                 self.database.start()
+
+    def test_is_ready_with_its_table(self):
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(ASK_READY), IS_READY)
+
+    def test_is_ready_once_its_table_is_made(self):
+        self.database.ask("DROP TABLE note")
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(ASK_READY), UNAVAILABLE)
+            self.database.ask("CREATE TABLE note (text text NOT NULL)", "GRANT SELECT, INSERT ON note TO notes")
+            self.assertEqual(connection.ask(ASK_READY), IS_READY)
+
+    def test_is_not_ready_when_the_catalogue_may_not_be_read(self):
+        with self.serving() as server, server.connect() as connection:
+            self.database.ask("REVOKE SELECT ON pg_catalog.pg_attribute FROM PUBLIC")
+            try:
+                self.assertEqual(connection.ask(ASK_READY), UNAVAILABLE)
+            finally:
+                self.database.ask("GRANT SELECT ON pg_catalog.pg_attribute TO PUBLIC")
+            self.assertEqual(connection.ask(ASK_READY), IS_READY)
+
+    def test_is_not_ready_while_the_database_is_stopped(self):
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(ASK_READY), IS_READY)
+            self.database.stop()
+            try:
+                self.assertEqual(connection.ask(ASK_READY), UNAVAILABLE)
+                self.assertEqual(connection.ask(HEALTH).status, 200)
+            finally:
+                self.database.start()
+            self.assertEqual(connection.ask(ASK_READY), IS_READY)
 
     def test_gives_up_a_database_that_does_not_answer(self):
         """No time between the server's two limits passes for both of them."""

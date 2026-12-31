@@ -6,14 +6,14 @@
 //! put into the table may be longer, and more. Both answer `503 Service Unavailable` if the database doesn't do its part,
 //! and then a note may have been added even so. The specification also allows `500 Internal Server Error`, for an `async fn`
 //! that waits for something else than an answer, or ends without a reply of its own: these do neither. `GET /health` asks no
-//! database. The table is made by `CREATE TABLE note (text text NOT NULL)`. The port, which is 8080 by default, the limits
+//! database. `GET /ready` asks it what the table is, and answers 204 if it is as the program needs it, and 503 otherwise. The table is made by `CREATE TABLE note (text text NOT NULL)`. The port, which is 8080 by default, the limits
 //! and the database come from the environment, as `rill_server::Settings` and `rill_db::settings::Settings` say. If a
 //! setting is wrong, it says so on standard error and ends with status 2.
 
 #![targets("x86_64-linux")]
 #![total]
 
-use rill_db::{insert, mark, marks_in, select, typed, QueryFailure, Statement, Table};
+use rill_db::{asks_catalogue, insert, mark, marks_in, select, typed, verdict, QueryFailure, Statement, Table, Verdict};
 use rill_db::query::Answer;
 use rill_db::session::socket_address;
 use rill_db::settings::{Fault as DatabaseFault, Settings as Database};
@@ -147,6 +147,39 @@ async fn add(start: Start<Add>) -> Replied<Add> {
     talk.reply(kept(told))
 }
 
+/// @req REQ-WEB-004, REQ-DB-003
+#[derive(Drop)]
+struct Ready;
+
+impl Policy for Ready {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Result<Status, Refused>;
+
+    ghost asks = { specs.readies };
+    ghost gives = { specs.has_readied };
+}
+
+#[never_panics]
+async fn ready(start: Start<Ready>) -> Replied<Ready> {
+    let ((), mut talk) = start.begin();
+    let told = talk.ask(asked(asks_catalogue::<Note>())).await;
+    talk.reply(is_ready(told))
+}
+
+#[never_panics]
+fn is_ready(told: Told) -> Result<Status, Refused>
+    ensures { result ≡ specs.is_ready told }
+{
+    if let Ok((answer, status)) = told {
+        if let Verdict::Agrees = verdict::<Note>(answer, status) {
+            return Ok(Status::no_content());
+        }
+    }
+    Err(Refused::Unavailable)
+}
+
 #[never_panics]
 fn asked(statement: Statement) -> Question
     ensures { result ≡ specs.asked statement }
@@ -247,6 +280,7 @@ fn serve(mut config: Config, stop_time: u32, port: u16, database: &Database) -> 
     config.database = Some(socket_address(&database.server));
     let mut links = Link::several(database);
     let routes = Route::get(b"/health", AtOnce(With(Health)), End);
+    let routes = Route::get(b"/ready", Asking(Async::new(|start| ready(start))), routes);
     let routes = Route::post(b"/notes", Asking(Async::new(|start| add(start))), routes);
     let routes = Route::get(b"/notes", Asking(Async::new(|start| list(start))), routes);
     let code = serve_until_stopped(&config, stop_time, &Router::new(routes), &mut (), &mut links, port);
