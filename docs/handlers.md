@@ -152,7 +152,8 @@ If the names differ, take the proof out for a moment: the error then lists all t
 
 ### Many routes
 
-- **Where to build the router:** in `main` or another `#[partial]` function, with one `let routes = …` for each route, as above. `#[partial]` also gives up the promise that nothing panics, so write `#[never_panics]` beside it, as `main` does. Twenty routes with twelve layers around the router build that way without a proof.
+- **Where to build the router:** in `main` or another `#[partial]` function, with one `let routes = …` for each route, as above. `#[partial]` also gives up the promise that nothing panics, so write `#[never_panics]` beside it, as `main` does. Twenty routes with twelve layers around the router build that way without a proof, if their handlers ask no questions.
+- **Routes to an `async fn`** build only in small numbers so far. In trials, `main` could no longer show that nothing panics with three such routes if two were in a `Timed`, nor with five without one. What stays open are goals such as `serve_until_stopped-code-allowed` and `drop-value-allowed`. How many fit also depends on their arguments. Two async routes and one `AtOnce`, as in `examples/notes`, build.
 - **For more than about 20 routes**, make groups of about ten and give each a prefix: `let users = Router::new(routes);` for each group, then `Sections::new().nest(b"/users", users).nest(b"/orders", orders).router()`. The build checks each group by itself and then only that the prefixes differ, so no proof is needed for that. [`tests/routes`](../tests/routes/src/lib.rt) has a hundred routes in ten groups.
   - **Paths:** a prefix is `/` and one name. Under `/users`, the route `/` answers `/users`, and `/{id}` answers `/users/{id}`. `/users/` gets 404. For a longer prefix, nest a group in a group.
   - **The handler sees the whole target**, `/users/7` and not `/7`. In axum, `nest` takes the prefix off. The captures are those of the group's own pattern: `{id}` is still the first.
@@ -227,7 +228,19 @@ The theorem says only as much as your `Walk`. A `does`, `asks` or `refuses` that
 
 **Old keys** are yours to delete, since Rill doesn't know how long your clients send again. Delete a row of `rill_once` only once no client will repeat its request, and tell clients how long that is. A request that comes after the deletion is a new one: it acts again.
 
-## 9. Where to go on
+## 9. A time limit
+
+`Timed` puts a limit in seconds around a handler that asks the database, and names the status that the client gets once it is up, as in `Asking(Timed::new(Async::new(|start| f(start)), 5, Status::service_unavailable()))`.
+
+- **What is counted:** the time from the request's first question on, over all its questions, with the wait for a connection and for the answers. Then the handler is dropped, so the `canceled` clause of an `async fn` holds, and its connection to the database is closed if it had a question open on it. The same goes for a transaction that it began and didn't end: nobody sends a `ROLLBACK` for it, but PostgreSQL undoes it when the connection closes. What that costs is in [deployment.md](deployment.md#time-limits).
+- **What isn't:** the time before the first question. A handler that asks nothing, or that computes, is not cut off. The same holds for a timeout in tower, which needs an `await` of the handler to come in between.
+- **Limits in each other:** each is looked at when the server reads its clock after a wait, the outer one first. Take 3 seconds with 409 inside 5 seconds with 503. If the server looks after 3 or 4 seconds, the client gets 409. If it was busy and looks only after 5, both are up, and the client gets 503. An answer from the database that is whole by then still counts, though: the handler gets it and goes on. Two limits that are the same are up together, so the outer one replies.
+- **A limit of a question's own:** a `Question` may have `seconds` too, counted from the first question as well. Once they have passed, the handler is told `AskFailure::TimeUp` and may go on without the answer. Later questions with a limit that has passed aren't sent, and get no answer either. If the handler has a transaction open and its last question was not on its way, the transaction stays open, and it can still commit with a question that has a longer limit or none. A `Timed` around the handler still ends it when its own time is up.
+- **In line again:** a request that was told so while it waited in line may ask again. It then goes to the back of the line, and `Config::line_time` counts anew. So a handler that tries again and again can wait longer than `line_time` in all, and only an enclosing `Timed` bounds the sum.
+- **Refused at once:** a handler that asks again after a question that was refused at once, such as a second `BEGIN` in a transaction, has to give up at some point, also inside `Timed`: until it waits for the database, nothing ends it and no other client is served.
+- **Names in OpenAPI:** `Timed` goes around `Named`, as in `Timed::new(Named(Asking(f)), 5, status)`. The status is chosen when the program runs, so the document has it under `default`, unless the handler names it too.
+
+## 10. Where to go on
 
 | For | See |
 |---|---|

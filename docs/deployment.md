@@ -154,6 +154,15 @@ None of this holds for the journal of systemd with one server in the unit, as ab
 
 With the lines on, the server's first call is `fcntl` with `F_DUPFD_CLOEXEC`: it gets a number of its own for standard error, from 3 on, and closes it in the end. So nothing that the program does with descriptor 2 later can send the lines to somebody else, and closing descriptor 2 at the start leads them nowhere else either. If the call fails, because descriptor 2 is closed or the process has no descriptor left, the server serves without lines, and nothing says so. So if you turned the lines on and the one for `listening` is missing, look at where standard error leads.
 
+## Time limits
+
+When a time limit is up while the database works on a question (that of a `Timed`, or the `seconds` of the question itself), Rill closes the connection to the database and opens another one for a later request. It does the same if a `Timed` ends a handler that has a transaction open. A handler that asks with `seconds` that have passed already is only told so: it keeps its connection, and a transaction that is open there stays open. Rill doesn't ask PostgreSQL to cancel a statement. This has two costs:
+
+- A request that finds no other connection free waits until the new one is open.
+- PostgreSQL goes on with the statement until it ends, or until it notices that the connection is closed, which without `client_connection_check_interval` is only when it writes the answer. What a statement outside of a transaction block changes may stay, so a client that got the limit's status may find it done. The same goes for a `COMMIT`: if the time was up while it was under way, nobody can tell from the reply whether the transaction was kept.
+
+Set `statement_timeout` for the role that Rill uses, a little longer than the longest limit, so that such statements don't pile up: `ALTER ROLE app SET statement_timeout = '10s'`. `client_connection_check_interval` lets PostgreSQL look for a closed connection while a statement runs. It is off by default, and needs a system that can tell, such as Linux.
+
 ## Stopping
 
 When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. An application that `rill new` made has 20 as well, as `STOP_SECONDS` in its `src/main.rt`, until it reads its settings from the environment. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).

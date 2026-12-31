@@ -1,0 +1,171 @@
+//! An `async fn` in a `Timed`: once the time is up, its `canceled` clause holds.
+
+use rill_http::{HasLimit, MayExpire, Reply, Request, Source, consult};
+use rill_web::{End, Mark, Named, Record, Status, Timed};
+use rill_web::asking::{Ask, Asking, Route, Router, Turn};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+use std::marker::PhantomData;
+
+ghost { from Rattle.rill_spec.specs use number_of };
+
+/// A question that is nothing but its limit, in seconds. It has none if that is 0.
+#[derive(Drop)]
+pub struct Due {
+    seconds: u32,
+}
+
+impl HasLimit for Due {
+    ghost limit = { λ due. cond (eqb due.seconds 0) None (Some due.seconds) };
+    ghost bare = { λ _. record { seconds = 0 } };
+    ghost within = { λ seconds due. record { seconds = cond (eqb due.seconds 0) seconds (min seconds due.seconds) } };
+
+    fn within(self, seconds: u32) -> Due {
+        if self.seconds == 0 || seconds < self.seconds { Due { seconds } } else { self }
+    }
+}
+
+impl Record for Due {
+    ghost read = { λ tree. record { seconds = number_of tree } };
+    ghost holds = { λ due. due.seconds < 2 ^ 32 };
+
+    fn record(&self) -> Mark {
+        self.seconds.record()
+    }
+}
+
+/// The seconds that have passed, if the time is up, or 0 for an answer.
+#[derive(Drop)]
+pub struct Rang {
+    pub seconds: u32,
+}
+
+impl MayExpire for Rang {
+    ghost expired = { λ rang. cond (eqb rang.seconds 0) None (Some rang.seconds) };
+
+    fn expired(&self) -> Option<u32> {
+        if self.seconds == 0 { None } else { Some(self.seconds) }
+    }
+}
+
+impl Record for Rang {
+    ghost read = { λ tree. record { seconds = number_of tree } };
+    ghost holds = { λ rang. rang.seconds < 2 ^ 32 };
+
+    fn record(&self) -> Mark {
+        self.seconds.record()
+    }
+}
+
+/// A seat that is taken. It is free, which is 0, once this is dropped.
+pub struct Taken<'a> {
+    seat: &'a mut u32,
+}
+
+impl Drop for Taken<'_> {
+    ghost dropped = { λ taken. Lift (taken.seat.new ≡ 0) };
+
+    fn drop(&mut self)
+        panics_only_if { ⊥ }
+    {
+        *self.seat = 0;
+    }
+}
+
+pub struct Holds<'a>(PhantomData<&'a ()>);
+
+impl<'a> Policy for Holds<'a> {
+    type Input = Taken<'a>;
+    type Question = Due;
+    type Told = Rang;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+/// Holds a seat while it waits for the answer.
+/// @req REQ-RT-006
+pub async fn holds<'a>(start: Start<Holds<'a>>) -> Replied<Holds<'a>>
+    canceled { start.seat.new ≡ 0 }
+{
+    let (taken, mut talk) = start.begin();
+    let _ = talk.ask(Due { seconds: 0 }).await;
+    drop(taken);
+    talk.reply(Vec::new())
+}
+
+/// Whether the handler was cut off, once it was told this. Then its seat is free.
+/// @req REQ-RT-006, REQ-WEB-013
+#[partial]
+pub fn cuts_off(seat: &mut u32, request: &Request, told: Rang) -> bool
+    ensures { result ≡ true → seat.new ≡ 0 }
+{
+    let timed = Timed::new(Async::new(|start| holds(start)), 5, Status::service_unavailable());
+    match timed.begin(&mut (), Taken { seat }, request) {
+        Turn::Poses(_, waiting) => match timed.resume(&mut (), waiting, told) {
+            Turn::Gives(Err(_)) => true,
+            _ => false,
+        },
+        Turn::Gives(_) => false,
+    }
+}
+
+/// The same with a shorter limit outside.
+/// @req REQ-RT-006, REQ-WEB-013
+#[partial]
+pub fn cuts_off_from_outside(seat: &mut u32, request: &Request, told: Rang) -> bool
+    ensures { result ≡ true → seat.new ≡ 0 }
+{
+    let inner = Timed::new(Async::new(|start| holds(start)), 5, Status::service_unavailable());
+    let timed = Timed::new(inner, 3, Status::conflict());
+    match timed.begin(&mut (), Taken { seat }, request) {
+        Turn::Poses(_, waiting) => match timed.resume(&mut (), waiting, told) {
+            Turn::Gives(Err(_)) => true,
+            _ => false,
+        },
+        Turn::Gives(_) => false,
+    }
+}
+
+pub struct Rests;
+
+impl Policy for Rests {
+    type Input = ();
+    type Question = Due;
+    type Told = Rang;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+pub async fn rests(start: Start<Rests>) -> Replied<Rests>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let _ = talk.ask(Due { seconds: 0 }).await;
+    talk.reply(Vec::new())
+}
+
+/// Has the first answer ready so many seconds after it was asked.
+#[derive(Drop)]
+pub struct Slowly(pub u32);
+
+impl Source<Due, Rang> for Slowly {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: Due) -> Rang {
+        if question.seconds <= self.0 { Rang { seconds: self.0 } } else { Rang { seconds: 0 } }
+    }
+}
+
+/// A limit around a handler that names its replies.
+/// @req REQ-WEB-013, REQ-WEB-029
+#[partial]
+pub fn consult_named(source: &mut Slowly, request: &Request) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let handler = Timed::new(Named(Asking(Async::new(|start| rests(start)))), 5, Status::service_unavailable());
+    let router = Router::new(Route::get(b"/", handler, End));
+    consult(&router, &mut (), request, source, 1)
+}
