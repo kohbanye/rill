@@ -47,6 +47,7 @@ const SFD_CLOEXEC: u32 = 0x80000;
 const STOP_SIGNALS: [u8; 8] = [0x02, 0x40, 0, 0, 0, 0, 0, 0];
 const SOL_SOCKET: u32 = 1;
 const SO_REUSEADDR: u32 = 2;
+const SO_ERROR: u32 = 4;
 const SO_REUSEPORT: u32 = 15;
 const BACKLOG: u32 = 1024;
 const EPOLL_CLOEXEC: u32 = 0x80000;
@@ -776,6 +777,7 @@ fn watch(poller: u32, file: u32, connection: &mut Connection) -> bool
     requires { specs.is_empty connection.old.out ≡ true → (connection.old.is_ending ≡ false) × (connection.old.is_behind ≡ false) }
     requires unwatched { connection.old.is_muted ≡ true → connection.old.is_unwatched ≡ true }
     ensures watches { result ≡ true → connection.new ≡ specs.watched connection.old }
+    ensures broken { result ≡ false → connection.new.is_spent ≡ true }
     ensures unchanged { result ≡ false → connection.new ≡ record connection.old { is_spent = connection.new.is_spent } }
     always io {
         specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server) (peer : specs.Peer)
@@ -1375,6 +1377,7 @@ fn turn_to<J, H: Stream<J>>(
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsAtDesk (H-Stream.waits handler.now) (specs.MayBeSeated server) seen callers free desk.old
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.KnowsLinks is_alone origin → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
+          → (specs.is_ready server file ≡ true → (peer : specs.Peer) → specs.peer_at server file ≡ Some peer → peer.is_muted ≡ false)
           → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
     }
     ensures io {
@@ -1384,12 +1387,13 @@ fn turn_to<J, H: Stream<J>>(
           → specs.Table config.now callers served server places.old specs.nowhere (length io.old)
           → specs.IsAtDesk (H-Stream.waits handler.now) (specs.MayBeSeated server) seen callers free desk.old
           → server.poller ≡ poller → specs.IsAtTime moment.now is_leaving server → specs.KnowsLinks is_alone origin → specs.IsAwake config.now (specs.serving server) → specs.TriedAreTurned server
+          → (specs.is_ready server file ≡ true → (peer : specs.Peer) → specs.peer_at server file ≡ Some peer → peer.is_muted ≡ false)
           → (all : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin seen all all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now all all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
             × specs.IsAtDesk (H-Stream.waits handler.now) (specs.MayBeSeated after) seen all free desk.new × specs.HasKeptPlaces server after
             × specs.TriedAreTurned after × specs.Changes server after file (specs.peer_at after file)
-            × (specs.is_ready after file ≡ true → specs.IsLeftAlone (specs.peer_at after file))
+            × (specs.is_ready after file ≡ true → specs.IsNobody (specs.peer_at after file))
     }
 {
     let index = file as usize;
@@ -1536,6 +1540,148 @@ fn wake(config: &Setup, places: &mut Vec<Option<Connection>>, now: u128) -> usiz
     count
 }
 
+/// Whether the connection at `file` waits for nothing from its client, so that epoll reports only that the client is gone.
+fn is_muted_at(places: &[Option<Connection>], file: u32) -> bool
+    ensures { result ≡ elim (get_or places.now file None) [ None ↦ false | Some connection ↦ connection.is_muted ] }
+{
+    let index = file as usize;
+    if index >= places.len() {
+        return false;
+    }
+    match &places[index] {
+        Some(connection) => connection.is_muted,
+        None => false,
+    }
+}
+
+fn is_signals(config: &Setup, file: u32) -> bool
+    ensures { result ≡ specs.is_signals config.now file }
+{
+    match &config.stops {
+        Some(stops) => file == stops.signals,
+        None => false,
+    }
+}
+
+fn is_nonzero(bytes: [u8; 4]) -> bool
+    ensures { result ≡ not (specs.is_blank bytes) }
+{
+    let [a, b, c, d] = bytes;
+    a != 0 || b != 0 || c != 0 || d != 0
+}
+
+/// Whether a call that gave `answer` failed, and was not only interrupted or put off.
+fn is_failure(answer: isize) -> bool
+    ensures { (call : specs.Exchange) → call.result ≡ answer → result ≡ specs.fails call }
+{
+    answer < 0 && answer != -4 && answer != -11
+}
+
+fn has_answered(answer: isize) -> bool
+    ensures { (call : specs.Exchange) → call.result ≡ answer → result ≡ specs.has_result call }
+{
+    0 <= answer
+}
+
+/// Whether the kernel has an error for the connection at `file`, which it has after a reset.
+fn has_failed(file: u32) -> bool
+    always io { specs.Own (specs.AsksError file io.old) io.log }
+    ensures io { (it : specs.AsksError file io.old io.new) × (result ≡ specs.has_error it.call) }
+{
+    let mut value = [0; 128];
+    let mut size = [128, 0, 0, 0];
+    let answer = linux::getsockopt_error(file, SOL_SOCKET, SO_ERROR, &mut value, &mut size);
+    let is_set = is_nonzero([value[0], value[1], value[2], value[3]]);
+    let failed = is_failure(answer);
+    let is_answered = has_answered(answer);
+    if is_answered { is_set } else { failed }
+}
+
+/// Asks the socket of a muted connection that epoll reported whether the client is gone, and closes the connection if so. epoll reports a muted connection once, so it has to
+/// watch any other for nothing again.
+/// @req REQ-HTTP-010, REQ-HTTP-025, REQ-IO-002
+fn ask_about(poller: u32, file: u32, places: &mut Vec<Option<Connection>>)
+    requires { file < length places.old }
+    requires sound { (config : specs.Config) × specs.AllSound config places.old }
+    requires mutes { (connection : specs.Connection) × (get_or places.old file None ≡ Some connection) × (connection.is_muted ≡ true) }
+    ensures sound { (config : specs.Config) → specs.AllSound config places.old → specs.AllSound config places.new }
+    ensures few { length places.new ≡ length places.old }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.poller ≡ poller → specs.IsAwake config (specs.serving server)
+          → specs.is_ready server file ≡ true → specs.Goes config callers served server io.old calls) io.log
+    }
+    ensures io {
+        (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.poller ≡ poller → specs.IsAwake config (specs.serving server)
+          → specs.is_ready server file ≡ true
+          → (after : specs.Server) × specs.Proceeds config callers served (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Table config callers served after places.new specs.nowhere (length io.new) × specs.IsAwake config (specs.serving after)
+            × specs.Changes server after file (specs.peer_at after file) × ((peer : specs.Peer) × (specs.peer_at server file ≡ Some peer) × specs.WasAsked server after file peer)
+    }
+{
+    let index = file as usize;
+    let Some(mut connection) = places[index].take() else { return };
+    let goes_on = if has_failed(file) {
+        false
+    } else {
+        connection.is_muted = false;
+        watch(poller, file, &mut connection)
+    };
+    if goes_on {
+        places[index] = Some(connection);
+    } else {
+        unsafe { linux::close(file) };
+    }
+}
+
+/// Whether `file` is not among the first `count` events.
+fn is_new(events: &[u8], count: usize, file: u32) -> bool
+    requires { count * 12 ≤ length events.now }
+    ensures value { result ≡ not (specs.holds_file (specs.files_before events.now count) file) }
+{
+    let mut index = 0;
+    while index < count {
+        if file_of(events, index) == file {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// Turns to the muted connections in the first `count` events: epoll was to watch them for nothing, and reported them all the same. The socket says whether the client is gone.
+/// @req REQ-HTTP-010, REQ-HTTP-025, REQ-IO-002
+fn drop_gone(config: &Setup, accepts: bool, listener: u32, poller: u32, places: &mut Vec<Option<Connection>>, events: &[u8], count: usize)
+    requires { count * 12 ≤ length events.now }
+    requires sound { specs.AllSound config.now places.old }
+    ensures sound { specs.AllSound config.now places.new }
+    ensures few { length places.new ≡ length places.old }
+    always io {
+        specs.Own (λ calls. (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.Table config.now callers served server places.old specs.nowhere (length io.old) → server.poller ≡ poller → specs.IsAwake config.now (specs.serving server)
+          → specs.AreReported config.now accepts listener (specs.files_before events.now count) server
+          → (stage : specs.Stage) × specs.Proceeds config.now callers served (specs.serving server) io.old calls stage) io.log
+    }
+    ensures io {
+        (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.Table config.now callers served server places.old specs.nowhere (length io.old) → server.poller ≡ poller → specs.IsAwake config.now (specs.serving server)
+          → specs.AreReported config.now accepts listener (specs.files_before events.now count) server
+          → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
+          → (after : specs.Server) × specs.Proceeds config.now callers served (specs.serving server) io.old io.new (specs.serving after)
+            × specs.Table config.now callers served after places.new specs.nowhere (length io.new) × specs.HasSifted config.now accepts listener server after
+    }
+{
+    let mut index = 0;
+    while index < count {
+        let file = file_of(events, index);
+        if !(accepts && file == listener) && !is_signals(config, file) && is_muted_at(places.as_slice(), file) && is_new(events, index, file) {
+            ask_about(poller, file, places);
+        }
+        index += 1;
+    }
+}
+
 /// Turns to each connection in the first `count` events. Returns whether the listener is among them, if the server `accepts` clients.
 /// @req REQ-HTTP-025
 fn attend_ready<J, H: Stream<J>>(
@@ -1558,6 +1704,7 @@ fn attend_ready<J, H: Stream<J>>(
           → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.KnowsLinks is_alone origin → specs.TriedAreTurned server
           → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
           → specs.SeesNew accepts listener (specs.files_before events.now count) server
+          → specs.AreReported config.now accepts listener (specs.files_before events.now count) server
           → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
     }
     ensures io {
@@ -1569,6 +1716,7 @@ fn attend_ready<J, H: Stream<J>>(
           → specs.IsServer config.now server listener poller → specs.IsAtTime moment.now is_leaving server → specs.KnowsLinks is_alone origin → specs.TriedAreTurned server
           → ((file : ℕ) → specs.is_ready server file ≡ true → specs.holds_file (specs.files_before events.now count) file ≡ true)
           → specs.SeesNew accepts listener (specs.files_before events.now count) server
+          → specs.AreReported config.now accepts listener (specs.files_before events.now count) server
           → (all : specs.Waiting_ones) × (all_served : List specs.Served) × (after : specs.Server)
             × specs.Stands config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin seen all all_served (journal.new, free) io.new (specs.serving after)
             × specs.Table config.now all all_served after places.new specs.nowhere (length io.new) × specs.SameFiles config.now server after
@@ -1576,6 +1724,7 @@ fn attend_ready<J, H: Stream<J>>(
             × specs.TriedAreTurned after × specs.TurnedToClients after × specs.HasNew listener result after
     }
 {
+    drop_gone(config, accepts, listener, poller, places, events, count);
     let mut has_new = false;
     let mut index = 0;
     while index < count {

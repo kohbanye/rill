@@ -8,10 +8,10 @@ from Rattle.rill_http.specs.BodyFraming use without_body
 from Rattle.rill_http.specs.Connection use in_one, Answered, Reply, answer, answered_next, answered_none, dated_reply, default_body_limits, default_limits, refuse
 from Rattle.rill_http.specs.Date use Time, is_among
 from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
-from Rattle.rill_http.specs.Turns use Spans
-from Rattle.rill_server.specs.Conversations use none_open, Config, Reading, Service, config, dated_by, longest_wait, loopback, no_tasks, only, times_with
+from Rattle.rill_http.specs.Turns use Begins, Spans
+from Rattle.rill_server.specs.Conversations use none_open, Config, Reading, Service, Tasks, config, dated_by, longest_wait, loopback, no_tasks, only, times_with
 from Rattle.rill_server.specs.Lemmas.Stopped use get, get_request, half, no_content
-from Rattle.rill_server.specs.Loop use MayWrite, Peer, PeerPermits, Permits, Server, Stage, arms, closing, created, event, fresh, is_out, left, next, opening, peer_at, serving, sharing, waking
+from Rattle.rill_server.specs.Loop use HasSentBefore, IsPatient, MayWrite, Peer, PeerPermits, Permits, Server, Stage, arms, closing, created, event, event_once, fresh, is_out, left, next, opening, peer_at, serving, sharing, waking
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.rill_http.specs.Parsing use malformed
@@ -19,7 +19,7 @@ from Rattle.rill_http.specs.Refusing use unparsable
 from native.List use drop, length, take
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use [], List, ◌++◌, ◌∷◌
-from std.Path use ap, subst, ◌≡◌
+from std.Path use ap, subst, sym, ◌≡◌
 
 abbrev settings : (shares : Bool) → Config
 settings shares = config default_limits default_body_limits 60 60 300 5 9 shares None
@@ -101,6 +101,29 @@ dated = dated_reply (Some 10) no_content
 abbrev reply_bytes : Bytes
 reply_bytes = answer false get_request dated
 
+-- The client at 5 has sent a request that waits for the database, so epoll is told to report only an error or a hang-up there. It has just reported both.
+abbrev mutes_client : Exchange
+mutes_client = made "epoll_ctl_mod" [ 4, 3, 5, 1 ] [ event_once 0 5 ] [] (pos 0)
+
+abbrev muted : Stage
+muted = run 19 has_a_request [ mutes_client, clock_at 10, waits_for longest_wait 24 5, clock_at 10, date_at 10 ]
+
+abbrev asks_with : (error : ℕ) → ℤ → Exchange
+asks_with error = made "getsockopt_error" [ 5, 1, 4, 1 ] [ [ 128, 0, 0, 0 ] ] [ [ error, 0, 0, 0 ], [ 4, 0, 0, 0 ] ]
+
+abbrev asked : (error : ℕ) → ℤ → Stage
+asked error result = run 24 muted [ asks_with error result ]
+
+abbrev watched_again : Stage
+watched_again = run 25 (asked 0 (pos 0)) [ mutes_client ]
+
+abbrev with_tasks : Tasks → Service
+with_tasks tasks = record service { tasks = tasks }
+
+-- The request at the start of each connection waits.
+abbrev one_waits : Service
+one_waits = with_tasks (record no_tasks { waits_at = λ _. Some 0 })
+
 -- The client has taken one byte of the reply, and has room for more.
 abbrev has_room : Stage
 has_room =
@@ -111,7 +134,7 @@ abbrev is_serving : Stage → Bool
 is_serving (serving _) = true
 is_serving _ = false
 
-gets_there : is_serving knocked && is_serving accepted && is_serving reported && is_serving found_nothing && is_serving has_a_part && is_serving has_a_request && is_serving has_room ≡ true
+gets_there : is_serving knocked && is_serving accepted && is_serving reported && is_serving found_nothing && is_serving muted && is_serving watched_again && is_serving has_a_part && is_serving has_a_request && is_serving has_room ≡ true
 unfolding Rattle.rill_http.specs.Target.target_fits
 gets_there = refl
 
@@ -128,6 +151,70 @@ refuses-to-close-for-nothing-to-read (_, _, _, _, _, _, _, may) = elim ((may _ r
   | inl spent ↦ absurd (cc spent)
   | inr (late, _) ↦ late
   ]
+
+get_begins : Begins default_limits default_body_limits get 0 get_request
+unfolding Rattle.rill_http.specs.Target.target_fits
+get_begins = (27, without_body, 0, parse_head_parses default_limits get, refl, refl)
+
+has_sent_before : (peer : Peer) → peer.input ≡ get → peer.output ≡ [] → HasSentBefore one_waits peer
+has_sent_before peer input output =
+  inr (refl, 0, refl, get_request, subst (λ input. Begins default_limits default_body_limits input 0 get_request) (sym input) get_begins, [], answered_none _, inl output)
+
+-- The server may tell epoll so while the request waits, and may wait once it has asked the socket and told epoll again.
+may-mute : PeerPermits one_waits None (Some 10) 4 5 (client has_a_request) mutes_client
+unfolding Rattle.rill_http.specs.Target.target_fits
+may-mute =
+  ( (λ never. absurd (cc never)), (λ never. absurd (cc never)), (λ never. absurd (cc never)), (λ never. absurd (cc never)), (λ never. absurd (cc never)),
+    (λ _. (tt, refl, has_sent_before (client has_a_request) refl refl)), (λ never. absurd (cc never)), λ never. absurd (cc never) )
+
+may-wait-again : IsPatient one_waits None (client watched_again)
+unfolding Rattle.rill_http.specs.Target.target_fits
+may-wait-again = (refl, refl, inl (refl, has_sent_before (client watched_again) refl refl))
+
+-- @req REQ-IO-002
+-- epoll reported an error of a client for which there is nothing to do, but its socket has none.
+pub refuses-to-close-without-an-error : (tasks : Tasks) → Permits (with_tasks tasks) (asked 0 (pos 0)) (made "close" [ 5 ] [] [] (pos 0)) → ⊥
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-close-without-an-error _ (_, _, _, _, _, _, _, may) = elim ((may _ refl refl).7 refl) [
+  | inl spent ↦ absurd (cc spent)
+  | inr (late, _) ↦ late
+  ]
+
+-- @req REQ-IO-002
+-- A signal interrupted the question (`EINTR`), so what is in its buffer is no answer.
+pub refuses-to-close-for-an-interrupted-question : (tasks : Tasks) → Permits (with_tasks tasks) (asked 104 (negsuc 3)) (made "close" [ 5 ] [] [] (pos 0)) → ⊥
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-close-for-an-interrupted-question _ (_, _, _, _, _, _, _, may) = elim ((may _ refl refl).7 refl) [
+  | inl spent ↦ absurd (cc spent)
+  | inr (late, _) ↦ late
+  ]
+
+-- @req REQ-HTTP-010
+-- The socket has an error (`ECONNRESET`), and the server is about to wait without having closed the connection.
+pub refuses-to-keep-a-reset-connection : (tasks : Tasks) → Permits (with_tasks tasks) (asked 104 (pos 0)) (clock_at 0) → ⊥
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-keep-a-reset-connection _ (_, _, turned, _, _, _, _, _) = absurd (cc (((turned refl).2 5 _ refl).0))
+
+-- @req REQ-HTTP-010
+-- epoll reported the client, and the server is about to wait without having asked its socket.
+pub refuses-to-pass-over-a-report : (tasks : Tasks) → Permits (with_tasks tasks) muted (clock_at 0) → ⊥
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-pass-over-a-report _ (_, _, turned, _, _, _, _, _) = ((turned refl).1 5 refl).1 _ refl
+
+-- @req REQ-HTTP-010
+-- epoll reports the client once. The server has asked its socket, and is about to wait without having told epoll again.
+pub refuses-to-leave-a-connection-unwatched : (tasks : Tasks) → Permits (with_tasks tasks) (asked 0 (pos 0)) (clock_at 0) → ⊥
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-leave-a-connection-unwatched _ (_, _, turned, _, _, _, _, _) = elim ((turned refl).2 5 _ refl).2 [
+  | inl (mutes, _) ↦ absurd (cc mutes)
+  | inr (watches, _, _, _) ↦ absurd (cc watches)
+  ]
+
+-- @req REQ-HTTP-010
+-- One report is a reason for one question, also once epoll has been told again.
+pub refuses-to-ask-twice : (error : ℕ) (result : ℤ) → next (settings false) 26 watched_again (asks_with error result) ≡ None
+unfolding Rattle.rill_http.specs.Target.target_fits
+refuses-to-ask-twice _ _ = refl
 
 -- @req REQ-IO-002
 -- The client at 5 is new. epoll is told of the listener once more, with the data for the client.

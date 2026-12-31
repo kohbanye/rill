@@ -703,6 +703,37 @@ class WithDatabase(PiecesTest):
                     self.wait_until(lambda: descriptors(server) == before + links - 1, "{} descriptors, {} before, {} links".format(descriptors(server), before, links))
                     server.stop()
 
+    def test_6_stops_a_silent_handler_whose_client_resets(self):
+        """@req REQ-HTTP-010"""
+        server = self.serving(connections=1)
+        for pause in (0, 0.001, 0.003, 0.01, 0.03, 0.1, 0.3):
+            for number in range(5):
+                with self.subTest(pause=pause, number=number):
+                    silent = self.wire(server)
+                    silent.send(request(b"/silent"))
+                    self.assert_reply(silent, OPENED)
+                    time.sleep(pause)
+                    silent.leave(by_reset=True)
+                    left = time.monotonic()
+                    other = self.wire(server)
+                    other.send(request(b"/rows"))
+                    self.assert_reply(other, WHOLE_ROWS)
+                    self.assertLess(time.monotonic() - left, 5)
+        self.assertEqual(self.database.ask("SELECT count(*) FROM pg_stat_activity WHERE usename = 'pieces' AND state LIKE 'idle in transaction%'").strip(), "0")
+
+    def test_6_goes_on_with_a_silent_handler_whose_client_only_ends_its_input(self):
+        """@req REQ-HTTP-010"""
+        server = self.serving(connections=1)
+        silent = self.wire(server)
+        silent.send(request(b"/silent"))
+        self.assert_reply(silent, OPENED)
+        silent.socket.shutdown(socket.SHUT_WR)
+        self.assertTrue(silent.quiet(2))
+        last_question = lambda: self.database.ask("SELECT max(query_start) FROM pg_stat_activity WHERE usename = 'pieces'")
+        asked = last_question()
+        self.wait_until(lambda: last_question() > asked, "another question")
+        self.assertTrue(silent.quiet())
+
     def test_7_finishes_rows_when_told_to_stop(self):
         """A probe beyond the list."""
         server = self.serving()
