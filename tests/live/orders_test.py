@@ -72,10 +72,10 @@ class OrdersTest(unittest.TestCase):
         )
 
     @contextlib.contextmanager
-    def serving(self, port=None, connections=8, line=PATIENCE):
+    def serving(self, port=None, connections=8, line=PATIENCE, **settings):
         server = Server(
             ORDERS, DB_PORT=port or self.database.port, DB_USER="orders", DB_DATABASE="postgres", DB_PASSWORD=self.password,
-            DB_WAIT_SECONDS=PATIENCE, DB_CONNECTIONS=connections, LINE_SECONDS=line,
+            DB_WAIT_SECONDS=PATIENCE, DB_CONNECTIONS=connections, LINE_SECONDS=line, **settings,
         )
         try:
             yield server
@@ -231,6 +231,33 @@ class OrdersTest(unittest.TestCase):
                     self.assertLess(time.monotonic(), deadline)
                     answer = connection.ask(order("tea", b'"k1"'))
                 self.assert_kept((self.assert_made(answer, "tea"), "Aiko", "tea"))
+
+    def test_makes_the_order_that_runs_when_its_client_ends_its_input(self):
+        """@req REQ-HTTP-010
+
+        The client has sent two orders. It gets both replies, or where the end of its input counts, neither, and the second order is not begun."""
+        for half_close in (1, 0):
+            with self.subTest(half_close=half_close), self.serving(HALF_CLOSE=half_close) as server, server.connect() as connection:
+                self.setUp()
+                with self.database.holding("LOCK TABLE purchase"):
+                    connection.send(order("tea", b'"k1"'))
+                    self.wait_for_locks(1)
+                    connection.send(order("rice", b'"k2"'))
+                    connection.socket.shutdown(socket.SHUT_WR)
+                    if not half_close:
+                        with contextlib.suppress(ConnectionResetError):
+                            self.assertEqual(connection.socket.recv(1), b"")
+                if half_close:
+                    number = self.assert_made(connection.response(), "tea")
+                    other = self.assert_made(connection.response(), "rice")
+                    self.assert_kept((number, "Aiko", "tea"), (other, "Aiko", "rice"))
+                else:
+                    deadline = time.monotonic() + PATIENCE
+                    while self.database.ask("SELECT count(*) FROM purchase") != "1":
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    time.sleep(0.5)
+                    self.assertEqual(self.database.ask("SELECT item FROM purchase"), "tea")
 
     def test_says_that_a_request_made_no_order_if_no_connection_came_free(self):
         with self.serving(connections=1, line=1) as server, server.connect() as first, server.connect() as second:

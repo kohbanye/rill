@@ -163,6 +163,18 @@ When a time limit is up while the database works on a question (that of a `Timed
 
 Set `statement_timeout` for the role that Rill uses, a little longer than the longest limit, so that such statements don't pile up: `ALTER ROLE app SET statement_timeout = '10s'`. `client_connection_check_interval` lets PostgreSQL look for a closed connection while a statement runs. It is off by default, and needs a system that can tell, such as Linux.
 
+## Clients that end their input
+
+A client can end its side of the connection and still read the reply (RFC 9112 §9.6), and to the server a client that has closed the connection looks the same. Rill serves both on (REQ-HTTP-010). With `RILL_HALF_CLOSE=0`, or `half_close: false` in `Config`, such a client counts as gone once the server has nothing to read from it or to write to it. The server then closes the connection, as it always does after a reset. hyper has a setting of the same name, off unless it is set; Go, Kestrel and nginx also take the end of the input for the end of the client by default.
+
+The server learns of the end only between two rounds of its work, and not before the kernel has room for what the client sent ahead of it. Until then a handler may go on, and also commit. From then on:
+
+- **The handler waits for an answer of the database:** it goes on with the answer and may ask more, also for a `COMMIT`, until it replies or next opens a reply or gives a piece. If it replies, nobody gets that. If it opens or gives, it is let go there, and a transaction that is open is rolled back. So a handler that is yet to open its reply before its `COMMIT` doesn't reach the `COMMIT`.
+- **It still stands in line for a connection:** its question fails without having been asked.
+- **It has opened its reply and waits to give more:** it is let go, and a transaction that is open is rolled back. What it committed stays.
+
+So with 0, a client that ends its input right after its request may get no reply if the handler has to wait, and one that sends two requests and then ends its input may get neither if the first has to wait. Leave it at 1 if you don't know all clients: some, such as `nc -N`, end their input as soon as they have sent it.
+
 ## Stopping
 
 When it gets SIGTERM or SIGINT, the server closes its listener and the connections on which no request has begun. On each other connection it answers the first request that has no reply yet, with `Connection: close`, and does nothing for what the client sent after that one. It ends with status 0 once all connections are closed and nothing waits for the database. For that it has `RILL_STOP_SECONDS`, 20 by default. An application that `rill new` made has 20 as well, as `STOP_SECONDS` in its `src/main.rt`, until it reads its settings from the environment. When they are up, it writes once more to each client for which it has something, closes all connections, and ends with status 0 too (REQ-RT-013).
