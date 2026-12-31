@@ -367,6 +367,23 @@ mutes poller file call =
   is_named "epoll_ctl_mod" call.request.name && same call.request.arguments [ poller, 3, file, 1 ]
     && same_parts call.request.sent [ event_once 0 file ]
 
+-- The server asks for the error that the kernel keeps for the connection (`SO_ERROR`), which tells of a reset. That takes nothing that the client sent, and sends it nothing.
+abbrev pub asks_error : (file : ℕ) → Exchange → Bool
+asks_error file call =
+  is_named "getsockopt_error" call.request.name && same call.request.arguments [ file, 1, 4, 1 ]
+    && same_parts call.request.sent [ [ 128, 0, 0, 0 ] ]
+
+abbrev pub is_blank : Bytes → Bool
+is_blank [] = true
+is_blank (zero ∷ rest) = is_blank rest
+is_blank (suc _ ∷ _) = false
+
+abbrev pub has_result : Exchange → Bool
+has_result call = elim call.result [ pos _ ↦ true | negsuc _ ↦ false ]
+
+abbrev pub has_error : Exchange → Bool
+has_error call = cond (has_result call) (not (is_blank (take 4 (get_or call.received 0 [])))) (fails call)
+
 -- epoll is to report input on `file` once, or room to write as well if `sends`. If `adds`, it does not watch the file yet.
 abbrev pub arms : (poller file : ℕ) → (adds sends : Bool) → Exchange → Bool
 arms poller file adds sends call =
@@ -396,12 +413,18 @@ muting peer is_done = cond is_done
     (record peer { is_unwatched = true; is_muted = true; since = None; still_since = None; is_still = false; is_over = false; is_slow = false })
     (record peer { is_spent = true })
 
+-- After an error the connection can only be closed. Without one, or if the call was interrupted, the server has learned nothing. epoll's report has used up the entry, so epoll
+-- has to be told again before the server waits, and then looks at the socket anew. No time of the client starts or ends by this.
+abbrev pub once_asked : Peer → (has_failed : Bool) → Peer
+once_asked peer has_failed = cond has_failed (record peer { is_spent = true }) (record peer { is_muted = false })
+
 -- Where a call on the connection takes it, `Some None` if it is closed; and `None` for a call that is none of these.
 abbrev pub offered : Exchange → Bytes
 offered call = elim call.request.sent [ [] ↦ [] | bytes ∷ _ ↦ bytes ]
 
-abbrev pub peer_next : Config → Time → (poller file : ℕ) → Peer → Exchange → Option (Option Peer)
-peer_next config time poller file peer call =
+-- `is_reported` says that the last wait reported it and that the server has done nothing there since but tell epoll what to watch.
+abbrev pub peer_next : Config → Time → (poller file : ℕ) → (is_reported : Bool) → Peer → Exchange → Option (Option Peer)
+peer_next config time poller file is_reported peer call =
   cond (reads call)
     (Some (Some (cond peer.is_parting (after_discard peer (is_zero call || fails call)) (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call)))))
     (cond (not peer.is_parting && parts file call) (Some (Some (after_parting peer (is_zero call))))
@@ -412,7 +435,8 @@ peer_next config time poller file peer call =
           (cond (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
             (cond (peer.is_watched && not peer.is_muted && mutes poller file call)
               (Some (Some (muting peer (is_zero call))))
-              (cond (is_named "close" call.request.name) (Some None) None)))))))
+              (cond (asks_error file call && is_reported && peer.is_muted) (Some (Some (once_asked peer (has_error call))))
+                (cond (is_named "close" call.request.name) (Some None) None))))))))
 
 -- @req REQ-HTTP-020
 -- When the server may have refused a request: since it last read from the connection. The log of system calls doesn't tell more than that
@@ -817,7 +841,7 @@ serve_next config made server call =
         (elim (peer_at server (about call)) [
           -- A write there would be one to the client, if a client had the number.
           None ↦ cond (writes_lines config call) (Some (serving (record server { now = None }))) None
-        | Some peer ↦ elim (peer_next config server.time server.poller (about call) peer call) [
+        | Some peer ↦ elim (peer_next config server.time server.poller (about call) (is_ready server (about call)) peer call) [
             None ↦ None
           | Some later ↦ Some (after_peer server (about call) later call)
           ]
@@ -850,13 +874,14 @@ IsPatient service leaving peer =
     × (IsLeft service peer
       ⊎ ((peer.is_unwatched ≡ false) × (is_late peer ≡ false) × (has_unoffered peer ≡ true → peer.has_written ≡ true) × cond peer.is_parting (peer.writes ≡ false) (Matches service leaving peer peer.writes)))
 
--- @req REQ-HTTP-022
--- Nothing is left to do but to wait.
+-- @req REQ-HTTP-010, REQ-HTTP-022, REQ-IO-002
+-- Nothing is left to do but to wait. The server has done something about each connection that the last wait reported: a muted one is asked for its error, if nothing else was
+-- to be done there.
 abbrev pub HasTurned : Service → Server → Type 0
 HasTurned service server =
   HasMore service server
     × ((file : ℕ) → is_ready server file ≡ true → (is_leaving server || not (eqb file server.listener) ≡ true)
-      × ((peer : Peer) → peer_at server file ≡ Some peer → IsLeft service peer))
+      × ((peer : Peer) → peer_at server file ≡ Some peer → ⊥))
     × ((file : ℕ) (peer : Peer) → peer_at server file ≡ Some peer → IsPatient service server.leaving peer)
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026

@@ -1,0 +1,231 @@
+-- @req REQ-HTTP-010, REQ-HTTP-025, REQ-IO-002
+-- How a server asks about clients from which it waits for nothing, after epoll has reported them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.rill_server.specs.Accounts use IsAwake, Served, Waiting_ones
+from Rattle.rill_server.specs.Conversations use Config, is_empty
+from Rattle.rill_server.specs.Holding use
+  Changes, Connection, Proceeds, Relates, SameFiles, Stays, Table, TurnsTo, Paired, both_taken, file_of, files_before, is_waiting, nowhere, own_service, stays_there, watched
+from Rattle.rill_server.specs.Lemmas.Calling use asking-next, asking-permits
+from Rattle.rill_server.specs.Lemmas.Cycling use no-signal
+from Rattle.rill_server.specs.Lemmas.Events use holds_file-append
+from Rattle.rill_server.specs.Lemmas.Finishing use table-dropped
+from Rattle.rill_server.specs.Lemmas.Joining use same_wait
+from Rattle.rill_server.specs.Lemmas.Passing use one-call, peer-stays
+from Rattle.rill_server.specs.Lemmas.Saying use asked-so
+from Rattle.rill_server.specs.Lemmas.Tables use Placed, here_or_else, table-turned, taken
+from Rattle.rill_server.specs.Lemmas.Turning use after_turn, awake-after, changes-then, eqb-self, proceeds-grow, proceeds-then, turn-changes, without-here
+from Rattle.rill_server.specs.Loop use Peer, Server, has_error, holds_file, is_ready, once_asked, peer_at, serving
+from Rattle.rill_server.specs.Rounds use HasAskedAbout, HasSifted, WasAsked, is_signals
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from RattleGenerated.Prelude use None, Option, Some
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_or, length
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub file-before : (events : Bytes) (index count : ℕ) → index < count → holds_file (files_before events count) (file_of events index) ≡ true
+file-before _ _ zero never = absurd (omega (never))
+file-before events index (suc count) before = holds_file-append (files_before events count) (file_of events count) (file_of events index) ∙ by (λ less. file-before events index count less) (eqb index count) refl
+  where
+    or-true : (it : Bool) → it || true ≡ true
+    or-true true = refl
+    or-true false = refl
+
+    by : (index < count → holds_file (files_before events count) (file_of events index) ≡ true) → (same : Bool) → eqb index count ≡ same → holds_file (files_before events count) (file_of events index) || eqb (file_of events count) (file_of events index) ≡ true
+    by _ true is =
+        ap (λ file. holds_file (files_before events count) (file_of events index) || eqb file (file_of events index)) (ap (file_of events) (sym ((eqb-eq-true_iff index count).0 is)))
+          ∙ ap (holds_file (files_before events count) (file_of events index) ||◌) (eqb-self (file_of events index)) ∙ or-true (holds_file (files_before events count) (file_of events index))
+    by still false is = ap (◌|| eqb (file_of events count) (file_of events index)) (still (grind (before, is)))
+
+-- The server has gone through the files in `seen`, and all others are as they were.
+abbrev pub IsSifting : Config → (accepts : Bool) → (listener : ℕ) → (seen : List ℕ) → (server after : Server) → Type 0
+IsSifting config accepts listener seen server after =
+  HasAskedAbout config accepts listener server after
+    × ((file : ℕ) → holds_file seen file ≡ false → (peer_at after file ≡ peer_at server file) × (is_ready after file ≡ is_ready server file))
+    × ((file : ℕ) (peer : Peer) → peer_at after file ≡ Some peer → is_ready after file ≡ true → holds_file seen file ≡ true → is_signals config file ≡ false
+      → accepts && eqb file listener ≡ false → peer.is_muted ≡ false)
+
+-- What the server asked about was there before, and nothing else was reported since.
+pub asked-earlier : (config : Config) (accepts : Bool) (listener : ℕ) (server after : Server) → HasAskedAbout config accepts listener server after
+    → ((file : ℕ) → is_ready after file ≡ true → is_ready server file ≡ true)
+      × ((file : ℕ) (later : Peer) → peer_at after file ≡ Some later
+        → (peer : Peer) × (peer_at server file ≡ Some peer) × (later.accepted_at ≡ peer.accepted_at) × (later.is_parting ≡ peer.is_parting))
+asked-earlier config accepts listener server after (_, _, nobody, somebody) = (λ file. fewer file (peer_at server file) refl, λ file later. there file later (peer_at server file) refl)
+  where
+    fewer : (file : ℕ) (it : Option Peer) → peer_at server file ≡ it → is_ready after file ≡ true → is_ready server file ≡ true
+    fewer file None none ready = sym (nobody file none).1 ∙ ready
+    fewer file (Some peer) here ready = elim (somebody file peer here) [ inl (_, same) ↦ sym same ∙ ready | inr asked ↦ asked.1 ]
+
+    there : (file : ℕ) (later : Peer) (it : Option Peer) → peer_at server file ≡ it → peer_at after file ≡ Some later
+      → (peer : Peer) × (peer_at server file ≡ Some peer) × (later.accepted_at ≡ peer.accepted_at) × (later.is_parting ≡ peer.is_parting)
+    there file later None none is = absurd (cc (sym is ∙ (nobody file none).0))
+    there file later (Some peer) here is =
+        let (number, parts) : (later.accepted_at ≡ peer.accepted_at) × (later.is_parting ≡ peer.is_parting) =
+              elim (somebody file peer here) [
+              | inl (stays, _) ↦
+                  let same : later ≡ peer = cc (sym is ∙ stays) in
+                  (ap (λ (it : Peer). it.accepted_at) same, ap (λ (it : Peer). it.is_parting) same)
+              | inr asked ↦ let (_, number, parts) = asked.3 later is in (number, parts)
+              ] in
+        (peer, here, number, parts)
+
+mod _ (config : Config) (accepts : Bool) (listener : ℕ) (server : Server) where
+  pub sifts-nothing : IsAwake config (serving server) → IsSifting config accepts listener [] server server
+  sifts-nothing awake =
+      ( ((refl, refl, awake, refl, refl, refl), (λ _. refl), (λ _ none. (none, refl)), λ _ _ here. inl (here, refl)), (λ _ _. (refl, refl)),
+        λ _ _ _ _ never. absurd (cc never) )
+
+  mod _ (seen : List ℕ) (file : ℕ) (middle : Server) (sifting : IsSifting config accepts listener seen server middle) where
+    earlier : (other : ℕ) → eqb other file ≡ false → holds_file (seen ++ [ file ]) other ≡ true → holds_file seen other ≡ true
+    earlier other apart held = grind (holds_file-append seen file other, apart, held)
+
+    unseen : (other : ℕ) → holds_file (seen ++ [ file ]) other ≡ false → (holds_file seen other ≡ false) × (eqb other file ≡ false)
+    unseen other none = by (holds_file seen other) refl (eqb other file) refl
+      where
+        by : (held : Bool) → holds_file seen other ≡ held → (same : Bool) → eqb other file ≡ same → (holds_file seen other ≡ false) × (eqb other file ≡ false)
+        by held is same at = grind (holds_file-append seen file other, none, is, at)
+
+    pub sifts-past : ((peer : Peer) → peer_at middle file ≡ Some peer → is_ready middle file ≡ true → is_signals config file ≡ false → accepts && eqb file listener ≡ false → peer.is_muted ≡ false)
+        → IsSifting config accepts listener (seen ++ [ file ]) server middle
+    sifts-past fine =
+        let (asked, others, unmuted) = sifting in
+        ( asked, (λ other none. others other (unseen other none).0),
+          λ other peer here ready held unsignalled apart. here_or_else file other
+            (λ at. fine peer (sym (ap (peer_at middle) at) ∙ here) (sym (ap (is_ready middle) at) ∙ ready) (sym (ap (is_signals config) at) ∙ unsignalled)
+              (sym (ap (λ file. accepts && eqb file listener) at) ∙ apart))
+            (λ away. unmuted other peer here ready (earlier other away held) unsignalled apart) )
+
+    pub sifts-asked : (after : Server) → holds_file seen file ≡ false → (accepts ≡ true → eqb listener file ≡ false) → IsAwake config (serving after)
+        → Changes middle after file (peer_at after file) → (peer : Peer) → peer_at middle file ≡ Some peer → WasAsked middle after file peer → IsSifting config accepts listener (seen ++ [ file ]) server after
+    sifts-asked after new unlike awake changes peer here (mutes, ready, over, later) =
+        let ((files, heard, nobody, somebody), others, unmuted) = sifting in
+        let (same_peer, same_ready) = others file new in
+        ( ( ( changes.same_listener ∙ files.0, changes.same_poller ∙ files.1, awake, changes.same_rests ∙ files.3, changes.same_time ∙ files.4, changes.same_leaving ∙ files.5 ),
+            (λ takes. changes.others_ready listener (unlike takes) ∙ heard takes),
+            (λ other none. here_or_else file other
+              (λ at. absurd (cc (sym here ∙ same_peer ∙ ap (peer_at server) (sym at) ∙ none)))
+              (λ away. (changes.others other away ∙ (nobody other none).0, changes.others_ready other away ∙ (nobody other none).1))),
+            λ other it there. here_or_else file other
+              (λ at.
+                let same : peer ≡ it = cc (sym here ∙ same_peer ∙ ap (peer_at server) (sym at) ∙ there) in
+                inr (subst (λ (it : ℕ × Peer). WasAsked server after it.0 it.1) (λ i. (sym at i, same i)) (mutes, sym same_ready ∙ ready, over, later)))
+              (λ away. elim (somebody other it there) [
+              | inl (stays, as_ready) ↦ inl (changes.others other away ∙ stays, changes.others_ready other away ∙ as_ready)
+              | inr (had, was, now, left) ↦ inr (had, was, changes.others_ready other away ∙ now, λ later is. left later (sym (changes.others other away) ∙ is))
+              ]) ),
+          (λ other none. let (before, away) = unseen other none in
+            (changes.others other away ∙ (others other before).0, changes.others_ready other away ∙ (others other before).1)),
+          λ other it there is held unsignalled apart. here_or_else file other
+            (λ at. absurd (cc (sym is ∙ ap (is_ready after) at ∙ over)))
+            (λ away. unmuted other it (sym (changes.others other away) ∙ there) (sym (changes.others_ready other away) ∙ is) (earlier other away held) unsignalled apart) )
+
+  pub sifted : (seen : List ℕ) (after : Server) → ((file : ℕ) → is_ready server file ≡ true → holds_file seen file ≡ true) → IsSifting config accepts listener seen server after
+      → HasSifted config accepts listener server after
+  sifted seen after all (asked, _, unmuted) = (asked, λ file peer here ready apart. by file peer here ready apart (is_signals config file) refl)
+    where
+      by : (file : ℕ) (peer : Peer) → peer_at after file ≡ Some peer → is_ready after file ≡ true → accepts && eqb file listener ≡ false → (signals : Bool) → is_signals config file ≡ signals
+          → peer.is_muted ≡ false
+      by file peer _ ready _ true is = absurd (cc (sym ready ∙ no-signal config after file asked.0.2.1 is))
+      by file peer here ready apart false is = unmuted file peer here ready (all file ((asked-earlier config accepts listener server after asked).0 file ready)) is apart
+
+-- ---- One question
+
+abbrev pub question : (file : ℕ) → (before after : List Exchange) → Type 0
+question file = Appends (request "getsockopt_error" [ file, 1, 4, 1 ] [ [ 128, 0, 0, 0 ] ])
+
+mod _ (config : Config) (callers : Waiting_ones) (served : List Served) (server : Server) (file : ℕ) (connection : Connection) (peer : Peer) (turns : TurnsTo config server file peer)
+    (stays : Stays config callers served peer connection) (mutes : connection.is_muted ≡ true) (ready : is_ready server file ≡ true) where
+  pub muted-related : Relates config callers served peer connection
+  muted-related = elim stays [ inl related ↦ related | inr lingers ↦ absurd (cc (mutes, ap (λ (it : Connection). it.is_muted) lingers.1)) ]
+
+  abbrev pub after_question : Exchange → Server
+  after_question call = after_turn server file (Some (once_asked peer (has_error call)))
+
+  mod _ {before after : List Exchange} (asks : question file before after) where
+    pub question-steps : Proceeds config callers served (serving server) before after (serving (after_question asks.call))
+    question-steps =
+        let is = asks.is_call.0 in
+        one-call config callers served server (serving (after_question asks.call)) asks.call
+          (asking-next (own_service config callers served) server file peer turns.1 (turns.0.0, turns.0.1) asks.call is (muted-related.12 ∙ mutes) muted-related.15 ready (length before))
+          (asking-permits (own_service config callers served) server file peer turns.1 (turns.0.0, turns.0.1) asks.call is (muted-related.12 ∙ mutes) muted-related.15)
+          (rw is refl) (peer-stays server file asks.call turns.1) turns.0.2
+          (rw is refl, (λ never. absurd (cc (rw is at never))), λ never. absurd (cc (rw is at never))) asks.is_next
+
+    pub question-turns : TurnsTo config (after_question asks.call) file (once_asked peer (has_error asks.call))
+    question-turns =
+        let changes = turn-changes server file peer turns.1 (Some (once_asked peer (has_error asks.call))) in
+        (awake-after config turns.0 changes refl, changes.here)
+
+    pub question-over : is_ready (after_question asks.call) file ≡ false
+    question-over = without-here server.ready file
+
+    pub question-passes : has_error asks.call ≡ false → Relates config callers served (once_asked peer (has_error asks.call)) (record connection { is_muted = false })
+    question-passes fine = rw fine (asked-so config callers served peer connection muted-related)
+
+    -- The connection is still there, and epoll watches it for nothing again.
+    mod _ {total : List Exchange} (fine : has_error asks.call ≡ false) (waits : (is_empty connection.out ≡ true) × (is_waiting connection ≡ true)) (later : Server) (kept : Connection)
+        (steps : Proceeds config callers served (serving (after_question asks.call)) after total (serving later))
+        (left : (it : Peer) × Changes (after_question asks.call) later file (Some it) × (later.now ≡ None) × (it.accepted_at ≡ (once_asked peer (has_error asks.call)).accepted_at)
+          × (is_ready later file ≡ false) × Relates config callers served it kept)
+        (is : kept ≡ watched (record connection { is_muted = false })) where
+      pub all_steps : Proceeds config callers served (serving server) before total (serving later)
+      all_steps = proceeds-then (λ never. absurd (cc never)) question-steps steps
+
+      changes : Changes server later file (Some left.0)
+      changes = changes-then (turn-changes server file peer turns.1 (Some (once_asked peer (has_error asks.call)))) left.1
+
+      pub kept_changes : Changes server later file (peer_at later file)
+      kept_changes = subst (Changes server later file) (sym changes.here) changes
+
+      pub kept_awake : IsAwake config (serving later)
+      kept_awake = awake-after config turns.0 changes left.2
+
+      same_number : left.0.accepted_at ≡ peer.accepted_at
+      same_number = left.3 ∙ by (has_error asks.call)
+        where
+          by : (failed : Bool) → (once_asked peer failed).accepted_at ≡ peer.accepted_at
+          by true = refl
+          by false = refl
+
+      pub was_asked : WasAsked server later file peer
+      was_asked =
+          ( muted-related.12 ∙ mutes, ready, left.4,
+            λ it here.
+              let same : left.0 ≡ it = cc (sym changes.here ∙ here) in
+              let mutes_it : (watched (record connection { is_muted = false })).is_muted ≡ true = rw (waits.0, waits.1) refl in
+              let muted_now : left.0.is_muted ≡ true = left.5.12 ∙ ap (λ (it : Connection). it.is_muted) is ∙ mutes_it in
+              ( sym (ap (λ (it : Peer). it.is_muted) same) ∙ muted_now, sym (ap (λ (it : Peer). it.accepted_at) same) ∙ same_number,
+                sym (ap (λ (it : Peer). it.is_parting) same) ∙ left.5.15 ∙ sym muted-related.15 ) )
+
+      pub kept_table : {places now : List (Option Connection)} → Table config callers served server places nowhere (length before) → Placed places now file (Some kept)
+          → Table config callers served later now nowhere (length total)
+      kept_table {now = now} table placed =
+          subst (λ served. Table config callers served later now nowhere (length total)) (append-nil served)
+            (table-turned [] table turns.1 changes (λ it is. let same : left.0 ≡ it = cc is in sym (ap (λ (it : Peer). it.accepted_at) same) ∙ same_number)
+              (λ accepted_at _. same_wait callers accepted_at) placed
+              (subst (λ served. Paired config callers served (Some left.0) (Some kept)) (sym (append-nil served)) (both_taken left.0 kept left.5)) (proceeds-grow all_steps))
+
+  -- The connection is closed.
+  mod _ (middle : Server) (it : Peer) (changes : Changes server middle file (Some it)) (awake : IsAwake config (serving middle)) where
+    ends : Changes middle (after_turn middle file None) file None
+    ends = turn-changes middle file it changes.here None
+
+    all_ends : Changes server (after_turn middle file None) file None
+    all_ends = changes-then changes ends
+
+    pub closed_changes : Changes server (after_turn middle file None) file (peer_at (after_turn middle file None) file)
+    closed_changes = subst (Changes server (after_turn middle file None) file) (sym all_ends.here) all_ends
+
+    pub closed_awake : IsAwake config (serving (after_turn middle file None))
+    closed_awake = awake-after config awake ends refl
+
+    pub closed_asked : WasAsked server (after_turn middle file None) file peer
+    closed_asked = (muted-related.12 ∙ mutes, ready, without-here middle.ready file, λ later is. absurd (cc (sym all_ends.here ∙ is)))
+
+    pub closed_table : {places left : List (Option Connection)} {made total : ℕ} → Table config callers served server places nowhere made → Placed places left file None → made ≤ total
+        → Table config callers served (after_turn middle file None) left nowhere total
+    closed_table table placed grew = table-dropped table turns.1 all_ends placed grew
