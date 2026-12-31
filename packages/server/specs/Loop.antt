@@ -22,7 +22,7 @@ from Rattle.rill_server.specs.Pacing use Pace, after_offer, is_behind, paced_at,
 from Rattle.rill_http.specs.Awaiting use awaits
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, bytes_read
-from RattleIntegers.Integer use negsuc, pos
+from RattleIntegers.Integer use ℤ, negsuc, pos
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_or, length, replicate, set, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -102,6 +102,8 @@ pub record Server : Type 0 where
   pub time : Time
   -- The descriptors that the last wait reported, but for those that the server has turned to since.
   pub ready : List ℕ
+  -- How often it has called `accept4` since it last waited.
+  pub accepted : ℕ
   -- The server could not accept a client that may still be there, and epoll was told not to watch the listener.
   pub rests : Bool
   pub leaving : Option Leaving
@@ -703,19 +705,39 @@ is_passing errno =
   eqb errno 4 || eqb errno 11 || eqb errno 103 || eqb errno 64 || eqb errno 71 || eqb errno 92 || eqb errno 95 || eqb errno 100
     || eqb errno 101 || eqb errno 112 || eqb errno 113
 
+abbrev pub most_accepts : ℕ
+most_accepts = 64
+
+-- Another client may be waiting: the call gave one, or it failed as a signal or an error of one client makes it fail.
+abbrev pub may_leave_more : (result : ℤ) → Bool
+may_leave_more result = elim result [ pos _ ↦ true | negsuc errno ↦ is_passing (suc errno) && not (eqb (suc errno) 11) ]
+
+abbrev pub accepts_more : Server → Exchange → Bool
+accepts_more server call = may_leave_more call.result && ltb (suc server.accepted) most_accepts
+
+-- What the program knows of that: `tried` is how often it had called before. A new client doesn't have the listener's number unless the kernel gives
+-- one that is still open.
+abbrev pub stays_ready : (listener tried : ℕ) → (result : ℤ) → Bool
+stays_ready listener tried result =
+  may_leave_more result && ltb (suc tried) most_accepts && elim result [ pos it ↦ not (eqb it listener) | negsuc _ ↦ true ]
+
+-- @req REQ-HTTP-025
+-- The listener stays in `ready` while the server is to accept more. It can neither accept without it there nor wait with it there (`Permits`, `HasTurned`).
 -- The new client takes nobody's place if the kernel gives no number that is still open (`a_new_client_replaces_nothing`).
 abbrev pub after_accept : (made : ℕ) → Server → Exchange → Stage
 after_accept made server call =
-  let turned = record server { now = None; ready = without server.ready server.listener } in
+  let turned =
+        record server { now = None; ready = cond (accepts_more server call) server.ready (without server.ready server.listener); accepted = suc server.accepted } in
   elim call.result [
-    pos it ↦ cond (ltb it (length server.peers))
-      (serving (record turned { peers = set server.peers it (Some (fresh (suc made) server.time)); ready = without turned.ready it }))
-      (cond (is_descriptor it) (turning_away turned it) (stopping server))
+    pos it ↦
+      let taken = record turned { ready = without turned.ready it } in
+      cond (ltb it (length server.peers)) (serving (record taken { peers = set server.peers it (Some (fresh (suc made) server.time)) }))
+        (cond (is_descriptor it) (turning_away taken it) (stopping server))
   | negsuc errno ↦ cond (is_broken (suc errno)) (stopping server) (cond (is_passing (suc errno)) (serving turned) (pausing turned))
   ]
 
 abbrev pub waited : Server → (ready : List ℕ) → Server
-waited server ready = record server { now = None; ready = ready }
+waited server ready = record server { now = None; ready = ready; accepted = 0 }
 
 abbrev pub after_wait : Server → Exchange → Stage
 after_wait server call =
@@ -941,7 +963,7 @@ IsFirst config server call =
 
 -- @req REQ-HTTP-022, REQ-HTTP-025
 -- What a call needs, besides `next`. The server reads the clock only once nothing but the wait is left to do, and does nothing in between: a client that is too slow by that reading can't be offered
--- more before the server knows it. It doesn't accept twice before it waits again, so with the bounds for each connection it has to wait time and again, and to turn to all that are ready.
+-- more before the server knows it. It accepts at most `most_accepts` times before it waits again, so with the bounds for each connection it has to wait time and again, and to turn to all that are ready.
 abbrev pub Permits : Service → Stage → Exchange → Type 0
 Permits service (serving server) call =
   IsFirst service.config server call × (waits server.poller call ≡ false → server.now ≡ None) × (reads_clock call ≡ true → HasTurned service server) × (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
@@ -963,7 +985,7 @@ and_done given failed call = cond (is_zero call) given (closing failed)
 
 abbrev pub new_server : Config → (listener poller : ℕ) → Server
 new_server config listener poller =
-  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; time = None; ready = []; rests = false; leaving = None }
+  record { listener = listener; poller = poller; peers = replicate config.places None; now = None; time = None; ready = []; accepted = 0; rests = false; leaving = None }
 
 -- epoll watches the listener. If signals may stop the server, it is to watch them too before it waits.
 abbrev pub watching_first : Config → (listener poller : ℕ) → Stage
