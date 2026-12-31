@@ -104,6 +104,18 @@ class ByDefault(ServerTest):
                     self.assertEqual(connection.response(), greeting(target))
             self.assertEqual(connection.end(), [])
 
+    def test_states_no_length_for_head_if_there_is_no_content(self):
+        """@req REQ-HTTP-003"""
+        with self.server.connect() as connection:
+            connection.send(GET.replace(b"GET", b"HEAD") + GET)
+            while connection.received.count(b"\r\n\r\n") < 2:
+                some = connection.socket.recv(65536)
+                self.assertTrue(some)
+                connection.received += some
+            self.assertNotIn(b"content-length", connection.received[: connection.received.find(b"\r\n\r\n")].lower())
+            self.assertEqual(connection.response(b"HEAD"), Response(200, False, b""))
+            self.assertEqual(connection.response(), GREETING)
+
     def test_closes_when_the_client_asks(self):
         last = get(b"/last").replace(b"\r\n\r\n", b"\r\nConnection: close\r\n\r\n")
         closing = greeting(b"/last")._replace(closes=True)
@@ -536,7 +548,7 @@ class StrictClient(unittest.TestCase):
                      b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n", b"HTTP/1.1 100 Continue\r\n" + DATED, b"HTTP/1.1 204 No\r\n"):
             with self.assertRaises(BadResponse):
                 first_response(head + b"\r\n", b"GET")
-        for fields in (b"Content-Length: a\r\n", b"Content-Length: 9\r\n", b"Connection: Close\r\n", b"Upgrade: h2c\r\n", DATED):
+        for fields in (b"Content-Length: a\r\n", b"Content-Length: 0\r\n", b"Content-Length: 00\r\n", b"Connection: Close\r\n", b"Upgrade: h2c\r\n", DATED):
             with self.assertRaises(BadResponse):
                 first_response(start + fields + b"\r\n", b"HEAD")
         with self.assertRaises(BadResponse):

@@ -93,7 +93,7 @@ These are covered by tests and operations. See [trust-model.md](trust-model.md).
 |---|---|---|---|
 | REQ-HTTP-001 | Types for methods, status codes, headers, URIs, requests and responses, each with the value range of RFC 9110 as an invariant. | Proof | v1 |
 | REQ-HTTP-002 | The HTTP/1.1 request head parser is sound and complete with respect to the ABNF of RFC 9112. It checks the request-target only for visible ASCII; REQ-HTTP-017 checks its form. | Proof | v1 |
-| REQ-HTTP-003 | Serialized responses match the ABNF of RFC 9112. | Proof | v1 |
+| REQ-HTTP-003 | Serialized responses match the ABNF of RFC 9112. The response that an application gives to a HEAD request ends after its head, which states the length of the content that was given and that the server left out (RFC 9110 §8.6, §9.3.2). If the application gave none, the server can't tell whether a GET would get some, and states no length. That a GET would get as much as was given is for the application to make sure of. | Proof | v1 |
 | REQ-HTTP-004 | Requests with both `Content-Length` and `Transfer-Encoding`, conflicting `Content-Length` values, `chunked` not last, or `Transfer-Encoding` in HTTP/1.0 are rejected (no request smuggling). | Proof | v1 |
 | REQ-HTTP-005 | Configurable limits, with safe defaults, on the request line, header count and size, and body size. | Proof | v1 |
 | REQ-HTTP-006 | A malformed request gets a defined error response and the connection is closed, without panicking. | Proof | v1 |

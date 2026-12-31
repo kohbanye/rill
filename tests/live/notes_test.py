@@ -4,11 +4,12 @@
 The proofs take the database at its word. These tests are of what it then does: that it knows the messages, keeps or rolls
 back what it is told, and can go away and come back.
 
-@req REQ-DB-001, REQ-DB-005, REQ-DB-006, REQ-HTTP-025, REQ-WEB-004
+@req REQ-DB-001, REQ-DB-005, REQ-DB-006, REQ-HTTP-003, REQ-HTTP-025, REQ-WEB-004
 """
 
 import contextlib
 import json
+import re
 import secrets
 import select
 import signal
@@ -460,6 +461,22 @@ class NotesTest(unittest.TestCase):
             self.assertEqual(other.ask(add("after")), ADDED)
             self.assert_ended_with("COMMIT")
         self.assertCountEqual(self.kept(), ["left", "after"])
+
+    def test_gives_head_the_head_that_get_gets(self):
+        """@req REQ-HTTP-003"""
+        with self.serving() as server, server.connect() as connection:
+            self.assertEqual(connection.ask(add("kept")), ADDED)
+            connection.send(LIST.replace(b"GET", b"HEAD") + LIST)
+            while connection.received.count(b"\r\n\r\n") < 2:
+                some = connection.socket.recv(65536)
+                self.assertTrue(some)
+                connection.received += some
+            of_head, of_get = (re.sub(rb"\r\nDate: [^\r]*", b"", head) for head in bytes(connection.received).split(b"\r\n\r\n")[:2])
+            self.assertEqual(of_head, of_get)
+            self.assertEqual(connection.response(b"HEAD"), Response(200, False, b""))
+            body = connection.response().body
+            self.assertIn(b"\r\nContent-Length: %d" % len(body), of_head)
+            self.assertEqual(json.loads(body), [{"text": "kept"}])
 
     def test_connects_again_after_the_database_has_restarted(self):
         with self.serving() as server, server.connect() as connection:
