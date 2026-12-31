@@ -1,0 +1,230 @@
+//! For tests: handlers that sleep. It has a PostgreSQL database if the environment names one, and none otherwise. The table that they
+//! change is made by `CREATE TABLE moved (times int NOT NULL)`, with one row.
+//!
+//! | Request | What it does |
+//! |---|---|
+//! | `GET /sleeps/{milliseconds}` | sleeps and replies `slept` |
+//! | `GET /timed/{milliseconds}` | the same within 1 second, else 503 |
+//! | `POST /moves/{milliseconds}` | begins a transaction, adds 1, sleeps and commits |
+//! | `GET /asks/{milliseconds}` | sleeps, then asks the database within 1 second and replies what it was told |
+//! | `GET /again/{times}` | sleeps 0 milliseconds so many times, at most 1000000, and replies `slept` |
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::query;
+use rill_db::session::socket_address;
+use rill_db::settings::{Fault as DatabaseFault, Settings as Database};
+use rill_db::transaction::{begin, commit, Isolation};
+use rill_server::{serve_streaming_until_stopped, AskFailure, Config, Link, Question, Resting, Settings, Wait, Waited};
+use rill_web::{End, Failure, Path, Status, Timed};
+use rill_web::asking::{Asking, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+
+ghost { from Rattle.rill_server.specs use places_for };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 7;
+const MOST_TIMES: u32 = 1000000;
+
+struct Moves;
+
+impl rill_db::Query for Moves {
+    type Arguments = ();
+
+    ghost text = { specs.move_text };
+    ghost sound = { refl };
+
+    #[total]
+    fn text() -> &'static str {
+        "UPDATE moved SET times = times + 1"
+    }
+}
+
+struct Rows;
+
+impl rill_db::Query for Rows {
+    type Arguments = ();
+
+    ghost text = { specs.row_text };
+    ghost sound = { refl };
+
+    #[total]
+    fn text() -> &'static str {
+        "SELECT 'row'"
+    }
+}
+
+#[derive(Drop)]
+pub struct Unanswered;
+
+impl Failure for Unanswered {
+    ghost status_of = { λ _. 409 };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        Status::conflict()
+    }
+}
+
+#[derive(Drop)]
+struct Sleeping;
+
+impl Policy for Sleeping {
+    type Input = Path<u32>;
+    type Question = Wait;
+    type Told = Waited;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+#[never_panics]
+async fn sleeps(start: Start<Sleeping>) -> Replied<Sleeping> {
+    let (Path(milliseconds), mut talk) = start.begin();
+    let _ = talk.ask(Wait::sleep(milliseconds)).await;
+    talk.reply(b"slept".to_vec())
+}
+
+#[never_panics]
+async fn again(start: Start<Sleeping>) -> Replied<Sleeping> {
+    let (Path(times), mut talk) = start.begin();
+    let mut left = if times < MOST_TIMES { times } else { MOST_TIMES };
+    while left > 0 {
+        let _ = talk.ask(Wait::sleep(0)).await;
+        left -= 1;
+    }
+    talk.reply(b"slept".to_vec())
+}
+
+#[derive(Drop)]
+struct Asked;
+
+impl Policy for Asked {
+    type Input = Path<u32>;
+    type Question = Wait;
+    type Told = Waited;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+#[never_panics]
+async fn asks(start: Start<Asked>) -> Replied<Asked> {
+    let (Path(milliseconds), mut talk) = start.begin();
+    let _ = talk.ask(Wait::sleep(milliseconds)).await;
+    let told = talk.ask(Wait::Database(Question { statement: query::<Rows>(()), limit: 0, seconds: 1 })).await;
+    talk.reply(said(&told))
+}
+
+#[derive(Drop)]
+struct Moving;
+
+impl Policy for Moving {
+    type Input = Path<u32>;
+    type Question = Wait;
+    type Told = Waited;
+    type Output = Result<Vec<u8>, Unanswered>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+#[never_panics]
+async fn moves(start: Start<Moving>) -> Replied<Moving> {
+    let (Path(milliseconds), mut talk) = start.begin();
+    let begun = talk.ask(plain(begin(Isolation::ReadCommitted))).await;
+    if !is_answered(&begun) {
+        return talk.reply(Err(Unanswered));
+    }
+    let moved = talk.ask(plain(query::<Moves>(()))).await;
+    if !is_answered(&moved) {
+        return talk.reply(Err(Unanswered));
+    }
+    let _ = talk.ask(Wait::sleep(milliseconds)).await;
+    let told = talk.ask(plain(commit())).await;
+    talk.reply(if is_answered(&told) { Ok(b"done".to_vec()) } else { Err(Unanswered) })
+}
+
+#[never_panics]
+fn plain(statement: rill_db::Statement) -> Wait {
+    Wait::Database(Question { statement, limit: 0, seconds: 0 })
+}
+
+#[never_panics]
+fn is_answered(told: &Waited) -> bool {
+    matches!(told, Waited::Answered(Ok(_)))
+}
+
+#[never_panics]
+fn said(told: &Waited) -> Vec<u8> {
+    match told {
+        Waited::Answered(Ok(_)) => b"row".to_vec(),
+        Waited::Answered(Err(AskFailure::NoDatabase)) => b"no database".to_vec(),
+        Waited::Answered(Err(AskFailure::TimeUp { .. })) | Waited::Overslept(_) => b"time is up".to_vec(),
+        _ => b"failed".to_vec(),
+    }
+}
+
+#[partial]
+#[never_panics]
+fn serve(config: &Config, stop_time: u32, port: u16, links: &mut Vec<Link>) -> u8
+    requires {
+        (specs.is_config (specs.stopping_on 0 stop_time config.now) ≡ true) × (length links.old + 7 + places_for config.now.level ≤ config.now.places)
+          × specs.AreConfigured links.old config.now.database × specs.AreAlike links.old × specs.AllUnopened links.old
+    }
+    always io { ⊤ }
+{
+    let routes = Route::get(b"/sleeps/{milliseconds}", Asking(Async::new(|start| sleeps(start))), End);
+    let routes = Route::get(b"/timed/{milliseconds}", Asking(Timed::new(Async::new(|start| sleeps(start)), 1, Status::service_unavailable())), routes);
+    let routes = Route::post(b"/moves/{milliseconds}", Asking(Async::new(|start| moves(start))), routes);
+    let routes = Route::get(b"/asks/{milliseconds}", Asking(Async::new(|start| asks(start))), routes);
+    let routes = Route::get(b"/again/{times}", Asking(Async::new(|start| again(start))), routes);
+    let router = Router::new(routes);
+    serve_streaming_until_stopped(config, stop_time, &Resting(&router), &mut (), links, port)
+}
+
+#[partial]
+#[never_panics]
+fn serve_alone(config: &Config, stop_time: u32, port: u16) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config.now) ≡ true) × (7 + places_for config.now.level ≤ config.now.places) }
+    always io { ⊤ }
+{
+    let mut links: Vec<Link> = Vec::new();
+    let code = serve(config, stop_time, port, &mut links);
+    Link::close_all(links);
+    code
+}
+
+#[partial]
+#[never_panics]
+fn serve_with(mut config: Config, stop_time: u32, port: u16, database: &Database) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config) ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 7 + places_for config.level ≤ config.places) }
+    always io { ⊤ }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let code = serve(&config, stop_time, port, &mut links);
+    Link::close_all(links);
+    code
+}
+
+#[partial]
+#[never_panics]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    let other_places = OTHER_PLACES + config.log.places() as usize;
+    match Database::from_environment() {
+        Ok(database) if database.connections + other_places <= config.places as usize => serve_with(config, stop_time, port, &database),
+        Err(DatabaseFault::Missing(_)) if other_places <= config.places as usize => serve_alone(&config, stop_time, port),
+        _ => 2,
+    }
+}

@@ -1,0 +1,243 @@
+-- @req REQ-RT-006
+-- A sleep is never over too early, nor before the server has waited, its limit goes first, and what a handler is told fits what it asked for.
+from Prim.Native.Nat use min, max, suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌*◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Result, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
+from Rattle.rill_server.specs.Accounts use IsSteady, is_over_after, is_past_sleep, is_slept, is_up_at, reading_awake, reading_first, seconds_passed
+from Rattle.rill_server.specs.Consulting use Deadline
+from Rattle.rill_server.specs.Conversations use clock_answer, reads_clock
+from Rattle.rill_server.specs.Loop use waits
+from Rattle.rill_server.specs.Sleeping use Always_fits, Due_go_first, Limit_first, Never_at_once, Never_early, Sleeper, falls_asleep, first_waited, woken
+from Rattle.rill_server.specs.Waiting use Fits_limit, Fits_wait, Waited, asleep, is_wait, most_seconds, overslept, slept
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.List use [], List, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev IsAtLeast : (least : ℕ) → Option ℕ → Type 0
+IsAtLeast _ None = ⊤
+IsAtLeast least (Some reading) = least ≤ reading
+
+abbrev read_next : (reads : Bool) → Result ℕ ℕ → (latest : ℕ) → List Exchange → Type 0
+read_next reads answer latest rest = elim (cond reads answer (Err 0)) as (λ _. Type 0) [ Ok now ↦ (latest ≤ now) × IsSteady now rest | Err _ ↦ IsSteady latest rest ]
+
+abbrev awake_next : (poller : ℕ) (waited reads : Bool) → Result ℕ ℕ → (is_waking : Bool) → (earlier : Option ℕ) → List Exchange → Option ℕ
+awake_next poller waited reads answer is_waking earlier rest =
+  cond waited (reading_awake poller true earlier rest)
+    (cond (reads && is_waking) (elim answer [ Ok now ↦ reading_awake poller false (Some now) rest | Err _ ↦ reading_awake poller true earlier rest ])
+      (reading_awake poller is_waking earlier rest))
+
+abbrev first_next : (reads : Bool) → Result ℕ ℕ → List Exchange → Option ℕ
+first_next reads answer rest = cond reads (elim answer [ Ok now ↦ Some now | Err _ ↦ reading_first rest ]) (reading_first rest)
+
+stays-above : (poller least reading : ℕ) (calls : List Exchange) (latest : ℕ) (is_waking : Bool) (earlier : Option ℕ) → IsSteady latest calls → least ≤ latest → IsAtLeast least earlier
+    → reading_awake poller is_waking earlier calls ≡ Some reading → least ≤ reading
+stays-above _ least _ [] _ _ _ _ _ above is = subst (IsAtLeast least) is above
+stays-above poller least reading (call ∷ rest) latest is_waking earlier steady low above is =
+    by (waits poller call) (reads_clock call) (clock_answer call) is_waking (stays-above poller least reading rest) steady low above is
+  where
+    by : (waited reads : Bool) (answer : Result ℕ ℕ) (is_waking : Bool)
+        → ((latest : ℕ) (is_waking : Bool) (earlier : Option ℕ) → IsSteady latest rest → least ≤ latest → IsAtLeast least earlier → reading_awake poller is_waking earlier rest ≡ Some reading → least ≤ reading)
+        → read_next reads answer latest rest → least ≤ latest → IsAtLeast least earlier → awake_next poller waited reads answer is_waking earlier rest ≡ Some reading → least ≤ reading
+    by true false _ _ later steady low above is = later latest true earlier steady low above is
+    by true true (Err _) _ later steady low above is = later latest true earlier steady low above is
+    by true true (Ok now) _ later (after, steady) low above is = later now true earlier steady (omega (after, low)) above is
+    by false false _ is_waking later steady low above is = later latest is_waking earlier steady low above is
+    by false true (Err _) true later steady low above is = later latest true earlier steady low above is
+    by false true (Err _) false later steady low above is = later latest false earlier steady low above is
+    by false true (Ok now) true later (after, steady) low above is = later now false (Some now) steady (omega (after, low)) (omega (after, low)) is
+    by false true (Ok now) false later (after, steady) low above is = later now false earlier steady (omega (after, low)) above is
+
+never-awake : (poller : ℕ) (calls : List Exchange) (is_waking : Bool) → reading_first calls ≡ None → reading_awake poller is_waking None calls ≡ None
+never-awake _ [] _ _ = refl
+never-awake poller (call ∷ rest) is_waking none = by (waits poller call) (reads_clock call) (clock_answer call) is_waking (never-awake poller rest) none
+  where
+    by : (waited reads : Bool) (answer : Result ℕ ℕ) (is_waking : Bool) → ((is_waking : Bool) → reading_first rest ≡ None → reading_awake poller is_waking None rest ≡ None)
+        → first_next reads answer rest ≡ None → awake_next poller waited reads answer is_waking None rest ≡ None
+    by _ true (Ok _) _ _ never = absurd (cc never)
+    by true true (Err _) _ later is = later true is
+    by true false _ _ later is = later true is
+    by false false _ is_waking later is = later is_waking is
+    by false true (Err _) true later is = later true is
+    by false true (Err _) false later is = later false is
+
+first-before : (poller first reading : ℕ) (calls : List Exchange) (latest : ℕ) (is_waking : Bool) → IsSteady latest calls → reading_first calls ≡ Some first
+    → reading_awake poller is_waking None calls ≡ Some reading → first ≤ reading
+first-before _ _ _ [] _ _ _ never _ = absurd (cc never)
+first-before poller first reading (call ∷ rest) latest is_waking steady is at =
+    by (waits poller call) (reads_clock call) (clock_answer call) is_waking (first-before poller first reading rest) (λ now. stays-above poller now reading rest now) steady is at
+  where
+    same : {now : ℕ} → Some now ≡ Some first → now ≤ reading → first ≤ reading
+    same is low = subst (λ it. it ≤ reading) (ap (λ it. elim it [ None ↦ first | Some value ↦ value ]) is) low
+    by : (waited reads : Bool) (answer : Result ℕ ℕ) (is_waking : Bool)
+        → ((latest : ℕ) (is_waking : Bool) → IsSteady latest rest → reading_first rest ≡ Some first → reading_awake poller is_waking None rest ≡ Some reading → first ≤ reading)
+        → ((now : ℕ) (is_waking : Bool) (earlier : Option ℕ) → IsSteady now rest → now ≤ now → IsAtLeast now earlier → reading_awake poller is_waking earlier rest ≡ Some reading → now ≤ reading)
+        → read_next reads answer latest rest → first_next reads answer rest ≡ Some first → awake_next poller waited reads answer is_waking None rest ≡ Some reading → first ≤ reading
+    by true false _ _ later _ steady is at = later latest true steady is at
+    by true true (Err _) _ later _ steady is at = later latest true steady is at
+    by true true (Ok now) _ _ above (_, steady) is at = same is (above now true None steady (omega) tt at)
+    by false false _ is_waking later _ steady is at = later latest is_waking steady is at
+    by false true (Err _) true later _ steady is at = later latest true steady is at
+    by false true (Err _) false later _ steady is at = later latest false steady is at
+    by false true (Ok now) true _ above (_, steady) is at = same is (above now false (Some now) steady (omega) (omega) at)
+    by false true (Ok now) false _ above (_, steady) is at = same is (above now false None steady (omega) tt at)
+
+steady-from : (since : ℕ) (calls : List Exchange) (latest : ℕ) → IsSteady latest calls → (from : ℕ) × IsSteady from (drop since calls)
+steady-from zero _ latest steady = (latest, steady)
+steady-from (suc _) [] latest _ = (latest, tt)
+steady-from (suc since) (call ∷ rest) latest steady = by (reads_clock call) (clock_answer call) (steady-from since rest) steady
+  where
+    by : (reads : Bool) (answer : Result ℕ ℕ) → ((latest : ℕ) → IsSteady latest rest → (from : ℕ) × IsSteady from (drop since rest)) → read_next reads answer latest rest
+        → (from : ℕ) × IsSteady from (drop since rest)
+    by false _ later steady = later latest steady
+    by true (Err _) later steady = later latest steady
+    by true (Ok now) later (_, steady) = later now steady
+
+abbrev told : (over up due : Bool) → (passed : ℕ) → Option Waited
+told over up due passed = cond over (cond up (Some (overslept passed)) (cond due (Some slept) None)) None
+
+as-told : (poller : ℕ) (calls : List Exchange) (deadline : Option Deadline) (over due : Bool)
+    → cond over (elim deadline [
+        None ↦ cond due (Some slept) None
+      | Some limit ↦ cond (is_up_at poller calls (Some limit)) (Some (overslept (seconds_passed poller calls limit))) (cond due (Some slept) None)
+      ]) None
+      ≡ told over (is_up_at poller calls deadline) due (elim deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ])
+as-told _ _ None false _ = refl
+as-told _ _ None true _ = refl
+as-told _ _ (Some _) false _ = refl
+as-told _ _ (Some _) true _ = refl
+
+told-over : (over up due : Bool) (passed : ℕ) (waited : Waited) → told over up due passed ≡ Some waited → over ≡ true
+told-over true _ _ _ _ _ = refl
+told-over false _ _ _ _ never = absurd (cc never)
+
+told-slept : (over up due : Bool) (passed : ℕ) → told over up due passed ≡ Some slept → due ≡ true
+told-slept _ _ true _ _ = refl
+told-slept false _ false _ never = absurd (cc never)
+told-slept true false false _ never = absurd (cc never)
+told-slept true true false _ never = absurd (cc never)
+
+is-told : (poller : ℕ) (calls : List Exchange) (sleeper : Sleeper) (waited : Waited) → woken poller calls sleeper ≡ Some waited
+    → told (is_over_after 0 poller sleeper.since calls) (is_up_at poller calls sleeper.deadline) (is_slept poller calls sleeper.milliseconds sleeper.since)
+        (elim sleeper.deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ]) ≡ Some waited
+is-told poller calls sleeper _ is = sym (as-told poller calls sleeper.deadline (is_over_after 0 poller sleeper.since calls) (is_slept poller calls sleeper.milliseconds sleeper.since)) ∙ is
+
+slept-through : (milliseconds first now : ℕ) → first ≤ now → eqb (cond (is_past_sleep milliseconds first now) 0 ((first + milliseconds * 10 ^ 6 - now + 999999) / 1000000)) 0 ≡ true
+    → first + milliseconds * 10 ^ 6 ≤ now
+slept-through milliseconds first now ordered = by (ltb now (first + milliseconds * 10 ^ 6)) refl
+  where
+    by : (early : Bool) → ltb now (first + milliseconds * 10 ^ 6) ≡ early
+        → eqb (cond (is_past_sleep milliseconds first now) 0 ((first + milliseconds * 10 ^ 6 - now + 999999) / 1000000)) 0 ≡ true → first + milliseconds * 10 ^ 6 ≤ now
+    by false is _ = grind only (is)
+    by true is up = grind only (is, ordered, up)
+
+-- @req REQ-RT-006
+pub never-early : Never_early
+never-early poller calls sleeper steady is =
+    by (reading_first (drop sleeper.since calls)) (reading_awake poller false None (drop sleeper.since calls)) refl refl
+      (told-slept (is_over_after 0 poller sleeper.since calls) (is_up_at poller calls sleeper.deadline) (is_slept poller calls sleeper.milliseconds sleeper.since)
+        (elim sleeper.deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ]) (is-told poller calls sleeper slept is))
+  where
+    by : (first awake : Option ℕ) → reading_first (drop sleeper.since calls) ≡ first → reading_awake poller false None (drop sleeper.since calls) ≡ awake
+        → elim awake [
+            None ↦ false
+          | Some now ↦ eqb (cond (is_past_sleep sleeper.milliseconds (elim first [ None ↦ now | Some reading ↦ reading ]) now) 0
+              (((elim first [ None ↦ now | Some reading ↦ reading ]) + sleeper.milliseconds * 10 ^ 6 - now + 999999) / 1000000)) 0
+          ] ≡ true
+        → (first now : ℕ) × (reading_first (drop sleeper.since calls) ≡ Some first) × (reading_awake poller false None (drop sleeper.since calls) ≡ Some now)
+          × (first + sleeper.milliseconds * 10 ^ 6 ≤ now)
+    by _ None _ _ due = absurd (cc due)
+    by None (Some _) none is_awake _ = absurd (cc (is_awake, never-awake poller (drop sleeper.since calls) false none))
+    by (Some first) (Some now) first_is now_is due =
+        let from = steady-from sleeper.since calls 0 steady in
+        let ordered = first-before poller first now (drop sleeper.since calls) from.0 false from.1 first_is now_is in
+        (first, now, first_is, now_is, slept-through sleeper.milliseconds first now ordered due)
+
+waits-somewhere : (poller : ℕ) (calls : List Exchange) (now : ℕ) → reading_awake poller false None calls ≡ Some now
+    → (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (calls ≡ earlier ++ call ∷ later) × (waits poller call ≡ true)
+waits-somewhere _ [] _ never = absurd (cc never)
+waits-somewhere poller (call ∷ rest) now is = by (waits poller call) (reads_clock call) (clock_answer call) refl (waits-somewhere poller rest now) is
+  where
+    by : (waited reads : Bool) (answer : Result ℕ ℕ) → waits poller call ≡ waited
+        → (reading_awake poller false None rest ≡ Some now → (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (rest ≡ earlier ++ call ∷ later) × (waits poller call ≡ true))
+        → awake_next poller waited reads answer false None rest ≡ Some now
+        → (earlier : List Exchange) × (found : Exchange) × (later : List Exchange) × (call ∷ rest ≡ earlier ++ found ∷ later) × (waits poller found ≡ true)
+    by true _ _ does _ _ = ([], call, rest, refl, does)
+    by false false _ _ further is =
+        let found = further is in
+        (call ∷ found.0, found.1, found.2, ap (λ calls. call ∷ calls) found.3, found.4)
+    by false true _ _ further is =
+        let found = further is in
+        (call ∷ found.0, found.1, found.2, ap (λ calls. call ∷ calls) found.3, found.4)
+
+has-waited : (milliseconds : ℕ) (poller : ℕ) (calls : List Exchange) (since : ℕ) → is_over_after 0 poller since calls ≡ true
+    → (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (drop since calls ≡ earlier ++ call ∷ later) × (waits poller call ≡ true)
+has-waited _ poller calls since over = by (reading_awake poller false None (drop since calls)) refl over
+  where
+    by : (awake : Option ℕ) → reading_awake poller false None (drop since calls) ≡ awake → is_over_after 0 poller since calls ≡ true
+        → (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (drop since calls ≡ earlier ++ call ∷ later) × (waits poller call ≡ true)
+    by None is over = absurd (cc (rw is at over))
+    by (Some now) is _ = waits-somewhere poller (drop since calls) now is
+
+-- @req REQ-RT-006
+pub never-at-once : Never_at_once
+never-at-once poller calls sleeper waited is =
+    has-waited sleeper.milliseconds poller calls sleeper.since
+      (told-over (is_over_after 0 poller sleeper.since calls) (is_up_at poller calls sleeper.deadline) (is_slept poller calls sleeper.milliseconds sleeper.since)
+        (elim sleeper.deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ]) waited (is-told poller calls sleeper waited is))
+
+-- @req REQ-RT-006
+pub limit-first : Limit_first
+limit-first poller calls place has_begun asked_first made milliseconds seconds positive over up =
+    (seconds_passed poller calls limit, is-told-it, omega)
+  where
+    limit : Deadline
+    limit = record { seconds = seconds; since = first_waited has_begun asked_first made }
+    bounded : eqb seconds 0 ≡ false
+    bounded = grind only (positive)
+    held : (falls_asleep place has_begun asked_first made milliseconds seconds).deadline ≡ Some limit
+    held = ap (λ none. cond none None (Some limit)) bounded
+    is-told-it : woken poller calls (falls_asleep place has_begun asked_first made milliseconds seconds) ≡ Some (overslept (seconds_passed poller calls limit))
+    is-told-it =
+      let sleeper = falls_asleep place has_begun asked_first made milliseconds seconds in
+      as-told poller calls sleeper.deadline (is_over_after 0 poller made calls) (is_slept poller calls sleeper.milliseconds sleeper.since)
+        ∙ ap (λ deadline. told (is_over_after 0 poller made calls) (is_up_at poller calls deadline) (is_slept poller calls sleeper.milliseconds sleeper.since)
+            (elim deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ])) held
+        ∙ ap (λ is_over. told is_over (is_over_after seconds poller (first_waited has_begun asked_first made) calls) (is_slept poller calls sleeper.milliseconds sleeper.since) (seconds_passed poller calls limit)) over
+        ∙ ap (λ is_up. told true is_up (is_slept poller calls sleeper.milliseconds sleeper.since) (seconds_passed poller calls limit)) up
+
+fits-told : (over up due none : Bool) (passed milliseconds seconds : ℕ) (waited : Waited) → is_wait (asleep milliseconds seconds) ≡ true
+    → (up ≡ true → Fits_wait (asleep milliseconds seconds) (overslept passed)) → told over up due passed ≡ Some waited → Fits_wait (asleep milliseconds seconds) waited
+fits-told false _ _ _ _ _ _ _ _ _ never = absurd (cc never)
+fits-told true true _ _ passed milliseconds seconds waited _ late is =
+    subst (Fits_wait (asleep milliseconds seconds)) (ap (λ it. elim it [ None ↦ overslept passed | Some value ↦ value ]) is) (late refl)
+fits-told true false true _ _ milliseconds seconds waited fitting _ is =
+    subst (Fits_wait (asleep milliseconds seconds)) (ap (λ it. elim it [ None ↦ slept | Some value ↦ value ]) is) fitting
+fits-told true false false _ _ _ _ _ _ _ never = absurd (cc never)
+
+fits-limit : (poller : ℕ) (calls : List Exchange) (milliseconds seconds since : ℕ) (none : Bool) → is_wait (asleep milliseconds seconds) ≡ true → (none ≡ false → eqb seconds 0 ≡ false)
+    → is_up_at poller calls (cond none None (Some (record { seconds = seconds; since = since }))) ≡ true
+    → Fits_wait (asleep milliseconds seconds)
+        (overslept (elim (cond none None (Some (record { seconds = seconds; since = since }))) [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ]))
+fits-limit _ _ _ _ _ true _ _ never = absurd (cc never)
+fits-limit poller calls milliseconds seconds since false fitting limited _ = (fitting, within)
+  where
+    small : seconds ≤ most_seconds
+    small = grind only (fitting)
+    within : Fits_limit (cond (eqb seconds 0) None (Some seconds)) (Some (seconds_passed poller calls (record { seconds = seconds; since = since })))
+    within = subst (λ none. Fits_limit (cond none None (Some seconds)) (Some (seconds_passed poller calls (record { seconds = seconds; since = since })))) (sym (limited refl))
+      (omega, omega (small))
+
+-- @req REQ-RT-006
+pub always-fits : Always_fits
+always-fits poller calls place has_begun asked_first made milliseconds seconds waited fitting is =
+    let sleeper = falls_asleep place has_begun asked_first made milliseconds seconds in
+    fits-told (is_over_after 0 poller made calls) (is_up_at poller calls sleeper.deadline) (is_slept poller calls sleeper.milliseconds sleeper.since) (eqb seconds 0)
+      (elim sleeper.deadline [ None ↦ 0 | Some limit ↦ seconds_passed poller calls limit ]) milliseconds seconds waited fitting
+      (fits-limit poller calls milliseconds seconds (first_waited has_begun asked_first made) (eqb seconds 0) fitting (λ none. none))
+      (is-told poller calls sleeper waited is)
+
+-- @req REQ-RT-006
+pub due-go-first : Due_go_first
+due-go-first _ _ [] _ _ _ due (none, _) = cc (sym due ∙ none)
+due-go-first poller calls (_ ∷ earlier) later sleeper waited due (_, others) = due-go-first poller calls earlier later sleeper waited due others

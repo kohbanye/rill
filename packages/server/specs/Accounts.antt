@@ -1,6 +1,6 @@
 from Prim.Native.Nat use ℕ, max, min, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.rill_server.specs.Consulting use
-  KeepsAmid, Caller, Concluded, Consults, NoneInLine, OnlyGive, Rules, Spare, Trials, asks_on, count_in_line, count_opening, has_closed, has_open, has_ready, has_given, in_line,
+  KeepsAmid, HoldsWorking, is_asleep, sleeps, Caller, Concluded, Consults, NoneInLine, OnlyGive, Rules, Spare, Trials, asks_on, count_in_line, count_opening, has_closed, has_open, has_ready, has_given, in_line,
   is_asking, is_hopeful, most_resumed, opens, puts_off, rests, Deadline, deadline_of
 from RattleGenerated.Prelude use Bool, Err, None, Ok, Option, Some, cond, false, not, true, ⊤, ◌&&◌, ◌||◌
 from Rattle.rill_server.specs.Conversations use Config, Service, Tasks, clock_answer, is_empty, longest_wait, reads_clock, stopping_on
@@ -8,7 +8,7 @@ from Rattle.rill_server.specs.Tending use
   IsCutShort, IsGivenUp, Tended, has_tried_last, is_entrance_tended, is_silent, is_tended, just_posed, may_arm, may_listen, may_send, once_up, silence_left,
   tended_since
 from Rattle.rill_server.specs.Underway use Entrance, turned_away
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from RattleGuarantees.Calls use is_named
 from Rattle.rill_db.specs.Inquiry use is_sending
 from Rattle.rill_db.specs.Opening use is_speaking, is_working
@@ -19,10 +19,12 @@ from Rattle.rill_http.specs.Interleaving use Talk, told_with
 from Rattle.rill_http.specs.Pieces use Opening
 from Rattle.rill_http.specs.Turns use Acts, Begins, Turn
 from Rattle.rill_server.specs.Asides use AsidesOf, stop_signals, watching_signals
-from Rattle.rill_server.specs.Streaming use to_open, Ask, Conclusion, Feedback, Story, dated_opening, opening_in, pieces_in, room, sending_of
+from Rattle.rill_server.specs.Streaming use to_open, to_sleep, Ask, Conclusion, Feedback, Story, dated_opening, opening_in, pieces_in, room, sending_of
 from Rattle.rill_server.specs.Loop use
   Comes_to, HasHeard, lacks_room, HasTime, Peer, Permits, Stage, about, asking, closing, is_descriptor, is_late, is_leaving, is_over, is_stage_leaving, next, parts, peer_at, serving, takes_leave, times_of, waits, writes_some
 from Rattle.rill_server.specs.Conversations use on
+from Rattle.rill_server.specs.Waiting use Waited, overslept, slept
+pub from Rattle.rill_server.specs.Waiting use most_seconds
 from Rattle.rill_server.types use link-Link as Link, underway-OpenQuestion as OpenQuestion
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_spec.specs.Descriptors use GivesNew
@@ -156,6 +158,12 @@ abbrev pub has_begun_at : Waiting_ones → (accepted_at : ℕ) → Bool
 has_begun_at [] _ = false
 has_begun_at (caller ∷ rest) accepted_at =
   cond (eqb caller.talk.place.accepted_at accepted_at) (elim caller.begun [ None ↦ false | Some _ ↦ true ]) (has_begun_at rest accepted_at)
+
+-- @req REQ-RT-006
+abbrev pub asleep_among : Waiting_ones → (accepted_at start : ℕ) → Type 0
+asleep_among [] _ _ = ⊥
+asleep_among (caller ∷ rest) accepted_at start =
+  ((is_asleep caller.turned ≡ true) × (caller.talk.place ≡ record { accepted_at = accepted_at; start = start })) ⊎ asleep_among rest accepted_at start
 
 abbrev pub waiting_at : Waiting_ones → (accepted_at : ℕ) → Option ℕ
 waiting_at [] _ = None
@@ -292,9 +300,6 @@ abbrev pub is_up_at : (poller : ℕ) → List Exchange → Option Deadline → B
 is_up_at _ _ None = false
 is_up_at poller calls (Some deadline) = is_over_after deadline.seconds poller deadline.since calls
 
-abbrev pub most_seconds : ℕ
-most_seconds = 4294967295
-
 -- @req REQ-HTTP-025, REQ-RT-006
 -- The whole seconds from the first reading of the clock after the first question to the one by which the time is up. They are never fewer than the limit, so not if the clock
 -- went back either.
@@ -305,6 +310,34 @@ seconds_passed poller calls deadline =
   let now : ℕ = elim (reading_awake poller false None since_then) [ None ↦ 0 | Some reading ↦ reading ] in
   max deadline.seconds (min most_seconds ((now - first) / 10 ^ 9))
 
+-- @req REQ-RT-006
+abbrev pub is_past_sleep : (milliseconds first now : ℕ) → Bool
+is_past_sleep milliseconds first now = not (leb first now && ltb now (first + milliseconds * 10 ^ 6))
+
+-- So many milliseconds are left at `now`, rounded up. They count from the first reading of the clock after the handler asked. If the handler, or what the server did after it, took
+-- long before that reading, the sleep gets longer by that and never shorter. A clock that went back ends it, as it ends the other times of the server.
+abbrev pub sleep_left : (milliseconds since : ℕ) → List Exchange → (now : ℕ) → ℕ
+sleep_left milliseconds since calls now =
+  let first : ℕ = elim (reading_first (drop since calls)) [ None ↦ now | Some reading ↦ reading ] in
+  cond (is_past_sleep milliseconds first now) 0 ((first + milliseconds * 10 ^ 6 - now + 999999) / 1000000)
+
+-- By the last reading that was the first one after a wait. So a sleep is never over before the server has waited, not even one of 0 milliseconds.
+abbrev pub is_slept : (poller : ℕ) → List Exchange → (milliseconds since : ℕ) → Bool
+is_slept poller calls milliseconds since =
+  elim (reading_awake poller false None (drop since calls)) [ None ↦ false | Some now ↦ eqb (sleep_left milliseconds since calls now) 0 ]
+
+-- What a handler is told that has slept since `since` calls had been made, once there is something to tell. If its limit is up as well, it is told that, as `Timed` gives its own reply then.
+abbrev pub woken_after : (poller : ℕ) → List Exchange → (milliseconds since : ℕ) → Option Deadline → Option Waited
+woken_after poller calls milliseconds since deadline =
+  cond (is_over_after 0 poller since calls)
+    (elim deadline [
+      None ↦ cond (is_slept poller calls milliseconds since) (Some slept) None
+    | Some limit ↦
+        cond (is_up_at poller calls (Some limit)) (Some (overslept (seconds_passed poller calls limit)))
+          (cond (is_slept poller calls milliseconds since) (Some slept) None)
+    ])
+    None
+
 -- @req REQ-HTTP-025
 -- E3 says so of the monotonic clock: no reading is before an earlier one.
 abbrev pub IsSteady : (earlier : ℕ) → List Exchange → Type 0
@@ -312,13 +345,19 @@ IsSteady _ [] = ⊤
 IsSteady earlier (call ∷ rest) =
   elim (cond (reads_clock call) (clock_answer call) (Err 0)) as (λ _. Type 0) [ Ok now ↦ (earlier ≤ now) × IsSteady now rest | Err _ ↦ IsSteady earlier rest ]
 
--- The server hasn't waited yet since a question was put off, or the time of the question is not up.
+-- @req REQ-RT-006
+abbrev pub milliseconds_of : Ask → ℕ
+milliseconds_of (to_sleep milliseconds _) = milliseconds
+milliseconds_of _ = 0
+
+-- The server hasn't waited yet since a question was put off, or the time of the question is not up. And no handler that sleeps is to be told something.
 abbrev pub NoneUp : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → Type 0
 NoneUp _ _ [] = ⊤
 NoneUp poller calls (caller ∷ rest) =
   elim caller.turned [
     asks_on _ _ ↦ is_up_at poller calls (deadline_of caller) ≡ false
   | puts_off asked_at _ ↦ is_over_after 0 poller asked_at calls ≡ false
+  | sleeps asked_at _ ↦ woken_after poller calls (milliseconds_of caller.talk.question) asked_at (deadline_of caller) ≡ None
   | _ ↦ ⊤
   ] × NoneUp poller calls rest
 
@@ -326,7 +365,7 @@ abbrev pub deadline_left : (calls : List Exchange) → (now : ℕ) → Option De
 deadline_left _ _ None = longest_wait
 deadline_left calls now (Some deadline) = left_after deadline.seconds deadline.since calls now
 
--- Until the first question's time is up. The handler of one that is put off goes on after the next wait, so that is a short one.
+-- Until the first question's time is up, or the first sleep is over. The handler of one that is put off goes on after the next wait, so that is a short one.
 abbrev pub first_up : (calls : List Exchange) → Waiting_ones → (now : ℕ) → ℕ
 first_up _ [] _ = longest_wait
 first_up calls (caller ∷ rest) now =
@@ -334,6 +373,7 @@ first_up calls (caller ∷ rest) now =
     in_line _ ↦ min (deadline_left calls now (deadline_of caller)) (first_up calls rest now)
   | asks_on _ _ ↦ min (deadline_left calls now (deadline_of caller)) (first_up calls rest now)
   | puts_off _ _ ↦ 0
+  | sleeps asked_at _ ↦ min (sleep_left (milliseconds_of caller.talk.question) asked_at calls now) (min (deadline_left calls now (deadline_of caller)) (first_up calls rest now))
   | _ ↦ first_up calls rest now
   ]
 
@@ -357,16 +397,10 @@ abbrev pub wants_another : Waiting_ones → List Spare → Bool
 wants_another callers free = has_closed free && not (has_open free) && ltb (count_opening free) (count_in_line callers)
 
 -- @req REQ-HTTP-025
--- No handler that gives its reply keeps a connection without a transaction.
-abbrev pub NoneHeldIdly : Waiting_ones → Type 0
-NoneHeldIdly [] = ⊤
-NoneHeldIdly (caller ∷ rest) = elim caller.turned as (λ _. Type 0) [ has_given link ↦ KeepsAmid link | _ ↦ ⊤ ] × NoneHeldIdly rest
-
--- @req REQ-HTTP-025
 -- While a request asks on a connection, one more is opened for each in line. After an attempt that failed none is opened for a second, and
 -- then one at a time until one has succeeded. While no request asks, one is opened at a time, and none before the next wait once all in line
 -- are told of a failure. `MayEnter` allows none while the time of a request in line is up: that one is turned away first,
--- nor while a handler that gives its reply still has a connection that failed.
+-- nor while a handler that gives its reply or sleeps still has a connection that failed, or one of a client that has left.
 abbrev pub may_enter : (poller : ℕ) → (calls : List Exchange) → Waiting_ones → List Spare → Trials → Bool
 may_enter poller calls callers free trials =
   wants_another callers free && has_ready free && elim trials.refusal [ None ↦ true | Some _ ↦ false ]
@@ -407,6 +441,17 @@ MayPose (serving server) place =
     × (peer.is_parting ≡ false)
 MayPose _ _ = ⊥
 
+-- @req REQ-HTTP-025
+-- No handler that gives its reply keeps a connection without a transaction, and none that sleeps one that failed, or any once its client is known to have left.
+abbrev pub NoneHeldIdly : Stage → Waiting_ones → Type 0
+NoneHeldIdly _ [] = ⊤
+NoneHeldIdly stage (caller ∷ rest) =
+  elim caller.turned as (λ _. Type 0) [
+    has_given link ↦ KeepsAmid link
+  | sleeps _ link ↦ MayPose stage caller.talk.place × HoldsWorking link
+  | _ ↦ ⊤
+  ] × NoneHeldIdly stage rest
+
 abbrev pub HasLeft : Stage → Place → Type 0
 HasLeft (serving server) place = HasConnection (serving server) place → ⊥
 HasLeft _ _ = ⊥
@@ -417,11 +462,11 @@ HasSaidAll (closing _) _ = ⊤
 HasSaidAll stage place = HasLeft stage place
 
 -- @req REQ-HTTP-025
--- The clients of all requests in line are still there. So no more requests wait than there are places and connections to the database.
+-- The clients of all requests in line, and of those whose handlers sleep, are still there. So no more requests wait than there are places and connections to the database.
 abbrev pub IsLinePresent : Stage → Waiting_ones → Type 0
 IsLinePresent _ [] = ⊤
 IsLinePresent stage (caller ∷ rest) =
-  elim caller.turned [ in_line _ ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
+  elim caller.turned [ in_line _ ↦ HasConnection stage caller.talk.place | sleeps _ _ ↦ HasConnection stage caller.talk.place | _ ↦ ⊤ ] × IsLinePresent stage rest
 
 -- @req REQ-HTTP-025
 -- None of the clients in line is known to be of no more use. Only for such ones is a connection opened.
@@ -436,7 +481,7 @@ IsLineLive stage (caller ∷ rest) = elim caller.turned [ in_line _ ↦ MayPose 
 abbrev pub MayTurnAway : Config → (calls : List Exchange) → Stage → Waiting_ones → (free : List Spare) → Trials → (joined_at : ℕ) → Type 0
 MayTurnAway config calls stage callers free trials joined_at =
   (is_over_after config.line_time (poller_of stage) joined_at calls ≡ true)
-    × (has_open free ≡ false) × (trials.refusal ≡ None) × NoneHeldIdly callers
+    × (has_open free ≡ false) × (trials.refusal ≡ None) × NoneHeldIdly stage callers
     × ((seen : Views) × AreTrue (poller_of stage) calls seen × AllTended seen callers × AllEntering trials.has_computed seen free)
 
 -- @req REQ-HTTP-010
@@ -456,13 +501,23 @@ HasRoom config callers finished (serving server) talk =
     × (length written < length peer.output + room_after talk.question)
 HasRoom _ _ _ _ _ = ⊥
 
+-- @req REQ-HTTP-025, REQ-HTTP-026, REQ-RT-006
+-- The client of a handler that sleeps is there and in time, and nothing that was written for it has failed. Without a database whoever asked a question is told first that there is none.
+abbrev pub CanWake : List Link → Waiting_ones → Stage → Place → Type 0
+CanWake links callers (serving server) place =
+  (links ≡ [] → OnlyGive callers)
+    × (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at) × (peer.is_spent ≡ false) × (peer.is_parting ≡ false) × (is_late peer ≡ false)
+CanWake _ _ _ _ = ⊥
+
 -- @req REQ-HTTP-010, REQ-HTTP-025
 -- The handlers that have given a piece have a client, and a connection only for a transaction, and none of them could go on, unless it did so as often as it may before the server waits.
+-- Those that sleep have no connection that failed.
 abbrev pub AllHeld : (room_for : Talk Place Ask Feedback → Type 0) → Stage → Waiting_ones → Type 0
 AllHeld _ _ [] = ⊤
 AllHeld room_for stage (caller ∷ rest) =
   elim caller.turned as (λ _. Type 0) [
     has_given link ↦ HasConnection stage caller.talk.place × KeepsAmid link × (room_for caller.talk → caller.resumed ≡ most_resumed)
+  | sleeps _ link ↦ HoldsWorking link
   | _ ↦ ⊤
   ] × AllHeld room_for stage rest
 
@@ -503,7 +558,7 @@ links_among (opens _ entrance ∷ rest) = turned_away entrance ∷ links_among r
 -- What the server itself does while these requests wait: none of its calls are of the application.
 abbrev pub service_from : Config → Tasks → Waiting_ones → Finished_ones → Service
 service_from config tasks callers finished =
-  record { config = config; replies = λ accepted_at _ _. from_served (served_of finished) accepted_at; openings = openings_of callers; asks = false; tasks = tasks }
+  record { config = config; replies = λ accepted_at _ _. from_served (served_of finished) accepted_at; openings = openings_of callers; asks = false; tasks = tasks; asleep = asleep_among callers }
 
 -- The application may take long, so the server reads the clock after it and before it waits. It does nothing more once the server's time is up, and a signal
 -- that a wait has reported is read before it goes on.
@@ -572,7 +627,7 @@ IsNextOn config callers finished (serving server) place request =
     × (waiting_at callers place.accepted_at ≡ None) × IsNext config (served_of finished) peer place.start request
 IsNextOn _ _ _ _ _ _ = ⊥
 
--- Without a database a request waits only for room to give more of its reply, so any other is answered before the next begins. Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
+-- Without a database a request waits only for room to give more of its reply, or sleeps, so any other is answered before the next begins. Every call to the database happens while the server serves or stops, so `poller_of` has epoll's descriptor when a question is
 -- turned to. A server that stops lets go of the requests that wait before it closes epoll, and of one whose reply has begun once it has closed the connection.
 abbrev pub rules_of : Config → (links : List Link) → Rules Place Done Stage
 rules_of config links = record {
@@ -598,7 +653,7 @@ rules_of config links = record {
   MayWork = λ calls stage trials opened_at entrance.
     (trials.has_computed ≡ false) × (GivesNew calls → (entered (poller_of stage) calls opened_at entrance).is_due ≡ false);
   MayEnter = λ calls stage callers free trials.
-    IsServing stage × IsLineLive stage callers × NoneOverdue config (poller_of stage) calls callers × NoneHeldIdly callers
+    IsServing stage × IsLineLive stage callers × NoneOverdue config (poller_of stage) calls callers × NoneHeldIdly stage callers
       × (may_enter (poller_of stage) calls callers free trials ≡ true);
   is_fresh = λ calls stage since. elim since [ None ↦ false | Some made ↦ not (has_waited_since (poller_of stage) made calls) ];
   has_waited = λ stage call. waits (poller_of stage) call;
@@ -611,6 +666,8 @@ rules_of config links = record {
   MayAbandon = MayAbandon config;
   Confined = AsidesOf config.database;
   midway = asking;
+  woken = λ calls stage milliseconds since deadline. woken_after (poller_of stage) calls milliseconds since deadline;
+  MayWake = CanWake links;
 }
 
 -- @req REQ-WEB-008, REQ-WEB-012, REQ-HTTP-025
