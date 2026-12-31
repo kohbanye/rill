@@ -1,0 +1,91 @@
+//! For tests: a server with more async routes than a proof can take in at once, in two sections. That it builds shows that nothing panics, by
+//! `#[never_panics]`. Only each handler has a proof of its own for that, and nothing is promised about the replies.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::query;
+use rill_db::session::socket_address;
+use rill_db::settings::Settings as Database;
+use rill_server::{serve_until_stopped, Config, Link, Question, Settings, Told};
+use rill_web::{End, Status, Timed};
+use rill_web::asking::{Asking, Route, Router, Sections};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+
+ghost { from Rattle.rill_server.specs use places_for };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 7;
+
+struct One;
+
+impl rill_db::Query for One {
+    type Arguments = ();
+
+    ghost text = { specs.one_text };
+    ghost sound = { refl };
+
+    fn text() -> &'static str {
+        "SELECT 1"
+    }
+}
+
+#[derive(Drop)]
+struct Asks;
+
+impl Policy for Asks {
+    type Input = ();
+    type Question = Question;
+    type Told = Told;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+#[never_panics]
+async fn asks(start: Start<Asks>) -> Replied<Asks> {
+    let ((), mut talk) = start.begin();
+    let _ = talk.ask(Question { statement: query::<One>(()), limit: 0, seconds: 0 }).await;
+    talk.reply(Vec::new())
+}
+
+#[partial]
+#[never_panics]
+fn serve(mut config: Config, stop_time: u32, port: u16, database: &Database) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config) ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 7 + places_for config.level ≤ config.places) }
+    always io { ⊤ }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let routes = Route::get(b"/", Asking(Async::new(|start| asks(start))), End);
+    let routes = Route::get(b"/new", Asking(Timed::new(Async::new(|start| asks(start)), 5, Status::service_unavailable())), routes);
+    let routes = Route::get(b"/count", Asking(Async::new(|start| asks(start))), routes);
+    let routes = Route::get(b"/tags", Asking(Timed::new(Async::new(|start| asks(start)), 5, Status::service_unavailable())), routes);
+    let notes = Router::new(routes);
+    let routes = Route::get(b"/", Asking(Async::new(|start| asks(start))), End);
+    let routes = Route::get(b"/new", Asking(Timed::new(Async::new(|start| asks(start)), 5, Status::service_unavailable())), routes);
+    let routes = Route::get(b"/count", Asking(Async::new(|start| asks(start))), routes);
+    let routes = Route::get(b"/names", Asking(Timed::new(Async::new(|start| asks(start)), 5, Status::service_unavailable())), routes);
+    let users = Router::new(routes);
+    let router = Sections::new().nest(b"/notes", notes).nest(b"/users", users).router();
+    let code = serve_until_stopped(&config, stop_time, &router, &mut (), &mut links, port);
+    Link::close_all(links);
+    code
+}
+
+#[partial]
+#[never_panics]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    let other_places = OTHER_PLACES + config.log.places() as usize;
+    match Database::from_environment() {
+        Ok(database) if database.connections + other_places <= config.places as usize => serve(config, stop_time, port, &database),
+        _ => 2,
+    }
+}
