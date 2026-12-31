@@ -16,12 +16,13 @@ ghost { from Rattle.std.specs.System.Io use Exchange, Reads, Writes };
 ghost { from Rattle.rill_http.specs.Connection use Request, is_framed, is_head_request, sent_before };
 ghost { from Rattle.rill_http.specs.Pieces use is_opening, written_end, written_piece };
 ghost { from Rattle.rill_http.specs.Turns use Turn };
-ghost { from native.List use get_or };
+ghost { from native.List use get_or, take };
 ghost { from Rattle.rill_db.specs.Inquiry use is_sending };
 ghost { from Rattle.rill_db.specs.Opening use is_speaking, is_working };
 
 const ENOENT: isize = -2;
 const PAUSE_SECONDS: u32 = 1;
+const MILLISECOND: u128 = 1000000;
 /// How often a handler goes on between two waits because there is room. Then the other connections have their turn.
 const MOST_RESUMED: u32 = 64;
 const MOST_UNSENT: usize = 65536;
@@ -34,6 +35,9 @@ pub struct Limit {
     pub(crate) seconds: u32,
     /// What the clock said since the question from which on it counts.
     pub(crate) first: Pause,
+    /// Whether the handler has slept before. The database may have closed its connection meanwhile, so that is looked at before another request gets it.
+    /// Nothing depends on it once the reply has begun.
+    pub(crate) has_slept: bool,
 }
 
 /// A request in line, and the number of its client's socket.
@@ -50,10 +54,10 @@ pub struct InLine<W> {
 
 impl<W> InLine<W> {
     pub(crate) fn joining(file: u32, asking: Asking<W>) -> InLine<W>
-        ensures { result ≡ record { file = file; asking = asking; course = None; wait = specs.just_begun; limit = record { seconds = asking.question.seconds; first = specs.just_begun } } }
+        ensures { result ≡ record { file = file; asking = asking; course = None; wait = specs.just_begun; limit = record { seconds = asking.question.seconds; first = specs.just_begun; has_slept = false } } }
     {
         let seconds = asking.question.seconds;
-        InLine { file, asking, course: None, wait: Pause::fresh(), limit: Limit { seconds, first: Pause::fresh() } }
+        InLine { file, asking, course: None, wait: Pause::fresh(), limit: Limit { seconds, first: Pause::fresh(), has_slept: false } }
     }
 }
 
@@ -111,11 +115,45 @@ pub struct Late<W> {
     pub(crate) limit: Limit,
 }
 
+/// A request whose handler sleeps.
+pub struct Asleep<W> {
+    pub(crate) file: u32,
+    pub(crate) request: Request,
+    pub(crate) waiting: W,
+    pub(crate) link: Option<Link>,
+    /// What each question gets from now on, if the request was refused a connection or its connection failed.
+    pub(crate) refusal: Option<AskFailure>,
+    pub(crate) milliseconds: u32,
+    /// What the clock said since it fell asleep.
+    pub(crate) wait: Pause,
+    pub(crate) limit: Limit,
+    /// `None` if no reply has begun.
+    pub(crate) course: Option<Course>,
+}
+
+impl<W> Asleep<W> {
+    /// What the handler is told now. `None` while it sleeps on.
+    /// @req REQ-RT-006
+    fn woken(&self) -> Option<Feedback>
+        requires { specs.IsClocked self.now.wait × specs.IsClocked self.now.limit.first }
+        ensures { result ≡ specs.woken_by self.now.milliseconds self.now.wait self.now.limit }
+    {
+        if !self.wait.is_past(0) {
+            return None;
+        }
+        if self.limit.is_up() {
+            return Some(Feedback::Overslept(self.limit.passed()));
+        }
+        if self.wait.is_past_sleep(self.milliseconds) { Some(Feedback::Slept) } else { None }
+    }
+}
+
 /// A request that is no longer in line.
 pub enum Holder<W> {
     OnQuestion(Asked<W>),
     OnReply(Giving<W>),
     OnLate(Late<W>),
+    OnSleep(Asleep<W>),
 }
 
 /// A connection that no request has.
@@ -324,6 +362,29 @@ impl Pause {
     {
         match self.awake {
             Some(now) => self.left(now, seconds) == 0,
+            None => false,
+        }
+    }
+
+    /// How many of the milliseconds are left at `now`.
+    fn sleep_left(&self, now: u128, milliseconds: u32) -> u128
+        requires { (now < 2 ^ 64 * 10 ^ 9) × specs.Timely self.now.first }
+        ensures { result ≡ specs.remaining_sleep milliseconds self.now now }
+    {
+        let since = self.first.unwrap_or(now);
+        let end = since + milliseconds as u128 * MILLISECOND;
+        if now < since || end <= now {
+            return 0;
+        }
+        (end - now + 999999) / MILLISECOND
+    }
+
+    fn is_past_sleep(&self, milliseconds: u32) -> bool
+        requires { specs.Timely self.now.first × specs.Timely self.now.awake }
+        ensures { result ≡ specs.is_past_its_sleep milliseconds self.now }
+    {
+        match self.awake {
+            Some(now) => self.sleep_left(now, milliseconds) == 0,
             None => false,
         }
     }
@@ -602,6 +663,8 @@ enum Advance<W> {
     PutsOff(W, Option<Link>, u32),
     /// With what its further questions get if its connection doesn't work, or it has none.
     Gives(W, Part, Option<Link>, Option<AskFailure>),
+    /// So many milliseconds, with a limit in seconds, and with what its further questions get, as above.
+    Sleeps(W, u32, u32, Option<Link>, Option<AskFailure>),
 }
 
 /// What the further questions of a request get that was told this and has no connection that works. `None` if it may get in line again.
@@ -628,7 +691,7 @@ fn cleared_in(link: Option<Link>) -> Option<Link>
     }
 }
 
-/// Has the handler go on with what it is told, until it has to wait or is done. If the server has no database (`is_alone`), no question waits.
+/// Has the handler go on with what it is told, until it has to wait or is done. If the server has no database (`is_alone`), no question waits, and none is put off.
 /// `first` is what the clock said since the question from which on a limit counts.
 /// @req REQ-RT-006, REQ-HTTP-010, REQ-WEB-004, REQ-WEB-008, REQ-DB-004, REQ-DB-005
 fn pursue<J, H: Stream<J>>(
@@ -648,7 +711,7 @@ fn pursue<J, H: Stream<J>>(
           → specs.KnowsRefusal link refusal before ask told
           → specs.HasGoneOn (H-Stream.moves handler.now) (H-Stream.waits handler.now) is_alone first.now request.now journal.old before ask link told io.old journal.new result io.new
     }
-    ensures unlined { is_alone ≡ true → link ≡ None → specs.IsNeverUp first.now → specs.IsUnlined result }
+    ensures unlined { is_alone ≡ true → link ≡ None → specs.IsUnlined result }
 {
     let mut waiting = waiting;
     let mut link = link;
@@ -661,6 +724,7 @@ fn pursue<J, H: Stream<J>>(
         match handler.resume(journal, waiting, told) {
             Step::Replies(reply) => return Advance::Finishes(reply, cleared_in(link)),
             Step::Asks(Ask::Break, _) => return Advance::BreaksOff(cleared_in(link)),
+            Step::Asks(Ask::Sleep(milliseconds, seconds), next) => return Advance::Sleeps(next, milliseconds, seconds, link, refusal),
             Step::Asks(Ask::Open(head, length), next) => {
                 if is_head_request(&request.head) {
                     return Advance::HeadOnly(head, length, cleared_in(link));
@@ -693,10 +757,10 @@ fn pursue<J, H: Stream<J>>(
                             told = Feedback::Database(Err(failure));
                         }
                         None => {
-                            if is_up {
-                                return Advance::PutsOff(next, None, seconds);
-                            }
                             if !is_alone {
+                                if is_up {
+                                    return Advance::PutsOff(next, None, seconds);
+                                }
                                 return Advance::LinesUp(next, question);
                             }
                             waiting = next;
@@ -902,8 +966,8 @@ fn is_there(places: &[Option<Connection>], file: u32) -> bool
     }
 }
 
-/// Has the handler go on without the database and without its client: it is told why, now and for each question after this one, until it is done or
-/// gives a part of its reply.
+/// Has the handler go on without the database and without its client: it is told why, now and for each question after this one, until it is done,
+/// gives a part of its reply, or falls asleep.
 /// @req REQ-WEB-004, REQ-HTTP-010, REQ-HTTP-025
 fn conclude<J, H: Stream<J>>(handler: &H, journal: &mut J, waiting: H::Waiting, absence: Absence)
     requires asked {
@@ -936,8 +1000,8 @@ fn forget_client(file: &mut Option<u32>, places: &[Option<Connection>])
     }
 }
 
-/// Drops the requests whose replies have begun and whose clients have left. Their handlers don't go on.
-/// @req REQ-HTTP-010, REQ-HTTP-025
+/// Drops the requests whose replies have begun or whose handlers sleep, and whose clients have left. Their handlers don't go on.
+/// @req REQ-HTTP-010, REQ-HTTP-025, REQ-RT-006
 fn drop_abandoned<W: Drop>(desk: &mut Desk<W>, places: &[Option<Connection>])
     always io { specs.Own (λ calls. specs.IsDropping places.now desk.old io.old calls) io.log }
     ensures io { specs.HasDropped places.now desk.old io.old desk.new io.new }
@@ -946,11 +1010,17 @@ fn drop_abandoned<W: Drop>(desk: &mut Desk<W>, places: &[Option<Connection>])
     while index < desk.asked.len() {
         let is_abandoned = match &*desk.asked[index] {
             Holder::OnReply(one) => !is_there(places, one.file),
+            Holder::OnSleep(one) => !is_there(places, one.file),
             Holder::OnQuestion(_) | Holder::OnLate(_) => false,
         };
         if is_abandoned {
             match *desk.asked.remove(index) {
                 Holder::OnReply(Giving { file: _, request: _, waiting: _, link, refusal: _, gave_head: _, course: _ }) => {
+                    if let Some(link) = link {
+                        desk.spares.push(Spare::Rests { link: cleared(link), is_settled: true, is_fresh: false });
+                    }
+                }
+                Holder::OnSleep(Asleep { file: _, request: _, waiting: _, link, refusal: _, milliseconds: _, wait: _, limit: _, course: _ }) => {
                     if let Some(link) = link {
                         desk.spares.push(Spare::Rests { link: cleared(link), is_settled: true, is_fresh: false });
                     }
@@ -1002,7 +1072,7 @@ pub(crate) fn dismiss<J, H: Stream<J>>(config: &Setup, handler: &H, journal: &mu
         match &mut *desk.asked[index] {
             Holder::OnQuestion(asked) => forget_client(&mut asked.file, places),
             Holder::OnLate(late) => forget_client(&mut late.file, places),
-            Holder::OnReply(_) => {}
+            Holder::OnReply(_) | Holder::OnSleep(_) => {}
         }
         index += 1;
     }
@@ -1175,6 +1245,7 @@ fn first_sought(spares: &[Spare], sought: Sought, has_computed: bool) -> Option<
 fn first_untended<W>(asked: &[Box<Holder<W>>]) -> Option<usize>
     requires { specs.AllHoldersClocked asked.now }
     ensures { specs.Finds specs.is_untended asked.now result }
+    ensures first { (index : ℕ) → result ≡ Some index → specs.NoneOf specs.is_untended (take index asked.now) }
 {
     let mut index = 0;
     while index < asked.len() {
@@ -1182,6 +1253,7 @@ fn first_untended<W>(asked: &[Box<Holder<W>>]) -> Option<usize>
             Holder::OnQuestion(one) => !one.watch.is_tended(one.open_one.is_sending()) || one.limit.is_up(),
             Holder::OnReply(_) => false,
             Holder::OnLate(one) => one.wait.is_past(0),
+            Holder::OnSleep(one) => one.woken().is_some(),
         };
         if is_untended {
             return Some(index);
@@ -1234,6 +1306,7 @@ fn any_has_link<W>(asked: &[Box<Holder<W>>]) -> bool
             Holder::OnQuestion(_) => true,
             Holder::OnReply(one) => one.link.is_some(),
             Holder::OnLate(one) => one.link.is_some(),
+            Holder::OnSleep(one) => one.link.is_some(),
         };
         if has_one {
             return true;
@@ -1374,6 +1447,39 @@ fn part_with<W: Drop>(desk: &mut Desk<W>, link: Option<Link>, refusal: Option<As
     }
 }
 
+/// Clears the connection of a request whose handler falls asleep if it failed, so that the database undoes at once what was left open there.
+/// @req REQ-RT-006, REQ-DB-004
+fn part_with_failed<W: Drop>(desk: &mut Desk<W>, link: Option<Link>, refusal: Option<AskFailure>) -> (Option<Link>, Option<AskFailure>)
+    always io { specs.Own (λ calls. (held : types.link-Link) × (link ≡ Some held) × (specs.can_answer held ≡ false) × specs.IsClearing held io.old calls) io.log }
+    ensures io { specs.PartsWithFailed desk.old link refusal io.old desk.new result.0 result.1 io.new }
+{
+    match link {
+        Some(link) => {
+            if link.can_answer() {
+                return (Some(link), None);
+            }
+            take_back(desk, Some(cleared(link)), false);
+            (None, refusal)
+        }
+        None => (None, refusal),
+    }
+}
+
+/// Puts a request whose handler falls asleep just behind the last that sleeps, so that they take turns.
+/// @req REQ-RT-006
+fn lay_down<W>(asked: &mut Vec<Box<Holder<W>>>, one: Asleep<W>)
+    ensures { asked.new ≡ specs.laid_down (types.OnSleep one) asked.old }
+{
+    let mut index = asked.len();
+    'looking: while index > 0 {
+        if let Holder::OnSleep(_) = &*asked[index - 1] {
+            break 'looking;
+        }
+        index -= 1;
+    }
+    asked.insert(index, Box::new(Holder::OnSleep(one)));
+}
+
 /// What the client gets when its request is done with.
 /// @req REQ-HTTP-010, REQ-HTTP-020
 fn last_words(moment: &Moment, request: &Request, course: Option<Course>, reply: Reply) -> Words
@@ -1419,7 +1525,7 @@ fn is_worth_sending(words: &Words) -> bool
 /// @req REQ-HTTP-010, REQ-HTTP-025, REQ-WEB-008, REQ-DB-004, REQ-DB-005
 fn tell_once<J, H: Stream<J>>(
     config: &Setup, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, is_alone: bool, desk: &mut Desk<H::Waiting>, poller: u32, places: &mut Vec<Option<Connection>>, index: usize,
-    file: Option<u32>, request: Request, waiting: H::Waiting, link: Option<Link>, refusal: Option<AskFailure>, course: Option<Course>, told: Feedback, first: Pause,
+    file: Option<u32>, request: Request, waiting: H::Waiting, link: Option<Link>, refusal: Option<AskFailure>, course: Option<Course>, told: Feedback, first: Pause, has_slept: bool,
 ) -> Option<Giving<H::Waiting>>
     requires valid { specs.is_config config.now ≡ true }
     requires many { length places.old ≤ 2 ^ 20 }
@@ -1439,40 +1545,50 @@ fn tell_once<J, H: Stream<J>>(
     ensures roomy { (one : types.desk-Giving H-Waiting) → result ≡ Some one → specs.can_give_more places.new (types.OnReply one) ≡ true }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (start : specs.Server)
-          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
+          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first has_slept → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
     }
     ensures io {
         (origin : specs.Origin (specs.Kept J)) (start : specs.Server)
-          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first → specs.Keeping config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.new (specs.with_giving result desk.new) places.new io.new
+          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first has_slept → specs.Keeping config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.new (specs.with_giving result desk.new) places.new io.new
     }
 {
     let first = if course.is_some() { Pause::fresh() } else { first };
+    let has_slept = has_slept || matches!(&told, Feedback::Slept | Feedback::Overslept(_));
     match pursue(handler, journal, &request, waiting, link, refusal, is_alone, told, &first) {
         Advance::AsksOn(waiting, open_one, seconds) => {
-            let limit = Limit { seconds, first };
+            let limit = Limit { seconds, first, has_slept };
             desk.asked.insert(index, Box::new(Holder::OnQuestion(Asked { file, request, waiting, course, open_one, watch: Watch::fresh(), limit })));
         }
         Advance::LinesUp(waiting, question) => {
             let Some(file) = file else { unreachable!() };
-            let limit = Limit { seconds: question.seconds, first };
+            let limit = Limit { seconds: question.seconds, first, has_slept };
             desk.line.push(InLine { file, asking: Asking { request, question, waiting }, course, wait: Pause::fresh(), limit });
         }
         Advance::PutsOff(waiting, link, seconds) => {
-            let limit = Limit { seconds, first };
+            let limit = Limit { seconds, first, has_slept };
             desk.asked.insert(0, Box::new(Holder::OnLate(Late { file, request, waiting, link, wait: Pause::fresh(), limit })));
         }
+        Advance::Sleeps(waiting, milliseconds, seconds, link, refusal) => {
+            let Some(file) = file else {
+                take_back(desk, cleared_in(link), false);
+                return None;
+            };
+            let (link, refusal) = part_with_failed(desk, link, refusal);
+            let limit = Limit { seconds, first, has_slept };
+            lay_down(&mut desk.asked, Asleep { file, request, waiting, link, refusal, milliseconds, wait: Pause::fresh(), limit, course });
+        }
         Advance::Finishes(reply, link) => {
-            take_back(desk, link, course.is_none());
+            take_back(desk, link, course.is_none() && !has_slept);
             hand_over(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, file, &request, &last_words(moment, &request, course, reply));
             dismiss(config, handler, journal, desk, places.as_slice());
         }
         Advance::HeadOnly(head, length, link) => {
-            take_back(desk, link, course.is_none());
+            take_back(desk, link, course.is_none() && !has_slept);
             hand_over(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, file, &request, &Words::OnlyHead(dated(moment, head), length));
             dismiss(config, handler, journal, desk, places.as_slice());
         }
         Advance::BreaksOff(link) => {
-            take_back(desk, link, course.is_none());
+            take_back(desk, link, course.is_none() && !has_slept);
             hand_over(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, file, &request, &Words::Nothing);
             dismiss(config, handler, journal, desk, places.as_slice());
         }
@@ -1506,7 +1622,7 @@ fn tell_once<J, H: Stream<J>>(
 /// @req REQ-HTTP-010, REQ-HTTP-025, REQ-WEB-008, REQ-DB-004, REQ-DB-005
 fn tell<J, H: Stream<J>>(
     config: &Setup, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, is_alone: bool, desk: &mut Desk<H::Waiting>, poller: u32, places: &mut Vec<Option<Connection>>, index: usize,
-    file: Option<u32>, request: Request, waiting: H::Waiting, link: Option<Link>, refusal: Option<AskFailure>, course: Option<Course>, told: Feedback, first: Pause,
+    file: Option<u32>, request: Request, waiting: H::Waiting, link: Option<Link>, refusal: Option<AskFailure>, course: Option<Course>, told: Feedback, first: Pause, has_slept: bool,
 )
     requires valid { specs.is_config config.now ≡ true }
     requires many { length places.old ≤ 2 ^ 20 }
@@ -1525,18 +1641,18 @@ fn tell<J, H: Stream<J>>(
     ensures in_time { specs.AllInTime is_leaving places.new }
     always io {
         specs.Own (λ calls. (origin : specs.Origin (specs.Kept J)) (start : specs.Server)
-          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
+          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first has_slept → specs.IsRunning config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin calls) io.log
     }
     ensures io {
         (origin : specs.Origin (specs.Kept J)) (start : specs.Server)
-          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first → specs.Keeping config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.new desk.new places.new io.new
+          → specs.IsAtTime moment.now is_leaving start → specs.KnowsLinks is_alone origin → specs.IsToldAt config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.old desk.old places.old io.old index file request waiting link refusal course told first has_slept → specs.Keeping config.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) origin start poller journal.new desk.new places.new io.new
     }
 {
-    let mut next = tell_once(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, link, refusal, course, told, first);
+    let mut next = tell_once(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, link, refusal, course, told, first, has_slept);
     'giving: loop {
         let Some(Giving { file, request, waiting, link, refusal, gave_head: _, course: Course { closes, length, resumed } }) = next else { return };
         let course = Course { closes, length, resumed: resumed + 1 };
-        next = tell_once(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, link, refusal, Some(course), Feedback::Room, Pause::fresh());
+        next = tell_once(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, link, refusal, Some(course), Feedback::Room, Pause::fresh(), true);
     }
 }
 
@@ -1571,7 +1687,7 @@ fn turn_to<J, H: Stream<J>>(
         Holder::OnQuestion(asked) => asked,
         Holder::OnReply(Giving { file, request, waiting, link, refusal, gave_head: _, course: Course { closes, length, resumed } }) => {
             let course = Course { closes, length, resumed: resumed + 1 };
-            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, Some(file), request, waiting, link, refusal, Some(course), Feedback::Room, Pause::fresh());
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, Some(file), request, waiting, link, refusal, Some(course), Feedback::Room, Pause::fresh(), true);
             return;
         }
         Holder::OnLate(Late { file, request, waiting, link, wait: _, limit }) => {
@@ -1586,7 +1702,13 @@ fn turn_to<J, H: Stream<J>>(
                 }
             };
             let told = Feedback::Database(Err(AskFailure::TimeUp { seconds: limit.passed(), was_asked: false }));
-            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, link, None, None, told, limit.first);
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, link, None, None, told, limit.first, limit.has_slept);
+            return;
+        }
+        Holder::OnSleep(asleep) => {
+            let Some(told) = asleep.woken() else { unreachable!() };
+            let Asleep { file, request, waiting, link, refusal, milliseconds: _, wait: _, limit, course } = asleep;
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, Some(file), request, waiting, link, refusal, course, told, limit.first, limit.has_slept);
             return;
         }
     };
@@ -1598,13 +1720,13 @@ fn turn_to<J, H: Stream<J>>(
         Standing::Waits(open_one) => {
             if is_up {
                 let told = Feedback::Database(Err(AskFailure::TimeUp { seconds: limit.passed(), was_asked: true }));
-                tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, Some(open_one.abandon()), None, course, told, limit.first);
+                tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, Some(open_one.abandon()), None, course, told, limit.first, limit.has_slept);
             } else {
                 desk.asked.insert(index, Box::new(Holder::OnQuestion(Asked { file, request, waiting, course, open_one, watch, limit })));
             }
         }
         Standing::Answered(link, told) => {
-            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, Some(link), None, course, Feedback::Database(told), limit.first);
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, index, file, request, waiting, Some(link), None, course, Feedback::Database(told), limit.first, limit.has_slept);
         }
     }
 }
@@ -1646,7 +1768,7 @@ fn lend<J, H: Stream<J>>(
         }
         Standing::Answered(link, told) => {
             let last = desk.asked.len();
-            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, last, Some(file), request, waiting, Some(link), None, course, Feedback::Database(told), limit.first);
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, last, Some(file), request, waiting, Some(link), None, course, Feedback::Database(told), limit.first, limit.has_slept);
         }
     }
 }
@@ -1681,7 +1803,7 @@ fn refuse<J, H: Stream<J>>(
     let InLine { file, asking, course, wait: _, limit } = desk.line.remove(index);
     let Asking { request, question: _, waiting } = asking;
     let told = Feedback::Database(Err(absence.failure()));
-    tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, None, None, course, told, limit.first);
+    tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, None, None, course, told, limit.first, limit.has_slept);
 }
 
 /// Turns to the requests that wait for the database, and to the connections that are being opened, until each of them has to wait again.
@@ -1729,7 +1851,7 @@ pub(crate) fn tend<J, H: Stream<J>>(
             let InLine { file, asking, course, wait: _, limit } = desk.line.remove(index);
             let Asking { request, question: _, waiting } = asking;
             let told = Feedback::Database(Err(AskFailure::TimeUp { seconds: limit.passed(), was_asked: false }));
-            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, None, None, course, told, limit.first);
+            tell(config, handler, journal, moment, is_leaving, is_alone, desk, poller, places, 0, Some(file), request, waiting, None, None, course, told, limit.first, limit.has_slept);
             continue 'tending;
         }
         if let Some(reason) = desk.attempts.refusal.clone() {
@@ -1768,6 +1890,10 @@ impl<W: Drop> Desk<W> {
             First::OpensFirst(_, length, refusal) => {
                 let course = Course { closes: is_leaving, length, resumed: 0 };
                 self.asked.insert(0, Box::new(Holder::OnReply(Giving { file, request, waiting, link: None, refusal, gave_head: true, course })));
+            }
+            First::SleepsFirst(milliseconds, seconds, refusal) => {
+                let limit = Limit { seconds, first: Pause::fresh(), has_slept: false };
+                lay_down(&mut self.asked, Asleep { file, request, waiting, link: None, refusal, milliseconds, wait: Pause::fresh(), limit, course: None });
             }
         }
     }
@@ -1884,6 +2010,14 @@ impl<W: Drop> Desk<W> {
                     late.limit.read_time(now);
                     left = 0;
                 }
+                Holder::OnSleep(asleep) => {
+                    let sleeping = asleep.wait.sleep_left(now, asleep.milliseconds) as u32;
+                    let limited = asleep.limit.left(now);
+                    asleep.wait.read_time(now);
+                    asleep.limit.read_time(now);
+                    let own = if sleeping < limited { sleeping } else { limited };
+                    left = if own < left { own } else { left };
+                }
             }
         }
         let mut index = 0;
@@ -1957,6 +2091,10 @@ impl<W: Drop> Desk<W> {
                     late.wait.read_time(now);
                     late.limit.read_time(now);
                 }
+                Holder::OnSleep(asleep) => {
+                    asleep.wait.read_time(now);
+                    asleep.limit.read_time(now);
+                }
             }
             index += 1;
         }
@@ -2005,6 +2143,11 @@ impl<W: Drop> Desk<W> {
                     late.wait.is_waking = true;
                     late.limit.first.is_waking = true;
                 }
+                Holder::OnSleep(asleep) => {
+                    rest(&mut asleep.course);
+                    asleep.wait.is_waking = true;
+                    asleep.limit.first.is_waking = true;
+                }
             }
             index += 1;
         }
@@ -2024,7 +2167,7 @@ impl<W: Drop> Desk<W> {
     }
 
     /// Lets go of all requests that wait, since the server stops. They get no reply, and their handlers do not go on. Puts all connections to
-    /// the database in `links`. Those that a request has, or that are not open yet, are closed.
+    /// the database in `links`. Those that are not ready for another request, or not open yet, are closed. The caller closes the others.
     /// @req REQ-HTTP-025, REQ-DB-004
     pub(crate) fn let_go(self, links: &mut Vec<Link>)
         requires { links.old ≡ [] }
@@ -2044,6 +2187,11 @@ impl<W: Drop> Desk<W> {
             match *asked.remove(0) {
                 Holder::OnQuestion(Asked { file: _, request: _, waiting: _, course: _, open_one, watch: _, limit: _ }) => links.push(cleared(open_one.abandon())),
                 Holder::OnLate(Late { file: _, request: _, waiting: _, link, wait: _, limit: _ }) => {
+                    if let Some(link) = link {
+                        links.push(cleared(link.left_behind()));
+                    }
+                }
+                Holder::OnSleep(Asleep { file: _, request: _, waiting: _, link, refusal: _, milliseconds: _, wait: _, limit: _, course: _ }) => {
                     if let Some(link) = link {
                         links.push(cleared(link.left_behind()));
                     }

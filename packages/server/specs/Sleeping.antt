@@ -1,0 +1,128 @@
+-- @req REQ-HTTP-025, REQ-RT-006
+-- A handler that sleeps: what it asks for, when it is woken, and what holds of those that sleep whenever the server waits. The server serves others meanwhile.
+from Prim.Native.Nat use ℕ, min, ◌+◌, ◌*◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Some, cond, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌&&◌, ◌||◌, ◌⊎◌, not
+from Rattle.rill_server.specs.Accounts use IsSteady, Place, deadline_left, is_over_after, reading_awake, reading_first, sleep_left, woken_after
+from Rattle.rill_server.specs.Consulting use Deadline
+from Rattle.rill_server.specs.Conversations use longest_wait
+from Rattle.rill_server.specs.Loop use waits
+from Rattle.rill_server.specs.Waiting use Fits_wait, Waited, asleep, is_wait, overslept, slept
+from Rattle.std.specs.System.Io use Exchange
+from native.Bool use eqb
+from native.List use drop, length
+
+-- ---- When it is woken
+
+-- One that sleeps since `since` calls had been made. `has_begun` says that its reply has. Whenever the server waits, its request holds a place in the table of connections (`AllAsleep`), so there are never more of them then than that has places.
+pub record Sleeper : Type 0 where
+  pub place : Place
+  pub has_begun : Bool
+  pub since : ℕ
+  -- How many calls had been made at the request's first question or sleep, or at this one if its reply has begun.
+  pub asked_first : ℕ
+  pub milliseconds : ℕ
+  -- That of its limit, if it has one.
+  pub deadline : Option Deadline
+
+-- `asked_first` is how many calls had been made at the request's first question or sleep before this one, and `made` how many now. So a limit counts from the first of them, and
+-- a sleep starts none anew. Once the reply has begun, it counts from this sleep, as that of a question does then (`first_asked`).
+abbrev pub first_waited : (has_begun : Bool) → (asked_first : Option ℕ) → (made : ℕ) → ℕ
+first_waited false (Some earlier) _ = earlier
+first_waited _ _ made = made
+
+-- A handler that asks for this sleep now.
+abbrev pub falls_asleep : Place → (has_begun : Bool) → (asked_first : Option ℕ) → (made milliseconds seconds : ℕ) → Sleeper
+falls_asleep place has_begun asked_first made milliseconds seconds = record {
+  place = place;
+  has_begun = has_begun;
+  since = made;
+  asked_first = first_waited has_begun asked_first made;
+  milliseconds = milliseconds;
+  deadline = cond (eqb seconds 0) None (Some (record { seconds = seconds; since = first_waited has_begun asked_first made }));
+}
+
+abbrev pub woken : (poller : ℕ) → List Exchange → Sleeper → Option Waited
+woken poller calls sleeper = woken_after poller calls sleeper.milliseconds sleeper.since sleeper.deadline
+
+-- ---- What becomes of those that sleep
+
+-- Those of the account, once the server may turn to its requests after a wait. So a client has left here when it has for any other request.
+pub record Around : Type 1 where
+  pub HasLeft : Place → Type 0
+  -- The time that the server has to stop is up, or it can't go on. That it was told to stop is not enough: it still has until its `stop_time` then.
+  pub LetsAllGo : Type 0
+  -- What the account keeps of each request until it is done with, whatever it waited for in between: how many calls had been made at its first question or sleep, `None` if it had
+  -- neither, and whether its reply has begun.
+  pub first_of : Place → Option ℕ
+  pub has_begun : Place → Bool
+
+abbrev pub NoneWoken : (poller : ℕ) → List Exchange → List Sleeper → Type 0
+NoneWoken _ _ [] = ⊤
+NoneWoken poller calls (sleeper ∷ rest) = (woken poller calls sleeper ≡ None) × NoneWoken poller calls rest
+
+-- No request of the same connection sleeps.
+abbrev pub HasNone : Place → List Sleeper → Type 0
+HasNone _ [] = ⊤
+HasNone place (sleeper ∷ rest) = (sleeper.place.accepted_at ≡ place.accepted_at → ⊥) × HasNone place rest
+
+-- These are all the ways in which the list of sleepers changes, so none gets lost. Whoever falls asleep goes behind the others, since its handler has just had a step.
+pub data Turns (around : Around) (poller : ℕ) (calls : List Exchange) : (before after : List Sleeper) → Type 0 where
+  -- A connection has one request at a time, and that sleeps once at a time. A handler may ask for a sleep once its client has left. It falls asleep and never goes on: it is let go before the server waits (`AllAsleep`).
+  falls : (sleepers : List Sleeper) (place : Place) (milliseconds seconds : ℕ) → (around.LetsAllGo → ⊥)
+    → HasNone place sleepers → first_waited (around.has_begun place) (around.first_of place) (length calls) ≤ length calls
+    → Turns around poller calls sleepers (sleepers ++ [ falls_asleep place (around.has_begun place) (around.first_of place) (length calls) milliseconds seconds ])
+  -- The handler goes on. If it sleeps again, it falls asleep anew, behind the others, and that sleep counts from then, so the server has to wait first. Nobody before it is to be told something. So a
+  -- handler has no second step while another that slept already at its first one, and is due, has had none in between. The order says nothing about those that are not due, nor about requests that wait for
+  -- something else.
+  goes_on : (earlier later : List Sleeper) (sleeper : Sleeper) (waited : Waited) → (around.HasLeft sleeper.place → ⊥) → (around.LetsAllGo → ⊥)
+    → NoneWoken poller calls earlier → woken poller calls sleeper ≡ Some waited
+    → Turns around poller calls (earlier ++ sleeper ∷ later) (earlier ++ later)
+  -- The handler doesn't go on, and what it held is given back: a connection to the database with a transaction that it left open is closed, so that the database undoes it.
+  is_let_go : (earlier later : List Sleeper) (sleeper : Sleeper) → around.HasLeft sleeper.place ⊎ around.LetsAllGo
+    → Turns around poller calls (earlier ++ sleeper ∷ later) (earlier ++ later)
+
+-- What holds of all that sleep whenever the server waits. The server turns to all other requests before that too, as REQ-HTTP-025 says.
+abbrev pub AllAsleep : (HasConnection : Place → Type 0) → (poller : ℕ) → (calls : List Exchange) → List Sleeper → Type 0
+AllAsleep _ _ _ [] = ⊤
+AllAsleep HasConnection poller calls (sleeper ∷ rest) =
+  HasConnection sleeper.place × (woken poller calls sleeper ≡ None) × AllAsleep HasConnection poller calls rest
+
+-- The server waits no longer than until the first has something to be told.
+abbrev pub first_awake : (calls : List Exchange) → List Sleeper → (now : ℕ) → ℕ
+first_awake _ [] _ = longest_wait
+first_awake calls (sleeper ∷ rest) now =
+  min (sleep_left sleeper.milliseconds sleeper.since calls now) (min (deadline_left calls now sleeper.deadline) (first_awake calls rest now))
+
+-- ---- What follows
+
+-- It is never told that it has slept before its time has passed, by the readings of a clock that doesn't go back.
+abbrev pub Never_early : Type 0
+Never_early =
+  (poller : ℕ) (calls : List Exchange) (sleeper : Sleeper) → IsSteady 0 calls → woken poller calls sleeper ≡ Some slept
+    → (first now : ℕ) × (reading_first (drop sleeper.since calls) ≡ Some first) × (reading_awake poller false None (drop sleeper.since calls) ≡ Some now)
+      × (first + sleeper.milliseconds * 10 ^ 6 ≤ now)
+
+-- Whatever it is told, the server has waited since it asked.
+abbrev pub Never_at_once : Type 0
+Never_at_once =
+  (poller : ℕ) (calls : List Exchange) (sleeper : Sleeper) (waited : Waited) → woken poller calls sleeper ≡ Some waited
+    → (earlier : List Exchange) × (call : Exchange) × (later : List Exchange) × (drop sleeper.since calls ≡ earlier ++ call ∷ later) × (waits poller call ≡ true)
+
+-- If the time of its limit is up once the server has waited, counted from the request's first question or sleep, or from this sleep once the reply has begun, it is told that, however long it still would sleep.
+abbrev pub Limit_first : Type 0
+Limit_first =
+  (poller : ℕ) (calls : List Exchange) (place : Place) (has_begun : Bool) (asked_first : Option ℕ) (made milliseconds seconds : ℕ) → 1 ≤ seconds
+    → is_over_after 0 poller made calls ≡ true → is_over_after seconds poller (first_waited has_begun asked_first made) calls ≡ true
+    → (passed : ℕ) × (woken poller calls (falls_asleep place has_begun asked_first made milliseconds seconds) ≡ Some (overslept passed)) × (seconds ≤ passed)
+
+-- What it is told fits what it asked for.
+abbrev pub Always_fits : Type 0
+Always_fits =
+  (poller : ℕ) (calls : List Exchange) (place : Place) (has_begun : Bool) (asked_first : Option ℕ) (made milliseconds seconds : ℕ) (waited : Waited)
+    → is_wait (asleep milliseconds seconds) ≡ true → woken poller calls (falls_asleep place has_begun asked_first made milliseconds seconds) ≡ Some waited
+    → Fits_wait (asleep milliseconds seconds) waited
+
+-- One that is due goes on before any that lies behind it, as one does that has just fallen asleep anew.
+abbrev pub Due_go_first : Type 0
+Due_go_first =
+  (poller : ℕ) (calls : List Exchange) (earlier later : List Sleeper) (due : Sleeper) (waited : Waited) → woken poller calls due ≡ Some waited → NoneWoken poller calls (earlier ++ due ∷ later) → ⊥

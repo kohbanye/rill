@@ -252,6 +252,16 @@ The theorem says only as much as your `Walk`. A `does`, `asks` or `refuses` that
 - **Refused at once:** a handler that asks again after a question that was refused at once, such as a second `BEGIN` in a transaction, has to give up at some point, also inside `Timed`: until it waits for the database, nothing ends it and no other client is served. The same goes for a server without a database, which refuses every question at once.
 - **Names in OpenAPI:** `Timed` goes around `Named`, as in `Timed::new(Named(Asking(f)), 5, status)`. The status is chosen when the program runs, so the document has it under `default`, unless the handler names it too.
 
+### A handler that sleeps
+
+An `async fn` handler can let time pass without holding up others, such as before it tries something again: `talk.ask(Wait::sleep(300)).await` goes on after 300 milliseconds. Its policy has `type Question = Wait` and `type Told = Waited`, a question to the database is then `Wait::Database(question)`, and the program starts the server with `serve_streaming_until_stopped(&config, seconds, &Resting(&handler), ...)`.
+
+- **Sleep before you ask the database,** or after your transaction has ended. A request keeps its connection to the database while it sleeps, and an open transaction keeps its locks.
+- **If the client leaves,** the handler doesn't go on once the server finds that out: it is dropped, and a transaction that it left open is rolled back. The server finds a client that resets the connection during the sleep. One that closes it in the usual way looks like one that only ends its input and still reads, so the handler goes on, and may commit, unless `RILL_HALF_CLOSE=0` is set ([deployment.md](deployment.md#clients-that-end-their-input)). A handler that waits for the database goes on in any case, but only until it next sleeps, also for 0 milliseconds, opens its reply or gives a piece. It is dropped there, and an open transaction is rolled back, also if the handler would have gone on to `COMMIT`.
+- **At least that long:** the time counts from when the server puts the request aside, and the server may be busy when it is over. So a sleep may take longer, but never less by the server's clock. A sleep of 0 milliseconds lasts until the server has looked for new work once. Before the handler goes on, others go on that slept before it and whose sleep is over. Between two such sleeps the server also turns to the other requests that it has found ready, of up to 1024 connections each time it looks.
+- **In `Timed`** a sleep counts like a question: the time runs from the first question or sleep on. If it is up during a sleep, the handler is dropped at once, however long it still would sleep. If the server has no database and the time is up only when the handler asks a question, it is told `AskFailure::NoDatabase` and not dropped.
+- **When the server stops,** it waits no longer than its `stop_time` for a handler that sleeps.
+
 ## 10. A reply in pieces
 
 A handler that implements `Stream` can open its reply with a head and then give the content piece by piece. `tests/pieces` is a small one, and `tests/pieces_server` a whole server.

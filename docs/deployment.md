@@ -169,7 +169,8 @@ A client can end its side of the connection and still read the reply (RFC 9112 Â
 
 The server learns of the end only between two rounds of its work, and not before the kernel has room for what the client sent ahead of it. Until then a handler may go on, and also commit. From then on:
 
-- **The handler waits for an answer of the database:** it goes on with the answer and may ask more, also for a `COMMIT`, until it replies or next opens a reply or gives a piece. If it replies, nobody gets that. If it opens or gives, it is let go there, and a transaction that is open is rolled back. So a handler that is yet to open its reply before its `COMMIT` doesn't reach the `COMMIT`.
+- **The handler waits for an answer of the database:** it goes on with the answer and may ask more, also for a `COMMIT`, until it replies or next opens a reply, gives a piece or sleeps. If it replies, nobody gets that. If it opens, gives or sleeps, it is let go there, and a transaction that is open is rolled back. So a handler that is yet to open its reply or to sleep before its `COMMIT` doesn't reach the `COMMIT`.
+- **It sleeps:** it is let go, also before it has opened its reply, and a transaction that is open is rolled back. What it committed stays.
 - **It still stands in line for a connection:** its question fails without having been asked.
 - **It has opened its reply and waits to give more:** it is let go, and a transaction that is open is rolled back. What it committed stays.
 
