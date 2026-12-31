@@ -1,6 +1,8 @@
 use std::marker::Model;
 
-use rill_http::{BodyLimits, Consult, Decoder, Heard, Limits, Moment, Progress, Reply, Request, Respond, Step, dated_reply, hear, write_answer};
+use rill_http::{
+    BodyLimits, Consult, Decoder, Heard, Length, Limits, Moment, Progress, Reply, Request, Respond, ResponseHead, Step, closes_after, dated, dated_reply, hear, is_head_request, write_answer, write_opening,
+};
 
 ghost { from Rattle.rill_http.specs.Connection use Reply, Request, Resumes, continues_first };
 ghost { from Rattle.rill_http.specs.Dialogue use replies };
@@ -9,7 +11,7 @@ ghost { from Rattle.rill_spec.specs.Bytes use all, between };
 use rill_db::session::OpenFailure;
 
 use crate::link::{AskFailure, Question, Told};
-use crate::streaming::{Ask, Stream};
+use crate::streaming::{Ask, Feedback, Stream};
 
 const MOST_BEFORE: usize = 65536 - 25;
 
@@ -25,29 +27,6 @@ impl<J, H: Respond<J>> Consult<J, Question, Told> for AtOnce<'_, H> {
 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
         Step::Replies(self.0.respond(journal, request))
-    }
-
-    fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
-        unreachable!()
-    }
-}
-
-/// A handler for a server without a database: it is told so for each question, and never waits.
-/// @req REQ-WEB-004
-#[derive(Drop)]
-pub struct Alone<'a, H>(pub &'a H);
-
-impl<J, H: Consult<J, Question, Told>> Consult<J, Question, Told> for Alone<'_, H> {
-    type Waiting = ();
-
-    ghost moves = { λ self. specs.moves_alone (H-Consult.moves self.field-0.now) (H-Consult.waits self.field-0.now) };
-    ghost waits = { λ _ _ _ _ _. ⊥ };
-
-    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, ()> {
-        Step::Replies(match self.0.begin(journal, request) {
-            Step::Replies(reply) => reply,
-            Step::Asks(_, waiting) => conclude(self.0, journal, waiting, Absence::NotConfigured),
-        })
     }
 
     fn resume(&self, journal: &mut J, waiting: (), told: Told) -> Step<Question, ()> {
@@ -129,7 +108,7 @@ pub enum Stop {
     Settled(Progress),
     /// It answered those in the first bytes, this many, and has much to send already.
     Paused(usize),
-    /// It answered those in the first bytes, `consumed` of them, and the next request, which takes `size`, waits for the database. If
+    /// It answered those in the first bytes, `consumed` of them, and the handler of the next request, which takes `size`, waits. If
     /// `owes_continue`, the `100 Continue` for that is due, but the client, which has sent all of it, need not wait for that.
     Asked { consumed: usize, size: usize, owes_continue: bool },
 }
@@ -141,28 +120,80 @@ impl Model for Stop {
     ghost Asked = { λ consumed size owes_continue. specs.asked consumed size owes_continue };
 }
 
+/// What a request waits for whose handler has just begun.
+/// @req REQ-HTTP-010, REQ-HTTP-025
+#[derive(Drop)]
+pub enum First {
+    AsksFirst(Question),
+    /// Room for the first piece. The head has its date. With what the questions of the handler get, if it was told before that there is no database.
+    OpensFirst(ResponseHead, Length, Option<AskFailure>),
+}
+
+#[derive(Drop)]
+pub struct Begun<W> {
+    pub request: Request,
+    pub waiting: W,
+    pub first: First,
+}
+
+#[derive(Drop)]
+enum Start<W> {
+    RepliesFirst(Reply),
+    /// The reply to a HEAD request has been opened, and its head is all of it.
+    HeadFirst(ResponseHead, Length),
+    WaitsFirst(First, W),
+}
+
+/// What the handler does first with the request. If the server has no database (`is_alone`), it is told so for each question, until it does something else.
+/// @req REQ-HTTP-010, REQ-HTTP-020, REQ-WEB-004, REQ-WEB-008
+fn start<J, H: Stream<J>>(handler: &H, journal: &mut J, moment: &Moment, request: &Request, is_alone: bool) -> Start<H::Waiting>
+    ensures { specs.HasStarted is_alone (H-Stream.moves handler.now) (H-Stream.waits handler.now) moment.now request.now journal.old result journal.new }
+{
+    let mut refusal = None;
+    let mut step = handler.begin(journal, request);
+    'telling: loop {
+        match step {
+            Step::Replies(reply) => return Start::RepliesFirst(reply),
+            Step::Asks(Ask::Database(question), waiting) => {
+                if !is_alone {
+                    return Start::WaitsFirst(First::AsksFirst(question), waiting);
+                }
+                refusal = Some(AskFailure::NoDatabase);
+                step = handler.resume(journal, waiting, Feedback::Database(Err(AskFailure::NoDatabase)));
+            }
+            Step::Asks(Ask::Open(head, length), waiting) => {
+                if is_head_request(&request.head) {
+                    return Start::HeadFirst(head, length);
+                }
+                return Start::WaitsFirst(First::OpensFirst(dated(moment, head), length, refusal), waiting);
+            }
+            Step::Asks(Ask::Give(_) | Ask::Break, _) => unreachable!(),
+        }
+    }
+}
+
 /// Carries on the conversation of a connection with `input`, the bytes that its client sent after the last request that was
 /// answered: answers each request in it, in order, and appends the answers to `out`. It stops early once `out` and a
-/// `100 Continue` would be 64 KiB, or at a request that asks the database, which it puts in `asking`. `continued` says that
+/// `100 Continue` would be 64 KiB, or at a request whose handler asks the database or opens its reply, which it puts in `asking`. If the server has none (`is_alone`), it tells the
+/// handler so for each question instead. `continued` says that
 /// `100 Continue` is sent for the first request, and `decoder` holds what is decoded of its body. Sets `in_body` to whether the head of
 /// the request that is not whole yet is. The answers have the date of `moment`. If `is_last`, the first of them ends the conversation.
 /// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-020, REQ-HTTP-025
 /// @req REQ-HTTP-026, REQ-WEB-004, REQ-WEB-008
 pub fn converse<J, H: Stream<J>>(
-    limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, moment: &Moment, is_last: bool, input: &[u8],
-    continued: bool, decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>, asking: &mut Option<Asking<H::Waiting>>,
+    limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, moment: &Moment, is_last: bool, is_alone: bool, input: &[u8],
+    continued: bool, decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>, asking: &mut Option<Begun<H::Waiting>>,
 ) -> Stop
     requires { body_limits.now.max_body < 2 ^ 59 }
     requires nothing_out { out.old ≡ [] }
     requires nobody { asking.old ≡ None }
     requires resumes { Resumes limits.now body_limits.now input.now decoder.old }
     requires sent { continued ≡ true → continues_first limits.now body_limits.now input.now ≡ true }
-    requires only { specs.OnlyAsks (H-Stream.moves handler.now) }
     ensures leaves { specs.Leaves limits.now body_limits.now input.now in_body.new decoder.new result }
     ensures much { (consumed : ℕ) → result ≡ specs.paused consumed → specs.most_before ≤ length out.new }
     ensures {
         specs.Conversed limits.now body_limits.now (H-Stream.moves handler.now) (H-Stream.waits handler.now) journal.old journal.new
-          moment.now is_last input.now continued out.new asking.new result
+          moment.now is_last is_alone input.now continued out.new asking.new result
     }
 {
     let mut offset: usize = 0;
@@ -176,18 +207,22 @@ pub fn converse<J, H: Stream<J>>(
             }
             Heard::Refused => return Stop::Settled(Progress::Closed),
             Heard::Asks(request, size) => {
-                let reply = match handler.begin(journal, &request) {
-                    Step::Replies(reply) => reply,
-                    Step::Asks(Ask::Open(..) | Ask::Give(_) | Ask::Break, _) => unreachable!(),
-                    Step::Asks(Ask::Database(question), waiting) => {
-                        *asking = Some(Asking { request, question, waiting });
+                let closes = match start(handler, journal, moment, &request, is_alone) {
+                    Start::RepliesFirst(reply) => write_answer(&request, &dated_reply(moment, reply), is_last, out),
+                    Start::HeadFirst(head, length) => {
+                        let closes = closes_after(&request.head) || is_last;
+                        write_opening(&request.head, &dated(moment, head), length, closes, out);
+                        closes
+                    }
+                    Start::WaitsFirst(first, waiting) => {
+                        *asking = Some(Begun { request, waiting, first });
                         *decoder = Decoder::fresh();
                         let owes_continue = out.len() > before;
                         out.truncate(before);
                         return Stop::Asked { consumed: offset, size, owes_continue };
                     }
                 };
-                if write_answer(&request, &dated_reply(moment, reply), is_last, out) {
+                if closes {
                     return Stop::Settled(Progress::Closed);
                 }
                 offset += size;

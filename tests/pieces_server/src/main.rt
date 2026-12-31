@@ -1,0 +1,386 @@
+//! For tests: a server whose handler gives replies in pieces. It has a PostgreSQL database if the environment names one, and none otherwise.
+
+#![targets("x86_64-linux")]
+
+use rill_db::query;
+use rill_db::session::socket_address;
+use rill_db::settings::{Fault as DatabaseFault, Settings as Database};
+use rill_db::transaction::{Isolation, begin, commit};
+use rill_http::{Length, Reply, Request, ResponseHead, Step};
+use rill_server::{serve_streaming_until_stopped, Ask, Config, Feedback, Link, Question, Settings, Stream};
+
+ghost { from Rattle.rill_server.specs use places_for };
+ghost { from Rattle.rill_spec.specs.Bytes use all, between };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 7;
+const LARGE: usize = 65536;
+const LATE_SECONDS: u32 = 4;
+
+#[derive(Clone, Copy, Drop)]
+pub enum Route {
+    Chunks,
+    EmptyPieces,
+    Sized,
+    Large,
+    Many,
+    Broken,
+    BrokenSized,
+    Rows,
+    RowsLate,
+    Held,
+    HeldInTransaction,
+    NotFound,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Event {
+    Begun,
+    Answered,
+    Failed,
+    Room,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub enum Plan {
+    Consult,
+    Open,
+    Give,
+    Abandon,
+    Finish,
+    Missing,
+    Unavailable,
+}
+
+#[derive(Drop)]
+pub struct Waiting {
+    pub route: Route,
+    pub given: u32,
+    pub opened: bool,
+}
+
+#[derive(Drop, rill_db::Row)]
+pub struct Key {
+    pub key: String,
+}
+
+/// Waits while somebody else holds the advisory lock with this number.
+struct Gate;
+
+impl rill_db::Query for Gate {
+    type Arguments = Key;
+
+    ghost text = { specs.gate_text };
+    ghost sound = { refl };
+
+    fn text() -> &'static str {
+        "SELECT pg_advisory_xact_lock_shared($1::bigint)::text"
+    }
+}
+
+fn route_of(target: &[u8]) -> Route
+    ensures { result ≡ specs.route_of target.now }
+{
+    let is_chunks = target == b"/chunks";
+    if is_chunks {
+        return Route::Chunks;
+    }
+    let is_empty = target == b"/empty-pieces";
+    if is_empty {
+        return Route::EmptyPieces;
+    }
+    let is_sized = target == b"/sized";
+    if is_sized {
+        return Route::Sized;
+    }
+    let is_large = target == b"/large";
+    if is_large {
+        return Route::Large;
+    }
+    let is_many = target == b"/many";
+    if is_many {
+        return Route::Many;
+    }
+    let is_broken = target == b"/broken";
+    if is_broken {
+        return Route::Broken;
+    }
+    let is_broken_sized = target == b"/broken-sized";
+    if is_broken_sized {
+        return Route::BrokenSized;
+    }
+    let is_rows = target == b"/rows";
+    if is_rows {
+        return Route::Rows;
+    }
+    let is_rows_late = target == b"/rows-late";
+    if is_rows_late {
+        return Route::RowsLate;
+    }
+    let is_held = target == b"/held";
+    if is_held {
+        return Route::Held;
+    }
+    let is_held_in_transaction = target == b"/held-in-transaction";
+    if is_held_in_transaction { Route::HeldInTransaction } else { Route::NotFound }
+}
+
+fn count_of(route: Route) -> u32
+    ensures { result ≡ specs.count_of route }
+{
+    match route {
+        Route::Chunks => 3,
+        Route::EmptyPieces => 4,
+        Route::Sized => 3,
+        Route::Large => 1024,
+        Route::Many => 1048576,
+        Route::Broken => 1,
+        Route::BrokenSized => 1,
+        Route::Rows => 5,
+        Route::RowsLate => 5,
+        Route::Held => 1024,
+        Route::HeldInTransaction => 1024,
+        Route::NotFound => 0,
+    }
+}
+
+fn plan(route: Route, opened: bool, given: u32, event: Event) -> Plan
+    ensures { result ≡ specs.plan route opened given event }
+{
+    match event {
+        Event::Begun => match route {
+            Route::NotFound => Plan::Missing,
+            Route::Rows | Route::Held | Route::HeldInTransaction => Plan::Consult,
+            _ => Plan::Open,
+        },
+        Event::Failed => {
+            if opened { Plan::Abandon } else { Plan::Unavailable }
+        }
+        Event::Answered => {
+            if opened { Plan::Give } else { Plan::Open }
+        }
+        Event::Room => {
+            let more = given < count_of(route);
+            match route {
+                Route::Rows | Route::RowsLate | Route::Held | Route::HeldInTransaction => {
+                    if more { Plan::Consult } else { Plan::Finish }
+                }
+                Route::Broken | Route::BrokenSized => {
+                    if more { Plan::Give } else { Plan::Abandon }
+                }
+                _ => {
+                    if more { Plan::Give } else { Plan::Finish }
+                }
+            }
+        }
+    }
+}
+
+fn owned(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(text);
+    bytes
+}
+
+fn noted(bytes: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ bytes }
+    ensures octets { all (between 0 255) result ≡ true }
+{
+    let _ = bytes.as_slice();
+    bytes
+}
+
+fn large(given: u32) -> Vec<u8>
+    ensures { length result ≡ 65536 }
+{
+    let mut piece = Vec::new();
+    let mut at: usize = 0;
+    while at < LARGE {
+        piece.push(((given as usize % 251 + at % 251) % 251) as u8);
+        at += 1;
+    }
+    piece
+}
+
+fn text_of(route: Route, given: u32) -> Vec<u8>
+    ensures { result ≡ specs.piece_text route given }
+{
+    match route {
+        Route::Chunks | Route::Sized => match given {
+            0 => owned(b"one\n"),
+            1 => owned(b"two\n"),
+            2 => owned(b"three\n"),
+            _ => Vec::new(),
+        },
+        Route::EmptyPieces => match given {
+            0 => owned(b"one\n"),
+            2 => owned(b"two\n"),
+            _ => Vec::new(),
+        },
+        Route::Many => owned(b"one\n"),
+        Route::Broken | Route::BrokenSized => match given {
+            0 => owned(b"one\n"),
+            _ => Vec::new(),
+        },
+        Route::Rows | Route::RowsLate => match given {
+            0 => owned(b"row 1\n"),
+            1 => owned(b"row 2\n"),
+            2 => owned(b"row 3\n"),
+            3 => owned(b"row 4\n"),
+            4 => owned(b"row 5\n"),
+            _ => Vec::new(),
+        },
+        Route::Large | Route::Held | Route::HeldInTransaction | Route::NotFound => Vec::new(),
+    }
+}
+
+fn piece_of(route: Route, given: u32) -> Vec<u8>
+    ensures fits { specs.IsPiece route given result }
+    ensures octets { all (between 0 255) result ≡ true }
+{
+    match route {
+        Route::Large | Route::Held | Route::HeldInTransaction => noted(large(given)),
+        _ => noted(text_of(route, given)),
+    }
+}
+
+fn head_of_ok() -> ResponseHead
+    ensures { result ≡ specs.head_of_ok }
+{
+    ResponseHead { status: 200, reason: owned(b"OK"), fields: Vec::new() }
+}
+
+fn length_of(route: Route) -> Length
+    ensures { result ≡ specs.length_of route }
+{
+    match route {
+        Route::Sized => Length::Known(18),
+        Route::BrokenSized => Length::Known(100),
+        _ => Length::Unknown,
+    }
+}
+
+fn last_piece() -> Vec<u8>
+    ensures { result ≡ specs.last_piece }
+    ensures octets { all (between 0 255) result ≡ true }
+{
+    noted(owned(b"end\n"))
+}
+
+fn gate(number: u32, seconds: u32) -> Question {
+    let key = match number {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        _ => "5",
+    };
+    Question { statement: query::<Gate>(Key { key: String::from(key) }), limit: 0, seconds }
+}
+
+fn question(route: Route, number: u32) -> Question {
+    match route {
+        Route::HeldInTransaction if number == 0 => Question { statement: begin(Isolation::ReadCommitted), limit: 0, seconds: 0 },
+        Route::HeldInTransaction if number == 1024 => Question { statement: commit(), limit: 0, seconds: 0 },
+        Route::RowsLate => gate(number, LATE_SECONDS),
+        _ => gate(number, 0),
+    }
+}
+
+fn act(route: Route, opened: bool, given: u32, next: Plan) -> Step<Ask, Waiting>
+    requires { specs.Allowed route opened given next }
+    ensures { specs.Good route opened given next result }
+{
+    match next {
+        Plan::Consult => {
+            let number = if opened { given + 1 } else { 0 };
+            Step::Asks(Ask::Database(question(route, number)), Waiting { route, given, opened })
+        }
+        Plan::Open => Step::Asks(Ask::Open(head_of_ok(), length_of(route)), Waiting { route, given, opened: true }),
+        Plan::Give => Step::Asks(Ask::Give(piece_of(route, given)), Waiting { route, given: given + 1, opened }),
+        Plan::Abandon => Step::Asks(Ask::Break, Waiting { route, given, opened }),
+        Plan::Finish => Step::Replies(Reply { head: head_of_ok(), body: last_piece() }),
+        Plan::Missing => Step::Replies(Reply { head: ResponseHead { status: 404, reason: owned(b"Not Found"), fields: Vec::new() }, body: Vec::new() }),
+        Plan::Unavailable => {
+            Step::Replies(Reply { head: ResponseHead { status: 503, reason: owned(b"Service Unavailable"), fields: Vec::new() }, body: Vec::new() })
+        }
+    }
+}
+
+fn go(route: Route, opened: bool, given: u32, event: Event) -> Step<Ask, Waiting>
+    requires facts { specs.Facts route opened given event }
+    ensures { specs.Good route opened given (specs.plan route opened given event) result }
+    ensures allowed { specs.Allowed route opened given (specs.plan route opened given event) }
+{
+    let next = plan(route, opened, given, event);
+    act(route, opened, given, next)
+}
+
+fn event_of(told: &Feedback) -> Event
+    ensures { result ≡ specs.kind_of told.now }
+{
+    match told {
+        Feedback::Database(Ok(_)) => Event::Answered,
+        Feedback::Database(Err(_)) => Event::Failed,
+        Feedback::Room => Event::Room,
+    }
+}
+
+#[derive(Drop)]
+struct Pieces;
+
+impl<J> Stream<J> for Pieces {
+    type Waiting = Waiting;
+
+    ghost moves = { λ _. specs.moves };
+    ghost waits = { λ _. specs.waits };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Ask, Waiting> {
+        let route = route_of(request.head.target.as_slice());
+        go(route, false, 0, Event::Begun)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Waiting, told: Feedback) -> Step<Ask, Waiting> {
+        let event = event_of(&told);
+        go(waiting.route, waiting.opened, waiting.given, event)
+    }
+}
+
+fn serve_alone(config: &Config, stop_time: u32, port: u16) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config.now) ≡ true) × (7 + places_for config.now.level ≤ config.now.places) }
+    always io { ⊤ }
+{
+    let mut links: Vec<Link> = Vec::new();
+    let code = serve_streaming_until_stopped(config, stop_time, &Pieces, &mut (), &mut links, port);
+    Link::close_all(links);
+    code
+}
+
+fn serve(mut config: Config, stop_time: u32, port: u16, database: &Database) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config) ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 7 + places_for config.level ≤ config.places) }
+    always io { ⊤ }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let code = serve_streaming_until_stopped(&config, stop_time, &Pieces, &mut (), &mut links, port);
+    Link::close_all(links);
+    code
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    let other_places = OTHER_PLACES + config.log.places() as usize;
+    match Database::from_environment() {
+        Ok(database) if database.connections + other_places <= config.places as usize => serve(config, stop_time, port, &database),
+        Err(DatabaseFault::Missing(_)) if other_places <= config.places as usize => serve_alone(&config, stop_time, port),
+        _ => 2,
+    }
+}

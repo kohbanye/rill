@@ -1,0 +1,257 @@
+-- @req REQ-HTTP-010, REQ-WEB-008
+-- What the handler does on each path.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Some, cond, false, length, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.rill_db.specs.Rows use column, not_null, text_read
+from Rattle.rill_db.types use row-Field as Field, Text
+from Rattle.rill_http.specs.Connection use Reply, Request, are_bytes
+from Rattle.rill_http.specs.Dialogue use Awaits, Move, Moves, asks, replies
+from Rattle.rill_http.specs.Pieces use Length, Opening, known, unknown
+from Rattle.rill_http.specs.Response use ResponseHead, joined
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+pub from Rattle.rill_server.specs use is_config, stopping_on
+from Rattle.rill_server.specs.Streaming use Ask, Feedback, Story, from_database, of_database, opening_in, pieces_in, room, to_break, to_give, to_open
+from Rattle.rill_spec.specs use ascii
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between
+from Rattle.pieces_server.types use
+    Abandon, Answered, Begun, Broken, BrokenSized, Chunks, Consult, EmptyPieces, Event, Failed, Finish, Give, Held, HeldInTransaction, Key, Large, Many, Missing, NotFound, Open, Plan, Room, Route, Rows, RowsLate, Sized,
+    Unavailable, Waiting
+
+abbrev pub gate_text : Bytes
+gate_text = ascii "SELECT pg_advisory_xact_lock_shared($1::bigint)::text"
+
+abbrev pub key_columns : List Field
+key_columns = [ column (ascii "key") Text false ]
+
+abbrev pub key_read : List (Option Bytes) → Option Key
+key_read (key ∷ []) = elim (not_null text_read key) [ None ↦ None | Some key_is ↦ Some (record { key = key_is }) ]
+key_read _ = None
+
+abbrev pub key_written : Key → List (Option Bytes)
+key_written key = [ Some key.key ]
+
+abbrev pub route_of : Bytes → Route
+route_of target =
+  cond (list_eq eqb target (ascii "/chunks")) Chunks
+    (cond (list_eq eqb target (ascii "/empty-pieces")) EmptyPieces
+      (cond (list_eq eqb target (ascii "/sized")) Sized
+        (cond (list_eq eqb target (ascii "/large")) Large
+          (cond (list_eq eqb target (ascii "/many")) Many
+          (cond (list_eq eqb target (ascii "/broken")) Broken
+            (cond (list_eq eqb target (ascii "/broken-sized")) BrokenSized
+              (cond (list_eq eqb target (ascii "/rows")) Rows (cond (list_eq eqb target (ascii "/rows-late")) RowsLate
+                (cond (list_eq eqb target (ascii "/held")) Held (cond (list_eq eqb target (ascii "/held-in-transaction")) HeldInTransaction NotFound))))))))))
+
+-- How many pieces come before the reply, or before the handler breaks off.
+abbrev pub count_of : Route → ℕ
+count_of Chunks = 3
+count_of EmptyPieces = 4
+count_of Sized = 3
+count_of Large = 1024
+count_of Many = 1048576
+count_of Held = 1024
+count_of HeldInTransaction = 1024
+count_of Broken = 1
+count_of BrokenSized = 1
+count_of Rows = 5
+count_of RowsLate = 5
+count_of NotFound = 0
+
+-- The pieces of all paths but /large and /held*, whose pieces have 65536 bytes each and any content.
+abbrev pub piece_text : Route → ℕ → Bytes
+piece_text Chunks zero = ascii "one\n"
+piece_text Chunks (suc zero) = ascii "two\n"
+piece_text Chunks (suc (suc zero)) = ascii "three\n"
+piece_text Chunks _ = []
+piece_text Sized zero = ascii "one\n"
+piece_text Sized (suc zero) = ascii "two\n"
+piece_text Sized (suc (suc zero)) = ascii "three\n"
+piece_text Sized _ = []
+piece_text EmptyPieces zero = ascii "one\n"
+piece_text EmptyPieces (suc zero) = []
+piece_text EmptyPieces (suc (suc zero)) = ascii "two\n"
+piece_text EmptyPieces _ = []
+piece_text Broken zero = ascii "one\n"
+piece_text Broken _ = []
+piece_text BrokenSized zero = ascii "one\n"
+piece_text BrokenSized _ = []
+piece_text Rows zero = ascii "row 1\n"
+piece_text Rows (suc zero) = ascii "row 2\n"
+piece_text Rows (suc (suc zero)) = ascii "row 3\n"
+piece_text Rows (suc (suc (suc zero))) = ascii "row 4\n"
+piece_text Rows (suc (suc (suc (suc zero)))) = ascii "row 5\n"
+piece_text Rows _ = []
+piece_text RowsLate zero = ascii "row 1\n"
+piece_text RowsLate (suc zero) = ascii "row 2\n"
+piece_text RowsLate (suc (suc zero)) = ascii "row 3\n"
+piece_text RowsLate (suc (suc (suc zero))) = ascii "row 4\n"
+piece_text RowsLate (suc (suc (suc (suc zero)))) = ascii "row 5\n"
+piece_text RowsLate _ = []
+piece_text Large _ = []
+piece_text Many _ = ascii "one\n"
+piece_text Held _ = []
+piece_text HeldInTransaction _ = []
+piece_text NotFound _ = []
+
+abbrev pub IsPiece : Route → ℕ → Bytes → Type 0
+IsPiece Large _ piece = length piece ≡ 65536
+IsPiece Held _ piece = length piece ≡ 65536
+IsPiece HeldInTransaction _ piece = length piece ≡ 65536
+IsPiece route given piece = piece ≡ piece_text route given
+
+abbrev pub size_of : Route → ℕ → ℕ
+size_of Large _ = 65536
+size_of Held _ = 65536
+size_of HeldInTransaction _ = 65536
+size_of route given = length (piece_text route given)
+
+abbrev pub total : Route → ℕ → ℕ
+total _ zero = 0
+total route (suc given) = total route given + size_of route given
+
+abbrev pub length_of : Route → Length
+length_of Sized = known 18
+length_of BrokenSized = known 100
+length_of _ = unknown
+
+abbrev pub head_of_ok : ResponseHead
+head_of_ok = record { status = 200; reason = ascii "OK"; fields = [] }
+
+abbrev pub not_found : Reply
+not_found = record { head = record { status = 404; reason = ascii "Not Found"; fields = [] }; body = [] }
+
+abbrev pub unavailable : Reply
+unavailable = record { head = record { status = 503; reason = ascii "Service Unavailable"; fields = [] }; body = [] }
+
+abbrev pub last_piece : Bytes
+last_piece = ascii "end\n"
+
+abbrev pub finished : Reply
+finished = record { head = head_of_ok; body = last_piece }
+
+abbrev pub opening_of : Route → Opening
+opening_of route = record { head = head_of_ok; length = length_of route }
+
+abbrev pub is_database : Route → Bool
+is_database Rows = true
+is_database RowsLate = true
+is_database Held = true
+is_database HeldInTransaction = true
+is_database _ = false
+
+abbrev pub breaks : Route → Bool
+breaks Broken = true
+breaks BrokenSized = true
+breaks _ = false
+
+abbrev pub after_room : Route → (more : Bool) → Plan
+after_room Rows more = cond more Consult Finish
+after_room RowsLate more = cond more Consult Finish
+after_room Held more = cond more Consult Finish
+after_room HeldInTransaction more = cond more Consult Finish
+after_room Broken more = cond more Give Abandon
+after_room BrokenSized more = cond more Give Abandon
+after_room _ more = cond more Give Finish
+
+abbrev pub at_start : Route → Plan
+at_start NotFound = Missing
+at_start Rows = Consult
+at_start Held = Consult
+at_start HeldInTransaction = Consult
+at_start _ = Open
+
+abbrev pub plan : Route → (opened : Bool) → (given : ℕ) → Event → Plan
+plan route _ _ Begun = at_start route
+plan _ opened _ Failed = cond opened Abandon Unavailable
+plan _ opened _ Answered = cond opened Give Open
+plan route _ given Room = after_room route (ltb given (count_of route))
+
+abbrev pub opening_if : Route → (opened : Bool) → Option Opening
+opening_if route true = Some (opening_of route)
+opening_if _ false = None
+
+-- What a move is that follows a plan.
+abbrev pub Shows : Route → (given : ℕ) → Plan → Move Ask → Type 0
+Shows _ _ Consult (asks (of_database _)) = ⊤
+Shows route _ Open (asks (to_open opening)) = opening ≡ opening_of route
+Shows route given Give (asks (to_give piece)) = IsPiece route given piece
+Shows _ _ Abandon (asks to_break) = ⊤
+Shows _ _ Finish (replies reply) = reply ≡ finished
+Shows _ _ Missing (replies reply) = reply ≡ not_found
+Shows _ _ Unavailable (replies reply) = reply ≡ unavailable
+Shows _ _ _ _ = ⊥
+
+abbrev pub kind_of : Feedback → Event
+kind_of (from_database told) = elim told [ Ok _ ↦ Answered | Err _ ↦ Failed ]
+kind_of room = Room
+
+abbrev pub event_in : Story → Event
+event_in [] = Begun
+event_in (turn ∷ []) = kind_of turn.1
+event_in (_ ∷ turn ∷ rest) = event_in (turn ∷ rest)
+
+abbrev pub is_opened : Option Opening → Bool
+is_opened None = false
+is_opened (Some _) = true
+
+abbrev pub moves : {Journal : Type 0} → Moves Journal Ask Feedback
+moves _ request story move _ =
+  let route = route_of request.head.target in
+  let given = length (pieces_in story) in
+  Shows route given (plan route (is_opened (opening_in story)) given (event_in story)) move
+
+abbrev pub opening_after : Option Opening → Ask → Option Opening
+opening_after (Some opening) _ = Some opening
+opening_after None (to_open opening) = Some opening
+opening_after None _ = None
+
+abbrev pub pieces_after : List Bytes → Ask → List Bytes
+pieces_after pieces (to_give piece) = pieces ++ [ piece ]
+pieces_after pieces _ = pieces
+
+-- What holds while the server does what was asked.
+abbrev pub Pending : Route → (opened : Bool) → (given : ℕ) → Ask → Type 0
+Pending route opened given (of_database _) = (is_database route ≡ true) × (opened ≡ true → given < count_of route) × (opened ≡ false → given ≡ 0)
+Pending route opened given _ = (opened ≡ true) × (given ≤ count_of route)
+
+abbrev pub Holds : (opening : Option Opening) → (pieces : List Bytes) → Route → (opened : Bool) → (given : ℕ) → Type 0
+Holds opening pieces route opened given =
+  (opening ≡ opening_if route opened) × (length pieces ≡ given) × (length (joined pieces) ≡ total route given) × (are_bytes pieces ≡ true)
+
+abbrev pub waits : Awaits Ask Feedback Waiting
+waits waiting request story ask =
+  (waiting.route ≡ route_of request.head.target)
+    × Holds (opening_after (opening_in story) ask) (pieces_after (pieces_in story) ask) waiting.route waiting.opened waiting.given
+    × Pending waiting.route waiting.opened waiting.given ask
+
+abbrev pub Facts : Route → (opened : Bool) → (given : ℕ) → Event → Type 0
+Facts _ opened given Begun = (opened ≡ false) × (given ≡ 0)
+Facts route opened given Room = (opened ≡ true) × (given ≤ count_of route)
+Facts route opened given _ = (is_database route ≡ true) × (opened ≡ true → given < count_of route) × (opened ≡ false → given ≡ 0)
+
+-- What has to hold for a plan to be followed.
+abbrev pub Allowed : Route → (opened : Bool) → (given : ℕ) → Plan → Type 0
+Allowed route opened given Consult = (is_database route ≡ true) × (opened ≡ true → given < count_of route) × (opened ≡ false → given ≡ 0)
+Allowed _ opened given Open = (opened ≡ false) × (given ≡ 0)
+Allowed route opened given Give = (opened ≡ true) × (given < count_of route)
+Allowed route opened given Abandon = (opened ≡ true) × (given ≤ count_of route)
+Allowed route opened given Finish = (opened ≡ true) × (given ≡ count_of route) × (breaks route ≡ false)
+Allowed _ opened given Missing = (opened ≡ false) × (given ≡ 0)
+Allowed _ opened given Unavailable = (opened ≡ false) × (given ≡ 0)
+
+abbrev pub Kept : Waiting → Route → (opened : Bool) → (given : ℕ) → Type 0
+Kept waiting route opened given = (waiting.route ≡ route) × (waiting.opened ≡ opened) × (waiting.given ≡ given)
+
+-- What the step is that follows a plan.
+abbrev pub Good : Route → (opened : Bool) → (given : ℕ) → Plan → Step Ask Waiting Reply → Type 0
+Good route opened given Consult (Asks (of_database _) waiting) = Kept waiting route opened given
+Good route _ given Open (Asks (to_open opening) waiting) = (opening ≡ opening_of route) × Kept waiting route true given
+Good route opened given Give (Asks (to_give piece) waiting) =
+  IsPiece route given piece × (all (between 0 255) piece ≡ true) × Kept waiting route opened (suc given)
+Good route opened given Abandon (Asks to_break waiting) = Kept waiting route opened given
+Good _ _ _ Finish (Replies reply) = reply ≡ finished
+Good _ _ _ Missing (Replies reply) = reply ≡ not_found
+Good _ _ _ Unavailable (Replies reply) = reply ≡ unavailable
+Good _ _ _ _ _ = ⊥
