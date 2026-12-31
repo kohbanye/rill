@@ -27,7 +27,7 @@ pub mod underway;
 mod waiting;
 use answering::{AtOnce, Begun, First, Stop, converse};
 use desk::{Desk, dismiss, open_on, tend};
-use lines::{Ending, Speaker, open_ones};
+use lines::{Ending, Newcomers, Speaker, open_ones};
 use pace::Pace;
 pub use pace::Rate;
 pub use link::{AskFailure, Link, Question, Told};
@@ -37,6 +37,8 @@ pub use waiting::{Resting, Wait, Waited};
 
 const READ_SIZE: usize = 16384;
 const EVENTS: usize = 1024;
+/// New clients that keep coming don't keep the server from the others.
+const MOST_ACCEPTS: usize = 64;
 const EVENT_SIZE: usize = 12;
 const AF_INET: u32 = 2;
 const SOCK_STREAM: u32 = 1;
@@ -1343,8 +1345,9 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
               → (after : specs.Server)
                 × specs.Welcomes config callers served server given.new io.old io.new (specs.serving after)
                 × specs.Table config callers served after places.new specs.nowhere (length io.new) × specs.KeepsFiles config server after
-                × (after.rests ≡ is_resting.new) × (specs.TurnedToClients server → specs.AllTurned after)
-                × (specs.TriedAreTurned server → specs.TriedAreTurned after) × specs.HasOneMore (length io.old) server after)
+                × (after.rests ≡ is_resting.new) × (specs.TurnedToClients server → specs.TurnedToClients after)
+                × (specs.TriedAreTurned server → specs.TriedAreTurned after) × specs.HasMoreSince (length io.old) server after
+                × (after.accepted ≡ suc server.accepted) × (specs.is_ready after listener ≡ specs.stays_ready listener server.accepted given.new))
             × (result ≡ false
               → specs.Welcomes config callers served server given.new io.old io.new
                   (specs.closing (specs.files_left false listener poller places.new)))
@@ -1378,6 +1381,63 @@ fn accept_one(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, 
         places[file as usize] = Some(Connection::fresh());
     }
     true
+}
+
+/// Whether the server is to try again before it waits. `tried` counts its calls of `accept4` since it last waited, and `given` is what the last one gave.
+/// @req REQ-HTTP-025
+fn goes_on_accepting(listener: u32, tried: usize, given: isize) -> bool
+    ensures { (before : ℕ) → tried ≡ suc before → result ≡ specs.stays_ready listener before given }
+{
+    if tried >= MOST_ACCEPTS {
+        return false;
+    }
+    if given >= 0 {
+        return given as usize != listener as usize;
+    }
+    let errno = errno_in(given);
+    errno != EAGAIN as u64 && is_passing(errno)
+}
+
+/// Accepts clients until none is waiting, the listener can give none now, or the server has tried often enough. Returns whether the server can go on.
+/// @req REQ-HTTP-025
+fn accept_new(poller: u32, listener: u32, places: &mut Vec<Option<Connection>>, is_resting: &mut bool, newcomers: &mut Newcomers) -> bool
+    requires many { length places.old ≤ 2 ^ 20 }
+    requires untried { newcomers.old ≡ specs.nobody_new }
+    always io {
+        specs.Own (λ calls. (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.is_config config ≡ true → specs.AreNumbered (length io.old) callers → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
+          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
+          → server.accepted ≡ 0
+          → (results : List ℤ) × (stage : specs.Stage) × specs.Ushers config callers served server io.old results calls stage) io.log
+    }
+    ensures sound { (config : specs.Config) → specs.is_config config ≡ true → specs.AllSound config places.old → specs.AllSound config places.new }
+    ensures few { length places.new ≡ length places.old }
+    ensures io {
+        (config : specs.Config) (callers : specs.Waiting_ones) (served : List specs.Served) (server : specs.Server)
+          → specs.is_config config ≡ true → specs.AreNumbered (length io.old) callers → specs.Table config callers served server places.old specs.nowhere (length io.old) → server.listener ≡ listener
+          → server.poller ≡ poller → specs.IsAwake config (specs.serving server) → specs.is_leaving server ≡ false → specs.is_ready server listener ≡ true → server.rests ≡ is_resting.old
+          → server.accepted ≡ 0
+          → (result ≡ true
+              → (after : specs.Server) × specs.HasAccepted config callers served server newcomers.new is_resting.new places.new io.old io.new after
+                × (specs.TurnedToClients server → specs.AllTurned after))
+            × (result ≡ false
+              → (results : List ℤ) × specs.Sums_up config results newcomers.new
+                × specs.Ushers config callers served server io.old results io.new (specs.closing (specs.files_left false listener poller places.new)))
+    }
+{
+    let mut tried = 0;
+    'accepting: loop {
+        let mut given = 0;
+        let goes_on = accept_one(poller, listener, places, is_resting, &mut given);
+        newcomers.add(given);
+        if !goes_on {
+            return false;
+        }
+        tried += 1;
+        if !goes_on_accepting(listener, tried, given) {
+            return true;
+        }
+    }
 }
 
 /// Turns to the connection at `file`, if there is one that the server has not turned to since it woke. A server that is told to stop ends it
@@ -1983,12 +2043,12 @@ fn accepts_at(config: &Setup, is_leaving: bool, listener: u32) -> bool
     }
 }
 
-/// Accepts a client, if there is one, and turns to all clients and to the requests that wait, until the server has to wait again. The first `count` of `events` are what the last wait gave.
-/// Returns whether the server can go on. `accepted` is what the kernel answered if the server tried to accept somebody.
+/// Accepts the clients that are there, up to a bound, and turns to all clients and to the requests that wait, until the server has to wait again. The first `count` of `events` are what the last wait gave.
+/// Returns whether the server can go on. `accepted` is what came of accepting them.
 /// @req REQ-HTTP-005, REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024, REQ-HTTP-025, REQ-RT-013
 fn go_round<J, H: Stream<J>>(
     config: &Setup, handler: &H, journal: &mut J, moment: &Moment, is_leaving: bool, is_alone: bool, desk: &mut Desk<H::Waiting>, listener: u32, poller: u32,
-    places: &mut Vec<Option<Connection>>, is_resting: &mut bool, events: &[u8], count: usize, accepted: &mut Option<isize>,
+    places: &mut Vec<Option<Connection>>, is_resting: &mut bool, events: &[u8], count: usize, accepted: &mut Newcomers,
 ) -> bool
     requires valid { specs.is_config config.now ≡ true }
     requires { count * 12 ≤ length events.now }
@@ -1996,7 +2056,7 @@ fn go_round<J, H: Stream<J>>(
     requires sound { specs.AllSound config.now places.old }
     requires awaited { specs.HaveAsked (H-Stream.waits handler.now) desk.old }
     requires turnable { specs.CanTurnTo desk.old }
-    requires untried { accepted.old ≡ None }
+    requires untried { accepted.old ≡ specs.nobody_new }
     ensures awaited { specs.HaveAsked (H-Stream.waits handler.now) desk.new }
     ensures tended { result ≡ true → specs.IsLaidOut config.now.line_time places.new desk.new }
     ensures sound { specs.AllSound config.now places.new }
@@ -2025,10 +2085,7 @@ fn go_round<J, H: Stream<J>>(
     let has_new = attend_ready(config, handler, journal, moment, is_leaving, is_alone, desk, poller, listener, accepts, places, events, count);
     dismiss(config, handler, journal, desk, places.as_slice());
     if has_new {
-        let mut given = 0;
-        let goes_on = accept_one(poller, listener, places, is_resting, &mut given);
-        *accepted = Some(given);
-        if !goes_on {
+        if !accept_new(poller, listener, places, is_resting, accepted) {
             return false;
         }
         dismiss(config, handler, journal, desk, places.as_slice());
@@ -2119,9 +2176,9 @@ fn serve<J, H: Stream<J>>(
             finish(places);
             return true;
         }
-        let mut accepted = None;
+        let mut accepted = Newcomers::none();
         let goes_on = go_round(config, handler, journal, &moment, leaving.is_some(), is_alone, desk, listener, poller, places, &mut is_resting, &events, count, &mut accepted);
-        speaker.note_client(config, accepted);
+        speaker.note_clients(config, accepted);
         if !goes_on {
             return false;
         }
