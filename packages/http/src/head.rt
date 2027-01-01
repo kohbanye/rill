@@ -1,0 +1,196 @@
+use core::marker::Model;
+
+use crate::accept::RequestFault;
+use crate::machine::{Field, ParsedHead, is_tchar};
+use crate::target::{Target, is_asterisk, names_server, path_of, target_fits};
+
+ghost { from Rattle.rill_http.types use Resource, Server };
+
+/// A method: a token (RFC 9110 §9.1), which is compared with its case.
+/// @req REQ-HTTP-001
+#[derive(Drop)]
+pub struct Method {
+    pub name: Vec<u8>,
+    ghost valid: { specs.is_token name ≡ true },
+}
+
+impl Model for Method {
+    ghost Value = { List ℕ };
+    ghost Method = { λ name. name };
+}
+
+impl Method {
+    pub fn new(name: Vec<u8>) -> Option<Method>
+        ensures { result ≡ cond (specs.is_token name) (Some name) None }
+    {
+        if is_token(name.as_slice()) { Some(Method { name }) } else { None }
+    }
+
+    pub fn as_slice(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+        ensures token { specs.is_token result.now ≡ true }
+    {
+        self.name.as_slice()
+    }
+}
+
+/// What each field says of itself, said of them together.
+fn each_is_valid(fields: &[Field])
+    ensures { specs.are_fields fields.now ≡ true }
+{
+    for field in fields {
+        let Field { name: _name, value: _value } = field;
+    }
+}
+
+fn is_token(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_token name.now }
+{
+    if name.is_empty() {
+        return false;
+    }
+    for &byte in name {
+        if !is_tchar(byte) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The head of a request with a method and a target that go together: no CONNECT, and `*` only with OPTIONS. Every head that the server
+/// hands to a handler is one that `accept` took.
+/// @req REQ-HTTP-001
+#[derive(Drop)]
+pub struct RequestHead {
+    pub method: Method,
+    pub target: Target,
+    pub major: u8,
+    pub minor: u8,
+    /// With a target in absolute-form, `Host` is not the authority of the request: the target's is (RFC 9112 §3.2.2).
+    pub fields: Vec<Field>,
+    ghost valid: { specs.is_served_head (specs.request_head method target major minor fields) ≡ true },
+}
+
+impl Model for RequestHead {
+    ghost Value = { specs.RequestHead };
+    ghost RequestHead = { λ method target major minor fields. specs.request_head method target major minor fields };
+}
+
+impl RequestHead {
+    /// The head of an HTTP/1.1 request. It fails as `accept` does for the same method and target, and doesn't ask for a `Host`.
+    pub fn new(method: Method, target: Target, fields: Vec<Field>) -> Result<RequestHead, RequestFault>
+        ensures { result ≡ specs.head_or_fault method target fields }
+    {
+        each_is_valid(fields.as_slice());
+        let name = method.as_slice();
+        let text = target.as_slice();
+        match line_fault(name, text) {
+            Some(fault) => Err(fault),
+            None => Ok(RequestHead { method, target, major: 1, minor: 1, fields }),
+        }
+    }
+
+    /// Every head has one, so there is no case for a faulty target. A path has at least one segment.
+    pub fn place(&self) -> Place
+        ensures {
+            elim result [
+              Resource path ↦
+                (specs.asks_server self.now.method self.now.target ≡ false) × (specs.path_of self.now.target ≡ Some path) × (0 < length path)
+            | Server ↦ specs.asks_server self.now.method self.now.target ≡ true
+            ]
+        }
+        ensures served { specs.is_served_head self.now ≡ true }
+    {
+        let target = self.target.as_slice();
+        if is_asterisk(target) || (self.method.as_slice() == b"OPTIONS" && names_server(target)) {
+            return Place::Server;
+        }
+        match path_of(target) {
+            Some(path) => Place::Resource(path),
+            None => Place::Server,
+        }
+    }
+
+    /// The same for a method and a target that are known to fit when the program is built, as in a test.
+    pub fn of(method: Vec<u8>, target: Vec<u8>, fields: Vec<Field>) -> RequestHead
+        requires { specs.is_served_head (specs.request_head method target 1 1 fields) ≡ true }
+        ensures { result ≡ specs.request_head method target 1 1 fields }
+    {
+        RequestHead { method: Method { name: method }, target: Target::of(target), major: 1, minor: 1, fields }
+    }
+}
+
+/// What a request is about: a resource, by the segments of its path as they were sent, or the server itself.
+/// @req REQ-HTTP-001
+#[derive(Drop)]
+pub enum Place {
+    Resource(Vec<Vec<u8>>),
+    Server,
+}
+
+/// What is wrong with a method and a target together.
+/// @req REQ-HTTP-001, REQ-HTTP-017
+pub(crate) fn line_fault(method: &[u8], target: &[u8]) -> Option<RequestFault>
+    ensures { result ≡ specs.line_fault method.now target.now }
+{
+    if method == b"CONNECT" {
+        Some(RequestFault::TunnelRequested)
+    } else if target_fits(method, target) {
+        None
+    } else {
+        Some(RequestFault::UnfitTarget)
+    }
+}
+
+/// The head itself, once `accept` has taken it.
+/// @req REQ-HTTP-001
+pub(crate) fn served(head: ParsedHead) -> RequestHead
+    requires { specs.line_fault head.method head.target ≡ None }
+    ensures { result ≡ head }
+{
+    let ParsedHead { method, target, major, minor, fields } = head;
+    RequestHead { method: Method { name: method }, target: Target::of(target), major, minor, fields }
+}
+
+/// @req REQ-HTTP-001, REQ-HTTP-017
+#[test]
+fn makes_only_heads_that_the_server_would_take()
+    panics_only_if { ⊤ }
+{
+    assert!(made(b"GET", b"/users/7").is_some_and(|made| made.is_ok()));
+    assert!(made(b"OPTIONS", b"*").is_some_and(|made| made.is_ok()));
+    assert!(made(b"", b"/").is_none());
+    assert!(made(b"GET /", b"/").is_none());
+    assert!(made(b"GET", b"").is_none());
+    assert!(made(b"GET", b"users").is_none());
+    assert!(made(b"GET", b"/users/../x").is_none());
+    assert!(made(b"GET", b"/ HTTP/1.1").is_none());
+    assert!(made(b"CONNECT", b"a.example:80").is_none());
+    assert!(matches!(made(b"GET", b"*"), Some(Err(RequestFault::UnfitTarget))));
+    assert!(matches!(made(b"CONNECT", b"/"), Some(Err(RequestFault::TunnelRequested))));
+}
+
+#[cfg(test)]
+fn made(method: &[u8], target: &[u8]) -> Option<Result<RequestHead, RequestFault>> {
+    let method = Method::new(method.to_vec())?;
+    let target = Target::new(target.to_vec())?;
+    Some(RequestHead::new(method, target, Vec::new()))
+}
+
+/// @req REQ-HTTP-001
+#[test]
+fn says_what_a_request_is_about()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(place_of(b"GET", b"/users/7?full=1"), Place::Resource(path) if path.len() == 2));
+    assert!(matches!(place_of(b"GET", b"http://a.example"), Place::Resource(path) if path.len() == 1));
+    assert!(matches!(place_of(b"OPTIONS", b"http://a.example"), Place::Server));
+    assert!(matches!(place_of(b"OPTIONS", b"*"), Place::Server));
+}
+
+#[cfg(test)]
+fn place_of(method: &[u8], target: &[u8]) -> Place
+    requires { specs.is_served_head (specs.request_head method.now target.now 1 1 []) ≡ true }
+{
+    RequestHead::of(method.to_vec(), target.to_vec(), Vec::new()).place()
+}
