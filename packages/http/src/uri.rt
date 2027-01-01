@@ -1,0 +1,175 @@
+use core::marker::Model;
+
+use crate::authority::{is_host_value, until_length};
+use crate::machine::{is_alpha, is_digit};
+use crate::response::owned;
+use crate::target::{authority_length, path_bytes, percents_ok, query_bytes, same_lower};
+
+/// A URI-reference (RFC 3986 §4.1), as `Location` holds one: a URI, such as `https://a.example/b`, or a reference that is relative to the URI of the
+/// request, such as `/b?c`. Left out are an authority with a userinfo or with no host, and a host with a `%`. A text that comes from a request can name any
+/// site, also as `//b.example`, so compare it with those that you mean before you send a client there. `/\b.example`, which browsers read as that, is
+/// refused. A `Location` that is made by hand as a `Field` isn't checked for this.
+/// @req REQ-HTTP-001
+#[derive(Drop)]
+pub struct UriReference {
+    pub text: Vec<u8>,
+    ghost valid: { specs.is_uri_reference text ≡ true },
+}
+
+impl Model for UriReference {
+    ghost Value = { List ℕ };
+    ghost UriReference = { λ text. text };
+}
+
+impl UriReference {
+    pub fn new(text: Vec<u8>) -> Option<UriReference>
+        ensures { result ≡ cond (specs.is_uri_reference text) (Some text) None }
+    {
+        if is_uri_reference(text.as_slice()) { Some(UriReference { text }) } else { None }
+    }
+
+    /// The same for a text that is known to be one when the program is built, such as `UriReference::of(b"/orders/7")`.
+    pub fn of(text: &[u8]) -> UriReference
+        requires { specs.is_uri_reference text.now ≡ true }
+        ensures { result ≡ text.now }
+    {
+        UriReference { text: owned(text) }
+    }
+
+    pub fn as_slice(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+        ensures form { specs.is_uri_reference result.now ≡ true }
+    {
+        self.text.as_slice()
+    }
+}
+
+/// What follows the first `mark`, or nothing if there is none.
+fn after_mark(mark: u8, bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.after_mark mark bytes.now }
+{
+    let before = until_length(mark, bytes);
+    if before < bytes.len() { bytes.split_at(before + 1).1 } else { bytes.split_at(before).1 }
+}
+
+fn until_mark(mark: u8, bytes: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.until mark bytes.now }
+{
+    bytes.split_at(until_length(mark, bytes)).0
+}
+
+fn has_mark(mark: u8, bytes: &[u8]) -> bool
+    ensures { result ≡ specs.has_mark mark bytes.now }
+{
+    for &byte in bytes {
+        if byte == mark {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_scheme(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_scheme bytes.now }
+{
+    match bytes.split_first() {
+        None => false,
+        Some((first, more)) => is_alpha(*first) && scheme_bytes(more),
+    }
+}
+
+fn scheme_bytes(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.all (λ byte. specs.is_alpha byte || specs.is_digit byte || eqb byte 43 || eqb byte 45 || eqb byte 46) bytes.now }
+{
+    for &byte in bytes {
+        if !(is_alpha(byte) || is_digit(byte) || byte == b'+' || byte == b'-' || byte == b'.') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_web_scheme(scheme: &[u8]) -> bool
+    ensures { result ≡ specs.is_web_scheme scheme.now }
+{
+    same_lower(scheme, b"http") || same_lower(scheme, b"https")
+}
+
+fn is_path(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_path_rest bytes.now }
+{
+    path_bytes(bytes) && percents_ok(bytes)
+}
+
+fn is_query(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.is_query bytes.now }
+{
+    query_bytes(bytes) && percents_ok(bytes)
+}
+
+fn after_slashes(bytes: &[u8]) -> Option<&[u8]>
+    ensures { elim result [ None ↦ specs.after_slashes bytes.now ≡ None | Some tail ↦ specs.after_slashes bytes.now ≡ Some tail.now ] }
+{
+    match bytes.split_first() {
+        None => None,
+        Some((first, rest)) => match rest.split_first() {
+            None => None,
+            Some((second, tail)) => if *first == b'/' && *second == b'/' { Some(tail) } else { None },
+        },
+    }
+}
+
+fn is_rooted(tail: &[u8]) -> bool
+    ensures { result ≡ specs.is_rooted tail.now }
+{
+    let (authority, path) = tail.split_at(authority_length(tail));
+    authority.len() != 0 && is_host_value(authority) && !has_mark(b'%', authority) && is_path(path)
+}
+
+fn is_hier_part(scheme: &[u8], part: &[u8]) -> bool
+    ensures { result ≡ specs.is_hier_part scheme.now part.now }
+{
+    match after_slashes(part) {
+        Some(tail) => is_rooted(tail),
+        None => !is_web_scheme(scheme) && is_path(part),
+    }
+}
+
+fn is_relative_part(part: &[u8]) -> bool
+    ensures { result ≡ specs.is_relative_part part.now }
+{
+    match after_slashes(part) {
+        Some(tail) => is_rooted(tail),
+        None => !has_mark(b':', until_mark(b'/', part)) && is_path(part),
+    }
+}
+
+fn is_uri_reference(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_uri_reference text.now }
+{
+    let front = until_mark(b'#', text);
+    let part = until_mark(b'?', front);
+    if !is_query(after_mark(b'#', text)) || !is_query(after_mark(b'?', front)) {
+        return false;
+    }
+    let scheme = until_mark(b':', part);
+    if has_mark(b':', part) && is_scheme(scheme) {
+        is_hier_part(scheme, after_mark(b':', part))
+    } else {
+        is_relative_part(part)
+    }
+}
+
+/// @req REQ-HTTP-001
+#[test]
+fn takes_uri_references_and_nothing_else()
+    panics_only_if { ⊤ }
+{
+    assert!(UriReference::new(b"https://a.example:8443/b?c#d".to_vec()).is_some_and(|taken| taken.as_slice() == b"https://a.example:8443/b?c#d"));
+    assert!(UriReference::new(b"a/b:c".to_vec()).is_some());
+    assert!(UriReference::new(b"//b.example".to_vec()).is_some());
+    assert!(UriReference::new(b"/\\b.example".to_vec()).is_none());
+    assert!(UriReference::new(b"/bad%".to_vec()).is_none());
+    assert!(UriReference::new(b"/a\r\nSet-Cookie: b".to_vec()).is_none());
+    assert!(UriReference::new(b"http://u@a.example/".to_vec()).is_none());
+}
