@@ -163,6 +163,15 @@ When a time limit is up while the database works on a question (that of a `Timed
 
 Set `statement_timeout` for the role that Rill uses, a little longer than the longest limit, so that such statements don't pile up: `ALTER ROLE app SET statement_timeout = '10s'`. `client_connection_check_interval` lets PostgreSQL look for a closed connection while a statement runs. It is off by default, and needs a system that can tell, such as Linux.
 
+## A slow client in a transaction
+
+A handler that gives its reply [in pieces](handlers.md#a-reply-in-pieces-and-the-database) while a transaction is open keeps its connection to the database as long as it waits for the client. `RILL_ROOM_SECONDS`, or `room_time` in `Config`, limits each such wait (REQ-HTTP-028). It is 10 by default, and 0 turns it off. nginx's `send_timeout` also limits each wait for a client, and not the whole response. A reply outside a transaction holds no connection while it waits, and has no limit here.
+
+- **A client that stops reading** holds the connection for these 10 seconds once the kernel's buffers are full, and then loses the rest of the reply: the last chunk is missing, or the content is shorter than its stated length. An HTTP/1.0 client can't tell this from a whole reply unless the handler stated the length. Requests that it had sent after this one on the same connection get no response.
+- **A client that takes just enough** can hold it for much longer, since each piece has the 10 seconds anew. For a reply of 100 MiB in pieces of 64 KiB, one piece every 10 seconds makes 4.4 hours. In a trial on one machine over loopback, the slowest clients that got through took 14 KB/s with pieces of 64 KiB and 4 KB/s with pieces of 1 KiB, which makes 2 and 7 hours for 100 MiB. This is an observation and no guarantee: the kernel's buffer decides when there is room.
+- **To bound the whole transaction,** set `transaction_timeout` in PostgreSQL 17 or later, which is off by default. PostgreSQL then ends the session, and the next question of the handler fails. What the handler does then is up to it; if it asks nothing more, it doesn't notice. The setting counts the time of the handler and the database too. `idle_in_transaction_session_timeout` limits each pause between two questions.
+- **If the reply should go on however slow its client is,** set 0. A slow client can then keep a connection for hours, as above, and one that takes nothing until `RILL_MAX_WAIT_SECONDS` or the minimum rate closes its connection.
+
 ## Clients that end their input
 
 A client can end its side of the connection and still read the reply (RFC 9112 §9.6), and to the server a client that has closed the connection looks the same. Rill serves both on (REQ-HTTP-010). With `RILL_HALF_CLOSE=0`, or `half_close: false` in `Config`, such a client counts as gone once the server has nothing to read from it or to write to it. The server then closes the connection, as it always does after a reset. hyper has a setting of the same name, off unless it is set; Go, Kestrel and nginx also take the end of the input for the end of the client by default.

@@ -29,6 +29,7 @@ LARGE_PIECES, PIECE = 1024, 65536
 MOST_GROWTH_KB = 16 * 1024
 RATE, GRACE, SLACK = 1_000_000, 2, 15
 LATE_SECONDS = 4
+ROOM_LIMIT = 2
 MOST_STREAMS, MOST_SECONDS_TO_GO_ON, MOST_SECONDS_BESIDE_THEM = 980, 40, 5
 LEAST_PIECES = 200
 
@@ -772,6 +773,61 @@ class WithDatabase(PiecesTest):
         self.assertTrue(silent.quiet(2))
         self.assert_asks_on()
         self.assertTrue(silent.quiet())
+
+    def idle_in_transaction(self):
+        return int(self.database.ask("SELECT count(*) FROM pg_stat_activity WHERE usename = 'pieces' AND state LIKE 'idle in transaction%'"))
+
+    def stalled_in_transaction(self, server):
+        wire = self.wire(server, receive_buffer=1 << 16)
+        wire.send(request(b"/held-in-transaction"))
+        self.wait_until(self.idle_in_transaction, "the transaction")
+        return wire
+
+    def test_6_breaks_off_in_a_transaction_for_a_client_that_takes_nothing(self):
+        """@req REQ-HTTP-028"""
+        server = self.serving(connections=1, ROOM_SECONDS=ROOM_LIMIT)
+        for _ in range(2):
+            began = time.monotonic()
+            stalled = self.stalled_in_transaction(server)
+            other = self.wire(server)
+            other.send(request(b"/rows"))
+            self.assert_reply(other, WHOLE_ROWS)
+            waited = time.monotonic() - began
+            print("\n/rows beside a client that takes nothing in a transaction: after {:.2f} s with a limit of {} s".format(waited, ROOM_LIMIT))
+            self.assertGreater(waited, ROOM_LIMIT - 0.1)
+            self.assertLess(waited, ROOM_LIMIT + 5)
+            self.assertEqual(self.idle_in_transaction(), 0)
+            got, _ = stalled.to_the_end()
+            self.assertTrue(got and large_reply().startswith(got), "other bytes")
+            self.assertLess(len(got), len(large_reply()))
+            self.assert_goes_on(other)
+
+    def test_6_goes_on_in_a_transaction_for_a_client_that_takes_some_in_time(self):
+        """@req REQ-HTTP-028"""
+        server = self.serving(connections=1, ROOM_SECONDS=ROOM_LIMIT)
+        wire, expected = self.stalled_in_transaction(server), large_reply()
+        began, got = time.monotonic(), bytearray()
+        while time.monotonic() - began < 3 * ROOM_LIMIT:
+            time.sleep(0.1)
+            for _ in range(2):
+                got += wire.some()
+        while len(got) < len(expected):
+            some = wire.some()
+            self.assertTrue(some, "ended after {} of {} bytes".format(len(got), len(expected)))
+            got += some
+        self.assertTrue(wire.blank(bytes(got[:200])) == expected[:200] and got[200:] == expected[200:], "other bytes")
+        self.assert_goes_on(wire)
+
+    def test_6_waits_on_outside_a_transaction_and_without_a_limit(self):
+        """@req REQ-HTTP-028"""
+        for path, limit in ((b"/held", 1), (b"/held-in-transaction", 0)):
+            with self.subTest(path=path):
+                server = self.serving(connections=1, ROOM_SECONDS=limit)
+                wire = self.wire(server, receive_buffer=1 << 16)
+                wire.send(request(path))
+                time.sleep(4)
+                self.assertTrue(wire.exactly(large_reply()) == large_reply(), "other bytes")
+                self.assert_goes_on(wire)
 
     def test_7_finishes_rows_when_told_to_stop(self):
         """A probe beyond the list."""
