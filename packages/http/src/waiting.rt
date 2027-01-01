@@ -1,0 +1,110 @@
+use std::marker::Model;
+
+use rill_spec::{Mark, Record};
+
+use crate::dialogue::{HasLimit, MayExpire};
+
+ghost { from Rattle.rill_http.specs.Lemmas.Limits use wait_keeps, wait_shortens, wait_tells_apart };
+
+/// What a handler waits for: an answer of the database, or that so many milliseconds have passed. Others go on meanwhile.
+/// The second number of `Sleep` is a limit in seconds, as that of a question, and 0 is none. `Timed` sets it.
+///
+/// A handler that sleeps keeps its connection to the database, and the locks of an open transaction with it. So sleep before you ask, or after the transaction has ended.
+/// Once the server finds that the client has left, the handler doesn't go on. One that waits for the database does, until it next sleeps, opens its reply or gives a piece. The server finds a client that resets the connection.
+/// One that closes it in the usual way looks like one that only ends its input, so the handler goes on, and may commit, unless `half_close` is off.
+/// `Sleep(0, 0)` lasts until the server has waited once.
+/// A server that stops waits no longer than its `stop_time` for a handler that sleeps.
+/// @req REQ-HTTP-025, REQ-RT-006
+#[derive(Drop)]
+pub enum Wait<Question> {
+    Database(Question),
+    Sleep(u32, u32),
+}
+
+impl<Question> Model for Wait<Question> {
+    ghost Value = { specs.Wait Question };
+    ghost Database = { λ question. specs.on_database question };
+    ghost Sleep = { λ milliseconds seconds. specs.asleep milliseconds seconds };
+}
+
+impl<Question> Wait<Question> {
+    /// @req REQ-RT-006
+    #[total]
+    pub fn sleep(milliseconds: u32) -> Wait<Question>
+        ensures { result ≡ specs.asleep milliseconds 0 }
+    {
+        Wait::Sleep(milliseconds, 0)
+    }
+}
+
+#[derive(Drop)]
+pub enum Waited<Told> {
+    Answered(Told),
+    Slept,
+    /// The limit of the sleep was up. So many whole seconds have passed since the request's first question or sleep.
+    Overslept(u32),
+}
+
+impl<Told> Model for Waited<Told> {
+    ghost Value = { specs.Waited Told };
+    ghost Answered = { λ told. specs.answered told };
+    ghost Slept = { specs.slept };
+    ghost Overslept = { λ seconds. specs.overslept seconds };
+}
+
+/// @req REQ-RT-006
+impl<Question: HasLimit> HasLimit for Wait<Question> {
+    ghost limit = { specs.limit_of_wait Question-HasLimit.limit };
+    ghost within = { specs.wait_within Question-HasLimit.within };
+    ghost bare = { specs.bare_wait Question-HasLimit.bare };
+    ghost shortens = { wait_shortens Question-HasLimit.shortens };
+    ghost keeps = { wait_keeps Question-HasLimit.keeps };
+    ghost tells_apart = { wait_tells_apart Question-HasLimit.tells_apart };
+
+    fn within(self, seconds: u32) -> Wait<Question> {
+        match self {
+            Wait::Database(question) => Wait::Database(question.within(seconds)),
+            Wait::Sleep(milliseconds, own) => Wait::Sleep(milliseconds, if own == 0 || seconds < own { seconds } else { own }),
+        }
+    }
+}
+
+/// @req REQ-RT-006
+impl<Told: MayExpire> MayExpire for Waited<Told> {
+    ghost expired = { specs.waited_past Told-MayExpire.expired };
+
+    fn expired(&self) -> Option<u32> {
+        match self {
+            Waited::Answered(told) => told.expired(),
+            Waited::Slept => None,
+            Waited::Overslept(seconds) => Some(*seconds),
+        }
+    }
+}
+
+/// @req REQ-WEB-012
+impl<Question: Record> Record for Wait<Question> {
+    ghost read = { specs.wait_told Question-Record.read };
+    ghost holds = { λ wait. elim wait [ specs.on_database question ↦ Question-Record.holds question | specs.asleep milliseconds seconds ↦ (milliseconds < 2 ^ 32) × (seconds < 2 ^ 32) ] };
+
+    fn record(&self) -> Mark {
+        match self {
+            Wait::Database(question) => Mark::pair(true.record(), question.record()),
+            Wait::Sleep(milliseconds, seconds) => Mark::pair(false.record(), Mark::pair(milliseconds.record(), seconds.record())),
+        }
+    }
+}
+
+/// @req REQ-WEB-012
+impl<Told: Record> Record for Waited<Told> {
+    ghost read = { specs.waited_told Told-Record.read };
+    ghost holds = { λ waited. elim waited [ specs.answered told ↦ Told-Record.holds told | specs.slept ↦ ⊤ | specs.overslept seconds ↦ seconds < 2 ^ 32 ] };
+
+    fn record(&self) -> Mark {
+        match self {
+            Waited::Answered(told) => Mark::pair(true.record(), told.record()),
+            Waited::Slept => Mark::pair(false.record(), None::<u32>.record()),
+            Waited::Overslept(seconds) => Mark::pair(false.record(), Some(*seconds).record()),
+        }
+    }
+}
