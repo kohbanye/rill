@@ -1,0 +1,178 @@
+//! A table in which one handler gives its reply in pieces, by hand, and another its whole reply at once.
+
+use rill_http::{Length, Reply, Request, RequestHead, Step};
+use rill_server::{Ask, Feedback, Question, Stream, Streaming, Told, Wait, Waited};
+use rill_web::End;
+use rill_web::asking::{Asking, AsksOnly, Handle, Orderly, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+
+use crate::{Waiting, head, owned};
+
+ghost { from Rattle.pieces.specs.Lemmas.Ordering use in_order_keeps, in_order_opens_well };
+ghost { from Rattle.rill_http.types use Asks };
+
+/// The contracts of these handlers say what they do, whether or not it keeps to the order of a reply. Each comes to its last step in the same way.
+/// @req REQ-HTTP-010, REQ-WEB-008
+#[derive(Drop)]
+pub struct InOrder;
+
+impl<J> Handle<J, Ask, Feedback> for InOrder {
+    type Waiting = Waiting;
+
+    ghost moves = { λ _ _. specs.in_order };
+    ghost waits = { λ _ _. specs.in_order_waits };
+    ghost reads = { 0 };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Ask, Waiting> {
+        Step::Asks(Ask::Open(head(), Length::Known(7)), Waiting::Opened)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Waiting, told: Feedback) -> Step<Ask, Waiting> {
+        match waiting {
+            Waiting::Opened => Step::Asks(Ask::Give(owned(b"one")), Waiting::Given),
+            Waiting::Given | Waiting::Adrift => Step::Replies(Reply { head: head(), body: owned(b" two") }),
+        }
+    }
+}
+
+impl<J> Orderly<J, Question, Told> for InOrder {
+    ghost keeps_order = { λ _ _. in_order_keeps };
+    ghost opens_well = { λ _ _. in_order_opens_well };
+}
+
+/// It gives a piece of a reply that it hasn't opened. `lemmas/Ordering.antt` shows that it can't be `Orderly`.
+/// @req REQ-HTTP-010, REQ-WEB-008
+#[derive(Drop)]
+pub struct GivesFirst;
+
+impl<J> Handle<J, Ask, Feedback> for GivesFirst {
+    type Waiting = Waiting;
+
+    ghost moves = { λ _ _. specs.gives_first };
+    ghost waits = { λ _ _. specs.gives_first_waits };
+    ghost reads = { 0 };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Ask, Waiting> {
+        Step::Asks(Ask::Give(owned(b"one")), Waiting::Opened)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Waiting, told: Feedback) -> Step<Ask, Waiting> {
+        match waiting {
+            Waiting::Opened => Step::Asks(Ask::Open(head(), Length::Known(7)), Waiting::Given),
+            Waiting::Given | Waiting::Adrift => Step::Replies(Reply { head: head(), body: owned(b" two") }),
+        }
+    }
+}
+
+/// It opens its reply a second time. `lemmas/Ordering.antt` shows that it can't be `Orderly`.
+/// @req REQ-HTTP-010, REQ-WEB-008
+#[derive(Drop)]
+pub struct OpensTwice;
+
+impl<J> Handle<J, Ask, Feedback> for OpensTwice {
+    type Waiting = Waiting;
+
+    ghost moves = { λ _ _. specs.opens_twice };
+    ghost waits = { λ _ _. specs.opens_twice_waits };
+    ghost reads = { 0 };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Ask, Waiting> {
+        Step::Asks(Ask::Open(head(), Length::Known(7)), Waiting::Opened)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Waiting, told: Feedback) -> Step<Ask, Waiting> {
+        match waiting {
+            Waiting::Opened => Step::Asks(Ask::Open(head(), Length::Known(7)), Waiting::Given),
+            Waiting::Given | Waiting::Adrift => Step::Replies(Reply { head: head(), body: owned(b" two") }),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Sleeping;
+
+impl Policy for Sleeping {
+    type Input = ();
+    type Question = Wait;
+    type Told = Waited;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ _ _. ⊤ };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+pub async fn sleeps(start: Start<Sleeping>) -> Replied<Sleeping>
+    canceled { ⊤ }
+{
+    let ((), mut talk) = start.begin();
+    let _ = talk.ask(Wait::sleep(5)).await;
+    talk.reply(b"slept".to_vec())
+}
+
+/// All bytes of the body that the handler gives, if it doesn't break off.
+#[partial]
+fn body_of<J, H: Stream<J>>(handler: &H, journal: &mut J, step: Step<Ask, H::Waiting>, given: Vec<u8>) -> Option<Vec<u8>>
+    requires {
+        (ask : specs.Ask) (waiting : H-Waiting) → step ≡ Asks ask waiting
+          → (request : specs.Request) × (before : specs.Story) × H-Stream.waits handler.now waiting request before ask
+    }
+    panics_only_if { ⊤ }
+{
+    let mut given = given;
+    match step {
+        Step::Replies(reply) => {
+            given.extend_from_slice(reply.body.as_slice());
+            Some(given)
+        }
+        Step::Asks(ask, waiting) => {
+            let told = match ask {
+                Ask::Open(_, _) => Feedback::Room,
+                Ask::Give(piece) => {
+                    given.extend_from_slice(piece.as_slice());
+                    Feedback::Room
+                }
+                Ask::Sleep(_, _) => Feedback::Slept,
+                Ask::Database(_) | Ask::Break => return None,
+            };
+            let next = handler.resume(journal, waiting, told);
+            body_of(handler, journal, next, given)
+        }
+    }
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-003, REQ-WEB-008
+#[partial]
+fn replied(target: &[u8]) -> Option<Vec<u8>>
+    requires { specs.is_request_head (specs.request_head [ 71, 69, 84 ] target.now 1 1 []) ≡ true }
+    panics_only_if { ⊤ }
+{
+    let head = RequestHead { method: b"GET".to_vec(), target: target.to_vec(), major: 1, minor: 1, fields: Vec::new() };
+    let request = Request { head, body: Vec::new() };
+    let sleeping = AsksOnly::<_, Wait>::new(Asking(Async::new(|start| sleeps(start))));
+    let router = Router::new(Route::get(b"/pieces", InOrder, Route::get(b"/sleeps", sleeping, End)));
+    let handler = Streaming::<(), _>::new(&router);
+    let step = handler.begin(&mut (), &request);
+    body_of(&handler, &mut (), step, Vec::new())
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-003, REQ-WEB-008
+#[test]
+#[partial]
+fn one_table_gives_pieces_and_whole_replies()
+    panics_only_if { ⊤ }
+{
+    assert!(replied(b"/pieces").unwrap() == b"one two");
+    assert!(replied(b"/sleeps").unwrap() == b"slept");
+}

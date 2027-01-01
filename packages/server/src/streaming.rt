@@ -1,10 +1,10 @@
-use rill_http::{Awaited, Consult, Reply, Request, Step};
+use rill_http::{Awaited, Consult, KeepsOrder, Reply, Request, Step};
 use std::marker::PhantomData;
 
 use crate::answering::note_bytes;
 use crate::link::{Ask, Feedback, Question, Told};
 
-ghost { from Rattle.rill_http.specs.Connection use Reply, Request };
+ghost { from Rattle.rill_http.specs.Connection use Reply, Request, is_framed };
 ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Moves };
 ghost { from Rattle.rill_http.types use Asks, Replies };
 ghost { from Rattle.rill_spec.specs.Bytes use all, between };
@@ -78,6 +78,67 @@ impl<J, Q: Awaited<Question, Told>, H: Consult<J, Q, Q::Answer>> Stream<J> for W
     }
 
     fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Feedback) -> Step<Ask, H::Waiting> {
-        asked(self.handler.resume(journal, waiting, Q::answer(told)))
+        match Q::answer(told) {
+            Some(answer) => asked(self.handler.resume(journal, waiting, answer)),
+            None => unreachable!(),
+        }
+    }
+}
+
+/// A handler that asks in the type `Ask`, and so may give its reply in pieces.
+/// @req REQ-HTTP-010, REQ-WEB-008
+#[derive(Drop)]
+pub struct Streaming<'a, J, H> {
+    handler: &'a H,
+    journal: PhantomData<J>,
+}
+
+impl<'a, J, H: KeepsOrder<J, Question, Told>> Streaming<'a, J, H> {
+    /// @req REQ-HTTP-010, REQ-WEB-008
+    pub fn new(handler: &'a H) -> Streaming<'a, J, H>
+        ensures { result.handler.now ≡ handler.now }
+    {
+        Streaming { handler, journal: PhantomData }
+    }
+}
+
+fn note_piece(piece: &Vec<u8>)
+    ensures { all (between 0 255) piece.now ≡ true }
+{
+    let _ = piece.as_slice();
+}
+
+fn note_sleep(milliseconds: u32, seconds: u32)
+    ensures { specs.is_sleep milliseconds seconds ≡ true }
+{}
+
+/// What the types of the values in a step say, for the contract. The program has nothing to do for this.
+fn noted<W>(step: Step<Ask, W>) -> Step<Ask, W>
+    requires { (reply : Reply) → step ≡ Replies reply → is_framed reply ≡ true }
+    ensures { result ≡ step }
+    ensures sendable { specs.Is_sendable (specs.move_of result) }
+{
+    match &step {
+        Step::Asks(Ask::Open(head, _), _) => head.note(),
+        Step::Asks(Ask::Give(piece), _) => note_piece(piece),
+        Step::Asks(Ask::Sleep(milliseconds, seconds), _) => note_sleep(*milliseconds, *seconds),
+        Step::Asks(_, _) => {}
+        Step::Replies(reply) => note_bytes(reply),
+    }
+    step
+}
+
+impl<J, H: KeepsOrder<J, Question, Told>> Stream<J> for Streaming<'_, J, H> {
+    type Waiting = H::Waiting;
+
+    ghost moves = { λ self. H-Consult.moves self.handler.now };
+    ghost waits = { λ self. specs.ordered_waits (H-Consult.moves self.handler.now) (H-Consult.waits self.handler.now) };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Ask, H::Waiting> {
+        noted(self.handler.begin(journal, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Feedback) -> Step<Ask, H::Waiting> {
+        noted(self.handler.resume(journal, waiting, told))
     }
 }
