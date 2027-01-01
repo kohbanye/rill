@@ -1,0 +1,368 @@
+-- @req REQ-DB-006
+-- A read by `read_alone` counts as one of the SERIALIZABLE transactions, and shows no rows before its transaction is committed.
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, inl, inr, not, refl, true, ℕ, ◌&&◌, ◌⊎◌, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.specs.Alone use
+  Heard, Mends, Reads_alone, Settles_alone, Told_alone, ask_alone, given_back, has_failed, mended, is_committed, is_selected, onward, outcome_alone, select_start, taken_on, visit_as_if_told
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Query use Act, Settles, ask, proceed
+from Rattle.rill_db.specs.Session use AnsweredIn, ends, state_after
+from Rattle.rill_db.specs.Several use transactions_in
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use begin_tag, begin_text, begins_with, commit_text, is_idle, rollback_text, shut, told_ending
+from Rattle.rill_db.specs.Transitions use Answered, Asked, Gone, Kept, Leaves_by, Meaning, is_serializable, transaction_in
+from Rattle.rill_db.specs.Wire use AnsweredAnew
+from Rattle.rill_db.types use
+  Asked as Unheard, Bound, Broken, Columns, Committed, Completed, Ended, Error, Further, Halfway, Idle, Lost, NoRows, NotSent, Nothing, Open, Opened, OutOfOrder, Outcome, Over, Failed, Parsed, Planned,
+  Reading, Ready, Refused, RepeatableRead, Rejected, Row, Running, Settled, Shown, Table, ToBegin, ToCommit, ToRead, alone-Alone as Alone, alone-Course as Course, alone-Group as Group, alone-Part as Part,
+  query-Answer as Answer, query-Broken as Disorder, query-Phase as Phase,
+  query-Rows as Rows, replies-Column as Column, replies-Detail as Detail, replies-Reply as Reply, replies-Status as Status, session-Session as Session, wire-QueryFailure as QueryFailure
+from Rattle.rill_spec.specs use ascii
+from Rattle.rill_spec.specs.Bytes use Bytes
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- @req REQ-DB-006
+-- Rows that were shown are the answer of the only query of a committed transaction.
+pub counts-as-one : (asked : Asked) (rows : Rows) → begins_with select_start asked.0.text ≡ true
+  → transaction_in (visit_as_if_told asked (Ok (Shown rows))) ≡ Some ((asked, Some (Table rows, Open)) ∷ [], Kept)
+counts-as-one (asked, limit) rows selects = go asked.text selects
+  where
+    go : (text : Bytes) → begins_with select_start text ≡ true
+      → transaction_in (visit_as_if_told (record asked { text = text }, limit) (Ok (Shown rows))) ≡ Some (((record asked { text = text }, limit), Some (Table rows, Open)) ∷ [], Kept)
+    go text selects = grind
+
+pub counts-as-gone : (asked : Asked) (details : List Detail) → transaction_in (visit_as_if_told asked (Ok (Refused details))) ≡ Some ([], Gone)
+counts-as-gone _ _ = refl
+
+pub counts-as-gone-without-an-answer : (asked : Asked) (failure : QueryFailure) → transaction_in (visit_as_if_told asked (Err failure)) ≡ Some ([], Gone)
+counts-as-gone-without-an-answer _ NotSent = refl
+counts-as-gone-without-an-answer _ Over = refl
+counts-as-gone-without-an-answer _ (Lost _) = refl
+counts-as-gone-without-an-answer _ (Broken _) = refl
+
+abbrev pub lists_names : Asked
+lists_names = (statement (ascii "SELECT name FROM names") [], 0)
+
+-- A read that is asked again after a refusal counts too. The refused one takes nothing away from it.
+pub counts-after-a-refusal : (details : List Detail) (rows : Rows)
+  → transactions_in ((visit_as_if_told lists_names (Ok (Refused details))).0 ++ (visit_as_if_told lists_names (Ok (Shown rows))).0, None)
+      ≡ Some (([], Gone) ∷ ((lists_names, Some (Table rows, Open)) ∷ [], Kept) ∷ [])
+counts-after-a-refusal _ _ = refl
+
+-- @req REQ-DB-006
+-- This is what a lone read lacks. The premise of `One_by_one` and `Serially` gives each visit the state `now` that those before it in the order left. The rows are what
+-- the SELECT answers there.
+pub was-so-at-its-place : {State : Type 0} (means : Meaning State) (asked : Asked) (rows : Rows) (now next : State) → begins_with select_start asked.0.text ≡ true
+  → Leaves_by means now (transaction_in (visit_as_if_told asked (Ok (Shown rows)))) next → means now asked (Some (Table rows, Open)) next
+was-so-at-its-place means asked rows now next selects leaves =
+  let (between, answers, same) = subst (λ found. Leaves_by means now found next) (counts-as-one asked rows selects) leaves in
+  subst (means now asked (Some (Table rows, Open))) (sym same) answers
+
+-- These messages are a whole answer to one statement, but for the state of the session.
+abbrev pub Comes_to : (limit : ℕ) → Phase → List Reply → Rows → Type 0
+Comes_to _ phase [] table = phase ≡ Ended (Table table)
+Comes_to limit phase (reply ∷ more) table = elim (proceed limit phase reply) [ Err _ ↦ ⊥ | Ok (Settled _ _) ↦ ⊥ | Ok (Halfway after) ↦ Comes_to limit after more table ]
+
+abbrev at : (limit : ℕ) → Part → Phase → Group
+at limit part phase = record { limit = limit; part = part; phase = phase }
+
+abbrev Goes : Result Course Disorder → List Reply → Alone → Status → Type 0
+Goes taken more outcome status =
+  elim taken [
+    Err _ ↦ ⊥
+  | Ok (Outcome found state) ↦ (found ≡ outcome) × (state ≡ status) × (more ≡ [])
+  | Ok (Further after) ↦ Settles_alone after more outcome status
+  ]
+
+abbrev Commits_by : Phase → List Reply → (held rows : Rows) → Status → Type 0
+Commits_by phase replies held rows status =
+  (held ≡ rows) × (last : Answer) × Settles 0 phase replies last status × (told_ending last status ≡ Committed)
+
+committed-by : (held rows : Rows) (answer : Answer) (found status : Status) → Goes (outcome_alone (ToCommit held) answer found) [] (Shown rows) status
+  → (held ≡ rows) × (found ≡ status) × (told_ending answer found ≡ Committed)
+committed-by held rows (Table table) found status goes = go (is_text commit_text table.tag) refl found goes
+  where
+    go : (test : Bool) → is_text commit_text table.tag ≡ test → (found : Status)
+      → Goes (cond (test && is_idle found) (Ok (Outcome (Shown held) found)) (Err OutOfOrder)) [] (Shown rows) status
+      → (held ≡ rows) × (found ≡ status) × (told_ending (Table table) found ≡ Committed)
+    go true tagged Idle (same, state, _) = (cc same, state, rw tagged refl)
+    go true _ Open goes = absurd goes
+    go true _ Failed goes = absurd goes
+    go false _ _ goes = absurd goes
+committed-by held rows (Rejected details (Some tag)) found status goes = go (is_text commit_text tag) refl found goes
+  where
+    go : (test : Bool) → is_text commit_text tag ≡ test → (found : Status)
+      → Goes (cond (test && is_idle found) (Ok (Outcome (Shown held) found)) (Err OutOfOrder)) [] (Shown rows) status
+      → (held ≡ rows) × (found ≡ status) × (told_ending (Rejected details (Some tag)) found ≡ Committed)
+    go true tagged Idle (same, state, _) = (cc same, state, rw tagged refl)
+    go true _ Open goes = absurd goes
+    go true _ Failed goes = absurd goes
+    go false _ _ goes = absurd goes
+committed-by _ _ (Rejected _ None) Idle _ (same, _, _) = absurd (cc same)
+committed-by _ _ (Rejected _ None) Failed _ (same, _, _) = absurd (cc same)
+committed-by _ _ (Rejected _ None) Open _ goes = absurd goes
+committed-by _ _ Nothing _ _ goes = absurd goes
+
+nothing-more : (answer : Answer) (found : Status) (part : Part) (more : List Reply) (outcome : Alone) (status : Status)
+  → Goes (outcome_alone part answer found) more outcome status → more ≡ []
+nothing-more answer found part more outcome status goes = go (outcome_alone part answer found) (never answer found part) goes
+  where
+    never : (answer : Answer) (found : Status) (part : Part) (after : Group) → outcome_alone part answer found ≡ Ok (Further after) → ⊥
+    never (Table table) found (ToCommit _) after is = either (is_committed table.tag found) is
+      where
+        either : {rows : Rows} (test : Bool) → cond test (Ok (Outcome (Shown rows) found)) (Err OutOfOrder) ≡ Ok (Further after) → ⊥
+        either true is = cc is
+        either false is = cc is
+    never (Table _) _ ToBegin _ is = cc is
+    never (Table _) _ ToRead _ is = cc is
+    never (Rejected _ (Some tag)) found (ToCommit _) after is = either (is_committed tag found) is
+      where
+        either : {rows : Rows} (test : Bool) → cond test (Ok (Outcome (Shown rows) found)) (Err OutOfOrder) ≡ Ok (Further after) → ⊥
+        either true is = cc is
+        either false is = cc is
+    never (Rejected _ (Some _)) _ ToBegin _ is = cc is
+    never (Rejected _ (Some _)) _ ToRead _ is = cc is
+    never (Rejected _ None) Idle _ _ is = cc is
+    never (Rejected _ None) Failed _ _ is = cc is
+    never (Rejected _ None) Open _ _ is = cc is
+    never Nothing _ _ _ is = cc is
+    go : (taken : Result Course Disorder) → ((after : Group) → taken ≡ Ok (Further after) → ⊥) → Goes taken more outcome status → more ≡ []
+    go (Err _) _ goes = absurd goes
+    go (Ok (Outcome _ _)) _ (_, _, none) = none
+    go (Ok (Further after)) never _ = absurd (never after refl)
+
+third : (limit : ℕ) (held rows : Rows) (status : Status) (phase : Phase) (replies : List Reply)
+  → Settles_alone (at limit (ToCommit held) phase) replies (Shown rows) status → Commits_by phase replies held rows status
+third _ _ _ _ _ [] settles = absurd settles
+third limit held rows status phase (reply ∷ more) settles = go (λ after. third limit held rows status after more) (proceed 0 phase reply) refl settles
+  where
+    on : ((after : Phase) → Settles_alone (at limit (ToCommit held) after) more (Shown rows) status → Commits_by after more held rows status) → (after : Phase) → proceed 0 phase reply ≡ Ok (Halfway after) → Settles_alone (at limit (ToCommit held) after) more (Shown rows) status
+      → Commits_by phase (reply ∷ more) held rows status
+    on again after is settles = let (same, last, ends, kept) = again after settles in (same, last, rw is ends, kept)
+    go : ((after : Phase) → Settles_alone (at limit (ToCommit held) after) more (Shown rows) status → Commits_by after more held rows status)
+      → (turn : Act) → proceed 0 phase reply ≡ turn → Goes (taken_on limit (ToCommit held) turn) more (Shown rows) status
+      → Commits_by phase (reply ∷ more) held rows status
+    go again (Err _) _ goes = absurd goes
+    go again (Ok (Settled answer found)) is goes =
+      let none : more ≡ [] = nothing-more answer found (ToCommit held) more (Shown rows) status goes in
+      let (same, state, kept) = committed-by held rows answer found status (subst (λ more. Goes (outcome_alone (ToCommit held) answer found) more (Shown rows) status) none goes) in
+      (same, answer, rw is (refl, state, none), subst (λ status. told_ending answer status ≡ Committed) state kept)
+    go again (Ok (Halfway (Ended (Table table)))) is goes = on again (Ended (Table table)) is goes
+    go again (Ok (Halfway (Ended Nothing))) _ goes = absurd goes
+    go again (Ok (Halfway (Ended (Rejected details done)))) is goes = on again (Ended (Rejected details done)) is goes
+    go again (Ok (Halfway Unheard)) is goes = on again Unheard is goes
+    go again (Ok (Halfway Planned)) is goes = on again Planned is goes
+    go again (Ok (Halfway Opened)) is goes = on again Opened is goes
+    go again (Ok (Halfway Running)) is goes = on again Running is goes
+    go again (Ok (Halfway (Reading columns found))) is goes = on again (Reading columns found) is goes
+
+not-shown : (answer : Answer) (found : Status) (part : Part) (more : List Reply) (rows : Rows) (status : Status)
+  → ((held : Rows) → part ≡ ToCommit held → ⊥) → Goes (outcome_alone part answer found) more (Shown rows) status → ⊥
+not-shown _ _ (ToCommit held) _ _ _ other _ = other held refl
+not-shown (Table _) _ ToBegin _ _ _ _ goes = goes
+not-shown (Table _) _ ToRead _ _ _ _ goes = goes
+not-shown (Rejected _ (Some _)) _ ToBegin _ _ _ _ goes = goes
+not-shown (Rejected _ (Some _)) _ ToRead _ _ _ _ goes = goes
+not-shown (Rejected _ None) Idle ToBegin _ _ _ _ (same, _, _) = cc same
+not-shown (Rejected _ None) Idle ToRead _ _ _ _ (same, _, _) = cc same
+not-shown (Rejected _ None) Failed ToBegin _ _ _ _ (same, _, _) = cc same
+not-shown (Rejected _ None) Failed ToRead _ _ _ _ (same, _, _) = cc same
+not-shown (Rejected _ None) Open ToBegin _ _ _ _ goes = goes
+not-shown (Rejected _ None) Open ToRead _ _ _ _ goes = goes
+not-shown Nothing _ ToBegin _ _ _ _ goes = goes
+not-shown Nothing _ ToRead _ _ _ _ goes = goes
+
+abbrev Reads_by : (limit : ℕ) → Phase → List Reply → Rows → Status → Type 0
+Reads_by limit phase replies rows status =
+  (second : List Reply) × (last : List Reply) × (replies ≡ second ++ last) × Comes_to limit phase second rows × (is_selected rows ≡ true)
+    × Commits_by Unheard last rows rows status
+
+second : (limit : ℕ) (rows : Rows) (status : Status) (phase : Phase) (replies : List Reply)
+  → Settles_alone (at limit ToRead phase) replies (Shown rows) status → Reads_by limit phase replies rows status
+second _ _ _ _ [] settles = absurd settles
+second limit rows status phase (reply ∷ more) settles = go (λ after. second limit rows status after more) (proceed limit phase reply) refl settles
+  where
+    on : ((after : Phase) → Settles_alone (at limit ToRead after) more (Shown rows) status → Reads_by limit after more rows status) → (after : Phase) → proceed limit phase reply ≡ Ok (Halfway after) → Settles_alone (at limit ToRead after) more (Shown rows) status
+      → Reads_by limit phase (reply ∷ more) rows status
+    on again after is settles =
+      let (these, last, are, comes, tagged, others) = again after settles in (reply ∷ these, last, ap (reply ∷◌) are, rw is comes, tagged, others)
+    done : (table : Rows) → proceed limit phase reply ≡ Ok (Halfway (Ended (Table table))) → (test : Bool) → is_selected table ≡ test
+      → Goes (cond test (Ok (Further (at limit (ToCommit table) Unheard))) (Err OutOfOrder)) more (Shown rows) status → Reads_by limit phase (reply ∷ more) rows status
+    done table is true selected goes =
+      let (same, last, ends, kept) = third limit table rows status Unheard more goes in
+      (reply ∷ [], more, refl, rw is (ap (λ table. Ended (Table table)) same), subst (λ table. is_selected table ≡ true) same selected, (refl, last, ends, kept))
+    done _ _ false _ goes = absurd goes
+    go : ((after : Phase) → Settles_alone (at limit ToRead after) more (Shown rows) status → Reads_by limit after more rows status)
+      → (turn : Act) → proceed limit phase reply ≡ turn → Goes (taken_on limit ToRead turn) more (Shown rows) status → Reads_by limit phase (reply ∷ more) rows status
+    go again (Err _) _ goes = absurd goes
+    go again (Ok (Settled answer found)) _ goes = absurd (not-shown answer found ToRead more rows status (λ _ is. cc is) goes)
+    go again (Ok (Halfway (Ended (Table table)))) is goes = done table is (is_selected table) refl goes
+    go again (Ok (Halfway (Ended Nothing))) _ goes = absurd goes
+    go again (Ok (Halfway (Ended (Rejected details tag)))) is goes = on again (Ended (Rejected details tag)) is goes
+    go again (Ok (Halfway Unheard)) is goes = on again Unheard is goes
+    go again (Ok (Halfway Planned)) is goes = on again Planned is goes
+    go again (Ok (Halfway Opened)) is goes = on again Opened is goes
+    go again (Ok (Halfway Running)) is goes = on again Running is goes
+    go again (Ok (Halfway (Reading columns found))) is goes = on again (Reading columns found) is goes
+
+abbrev pub Three_answers : (limit : ℕ) → Phase → List Reply → Rows → Status → Type 0
+Three_answers limit phase replies rows status =
+  (one : List Reply) × (others : List Reply) × (begun : Rows) × (replies ≡ one ++ others) × Comes_to 0 phase one begun × (is_text begin_tag begun.tag ≡ true)
+    × Reads_by limit Unheard others rows status
+
+first : (limit : ℕ) (rows : Rows) (status : Status) (phase : Phase) (replies : List Reply)
+  → Settles_alone (at limit ToBegin phase) replies (Shown rows) status → Three_answers limit phase replies rows status
+first _ _ _ _ [] settles = absurd settles
+first limit rows status phase (reply ∷ more) settles = go (λ after. first limit rows status after more) (proceed 0 phase reply) refl settles
+  where
+    on : ((after : Phase) → Settles_alone (at limit ToBegin after) more (Shown rows) status → Three_answers limit after more rows status) → (after : Phase) → proceed 0 phase reply ≡ Ok (Halfway after) → Settles_alone (at limit ToBegin after) more (Shown rows) status
+      → Three_answers limit phase (reply ∷ more) rows status
+    on again after is settles =
+      let (these, last, begun, are, comes, tagged, rest) = again after settles in (reply ∷ these, last, begun, ap (reply ∷◌) are, rw is comes, tagged, rest)
+    done : (table : Rows) → proceed 0 phase reply ≡ Ok (Halfway (Ended (Table table))) → (test : Bool) → is_text begin_tag table.tag ≡ test
+      → Goes (cond test (Ok (Further (at limit ToRead Unheard))) (Err OutOfOrder)) more (Shown rows) status → Three_answers limit phase (reply ∷ more) rows status
+    done table is true tagged goes = (reply ∷ [], more, table, refl, rw is refl, tagged, second limit rows status Unheard more goes)
+    done _ _ false _ goes = absurd goes
+    go : ((after : Phase) → Settles_alone (at limit ToBegin after) more (Shown rows) status → Three_answers limit after more rows status)
+      → (turn : Act) → proceed 0 phase reply ≡ turn → Goes (taken_on limit ToBegin turn) more (Shown rows) status → Three_answers limit phase (reply ∷ more) rows status
+    go again (Err _) _ goes = absurd goes
+    go again (Ok (Settled answer found)) _ goes = absurd (not-shown answer found ToBegin more rows status (λ _ is. cc is) goes)
+    go again (Ok (Halfway (Ended (Table table)))) is goes = done table is (is_text begin_tag table.tag) refl goes
+    go again (Ok (Halfway (Ended Nothing))) _ goes = absurd goes
+    go again (Ok (Halfway (Ended (Rejected details tag)))) is goes = on again (Ended (Rejected details tag)) is goes
+    go again (Ok (Halfway Unheard)) is goes = on again Unheard is goes
+    go again (Ok (Halfway Planned)) is goes = on again Planned is goes
+    go again (Ok (Halfway Opened)) is goes = on again Opened is goes
+    go again (Ok (Halfway Running)) is goes = on again Running is goes
+    go again (Ok (Halfway (Reading columns found))) is goes = on again (Reading columns found) is goes
+
+-- @req REQ-DB-001, REQ-DB-006
+-- Rows are shown only after three whole answers, one behind the other: one tagged BEGIN, one to the SELECT with just these rows, and one which says that the
+-- transaction is committed.
+pub shows-after-three-answers : (limit : ℕ) (replies : List Reply) (rows : Rows) (status : Status)
+  → Settles_alone (at limit ToBegin Unheard) replies (Shown rows) status → Three_answers limit Unheard replies rows status
+shows-after-three-answers limit replies rows status = first limit rows status Unheard replies
+
+abbrev pub begun_group : (limit : ℕ) → Group
+begun_group limit = record { limit = limit; part = ToBegin; phase = Unheard }
+
+abbrev pub done_with : (tag : Bytes) → List Reply
+done_with tag = Parsed ∷ Bound ∷ NoRows ∷ Completed tag ∷ []
+
+abbrev pub one_column : List Column
+one_column = record { name = ascii "text"; type_id = 25 } ∷ []
+
+abbrev pub one_row : List Reply
+one_row = Parsed ∷ Bound ∷ Columns one_column ∷ Row (Some (ascii "a") ∷ []) ∷ Completed (ascii "SELECT 1") ∷ []
+
+abbrev pub the_row : Rows
+the_row = record { columns = one_column; rows = (Some (ascii "a") ∷ []) ∷ []; tag = ascii "SELECT 1"; is_cut = false }
+
+abbrev pub serialization_failure : List Detail
+serialization_failure = record { code = 67; text = ascii "40001" } ∷ []
+
+pub shows-what-is-committed : Settles_alone (begun_group 0) (done_with begin_tag ++ one_row ++ done_with commit_text ++ Ready Idle ∷ []) (Shown the_row) Idle
+shows-what-is-committed = (refl, refl, refl)
+
+-- The rows had all come, and then COMMIT was refused.
+pub refuses-rows-after-a-refused-commit : (outcome : Alone) (status : Status)
+  → Settles_alone (begun_group 0) (done_with begin_tag ++ one_row ++ Parsed ∷ Bound ∷ NoRows ∷ Error serialization_failure ∷ Ready Idle ∷ []) outcome status
+  → outcome ≡ Refused serialization_failure
+refuses-rows-after-a-refused-commit _ _ (is, _, _) = sym is
+
+-- The rows had all come, and then nothing more: the answer isn't complete.
+pub refuses-rows-before-the-commit : (outcome : Alone) (status : Status) → Settles_alone (begun_group 0) (done_with begin_tag ++ one_row) outcome status → ⊥
+refuses-rows-before-the-commit _ _ settles = settles
+
+-- What answers the SELECT with the tag of another statement is no answer to it.
+pub refuses-the-tag-of-another-statement : (outcome : Alone) (status : Status)
+  → Settles_alone (begun_group 0) (done_with begin_tag ++ done_with rollback_text ++ done_with commit_text ++ Ready Idle ∷ []) outcome status → ⊥
+refuses-the-tag-of-another-statement _ _ settles = settles
+
+-- The SELECT was refused. The session is then in a failed transaction, which `Mends` ends.
+pub tells-of-a-refused-select : Settles_alone (begun_group 0) (done_with begin_tag ++ Parsed ∷ Error serialization_failure ∷ Ready Failed ∷ []) (Refused serialization_failure) Failed
+tells-of-a-refused-select = (refl, refl, refl)
+
+-- @req REQ-DB-002, REQ-DB-006
+pub refuses-another-text : (text : Bytes) (given : List (Option Bytes)) (limit : ℕ) → begins_with select_start text ≡ false → ask_alone text given limit ≡ Err tt
+refuses-another-text text given limit other = rw other refl
+
+neither : {First Second Third : Type 0} (one other : Bool) → one ≡ false → other ≡ false → cond one First (cond other Second Third) → Third
+neither true _ is _ _ = absurd (cc is)
+neither false true _ is _ = absurd (cc is)
+neither false false _ _ third = third
+
+-- @req REQ-DB-005, REQ-DB-006
+-- Within a transaction nothing is sent.
+pub refuses-within-a-transaction : (old new : Session) (text : Bytes) (given : List (Option Bytes)) (limit : ℕ) (before after : List Exchange) (result : Result Alone QueryFailure)
+  → old.is_over ≡ false → is_idle old.status ≡ false → Reads_alone old new text given limit before after result
+  → (result ≡ Err NotSent) × (before ≡ after) × (new ≡ old)
+refuses-within-a-transaction old new text given limit before after result going within reads = neither old.is_over (is_idle old.status) going within reads
+
+abbrev Afterwards : Session → Type 0
+Afterwards new = (new.is_over ≡ true) ⊎ (is_idle new.status ≡ true)
+
+idle-is : (status : Status) → status ≡ Idle → is_idle status ≡ true
+idle-is status is = rw is refl
+
+after-rollback : (now asked : Session) (told : Result (Answer × Status) QueryFailure) → asked.status ≡ state_after now.status told → Afterwards (mended asked told)
+after-rollback now asked (Ok (Table table, Idle)) state = go (is_text rollback_text table.tag)
+  where
+    go : (test : Bool) → Afterwards (cond test asked (shut asked))
+    go true = inr (idle-is asked.status state)
+    go false = inl refl
+after-rollback _ _ (Ok (Table _, Open)) _ = inl refl
+after-rollback _ _ (Ok (Table _, Failed)) _ = inl refl
+after-rollback _ _ (Ok (Nothing, _)) _ = inl refl
+after-rollback _ _ (Ok (Rejected _ _, _)) _ = inl refl
+after-rollback _ _ (Err _) _ = inl refl
+
+left-as-it-was : (now new : Session) (before after : List Exchange) → has_failed now ≡ false → Mends now new before after → new ≡ now
+left-as-it-was now new before after sound mends = (subst Left sound mends).0
+  where
+    Left : Bool → Type 0
+    Left test =
+      cond test
+        ((told : Result (Answer × Status) QueryFailure) × (asked : Session) × AnsweredIn now asked 0 before after (ask rollback_text [] 0) told × (new ≡ mended asked told))
+        ((new ≡ now) × (before ≡ after))
+
+after-mending : (now new : Session) (before after : List Exchange) (over idle : Bool) → now.is_over ≡ over → is_idle now.status ≡ idle → Mends now new before after → Afterwards new
+after-mending now new before after true _ over _ mends = inl (ap (λ it. it.is_over) (left-as-it-was now new before after (ap (λ over. not over && not (is_idle now.status)) over) mends) ∙ over)
+after-mending now new before after false true over idle mends =
+  inr (ap (λ it. is_idle it.status) (left-as-it-was now new before after (ap (λ over. not over && not (is_idle now.status)) over ∙ ap not idle) mends) ∙ idle)
+after-mending now new before after false false over idle mends = go (subst (λ test. Asked_to_end test) failed mends)
+  where
+    Asked_to_end : Bool → Type 0
+    Asked_to_end test =
+      cond test
+        ((told : Result (Answer × Status) QueryFailure) × (asked : Session) × AnsweredIn now asked 0 before after (ask rollback_text [] 0) told × (new ≡ mended asked told))
+        ((new ≡ now) × (before ≡ after))
+    failed : has_failed now ≡ true
+    failed = ap (λ over. not over && not (is_idle now.status)) over ∙ ap not idle
+    go : Asked_to_end true → Afterwards new
+    go (told, asked, answered, same) =
+      let heard = subst (λ test. cond test ((told ≡ Err Over) × (before ≡ after) × (asked ≡ now))
+          ((asked.file ≡ now.file) × (asked.most ≡ now.most) × (asked.is_over ≡ ends told) × (asked.status ≡ state_after now.status told)
+            × AnsweredAnew now.file now.most 0 before after now.unread asked.unread (ask rollback_text [] 0) told)) over answered in
+      subst Afterwards (sym same) (after-rollback now asked told heard.3)
+
+-- @req REQ-DB-005, REQ-DB-006
+-- A session that was outside of a transaction is outside of one afterwards, or over.
+pub leaves-no-transaction : (old new : Session) (text : Bytes) (given : List (Option Bytes)) (limit : ℕ) (before after : List Exchange) (result : Result Alone QueryFailure)
+  → is_idle old.status ≡ true → Reads_alone old new text given limit before after result → (new.is_over ≡ true) ⊎ (is_idle new.status ≡ true)
+leaves-no-transaction old new text given limit before after result idle reads = go old.is_over (is_idle old.status) refl idle reads
+  where
+    go : (over outside : Bool) → old.is_over ≡ over → outside ≡ true
+      → cond over ((result ≡ Err Over) × (before ≡ after) × (new ≡ old))
+          (cond outside
+            ((heard : Heard) × (now : Session) × (between : List Exchange) × Told_alone old now text given limit before between heard × (result ≡ given_back heard)
+              × Mends now new between after)
+            ((result ≡ Err NotSent) × (before ≡ after) × (new ≡ old)))
+      → Afterwards new
+    go true _ over _ (_, _, same) = inl (ap (λ it. it.is_over) same ∙ over)
+    go false true _ _ (_, now, between, _, _, mends) = after-mending now new between after now.is_over (is_idle now.status) refl refl mends
+    go false false _ outside _ = absurd (cc outside)
+
+-- Only SERIALIZABLE transactions have an order.
+pub refuses-a-weaker-level : is_serializable (statement (begin_text RepeatableRead) [], 0) ≡ false
+refuses-a-weaker-level = refl
