@@ -79,12 +79,18 @@ pub trait Handle<level l, J, Question, Told>: Drop {
 /// A table of routes, tried in order, as `rill_web::Routes`. `waits` says what the table keeps while a question is open, given
 /// the method and the path with which it was called.
 /// @req REQ-WEB-002, REQ-WEB-003, REQ-WEB-008, REQ-WEB-009
-pub trait Routes<J, Question, Told>: Drop {
+pub trait Routes<level l, J, Question, Told>: Drop {
     type Waiting: Drop;
 
     ghost table: { Self → specs.MovesTable J Question Told };
     ghost tells: { Self → List specs.Telling };
     ghost waits: { Self → (method : List ℕ) → (path : List (List ℕ)) → Awaits Question Told Self-Waiting };
+
+    /// As for `Handle`, of the route that runs: how what it keeps came about, from the call with this method, this path and this request on, and what became of it.
+    /// A table that leaves these out promises nothing of it, and neither does a router of it.
+    ghost Origin: { Type 0 } = { ⊤ };
+    ghost came_about: { Self → (method : List ℕ) → (path : List (List ℕ)) → specs.Request → Origin → Self-Waiting → Type l } = { λ _ _ _ _ _ _. Unit {l} };
+    ghost leaves: { Self → Self-Waiting → Told → specs.Reply → Type l } = { λ _ _ _ _. Unit {l} };
 
     fn begin(
         &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
@@ -94,6 +100,10 @@ pub trait Routes<J, Question, Told>: Drop {
         ensures {
             specs.Finds (Self-Routes.table self.now) (Self-Routes.waits self.now method.now path.now) method.now path.now
               request.now [] result journal.old journal.new
+        }
+        ensures began {
+            (question : Question) (waiting : Self-Waiting) → result ≡ Some (Asks question waiting)
+              → (origin : Self-Routes.Origin) × Self-Routes.came_about self.now method.now path.now request.now origin waiting
         };
 
     fn resume(&self, journal: &mut J, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
@@ -108,7 +118,13 @@ pub trait Routes<J, Question, Told>: Drop {
               (question : Question) → Self-Routes.waits self.now method path waiting request before question
               → specs.Finds (Self-Routes.table self.now) (Self-Routes.waits self.now method path) method path request
                   (before ++ [ (question, told) ]) (Some result) journal.old journal.new
-        };
+        }
+        ensures went_on {
+            (method : List ℕ) (path : List (List ℕ)) (request : specs.Request) (origin : Self-Routes.Origin)
+              → Self-Routes.came_about self.now method path request origin waiting
+              → (question : Question) (after : Self-Waiting) → result ≡ Asks question after → Self-Routes.came_about self.now method path request origin after
+        }
+        ensures left { (reply : specs.Reply) → result ≡ Replies reply → Self-Routes.leaves self.now waiting told reply };
 
     fn methods(&self, path: &[Vec<u8>], out: &mut Vec<Vec<u8>>)
         ensures { out.new ≡ out.old ++ specs.methods_for (Self-Routes.table self.now) path.now };
@@ -127,6 +143,7 @@ impl<J, Question, Told> Routes<J, Question, Told> for End {
     ghost table = { λ _. [] };
     ghost tells = { λ _. [] };
     ghost waits = { λ _ _ _ _ _ _ _. ⊥ };
+    ghost Origin = { ⊥ };
 
     fn begin(&self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request) -> Option<Step<Question, ()>> {
         None
@@ -273,6 +290,13 @@ impl<J, Question, Told, H: Handle<J, Question, Told>, Next: Routes<J, Question, 
           (H-Handle.waits route.2 (take (specs.taken_count H-Handle.reads) (specs.captured route.1 path)))
           (Next-Routes.waits route.3 method path)
     };
+    ghost Origin = { H-Handle.Origin ⊎ Next-Routes.Origin };
+    ghost came_about = {
+        λ route method path request. specs.placed_came_about (specs.same route.0 method && specs.matches route.1 path)
+          (H-Handle.came_about route.2 (take (specs.taken_count H-Handle.reads) (specs.captured route.1 path)) request)
+          (Next-Routes.came_about route.3 method path request)
+    };
+    ghost leaves = { λ route. specs.placed_leaves (H-Handle.leaves route.2) (Next-Routes.leaves route.3) };
 
     fn begin(
         &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
@@ -387,9 +411,9 @@ pub(crate) fn later<Question, Here, Later>(step: Step<Question, Later>) -> Step<
 }
 
 /// Answers each request from a table of routes that the build has checked for conflicts, as `rill_web::Router`. A route's handler
-/// may ask questions first. If what it keeps while one waits is dropped, so is what the handler of a route of ours kept, since
-/// that is in a `Place`. Of a table of your own it is what the `Drop` of its `Waiting` says. Of which call that was, and what else became
-/// of it, a router says nothing yet.
+/// may ask questions first. What such a handler keeps while one waits is in a `Place` of its route. So a layer around a router, such as
+/// `Timed`, says of the handler that ran what its own contract says: from which call it comes, and what became of it. Of a table of your
+/// own it is what the clauses of its `Routes` and the `Drop` of its `Waiting` say.
 /// @req REQ-WEB-001, REQ-WEB-002, REQ-WEB-003, REQ-WEB-004, REQ-WEB-009
 #[keyed_by(Routes)]
 pub struct Router<J, Question, Told, T: Routes<J, Question, Told>> {
@@ -468,6 +492,10 @@ impl<J, Question, Told, T: Routes<J, Question, Told>> Router<J, Question, Told, 
             Goes_on (specs.routes_moves (T-Routes.table self.now))
               (specs.routes_waits (T-Routes.table self.now) (T-Routes.waits self.now)) request.now [] result journal.old journal.new
         }
+        ensures began {
+            (question : Question) (waiting : T-Waiting) → result ≡ Asks question waiting
+              → (origin : T-Routes.Origin) × specs.routes_came_about (T-Routes.table self.now) (T-Routes.came_about self.now) request.now origin waiting
+        }
         total_if {
             ((routes : _) (journal : _) (method : _) (path : _) (request : _) → T-Routes.begin-total_if this-call routes journal method path request)
             × ((routes : _) (path : _) (out : _) → T-Routes.methods-total_if this-call routes path out)
@@ -500,6 +528,9 @@ impl<J, Question, Told, T: Routes<J, Question, Told>> Consult<J, Question, Told>
 
     ghost moves = { λ router. specs.routes_moves (T-Routes.table router) };
     ghost waits = { λ router. specs.routes_waits (T-Routes.table router) (T-Routes.waits router) };
+    ghost Origin = { T-Routes.Origin };
+    ghost came_about = { λ router. specs.routes_came_about (T-Routes.table router) (T-Routes.came_about router) };
+    ghost leaves = { T-Routes.leaves };
 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, T::Waiting>
         total_if {
@@ -865,7 +896,7 @@ impl<J, Question: MayOpen, Told, H: Protected<J, Question, Told>> Handle<J, Ques
     };
     ghost Origin = { H-Access-Principal × H-Protected.Origin };
     ghost came_about = {
-        λ guard _ request (who, origin) waiting. (H-Access-Access.authenticated guard.0 request.head ≡ Some who) × H-Protected.came_about guard.1 who origin waiting
+        λ guard _. specs.guarded_came_about (H-Access-Access.authenticated guard.0) (H-Protected.came_about guard.1)
     };
     ghost leaves = { λ guard. H-Protected.leaves guard.1 };
 
