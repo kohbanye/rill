@@ -29,7 +29,7 @@ MOST_BODY = 64
 REFUSED = Response(400, True, b"")
 PROBE = b"GET /probe HTTP/1.1\r\nHost: a\r\n\r\n"
 GET = b"GET /inner HTTP/1.1\r\nHost: a\r\n\r\n"
-METHODS = [b"GET", b"POST", b"HEAD", b"OPTIONS", b"DELETE", b"get", b"CONNECT", b"M-SEARCH"]
+METHODS = [b"GET", b"POST", b"HEAD", b"OPTIONS", b"DELETE", b"get", b"CONNECT", b"TRACE", b"M-SEARCH"]
 TARGETS = [
     b"/", b"/a/b?c=d", b"/%41", b"/a/../b", b"/%2e%2E/a", b"/a%2Fb", b"/%", b"/%4", b"*", b"a", b"//a", b"/?a?/%20",
     b"http://a", b"http://a/b", b"HTTP://a:80?b", b"http://", b"https://a/", b"http://u@a/", b"/a#b", b"/\"", b"a:80",

@@ -184,6 +184,8 @@ def request_at(stream, at, most_body, answered):
     length, status = framing(named, is_http10)
     if status:
         raise Refused(status)
+    if method == b"TRACE" and length:
+        raise Refused(400)
     if method == b"CONNECT":
         raise Refused(501)
     if not fits(method, target):
