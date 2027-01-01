@@ -1,0 +1,210 @@
+-- @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+-- A router with a table as `table_of` makes it does nothing for a request but what an open route may do, or what the one policy permits.
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Move, Moves, asks, replies
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Requests use connect_method
+from Rattle.rill_http.specs.Target use is_asterisk, names_server, path_of
+from Rattle.rill_http.specs.Turns use Acts
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.specs.Access use forbidden, unauthorized
+from Rattle.rill_web.specs.Asking use MovesTable, asked_path, handler_moves, replying, routes_moves
+from Rattle.rill_web.specs.AskingAccess use refuses
+from Rattle.rill_web.specs.Dispatch use
+  Handler, Table, bad_request, between_journals, captured, dispatch_path, find_exact, find_route, get, has_route, head, method_not_allowed, methods_for, missed, no_content, options, options_reply, routed, routes_request, unrouted, with_head, with_options
+from Rattle.rill_web.specs.Groups use SecuredEntry, asking_behind_entry, read_of
+from Rattle.rill_web.specs.Lemmas.Called use changed, changed-choice, changed-or
+from Rattle.rill_web.specs.OnePolicy use Is_refused, Listed, May_do, Under_policy, by_route, does, no_route_reply, open_to_all, route_of, secured, table_of
+from Rattle.rill_web.specs.Routes use Path, Route, matches, same
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, inl, inr, not, true, ⊤, ◌&&◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+mod _ {Principal Operation Journal Question Told : Type 0} (authenticated : RequestHead → Option Principal)
+    (permits : Principal → Operation → List Bytes → Request → Bool) (challenge : RequestHead → Bytes)
+    (denial : Principal → Request → Option Bytes) where
+  abbrev Listing : Type 1
+  Listing = List (Listed Principal Operation (Moves Journal Question Told))
+
+  abbrev acts_as : Listed Principal Operation (Moves Journal Question Told) → List Bytes → Moves Journal Question Told
+  acts_as = does authenticated permits challenge denial
+
+  abbrev table : Listing → MovesTable Journal Question Told
+  table = table_of authenticated permits challenge denial
+
+  abbrev moves_at : Path → Option (Route × (List Bytes → Moves Journal Question Told)) → Option (Moves Journal Question Told)
+  moves_at path found = elim found [ None ↦ None | Some entry ↦ Some (entry.1 (captured entry.0.pattern path)) ]
+
+  abbrev moves_asked : MovesTable Journal Question Told → Request → Result Path Reply → Option (Moves Journal Question Told)
+  moves_asked handled request asked = elim asked [ Err _ ↦ None | Ok path ↦ moves_at path (find_route handled request.head.method path) ]
+
+  exact-listed : (listing : Listing) (method : Bytes) (path : Path) → find_exact (table listing) method path ≡ changed acts_as (find_exact (by_route listing) method path)
+  exact-listed [] _ _ = refl
+  exact-listed (listed ∷ more) method path =
+    changed-choice acts_as (same (route_of listed).method method && matches (route_of listed).pattern path) (route_of listed, listed)
+      (find_exact (by_route more) method path) (find_exact (table more) method path) (exact-listed more method path)
+
+  route-listed : (listing : Listing) (method : Bytes) (path : Path) → find_route (table listing) method path ≡ changed acts_as (find_route (by_route listing) method path)
+  route-listed listing method path =
+    rw (exact-listed listing method path, exact-listed listing get path)
+      (changed-or acts_as (find_exact (by_route listing) method path) (find_exact (by_route listing) get path) (same method head))
+
+  mod _ (before : Journal) (request : Request) (turns : List (Question × Told)) (after : Journal) where
+    -- What a listed route is called with when it replies.
+    abbrev replies_as : Listed Principal Operation (Moves Journal Question Told) → Handler
+    replies_as listed captures request reply = acts_as listed captures before request turns (replies reply) after
+
+    exact-replying : (listing : Listing) (method : Bytes) (path : Path)
+      → find_exact (between_journals (replying (table listing) turns) before after) method path ≡ changed replies_as (find_exact (by_route listing) method path)
+    exact-replying [] _ _ = refl
+    exact-replying (listed ∷ more) method path =
+      changed-choice replies_as (same (route_of listed).method method && matches (route_of listed).pattern path) (route_of listed, listed)
+        (find_exact (by_route more) method path) (find_exact (between_journals (replying (table more) turns) before after) method path) (exact-replying more method path)
+
+    route-replying : (listing : Listing) (method : Bytes) (path : Path)
+      → find_route (between_journals (replying (table listing) turns) before after) method path ≡ changed replies_as (find_route (by_route listing) method path)
+    route-replying listing method path =
+      rw (exact-replying listing method path, exact-replying listing get path)
+        (changed-or replies_as (find_exact (by_route listing) method path) (find_exact (by_route listing) get path) (same method head))
+
+    methods-replying : (listing : Listing) (path : Path)
+      → methods_for (between_journals (replying (table listing) turns) before after) path ≡ methods_for (by_route listing) path
+    methods-replying [] _ = refl
+    methods-replying (listed ∷ more) path =
+      ap (λ methods. cond (matches (route_of listed).pattern path) ((route_of listed).method ∷ methods) methods) (methods-replying more path)
+
+    -- A guard lets a request through only if the policy permits it.
+    decides : (listed : Listed Principal Operation (Moves Journal Question Told)) (captures : List Bytes) (move : Move Question)
+      → acts_as listed captures before request turns move after → May_do authenticated permits challenge denial listed captures before request turns move after
+    decides (open_to_all _ _) _ _ moved = moved
+    decides (secured entry) captures move moved = by_principal (authenticated request.head) refl
+      where
+        by_policy : (who : Principal) → authenticated request.head ≡ Some who → (permitted : Bool) → permits who entry.operation (read_of entry captures) request ≡ permitted
+          → May_do authenticated permits challenge denial (secured entry) captures before request turns move after
+        by_policy who known true is = inl (who, known, is, (rw (known, is) at moved).0)
+        by_policy who known false is = inr (inr (who, known, is, (rw (known, is) at moved).1))
+
+        by_principal : (found : Option Principal) → authenticated request.head ≡ found
+          → May_do authenticated permits challenge denial (secured entry) captures before request turns move after
+        by_principal None unknown = inr (inl (unknown, (rw unknown at moved).1))
+        by_principal (Some who) known = by_policy who known (permits who entry.operation (read_of entry captures) request) refl
+
+    asked-by-route : (listing : Listing) (question : Question) → routes_moves (table listing) before request turns (asks question) after
+      → Under_policy authenticated permits challenge denial listing before request turns (asks question) after
+    asked-by-route listing question moved = by_asked (asked_path request) moved
+      where
+        by_found : (path : Path) (found : Option (Route × Listed Principal Operation (Moves Journal Question Told)))
+          → elim (moves_at path (changed acts_as found)) [
+              None ↦ ⊥
+            | Some moves ↦ moves before request turns (asks question) after
+            ]
+          → elim found [
+              None ↦ (asks question ≡ replies (no_route_reply listing request path)) × (after ≡ before)
+            | Some entry ↦ May_do authenticated permits challenge denial entry.1 (captured entry.0.pattern path) before request turns (asks question) after
+            ]
+        by_found _ None never = absurd never
+        by_found path (Some entry) moved = decides entry.1 (captured entry.0.pattern path) (asks question) moved
+
+        by_asked : (asked : Result Path Reply)
+          → elim (moves_asked (table listing) request asked) [
+              None ↦ ⊥
+            | Some moves ↦ moves before request turns (asks question) after
+            ]
+          → elim asked [
+              Err reply ↦ (asks question ≡ replies reply) × (after ≡ before)
+            | Ok path ↦ elim (find_route (by_route listing) request.head.method path) [
+                None ↦ (asks question ≡ replies (no_route_reply listing request path)) × (after ≡ before)
+              | Some found ↦ May_do authenticated permits challenge denial found.1 (captured found.0.pattern path) before request turns (asks question) after
+              ]
+            ]
+        by_asked (Err _) never = absurd never
+        by_asked (Ok path) moved =
+          by_found path (find_route (by_route listing) request.head.method path) (rw (route-listed listing request.head.method path) at moved)
+
+    replied-by-route : (listing : Listing) (reply : Reply) → routes_request (replying (table listing) turns) before request reply after
+      → Under_policy authenticated permits challenge denial listing before request turns (replies reply) after
+    replied-by-route listing reply (gives, keeps) =
+        by_target (same request.head.method connect_method) (is_asterisk request.head.target)
+          (same request.head.method options && names_server request.head.target) (path_of request.head.target) gives keeps
+      where
+        by_found : (path : Path) (found : Option (Route × Listed Principal Operation (Moves Journal Question Told)))
+          → elim (changed replies_as found) [
+              Some entry ↦ routed (entry.1 (captured entry.0.pattern path) request) reply
+            | None ↦ reply ≡ unrouted (between_journals (replying (table listing) turns) before after) request path
+            ]
+          → (elim (changed replies_as found) [ None ↦ false | Some _ ↦ true ] ≡ false → after ≡ before)
+          → elim found [
+              None ↦ (◌≡◌ {A = Move Question} (replies reply) (replies (no_route_reply listing request path))) × (after ≡ before)
+            | Some entry ↦ May_do authenticated permits challenge denial entry.1 (captured entry.0.pattern path) before request turns (replies reply) after
+            ]
+        by_found path None gives keeps =
+          (ap replies (gives ∙ ap (λ methods. missed request.head.method (with_head methods)) (methods-replying listing path)), keeps refl)
+        by_found path (Some entry) gives _ = decides entry.1 (captured entry.0.pattern path) (replies reply) gives.0
+
+        by_target : (connects asks_all asks_server : Bool) (target : Option Path)
+          → cond connects (reply ≡ bad_request)
+              (cond asks_all (reply ≡ cond (same request.head.method options) no_content bad_request)
+                (cond asks_server (reply ≡ no_content)
+                  (elim target [ None ↦ reply ≡ bad_request | Some path ↦ dispatch_path (between_journals (replying (table listing) turns) before after) request path reply ])))
+          → ((not connects && not asks_all && not asks_server
+                && elim target [ None ↦ false | Some path ↦ has_route (between_journals (replying (table listing) turns) before after) request.head.method path ]) ≡ false → after ≡ before)
+          → elim (cond connects (Err bad_request)
+                (cond asks_all (Err (cond (same request.head.method options) no_content bad_request))
+                  (cond asks_server (Err no_content) (elim target [ None ↦ Err bad_request | Some path ↦ Ok path ])))) [
+              Err given ↦ (◌≡◌ {A = Move Question} (replies reply) (replies given)) × (after ≡ before)
+            | Ok path ↦ elim (find_route (by_route listing) request.head.method path) [
+                None ↦ (◌≡◌ {A = Move Question} (replies reply) (replies (no_route_reply listing request path))) × (after ≡ before)
+              | Some found ↦ May_do authenticated permits challenge denial found.1 (captured found.0.pattern path) before request turns (replies reply) after
+              ]
+            ]
+        by_target true _ _ _ is keeps = (ap replies is, keeps refl)
+        by_target false true _ _ is keeps = (ap replies is, keeps refl)
+        by_target false false true _ is keeps = (ap replies is, keeps refl)
+        by_target false false false None is keeps = (ap replies is, keeps refl)
+        by_target false false false (Some path) gives keeps =
+          let is = route-replying listing request.head.method path in
+          by_found path (find_route (by_route listing) request.head.method path) (rw is at gives) (rw is at keeps)
+
+    -- @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+    pub one-policy : (listing : Listing) (move : Move Question) → routes_moves (table listing) before request turns move after
+      → Under_policy authenticated permits challenge denial listing before request turns move after
+    one-policy listing (asks question) moved = asked-by-route listing question moved
+    one-policy listing (replies reply) moved = replied-by-route listing reply moved
+
+  -- @req REQ-WEB-008, REQ-WEB-011
+  -- Whoever isn't permitted has no way to ask a question through a secured route, nor to change the journal.
+  pub asks-only-if-permitted : (entry : SecuredEntry Principal Operation (Moves Journal Question Told)) (captures : List Bytes) (before : Journal) (request : Request)
+    (turns : List (Question × Told)) (question : Question) (after : Journal)
+    → May_do authenticated permits challenge denial (secured entry) captures before request turns (asks question) after
+    → (who : Principal) × (authenticated request.head ≡ Some who) × (permits who entry.operation (read_of entry captures) request ≡ true)
+  asks-only-if-permitted _ _ _ _ _ _ _ (inl (who, known, permitted, _)) = (who, known, permitted)
+  asks-only-if-permitted _ _ _ _ _ _ _ (inr (inl (_, (_, never, _)))) = absurd (cc never)
+  asks-only-if-permitted _ _ _ _ _ _ _ (inr (inr (_, _, _, (_, never, _)))) = absurd (cc never)
+
+  pub changes-only-if-permitted : (entry : SecuredEntry Principal Operation (Moves Journal Question Told)) (captures : List Bytes) (before : Journal) (request : Request)
+    (turns : List (Question × Told)) (move : Move Question) (after : Journal) → (after ≡ before → ⊥)
+    → May_do authenticated permits challenge denial (secured entry) captures before request turns move after
+    → (who : Principal) × (authenticated request.head ≡ Some who) × (permits who entry.operation (read_of entry captures) request ≡ true)
+  changes-only-if-permitted _ _ _ _ _ _ _ _ (inl (who, known, permitted, _)) = (who, known, permitted)
+  changes-only-if-permitted _ _ _ _ _ _ _ differs (inr (inl (_, (_, _, same)))) = absurd (differs same)
+  changes-only-if-permitted _ _ _ _ _ _ _ differs (inr (inr (_, _, _, (_, _, same)))) = absurd (differs same)
+
+  -- @req REQ-WEB-011
+  -- A request that no route matches, by its path or its method, gets nothing of what a route could have shown.
+  pub shows-nothing-without-a-route : (listing : Listing) (before : Journal) (request : Request) (turns : List (Question × Told)) (reply : Reply) (after : Journal) (path : Path)
+    → asked_path request ≡ Ok path → find_route (by_route listing) request.head.method path ≡ None
+    → Under_policy authenticated permits challenge denial listing before request turns (replies reply) after → reply.body ≡ []
+  shows-nothing-without-a-route listing before request turns reply after path asked unmatched allowed =
+      ap body_of (rw (asked, unmatched) at allowed).0 ∙ by_methods (with_head (methods_for (by_route listing) path))
+    where
+      body_of : Move Question → Bytes
+      body_of (asks _) = []
+      body_of (replies given) = given.body
+
+      by_options : (methods : List Bytes) (is_options : Bool)
+        → (cond is_options (options_reply (with_options methods)) (method_not_allowed (with_options methods))).body ≡ []
+      by_options _ true = refl
+      by_options _ false = refl
+
+      by_methods : (methods : List Bytes) → (missed request.head.method methods).body ≡ []
+      by_methods [] = refl
+      by_methods (first ∷ more) = by_options (first ∷ more) (same request.head.method options)
