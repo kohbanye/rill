@@ -166,6 +166,9 @@ class PolicyTest(unittest.TestCase):
                 "pub trait A {\n    fn a() spec { x };\n}\n\nfn b() {}",
                 "pub fn a(spec: u8) ensures { x } {}", "pub fn a(b: A) -> C where A: B always* c { y } {}", "\"pub fn a() {}\"", "pub fn a()\n    requires {\n        x\n        --\n    }\n    ensures { y } {}",
                 "pub async fn a() canceled { x } ensures { y } {}", "pub trait A {\n    fn a() ensures { x } {\n        fn b() {}\n    }\n}", "/* pub fn a() {} */", "/* /* */ pub fn a() {} */", "/* /* /* */ */ pub fn a() {} */", "pub fn a() ensures { {- { {- { -} -} x } {}",
+                "macro_rules! A {\n    ($seen:vis) => {\n        $seen fn a() ensures { x } {}\n    };\n}", "macro_rules! A {\n    ($seen:vis $name:ident) => {\n        $seen struct $name; fn a() {}\n    };\n}",
+                "macro_rules! A {\n    ($seen:vis) => {\n        $seen struct B;\n    };\n    ($seen:item) => {\n        $seen fn a() {}\n    };\n}",
+                "macro_rules! A {\n    ($item:item) => {\n        $item fn a() {}\n    };\n}", "macro_rules! A {\n    ($seen:vis $seen_by:item) => {\n        $seen_by fn a() {}\n    };\n}",
             ],
             failing=[
                 "pub fn a() {}", "pub fn a() // ensures\n{\n}", "pub fn a() {\n    ensures { x }\n}", "pub fn a() requires { ensures } {}",
@@ -176,6 +179,12 @@ class PolicyTest(unittest.TestCase):
                 'const A: &[u8] = br#"{"b\\"}"#;\npub fn a() {}\nconst B: &str = "";', "#[c] pub trait A {\n    fn a();\n}", "pub trait A {} pub trait B { fn a(); }", '#[doc = "https://a"] pub fn a() {}',
                 "impl A for B {} // c\npub trait A {\n    fn a();\n}", "impl A for B { const C: char = '}'; }\npub trait A {\n    fn a();\n}", "impl A { pub fn a() {} }", "pub trait A {\n    fn a();\n    fn b() ensures { x };\n}",
                 "pub trait A: B {\n    ghost b: { x };\n    fn a() {\n    }\n}", "macro_rules! A {\n    () => {\n        pub fn a() {}\n    };\n}",
+                "macro_rules! A {\n    ($seen:vis) => {\n        $seen fn a() {}\n    };\n}", "macro_rules! A {\n    ($seen:vis $name:ident) => {\n        impl $name { $seen const unsafe fn a() {} }\n    };\n}",
+                "macro_rules! A {\n    ($seen:vis $($name:ident)*) => { $($seen trait $name { fn a(); })* };\n}", "macro_rules! A {\n    derive() ($(#[$mark:meta])* $seen:vis) => { $(#[$mark])* $seen trait A { fn a(); } };\n}",
+                "macro_rules! A {\n    ($ seen : vis) => ( $ seen fn a() {} );\n}",
+                "macro_rules /* A */ ! A { ($seen:vis) => [ $seen trait A { fn a(); } ]; }",
+                "macro_rules! A { ($seen:item) => { macro_rules! B { ($seen:vis) => { $seen fn a() {} }; } }; }",
+                "macro_rules! A {\n    ($seen:vis) => {\n        $seen trait A { fn a(); }\n    };\n}",
             ],
         )
 
