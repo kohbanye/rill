@@ -1,7 +1,8 @@
 //! Content for the refusals that have none.
 
 use core::marker::Model;
-use rill_http::{is_named, push_decimal, Consult, Field, Reply, Request, Respond, ResponseHead, Step};
+use rill_http::{MayOpen, is_named, push_decimal, Consult, Field, Reply, Request, Respond, ResponseHead, Step};
+use crate::middleware::Opened;
 
 use crate::logging::append;
 use crate::router::owned;
@@ -138,30 +139,35 @@ impl<J, E: Explains, S: Respond<J> + Drop> Respond<J> for Explained<E, S> {
     }
 }
 
-/// The same around a handler that asks: its questions stay as they are.
+/// The same around a handler that asks: its questions stay as they are. So does a refusal that it opens, also if no content follows, as its head goes out before its content does.
+/// So give a refusal without content as a whole reply, which then gets its content here.
 /// @req REQ-WEB-028
-impl<J, Question, Told, E: Explains, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Explained<E, S> {
-    type Waiting = S::Waiting;
+impl<J, Question: MayOpen, Told, E: Explains, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Explained<E, S> {
+    type Waiting = Opened<S::Waiting>;
 
-    ghost moves = { λ service. specs.explaining_moves E-Explains.content_of (S-Consult.moves service.1) };
-    ghost waits = { λ service. S-Consult.waits service.1 };
+    ghost moves = { λ service. specs.explaining_moves_by Question-MayOpen.opening E-Explains.content_of (S-Consult.moves service.1) };
+    ghost waits = { λ service. specs.opened_waits Question-MayOpen.opening (S-Consult.waits service.1) };
 
-    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, S::Waiting> {
-        explained_step(&self.0, self.1.begin(journal, request))
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, Opened<S::Waiting>> {
+        explained_step(&self.0, false, self.1.begin(journal, request))
     }
 
-    fn resume(&self, journal: &mut J, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
-        explained_step(&self.0, self.1.resume(journal, waiting, told))
+    fn resume(&self, journal: &mut J, waiting: Opened<S::Waiting>, told: Told) -> Step<Question, Opened<S::Waiting>> {
+        let Opened { is_opened, inner } = waiting;
+        explained_step(&self.0, is_opened, self.1.resume(journal, inner, told))
     }
 }
 
-fn explained_step<Question, Waiting, E: Explains>(explains: &E, step: Step<Question, Waiting>) -> Step<Question, Waiting>
-    ensures { result ≡ specs.explained_step E-Explains.content_of step }
-    ensures sendable { specs.sends_what_exists E-Explains.content_of step }
+fn explained_step<Question: MayOpen, Waiting: Drop, E: Explains>(explains: &E, is_opened: bool, step: Step<Question, Waiting>) -> Step<Question, Opened<Waiting>>
+    ensures { result ≡ specs.explained_step_by Question-MayOpen.opening E-Explains.content_of is_opened step }
+    ensures sendable { is_opened ≡ false → specs.sends_what_exists E-Explains.content_of step }
 {
     match step {
-        Step::Asks(question, waiting) => Step::Asks(question, waiting),
-        Step::Replies(reply) => Step::Replies(explained(explains, reply)),
+        Step::Asks(question, inner) => {
+            let is_opened = is_opened || question.opening().is_some();
+            Step::Asks(question, Opened { is_opened, inner })
+        }
+        Step::Replies(reply) => Step::Replies(if is_opened { reply } else { explained(explains, reply) }),
     }
 }
 
@@ -172,7 +178,7 @@ fn explained<E: Explains>(explains: &E, reply: Reply) -> Reply
     if !is_unexplained(&reply) {
         return reply;
     }
-    match explains.content(reply.head.status) {
+    match explains.content(reply.head.status.as_u16()) {
         None => reply,
         Some(content) => filled(content, reply),
     }
@@ -181,7 +187,7 @@ fn explained<E: Explains>(explains: &E, reply: Reply) -> Reply
 fn is_unexplained(reply: &Reply) -> bool
     ensures { result ≡ specs.is_unexplained reply.now }
 {
-    400 <= reply.head.status && reply.head.status <= 599 && reply.body.is_empty() && !describes_any(reply.head.fields.as_slice())
+    400 <= reply.head.status.as_u16() && reply.head.status.as_u16() <= 599 && reply.body.is_empty() && !describes_any(reply.head.fields.as_slice())
 }
 
 fn describes_any(fields: &[Field]) -> bool

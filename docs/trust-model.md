@@ -6,7 +6,7 @@ What you have to trust to believe a Rill theorem, what Rill assumes, and what it
 
 | | Contents |
 |---|---|
-| **Proved by Rill** | `main`'s contract, of the executable that a verified build makes, through Rattle's verified backend. The contracts of Rill's packages and of the application's other functions are proved of Rattle's intermediate code (MIR), and count once a verified program uses them. `tools/ci/trace.py` lists the v1 proof requirements that no `.rt` or `.antt` file cites, and the gaps that `tools/ci/partial.json` records by hand. There may be gaps that neither shows. |
+| **Proved by Rill** | `main`'s contract, of the executable that a verified build makes, through Rattle's verified backend. The contracts of Rill's packages and of the application's other functions are proved of Rattle's intermediate code (MIR), and count once a verified program uses them. `tools/ci/trace.py` lists the v0.1 proof requirements that no `.rt` or `.antt` file cites, and the gaps that `tools/ci/partial.json` records by hand. There may be gaps that neither shows. |
 | **Reviewed by people** | Rill's and the application's `specs/` and `lemmas/`, `main`'s contract, route declarations, and the list of axioms in each verdict (empty by policy). |
 | **Trusted from Rattle** | AnTT's kernel, elaborator and cache; Rattle's front end; the semantics of MIR and the program logic; the standard library's contracts; the `rattle` executable; Bazel and its rules. See Rattle's [threat model](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md). |
 | **Assumed about the environment** | The premises below. |
@@ -56,7 +56,7 @@ Readiness from epoll is not a premise. Rill stays safe whatever epoll reports, a
 
 | Option | Verification boundary | Status |
 |---|---|---|
-| Terminate at a reverse proxy or sidecar | Theorems hold behind the proxy (E5) | v1 |
+| Terminate at a reverse proxy or sidecar | Theorems hold behind the proxy (E5) | v0.1 |
 | Call rustls or OpenSSL through FFI | Contracts become axioms; verification stops at MIR | Rejected |
 | TLS 1.3 in Rattle | Fully verified | Long-term research |
 

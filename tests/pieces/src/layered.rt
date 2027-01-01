@@ -1,0 +1,78 @@
+//! The layers of an application around a handler that gives its reply in pieces.
+
+use rill_http::{Field, Request, RequestHead, Step, count_named};
+use rill_server::{Ask, Stream, Streaming};
+use rill_web::{Cors, CorsPolicy, End, Explained, Limited, Log, Logged, Logs, Metered, Metrics, Problems, Revalidated, Status, Timed};
+use rill_web::asking::{Route, Router};
+
+use crate::owned;
+use crate::table::{InOrder, body_of};
+
+fn policy() -> CorsPolicy
+    ensures { specs.is_cors_policy result ≡ true }
+{
+    let mut origins = Vec::new();
+    origins.push(owned(b"https://rill.test"));
+    CorsPolicy { origins, methods: owned(b"GET"), headers: owned(b"If-Match"), exposed: Vec::new(), credentials: false, max_age: Vec::new() }
+}
+
+#[derive(Drop)]
+struct Seen {
+    opens: bool,
+    status: u16,
+    origins: usize,
+    body: Option<Vec<u8>>,
+}
+
+#[partial]
+fn seen(name: &[u8], value: &[u8], logs: &mut Logs<Metrics<()>>) -> Seen
+    requires { specs.is_served_head (specs.request_head [ 71, 69, 84 ] [ 47, 112, 105, 101, 99, 101, 115 ] 1 1 [ specs.field name.now value.now ]) ≡ true }
+    panics_only_if { ⊤ }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(name), value: owned(value) });
+    let head = RequestHead::of(owned(b"GET"), owned(b"/pieces"), fields);
+    let request = Request { head, body: Vec::new() };
+    let router = Router::new(Route::get(b"/pieces", Timed::new(InOrder, 5, Status::service_unavailable()), End));
+    let within = Cors::new(policy(), Limited { inner: Revalidated(router), max: 1 });
+    let service = Logged(Metered(Timed::new(Explained(Problems, within), 9, Status::service_unavailable())));
+    let handler = Streaming::<Logs<Metrics<()>>, _>::new(&service);
+    let step = handler.begin(logs, &request);
+    let (opens, status, origins) = match &step {
+        Step::Asks(Ask::Open(head, _), _) => (true, head.status.as_u16(), count_named(head.fields.as_slice(), b"access-control-allow-origin")),
+        Step::Asks(_, _) => (false, 0, 0),
+        Step::Replies(reply) => (false, reply.head.status.as_u16(), count_named(reply.head.fields.as_slice(), b"access-control-allow-origin")),
+    };
+    Seen { opens, status, origins, body: body_of(&handler, logs, step, Vec::new()) }
+}
+
+/// @req REQ-HTTP-010, REQ-NFR-004, REQ-RT-006, REQ-WEB-008, REQ-WEB-013, REQ-WEB-026, REQ-WEB-028
+#[test]
+#[partial]
+fn layers_treat_an_opened_reply_by_its_head()
+    panics_only_if { ⊤ }
+{
+    let mut logs = Logs { log: Log::new(400), journal: Metrics::new(()) };
+    let given = seen(b"Origin", b"https://rill.test", &mut logs);
+    assert!(given.opens && given.status == 200 && given.origins == 1);
+    assert!(given.body.unwrap() == b"one two");
+    assert!(logs.journal.tally.successes == 1);
+    assert!(logs.log.take().as_slice() == b"{\"method\":\"GET\",\"path\":\"/pieces\",\"status\":200,\"content_length\":7}\n");
+}
+
+/// @req REQ-HTTP-010, REQ-NFR-004, REQ-WEB-008, REQ-WEB-026, REQ-WEB-028
+#[test]
+#[partial]
+fn a_condition_that_fails_replaces_what_would_be_opened()
+    panics_only_if { ⊤ }
+{
+    let mut logs = Logs { log: Log::new(400), journal: Metrics::new(()) };
+    let refused = seen(b"If-Match", b"\"v1\"", &mut logs);
+    assert!(!refused.opens && refused.status == 412);
+    assert!(logs.journal.tally.client_errors == 1 && logs.journal.tally.successes == 0);
+    let unmodified = seen(b"If-None-Match", b"\"v2\"", &mut logs);
+    assert!(!unmodified.opens && unmodified.status == 304);
+    assert!(logs.journal.tally.redirections == 1 && logs.journal.tally.successes == 0);
+    let other = seen(b"If-None-Match", b"\"v1\"", &mut logs);
+    assert!(other.opens && other.status == 200);
+}

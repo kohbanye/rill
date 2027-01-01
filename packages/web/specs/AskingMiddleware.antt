@@ -1,9 +1,14 @@
 -- @req REQ-WEB-013, REQ-WEB-026, REQ-WEB-028, REQ-NFR-004
 -- Middleware around a handler that may ask questions before it replies. Each does to the replies what `Middleware` and `Metering` say
 -- of one that wraps a service without questions. The questions are the inner handler's, and pass unchanged.
-from RattleGenerated.Prelude use Bool, None, Option, Some, [], cond, false, leb, length, true, ℕ, ⊤, ◌≡◌
+-- The contracts that are named `_by` are those of the layers. `opens` says of a question whether it opens the reply, and then each does to the head of an opened reply what it does to that of a whole one. Around a handler
+-- whose questions never open a reply they say the same as the ones above them: see `lemmas/Layers.antt`.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, leb, length, true, ℕ, ⊤, ◌^◌, ◌<◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌
 from Rattle.rill_http.specs.Connection use Reply, Request, is_framed
-from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks, replies
+from Rattle.rill_http.specs.Dialogue use Asks_after, Awaits, Moves, asks, has_opened, opens_reply, replies, sent_opening
+from Rattle.rill_http.specs.Pieces use Length, Opening, known
+from Rattle.rill_http.specs.Response use ResponseHead, is_response_head
+from Rattle.rill_http.specs.Streaming use move_of
 from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_web.specs.AskingAccess use refuses
@@ -12,6 +17,7 @@ from Rattle.rill_web.specs.Explained use Content, explained, is_sendable
 from Rattle.rill_web.specs.Metering use Metrics, Tally, asks_metrics, counted, metrics_answer
 from Rattle.rill_web.specs.Middleware use CorsPolicy, allowed_origin, decorated, is_preflight, preflight_reply
 from Rattle.rill_web.specs.Replies use status_reply
+from Rattle.rill_web.specs.Timed use Asked_so
 from Rattle.rill_web.specs.Versioned use Asked, asked_in, revalidated
 
 -- A request whose content is longer than `max` gets a 413 before any question, and leaves the journal as it is.
@@ -56,6 +62,79 @@ abbrev pub decorated_step : {Question Waiting : Type 0} → CorsPolicy → (orig
 decorated_step policy origin (Asks question waiting) = Asks question (origin, waiting)
 decorated_step policy origin (Replies reply) = Replies (decorated policy origin reply)
 
+-- ---- `Cors` around a handler that may open its reply
+
+-- The head of an opened reply gets the fields that a whole reply with this head would.
+abbrev pub decorated_head : CorsPolicy → (origin : Option Bytes) → ResponseHead → ResponseHead
+decorated_head policy origin head = (decorated policy origin (record { head = head; body = [] })).head
+
+-- The question as it goes out. `headed` puts a head in place of the one of a question that opens the reply.
+abbrev pub with_cors : {Question : Type 0} → CorsPolicy → (origin : Option Bytes) → (opens : Question → Option Opening)
+  → (headed : ResponseHead → Question → Question) → Question → Question
+with_cors policy origin opens headed question =
+  elim (opens question) [ None ↦ question | Some opening ↦ headed (decorated_head policy origin opening.head) question ]
+
+abbrev pub all_with_cors : {Question Told : Type 0} → CorsPolicy → (origin : Option Bytes) → (opens : Question → Option Opening)
+  → (headed : ResponseHead → Question → Question) → List (Question × Told) → List (Question × Told)
+all_with_cors _ _ _ _ [] = []
+all_with_cors policy origin opens headed ((question, told) ∷ rest) = (with_cors policy origin opens headed question, told) ∷ all_with_cors policy origin opens headed rest
+
+-- The inner handler could come to ask this and wait for the answer, whatever the journal was. A head that it opens the reply with is one that can be sent.
+abbrev pub May_open : {Journal Question Told Waiting : Type 0} → (opens : Question → Option Opening) → Moves Journal Question Told → Awaits Question Told Waiting → Request
+  → List (Question × Told) → Question → Type 0
+May_open {Journal} opens inner waits request before question =
+  ((first last : Journal) × Asks_after inner waits request before question first last) × ((opening : Opening) → opens question ≡ Some opening → is_response_head opening.head ≡ true)
+
+-- `turns` is what went out for the questions that the inner handler asked, each of which it could ask after the ones before it, and this holds of those. Two heads can look the same with the fields of CORS, so
+-- without the handler's own questions a turn could be accounted for by one that it never asks. Where the handler could open the reply with either of two heads that differ only in those fields, both account for it.
+abbrev pub Asked_with_cors : {Question Told : Type 0} → CorsPolicy → (origin : Option Bytes) → (opens : Question → Option Opening)
+  → (headed : ResponseHead → Question → Question) → (may_ask : List (Question × Told) → Question → Type 0) → (turns : List (Question × Told))
+  → (holds : List (Question × Told) → Type 0) → Type 0
+Asked_with_cors {Question} {Told} policy origin opens headed may_ask turns holds =
+  (own : List (Question × Told)) × (all_with_cors policy origin opens headed own ≡ turns) × Asked_so may_ask [] own × holds own
+
+abbrev pub decorates_by : {Journal Question Told Waiting : Type 0} → CorsPolicy → (origin : Option Bytes) → (opens : Question → Option Opening)
+  → (headed : ResponseHead → Question → Question) → Moves Journal Question Told → Awaits Question Told Waiting → Moves Journal Question Told
+decorates_by {Question = Question} policy origin opens headed inner waits before request turns move after =
+  Asked_with_cors policy origin opens headed (May_open opens inner waits request) turns (λ own. elim move as (λ _. Type 0) [
+    asks question ↦ (asked : Question) × (question ≡ with_cors policy origin opens headed asked) × Asks_after inner waits request own asked before after
+      × ((opening : Opening) → opens asked ≡ Some opening → is_response_head opening.head ≡ true)
+  | replies reply ↦ (given : Reply) × inner before request own (replies given) after × (is_framed given ≡ true) × (reply ≡ decorated policy origin given)
+  ])
+
+abbrev pub cors_moves_by : {Journal Question Told Waiting : Type 0} → (opens : Question → Option Opening) → (headed : ResponseHead → Question → Question)
+  → CorsPolicy → Moves Journal Question Told → Awaits Question Told Waiting → Moves Journal Question Told
+cors_moves_by opens headed policy inner waits before request turns move after =
+  elim (allowed_origin policy request) [
+    None ↦ decorates_by policy None opens headed inner waits before request turns move after
+  | Some origin ↦
+      cond (is_preflight request) (refuses (preflight_reply policy origin) turns before move after)
+        (decorates_by policy (Some origin) opens headed inner waits before request turns move after)
+  ]
+
+abbrev pub cors_waits_by : {Journal Question Told Waiting : Type 0} → (opens : Question → Option Opening) → (headed : ResponseHead → Question → Question)
+  → CorsPolicy → Moves Journal Question Told → Awaits Question Told Waiting → Awaits Question Told (Option Bytes × Waiting)
+cors_waits_by {Question = Question} opens headed policy inner waits kept request before question =
+  (allowed_origin policy request ≡ kept.0) × (answers_preflight policy request ≡ false)
+    × Asked_with_cors policy kept.0 opens headed (May_open opens inner waits request) before (λ own.
+      (asked : Question) × (question ≡ with_cors policy kept.0 opens headed asked) × waits kept.1 request own asked × May_open opens inner waits request own asked)
+
+abbrev pub decorated_step_by : {Question Waiting : Type 0} → (opens : Question → Option Opening) → (headed : ResponseHead → Question → Question)
+  → CorsPolicy → (origin : Option Bytes) → Step Question Waiting Reply → Step Question (Option Bytes × Waiting) Reply
+decorated_step_by opens headed policy origin (Asks question waiting) = Asks (with_cors policy origin opens headed question) (origin, waiting)
+decorated_step_by _ _ policy origin (Replies reply) = Replies (decorated policy origin reply)
+
+-- ---- What a layer keeps that does nothing more once the reply is opened
+
+-- Whether the reply is opened with this question at the latest, and what the inner handler keeps.
+abbrev pub opened_waits : {Question Told Waiting : Type 0} → (opens : Question → Option Opening) → Awaits Question Told Waiting → Awaits Question Told (Bool × Waiting)
+opened_waits opens waits kept request before question =
+  (kept.0 ≡ (has_opened opens before || opens_reply opens question)) × waits kept.1 request before question
+
+abbrev pub opened_step : {Question Waiting : Type 0} → (opens : Question → Option Opening) → (is_opened : Bool) → Step Question Waiting Reply → Step Question (Bool × Waiting) Reply
+opened_step opens is_opened (Asks question waiting) = Asks question (is_opened || opens_reply opens question, waiting)
+opened_step _ _ (Replies reply) = Replies reply
+
 -- As `metered`: a request for `/metrics` is answered before any question. Only the reply of any other request is counted.
 abbrev pub metered_moves : {Journal Question Told : Type 0} → Moves Journal Question Told → Moves (Metrics Journal) Question Told
 metered_moves inner before request turns move after =
@@ -74,6 +153,20 @@ counted_step (Replies reply) before = counted reply.head.status before
 abbrev pub metered_waits : {Question Told Waiting : Type 0} → Awaits Question Told Waiting → Awaits Question Told Waiting
 metered_waits waits waiting request before question = (asks_metrics request ≡ false) × waits waiting request before question
 
+abbrev pub counted_head : Option Opening → Tally → Tally
+counted_head None before = before
+counted_head (Some opening) before = counted opening.head.status before
+
+-- A reply is counted once, when the handler inside gives its head. So one that is opened and broken off later counts by the status that it was opened with.
+abbrev pub metered_moves_by : {Journal Question Told : Type 0} → (opens : Question → Option Opening) → Moves Journal Question Told → Moves (Metrics Journal) Question Told
+metered_moves_by opens inner before request turns move after =
+  cond (asks_metrics request) (refuses (metrics_answer request.head.method before.tally) turns before move after)
+    (inner before.journal request turns move after.journal
+      × (after.tally ≡ counted_head (sent_opening opens (has_opened opens turns) move) before.tally))
+
+abbrev pub metered_waits_by : {Question Told Waiting : Type 0} → (opens : Question → Option Opening) → Awaits Question Told Waiting → Awaits Question Told (Bool × Waiting)
+metered_waits_by opens waits kept request before question = (asks_metrics request ≡ false) × opened_waits opens waits kept request before question
+
 -- As `revalidating`: the inner handler's question as it is, or its reply compared with the request.
 abbrev pub revalidating_moves : {Journal Question Told : Type 0} → Moves Journal Question Told → Moves Journal Question Told
 revalidating_moves inner before request turns (asks question) after = inner before request turns (asks question) after
@@ -88,6 +181,41 @@ revalidating_waits waits kept request before question = (kept.0 ≡ asked_in req
 abbrev pub revalidated_step : {Question Waiting : Type 0} → Asked → Step Question Waiting Reply → Step Question (Asked × Waiting) Reply
 revalidated_step asked (Asks question waiting) = Asks question (asked, waiting)
 revalidated_step asked (Replies reply) = Replies (revalidated asked reply)
+
+-- What goes out in place of an opened reply with this head, if a whole one with it wouldn't: a 304, a 412 or a 400. Only a 200 is compared, and none of these is one.
+abbrev pub replaces : Asked → ResponseHead → Option Reply
+replaces asked head =
+  let instead : Reply = revalidated asked (record { head = head; body = [] }) in cond (eqb instead.head.status head.status) None (Some instead)
+
+-- A program holds the length in 64 bits.
+abbrev pub length_exists : Length → Type 0
+length_exists length = (size : ℕ) → length ≡ known size → size < 2 ^ 64
+
+-- If something else goes out in place of what the handler opens, the handler isn't asked again, and the journal stays as it left it. That it is dropped is what `revalidated_step` in `versioned.rt` promises: this contract has no place for it.
+abbrev pub revalidating_moves_by : {Journal Question Told Waiting : Type 0} → (opens : Question → Option Opening) → Moves Journal Question Told → Awaits Question Told Waiting → Moves Journal Question Told
+revalidating_moves_by opens inner waits before request turns (asks question) after =
+  inner before request turns (asks question) after
+    × ((opening : Opening) → sent_opening opens (has_opened opens turns) (asks question) ≡ Some opening → replaces (asked_in request.head) opening.head ≡ None)
+revalidating_moves_by {Question = Question} opens inner waits before request turns (replies reply) after =
+  ((given : Reply) × inner before request turns (replies given) after × (is_framed given ≡ true)
+      × cond (has_opened opens turns) (reply ≡ given) (bytes_exist given.body × (reply ≡ revalidated (asked_in request.head) given)))
+    ⊎ ((question : Question) × (opening : Opening) × Asks_after inner waits request turns question before after × (is_response_head opening.head ≡ true) × length_exists opening.length
+      × (sent_opening opens (has_opened opens turns) (asks question) ≡ Some opening) × (replaces (asked_in request.head) opening.head ≡ Some reply))
+
+-- Nothing is compared any more once the reply is opened, so nothing is kept of what the request asks.
+abbrev pub revalidating_waits_by : {Question Told Waiting : Type 0} → (opens : Question → Option Opening) → Awaits Question Told Waiting → Awaits Question Told (Option Asked × Waiting)
+revalidating_waits_by opens waits kept request before question =
+  (kept.0 ≡ cond (has_opened opens before || opens_reply opens question) None (Some (asked_in request.head))) × waits kept.1 request before question
+
+abbrev pub revalidated_step_by : {Question Waiting : Type 0} → (opens : Question → Option Opening) → Option Asked → Step Question Waiting Reply → Step Question (Option Asked × Waiting) Reply
+revalidated_step_by _ None (Asks question waiting) = Asks question (None, waiting)
+revalidated_step_by _ None (Replies reply) = Replies reply
+revalidated_step_by opens (Some asked) (Asks question waiting) =
+  elim (opens question) [
+    None ↦ Asks question (Some asked, waiting)
+  | Some opening ↦ elim (replaces asked opening.head) [ None ↦ Asks question (None, waiting) | Some instead ↦ Replies instead ]
+  ]
+revalidated_step_by _ (Some asked) (Replies reply) = Replies (revalidated asked reply)
 
 -- As `explaining`: the inner handler's question as it is, or its reply with content if it is a refusal that has none.
 abbrev pub explaining_moves : {Journal Question Told : Type 0} → (ℕ → Option Content) → Moves Journal Question Told
@@ -105,3 +233,25 @@ explained_step content_of (Replies reply) = Replies (explained content_of reply)
 abbrev pub sends_what_exists : {Question Waiting : Type 0} → (ℕ → Option Content) → Step Question Waiting Reply → Type 0
 sends_what_exists _ (Asks _ _) = ⊤
 sends_what_exists content_of (Replies reply) = is_sendable content_of reply
+
+-- The last piece of an opened refusal is not taken for a refusal without content.
+abbrev pub explaining_moves_by : {Journal Question Told : Type 0} → (opens : Question → Option Opening) → (ℕ → Option Content) → Moves Journal Question Told
+  → Moves Journal Question Told
+explaining_moves_by opens content_of inner before request turns (asks question) after = inner before request turns (asks question) after
+explaining_moves_by opens content_of inner before request turns (replies reply) after =
+  (given : Reply) × inner before request turns (replies given) after × (is_framed given ≡ true)
+    × cond (has_opened opens turns) (reply ≡ given) (is_sendable content_of given × (reply ≡ explained content_of given))
+
+abbrev pub explained_step_by : {Question Waiting : Type 0} → (opens : Question → Option Opening) → (ℕ → Option Content) → (is_opened : Bool) → Step Question Waiting Reply
+  → Step Question (Bool × Waiting) Reply
+explained_step_by opens _ is_opened (Asks question waiting) = Asks question (is_opened || opens_reply opens question, waiting)
+explained_step_by _ content_of is_opened (Replies reply) = Replies (cond is_opened reply (explained content_of reply))
+
+-- The head that a step opens the reply with is one that can be sent, since a program holds it.
+abbrev pub opens_what_exists : {Question Waiting : Type 0} → (opens : Question → Option Opening) → Step Question Waiting Reply → Type 0
+opens_what_exists opens (Asks question _) = (opening : Opening) → opens question ≡ Some opening → is_response_head opening.head ≡ true
+opens_what_exists _ (Replies _) = ⊤
+
+abbrev pub opens_with_a_length : {Question Waiting : Type 0} → (opens : Question → Option Opening) → Step Question Waiting Reply → Type 0
+opens_with_a_length opens (Asks question _) = (opening : Opening) → opens question ≡ Some opening → length_exists opening.length
+opens_with_a_length _ (Replies _) = ⊤

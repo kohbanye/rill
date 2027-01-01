@@ -1,0 +1,277 @@
+-- @req REQ-HTTP-010, REQ-RT-006, REQ-WEB-008, REQ-WEB-013, REQ-WEB-026, REQ-WEB-028, REQ-NFR-004
+-- A layer keeps to the order of a reply if the handler in it does.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, not, true, ℕ, ◌&&◌, ◌||◌, ◌++◌, ◌∷◌, ◌^◌, ◌<◌, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request, are_bytes, is_framed
+from Rattle.rill_http.specs.Dialogue use Asks_after, Awaits, Move, Moves, asks, has_opened, limit_in, opens_reply, replies, sooner
+from Rattle.rill_http.specs.Embedding use ask_within, limit_of_ask
+from Rattle.rill_http.specs.Lemmas.Ordering use order_goes_on, starts_in_order
+from Rattle.rill_http.specs.Pieces use Length, Opening, fits_whole, is_opening, is_short
+from Rattle.rill_http.specs.Response use joined
+from Rattle.rill_http.specs.Response use ResponseHead, is_bodiless, is_response_head
+from Rattle.rill_http.specs.Streaming use Ask, Feedback, Fits_ask, Fits_next, In_order, Is_sendable, IsWhole, Keeps_order, Story, fits_opening, from_database, has_overslept, has_slept, headed_ask, is_begun_in, is_fresh_opening, of_database, opened_by, opening_in, pieces_in, room, to_break, to_give, to_open, to_sleep
+from Rattle.rill_http.specs.Waiting use is_sleep, most_seconds, most_milliseconds
+from Rattle.rill_spec.specs.Bytes use Bytes, all, between
+from Rattle.rill_web.specs.Asking use Opens_well
+from Rattle.rill_web.specs.AskingAccess use refuses
+from Rattle.rill_web.specs.AskingMiddleware use Asked_with_cors, May_open, all_with_cors, cors_moves_by, decorated_head, decorates_by, explaining_moves_by, limited_moves, metered_moves_by, revalidating_moves_by, with_cors
+from Rattle.rill_web.specs.Explained use Content
+from Rattle.rill_web.specs.Logging use Logs, logged_moves_by
+from Rattle.rill_web.specs.Metering use Metrics, asks_metrics
+from Rattle.rill_web.specs.Middleware use CorsPolicy, allowed_origin, decorated, is_preflight
+from Rattle.rill_web.specs.Replies use status_reply
+from Rattle.rill_web.specs.Timed use Asked_so, May_ask_by, sent_question, sent_within_by, timed_moves_by, was_up_by
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+pub both : (first second : Bool) → first && second ≡ true → (first ≡ true) × (second ≡ true)
+both true _ is = (refl, is)
+both false _ never = absurd (cc never)
+
+pub asks_no_reply : {Question : Type 0} {ask : Ask Question} {reply : Reply} → asks ask ≡ replies reply → ⊥
+asks_no_reply never = cc never
+
+all_second : (holds : ℕ → Bool) (first second : Bytes) → all holds (first ++ second) ≡ true → all holds second ≡ true
+all_second _ [] _ is = is
+all_second holds (byte ∷ more) second is = all_second holds more second (both (holds byte) (all holds (more ++ second)) is).1
+
+last_piece : (pieces : List Bytes) (piece : Bytes) → are_bytes (pieces ++ [ piece ]) ≡ true → all (between 0 255) piece ≡ true
+last_piece [] piece is = subst (λ bytes. all (between 0 255) bytes ≡ true) (append-nil piece) is
+last_piece (first ∷ rest) piece is = last_piece rest piece (all_second (between 0 255) first (joined (rest ++ [ piece ])) is)
+
+mod _ {Question Told : Type 0} where
+  same_begun : (before : Story Question Told) → has_opened opened_by before ≡ is_begun_in before
+  same_begun [] = refl
+  same_begun ((of_database _, _) ∷ rest) = same_begun rest
+  same_begun ((to_open _, _) ∷ _) = refl
+  same_begun ((to_give _, _) ∷ rest) = same_begun rest
+  same_begun ((to_break, _) ∷ rest) = same_begun rest
+  same_begun ((to_sleep _ _, _) ∷ rest) = same_begun rest
+
+  not_opened : (before : Story Question Told) → has_opened opened_by before ≡ false → opening_in before ≡ None
+  not_opened before none = by (opening_in before) refl
+    where
+      by : (found : Option Opening) → opening_in before ≡ found → opening_in before ≡ None
+      by None is = is
+      by (Some _) is =
+        let begun : is_begun_in before ≡ true = rw is refl in
+        absurd (cc (sym none ∙ same_begun before ∙ begun))
+
+  pub whole_fits : (before : Story Question Told) (reply : Reply) → has_opened opened_by before ≡ false → IsWhole reply → Fits_next before (replies reply)
+  whole_fits before reply none whole = rw (not_opened before none) whole
+
+  refused_fits : (before : Story Question Told) (move : Move (Ask Question)) (reply : Reply) → before ≡ [] → move ≡ replies reply → Is_sendable move → Fits_next before move
+  refused_fits before move reply empty is sendable =
+    subst (λ (it : Story Question Told × Move (Ask Question)). Fits_next it.0 it.1) (λ i. (sym empty i, sym is i)) (subst Is_sendable is sendable)
+
+  pub given_bytes : (before : Story Question Told) (piece : Bytes) → Fits_next before (asks (to_give piece)) → all (between 0 255) piece ≡ true
+  given_bytes before piece = by (opening_in before)
+    where
+      by : (found : Option Opening) → fits_opening found (pieces_in before ++ [ piece ]) ≡ true → all (between 0 255) piece ≡ true
+      by None never = absurd (cc never)
+      by (Some opening) fits = last_piece (pieces_in before) piece (both (is_short opening.length (pieces_in before ++ [ piece ])) (are_bytes (pieces_in before ++ [ piece ])) fits).1
+
+  -- ---- Layers that let the questions pass
+
+  mod _ {Outside Inside : Type 0} (outer : Moves Outside (Ask Question) (Feedback Told)) (inner : Moves Inside (Ask Question) (Feedback Told)) (request : Request) where
+    inside : ((first last : Outside) (before : Story Question Told) (ask : Ask Question) → outer first request before (asks ask) last → (one other : Inside) × inner one request before (asks ask) other)
+      → (before : Story Question Told) → In_order outer request before → In_order inner request before
+    inside goes before in_order earlier later ask told is =
+      let ((first, last, moved), fits, answers) = in_order earlier later ask told is in (goes first last earlier ask moved, fits, answers)
+
+  pub limited_keeps_order : {Journal : Type 0} (max : ℕ) (inner : Moves Journal (Ask Question) (Feedback Told)) → Keeps_order inner → Keeps_order (limited_moves max inner)
+  limited_keeps_order {Journal} max inner kept first request before move last moved in_order sendable = by (leb (length request.body) max) refl
+    where
+      goes : (small : Bool) → leb (length request.body) max ≡ small → (first last : Journal) (before : Story Question Told) (ask : Ask Question) → limited_moves max inner first request before (asks ask) last
+        → (one other : Journal) × inner one request before (asks ask) other
+      goes true is first last _ _ moved = (first, last, rw is at moved)
+      goes false is _ _ _ _ moved = let (_, never, _) = rw is at moved in absurd (asks_no_reply never)
+
+      by : (small : Bool) → leb (length request.body) max ≡ small → Fits_next before move
+      by true is = kept first request before move last (rw is at moved) (inside (limited_moves max inner) inner request (goes true is) before in_order) sendable
+      by false is = let (empty, replied, _) = rw is at moved in refused_fits before move (status_reply 413) empty replied sendable
+
+  pub metered_keeps_order : {Journal : Type 0} (inner : Moves Journal (Ask Question) (Feedback Told)) → Keeps_order inner → Keeps_order (metered_moves_by opened_by inner)
+  metered_keeps_order {Journal} inner kept first request before move last moved in_order sendable = by (asks_metrics request) refl
+    where
+      goes : asks_metrics request ≡ false → (first last : Metrics Journal) (before : Story Question Told) (ask : Ask Question) → metered_moves_by opened_by inner first request before (asks ask) last
+        → (one other : Journal) × inner one request before (asks ask) other
+      goes is first last _ _ moved = (first.journal, last.journal, (rw is at moved).0)
+
+      by : (asks_it : Bool) → asks_metrics request ≡ asks_it → Fits_next before move
+      by true is = let (empty, replied, _) = rw is at moved in refused_fits before move _ empty replied sendable
+      by false is = kept first.journal request before move last.journal (rw is at moved).0 (inside (metered_moves_by opened_by inner) inner request (goes is) before in_order) sendable
+
+  pub logged_keeps_order : {Journal : Type 0} (inner : Moves Journal (Ask Question) (Feedback Told)) → Keeps_order inner → Keeps_order (logged_moves_by opened_by inner)
+  logged_keeps_order inner kept first request before move last moved in_order sendable =
+    kept first.journal request before move last.journal moved.0
+      (inside (logged_moves_by opened_by inner) inner request (λ first last _ _ moved. (first.journal, last.journal, moved.0)) before in_order) sendable
+
+  pub explaining_keeps_order : {Journal : Type 0} (content_of : ℕ → Option Content) (inner : Moves Journal (Ask Question) (Feedback Told)) → Keeps_order inner → Keeps_order (explaining_moves_by opened_by content_of inner)
+  explaining_keeps_order content_of inner kept first request before (asks ask) last moved in_order sendable =
+    kept first request before (asks ask) last moved (inside (explaining_moves_by opened_by content_of inner) inner request (λ first last _ _ moved. (first, last, moved)) before in_order) sendable
+  explaining_keeps_order content_of inner kept first request before (replies reply) last (given, moved, _, so) in_order sendable = by (has_opened opened_by before) refl
+    where
+      by : (opened : Bool) → has_opened opened_by before ≡ opened → Fits_next before (replies reply)
+      by false none = whole_fits before reply none sendable
+      by true some =
+        let same : reply ≡ given = rw some at so in
+        kept first request before (replies reply) last (subst (λ given. inner first request before (replies given) last) (sym same) moved)
+          (inside (explaining_moves_by opened_by content_of inner) inner request (λ first last _ _ moved. (first, last, moved)) before in_order) sendable
+
+  pub revalidating_keeps_order : {Journal Waiting : Type 0} (inner : Moves Journal (Ask Question) (Feedback Told)) (waits : Awaits (Ask Question) (Feedback Told) Waiting) → Keeps_order inner → Keeps_order (revalidating_moves_by opened_by inner waits)
+  revalidating_keeps_order inner waits kept first request before (asks ask) last (moved, _) in_order sendable =
+    kept first request before (asks ask) last moved (inside (revalidating_moves_by opened_by inner waits) inner request (λ first last _ _ moved. (first, last, moved.0)) before in_order) sendable
+  revalidating_keeps_order inner waits kept first request before (replies reply) last (inr (_, _, _, _, _, opens, _)) in_order sendable = by (has_opened opened_by before) refl
+    where
+      by : (opened : Bool) → has_opened opened_by before ≡ opened → Fits_next before (replies reply)
+      by false none = whole_fits before reply none sendable
+      by true some = absurd (cc (rw some at opens))
+  revalidating_keeps_order inner waits kept first request before (replies reply) last (inl (given, moved, _, so)) in_order sendable = by (has_opened opened_by before) refl
+    where
+      by : (opened : Bool) → has_opened opened_by before ≡ opened → Fits_next before (replies reply)
+      by false none = whole_fits before reply none sendable
+      by true some =
+        let same : reply ≡ given = rw some at so in
+        kept first request before (replies reply) last (subst (λ given. inner first request before (replies given) last) (sym same) moved)
+          (inside (revalidating_moves_by opened_by inner waits) inner request (λ first last _ _ moved. (first, last, moved.0)) before in_order) sendable
+
+  -- ---- Layers that change the questions
+  -- `out` is what goes out for the handler's own questions, and `send` what goes out for one after these.
+
+  mod _ {Journal : Type 0} (inner : Moves Journal (Ask Question) (Feedback Told)) (kept : Keeps_order inner) (request : Request) (may_ask : Story Question Told → Ask Question → Type 0)
+      (out : Story Question Told → Story Question Told) (send : Story Question Told → Ask Question → Ask Question)
+      (splits : (done : Story Question Told) (ask : Ask Question) (told : Feedback Told) (rest : Story Question Told) → (later : Story Question Told) × (out (done ++ (ask, told) ∷ rest) ≡ out done ++ (send done ask, told) ∷ later))
+      (could : (done : Story Question Told) (ask : Ask Question) → may_ask done ask → (first last : Journal) × inner first request done (asks ask) last)
+      (sound : (done : Story Question Told) (ask : Ask Question) → may_ask done ask → Fits_next (out done) (asks (send done ask)) → Is_sendable (asks ask))
+      (answers : (done : Story Question Told) (ask : Ask Question) (told : Feedback Told) → Fits_ask (send done ask) told → Fits_ask ask told) where
+    pub own_in_order : {Outside : Type 0} (outer : Moves Outside (Ask Question) (Feedback Told)) (done rest : Story Question Told) → In_order inner request done → Asked_so may_ask done rest
+      → In_order outer request (out (done ++ rest)) → In_order inner request (done ++ rest)
+    own_in_order _ done [] in_order _ _ = subst (In_order inner request) (sym (append-nil done)) in_order
+    own_in_order outer done ((ask, told) ∷ rest) in_order (may, so) outside =
+      let (later, split) = splits done ask told rest in
+      let (_, fits, heard) = outside (out done) later (send done ask) told split in
+      let (first, last, moved) = could done ask may in
+      let so_far = order_goes_on inner request done ask told in_order (first, last, moved) (kept first request done (asks ask) last moved in_order (sound done ask may fits)) (answers done ask told heard) in
+      subst (In_order inner request) (append_assoc done [ (ask, told) ] rest)
+        (own_in_order outer (done ++ [ (ask, told) ]) rest so_far so (subst (λ whole. In_order outer request (out whole)) (sym (append_assoc done [ (ask, told) ] rest)) outside))
+
+  -- ---- `Cors`
+
+  mod _ (policy : CorsPolicy) (origin : Option Bytes) where
+    abbrev sent : Ask Question → Ask Question
+    sent = with_cors policy origin opened_by headed_ask
+
+    abbrev all_sent : Story Question Told → Story Question Told
+    all_sent = all_with_cors policy origin opened_by headed_ask
+
+    abbrev shifted : Option Opening → Option Opening
+    shifted None = None
+    shifted (Some opening) = Some (record { head = decorated_head policy origin opening.head; length = opening.length })
+
+    cors_opening : (own : Story Question Told) → opening_in (all_sent own) ≡ shifted (opening_in own)
+    cors_opening [] = refl
+    cors_opening ((of_database _, _) ∷ rest) = cors_opening rest
+    cors_opening ((to_open _, _) ∷ _) = refl
+    cors_opening ((to_give _, _) ∷ rest) = cors_opening rest
+    cors_opening ((to_break, _) ∷ rest) = cors_opening rest
+    cors_opening ((to_sleep _ _, _) ∷ rest) = cors_opening rest
+
+    cors_pieces : (own : Story Question Told) → pieces_in (all_sent own) ≡ pieces_in own
+    cors_pieces [] = refl
+    cors_pieces ((of_database _, _) ∷ rest) = cors_pieces rest
+    cors_pieces ((to_open _, _) ∷ rest) = cors_pieces rest
+    cors_pieces ((to_give piece, _) ∷ rest) = ap (λ more. piece ∷ more) (cors_pieces rest)
+    cors_pieces ((to_break, _) ∷ rest) = cors_pieces rest
+    cors_pieces ((to_sleep _ _, _) ∷ rest) = cors_pieces rest
+
+    cors_splits : (done : Story Question Told) (ask : Ask Question) (told : Feedback Told) (rest : Story Question Told) → (later : Story Question Told) × (all_sent (done ++ (ask, told) ∷ rest) ≡ all_sent done ++ (sent ask, told) ∷ later)
+    cors_splits [] _ _ rest = (all_sent rest, refl)
+    cors_splits ((first, heard) ∷ done) ask told rest = let (later, is) = cors_splits done ask told rest in (later, ap (λ more. (sent first, heard) ∷ more) is)
+
+    cors_answers : (ask : Ask Question) (told : Feedback Told) → Fits_ask (sent ask) told → Fits_ask ask told
+    cors_answers (of_database _) _ fits = fits
+    cors_answers (to_open _) (from_database _) fits = fits
+    cors_answers (to_open _) room fits = fits
+    cors_answers (to_open _) has_slept fits = fits
+    cors_answers (to_open _) (has_overslept _) fits = fits
+    cors_answers (to_give _) _ fits = fits
+    cors_answers to_break _ fits = fits
+    cors_answers (to_sleep _ _) _ fits = fits
+
+    cors_sound : (before : Story Question Told) (ask : Ask Question) → ((opening : Opening) → opened_by ask ≡ Some opening → is_response_head opening.head ≡ true) → Fits_next before (asks (sent ask)) → Is_sendable (asks ask)
+    cors_sound _ (of_database _) _ _ = tt
+    cors_sound _ (to_open opening) valid _ = valid opening refl
+    cors_sound before (to_give piece) _ fits = given_bytes before piece fits
+    cors_sound _ to_break _ _ = tt
+    cors_sound _ (to_sleep _ _) _ fits = fits
+
+    cors_fits : (own : Story Question Told) (ask : Ask Question) → Is_sendable (asks (sent ask)) → Fits_next own (asks ask) → Fits_next (all_sent own) (asks (sent ask))
+    cors_fits _ (of_database _) _ _ = tt
+    cors_fits own (to_open opening) valid fits = rw (cors_opening own) (by (opening_in own) fits)
+      where
+        by : (found : Option Opening) → is_fresh_opening found opening ≡ true → is_fresh_opening (shifted found) (record { head = decorated_head policy origin opening.head; length = opening.length }) ≡ true
+        by (Some _) never = absurd (cc never)
+        by None fresh =
+          let (opens, short) = both (is_opening opening) (is_short opening.length []) fresh in
+          let (_, has_content) = both (is_response_head opening.head) (not (is_bodiless opening.head.status || eqb opening.head.status 205)) opens in
+          rw (valid, has_content, short) refl
+    cors_fits own (to_give piece) _ fits = rw (cors_opening own, cors_pieces own) (by (opening_in own) fits)
+      where
+        by : (found : Option Opening) → fits_opening found (pieces_in own ++ [ piece ]) ≡ true → fits_opening (shifted found) (pieces_in own ++ [ piece ]) ≡ true
+        by None never = absurd (cc never)
+        by (Some _) fits = fits
+    cors_fits own to_break _ fits = rw (cors_opening own) (by (opening_in own) fits)
+      where
+        by : (found : Option Opening) → elim found [ None ↦ false | Some _ ↦ true ] ≡ true → elim (shifted found) [ None ↦ false | Some _ ↦ true ] ≡ true
+        by None never = absurd (cc never)
+        by (Some _) _ = refl
+    cors_fits _ (to_sleep _ _) short _ = short
+
+    cors_ends : (own : Story Question Told) (given : Reply) → IsWhole (decorated policy origin given) → Fits_next own (replies given) → Fits_next (all_sent own) (replies (decorated policy origin given))
+    cors_ends own given whole fits = rw (cors_opening own, cors_pieces own) (by (opening_in own) fits)
+      where
+        by : (found : Option Opening) → elim found as (λ _. Type 0) [
+              None ↦ IsWhole given
+            | Some opening ↦ (given.head ≡ opening.head) × (fits_whole opening.length (pieces_in own ++ [ given.body ]) ≡ true) × (are_bytes (pieces_in own ++ [ given.body ]) ≡ true)
+            ] → elim (shifted found) as (λ _. Type 0) [
+              None ↦ IsWhole (decorated policy origin given)
+            | Some opening ↦ ((decorated policy origin given).head ≡ opening.head) × (fits_whole opening.length (pieces_in own ++ [ given.body ]) ≡ true) × (are_bytes (pieces_in own ++ [ given.body ]) ≡ true)
+            ]
+        by None _ = whole
+        by (Some _) (same, full, bytes) = (ap (decorated_head policy origin) same, full, bytes)
+
+  mod _ {Journal Waiting : Type 0} (policy : CorsPolicy) (inner : Moves Journal (Ask Question) (Feedback Told)) (waits : Awaits (Ask Question) (Feedback Told) Waiting) (kept : Keeps_order inner) (request : Request) where
+    decorates_keeps_order : (origin : Option Bytes) (first : Journal) (before : Story Question Told) (move : Move (Ask Question)) (last : Journal) → decorates_by policy origin opened_by headed_ask inner waits first request before move last
+      → In_order (cors_moves_by opened_by headed_ask policy inner waits) request before → Is_sendable move → Fits_next before move
+    decorates_keeps_order origin first before move last (own, is, so, moved) in_order sendable =
+      let own_order = own_in_order inner kept request (May_open opened_by inner waits request) (all_sent policy origin) (λ _. sent policy origin) (cors_splits policy origin) (λ _ _ may. let (first, last, asked) = may.0 in (first, last, asked.0))
+        (λ done ask may fits. cors_sound policy origin (all_sent policy origin done) ask may.1 fits) (λ _. cors_answers policy origin)
+        (cors_moves_by opened_by headed_ask policy inner waits) [] own (starts_in_order inner request) so (subst (In_order (cors_moves_by opened_by headed_ask policy inner waits) request) (sym is) in_order) in
+      subst (λ before. Fits_next before move) is (by own_order move moved sendable)
+      where
+        by : In_order inner request own → (move : Move (Ask Question)) → elim move as (λ _. Type 0) [
+              asks question ↦ (asked : Ask Question) × (question ≡ sent policy origin asked) × Asks_after inner waits request own asked first last × ((opening : Opening) → opened_by asked ≡ Some opening → is_response_head opening.head ≡ true)
+            | replies reply ↦ (given : Reply) × inner first request own (replies given) last × (is_framed given ≡ true) × (reply ≡ decorated policy origin given)
+            ] → Is_sendable move → Fits_next (all_sent policy origin own) move
+        by own_order (asks question) (asked, is, (moved, _), valid) sendable =
+          let sendable : Is_sendable (asks (sent policy origin asked)) = subst (λ ask. Is_sendable (asks ask)) is sendable in
+          let own_sendable : Is_sendable (asks asked) = own_sendable_of asked valid sendable in
+          subst (λ ask. Fits_next (all_sent policy origin own) (asks ask)) (sym is) (cors_fits policy origin own asked sendable (kept first request own (asks asked) last moved own_order own_sendable))
+          where
+            own_sendable_of : (asked : Ask Question) → ((opening : Opening) → opened_by asked ≡ Some opening → is_response_head opening.head ≡ true) → Is_sendable (asks (sent policy origin asked)) → Is_sendable (asks asked)
+            own_sendable_of (of_database _) _ it = it
+            own_sendable_of (to_open opening) valid _ = valid opening refl
+            own_sendable_of (to_give _) _ it = it
+            own_sendable_of to_break _ it = it
+            own_sendable_of (to_sleep _ _) _ it = it
+        by own_order (replies reply) (given, moved, framed, is) sendable =
+          subst (λ reply. Fits_next (all_sent policy origin own) (replies reply)) (sym is)
+            (cors_ends policy origin own given (subst IsWhole is sendable) (kept first request own (replies given) last moved own_order (framed, (subst IsWhole is sendable).1)))
+
+  pub cors_keeps_order : {Journal Waiting : Type 0} (policy : CorsPolicy) (inner : Moves Journal (Ask Question) (Feedback Told)) (waits : Awaits (Ask Question) (Feedback Told) Waiting) → Keeps_order inner → Keeps_order (cors_moves_by opened_by headed_ask policy inner waits)
+  cors_keeps_order policy inner waits kept first request before move last moved in_order sendable = by (allowed_origin policy request) (is_preflight request) refl refl
+    where
+      by : (origin : Option Bytes) (asks_first : Bool) → allowed_origin policy request ≡ origin → is_preflight request ≡ asks_first → Fits_next before move
+      by None _ allowed _ = decorates_keeps_order policy inner waits kept request None first before move last (rw allowed at moved) in_order sendable
+      by (Some _) true allowed is = let (empty, replied, _) = rw (allowed, is) at moved in refused_fits before move _ empty replied sendable
+      by (Some origin) false allowed is = decorates_keeps_order policy inner waits kept request (Some origin) first before move last (rw (allowed, is) at moved) in_order sendable

@@ -1,9 +1,12 @@
 use crate::access::Access;
 use crate::asking::{Ask, Handle, Protected, Turn};
 use crate::describe::Description;
+use crate::middleware::Opened;
 use crate::reply::{Failure, IntoReply, Status};
 use rill_http::{Consult, HasLimit, MayExpire, Reply, Request, Step};
 use std::marker::{Model, PhantomData};
+
+ghost { from Rattle.rill_http.specs.Dialogue use opens_reply };
 
 /// A time limit in seconds around a handler that asks questions. The time runs from the request's first question to the server, over all its
 /// questions. Once it is up, the handler is dropped, so its `canceled` clause holds if it is an `async fn`, and the client gets `status`.
@@ -12,6 +15,9 @@ use std::marker::{Model, PhantomData};
 /// protected one in a `Guard` or a `Secured` route, or around a whole application, as `Cors` does. That a handler was dropped is not
 /// stated of a whole application. A handler in a `Named` goes inside, as in `Timed::new(Named(Asking(f)), 5, status)`, and then `status` comes under `default`
 /// in the OpenAPI description, unless the handler names it too.
+///
+/// It is a limit for the head of the reply, as in tower-http's `TimeoutLayer`. Once the handler opens a reply in pieces, this limit is over, however long the rest takes. Then the questions go out with the limits that the
+/// handler gives them, it is told when one of those is up, and the server's own limits hold for a client that takes nothing.
 ///
 /// It doesn't cut off a handler that asks nothing or that computes, nor count the time before the first question. If limits are nested, the
 /// shorter one is over first, and its status is sent. If both are over when the server looks at its clock, the outer one replies.
@@ -42,11 +48,28 @@ impl<H> Timed<H> {
         }
     }
 
-    fn sent<Question: HasLimit, Waiting>(&self, step: Step<Question, Waiting>) -> Step<Question, Waiting>
-        ensures { result ≡ specs.sent_step (Question-HasLimit.within self.now.seconds) step }
+    /// What goes out for a question of the handler, and whether the reply is opened by then.
+    fn posed<Question: HasLimit>(&self, is_opened: bool, question: Question) -> (Question, bool)
+        ensures { result ≡ (cond is_opened question (Question-HasLimit.within self.now.seconds question), is_opened || opens_reply Question-MayOpen.opening question) }
+        ensures short { is_opened ≡ false → (seconds : ℕ) → Question-HasLimit.limit question ≡ Some seconds → seconds < 2 ^ 32 }
+    {
+        let opens = question.opening().is_some();
+        if is_opened {
+            (question, true)
+        } else {
+            (question.within(self.seconds), opens)
+        }
+    }
+
+    fn sent<Question: HasLimit, Waiting: Drop>(&self, is_opened: bool, step: Step<Question, Waiting>) -> Step<Question, Opened<Waiting>>
+        ensures { result ≡ specs.sent_step_by Question-MayOpen.opening (Question-HasLimit.within self.now.seconds) is_opened step }
+        ensures short { specs.asks_short Question-HasLimit.limit is_opened step }
     {
         match step {
-            Step::Asks(question, waiting) => Step::Asks(question.within(self.seconds), waiting),
+            Step::Asks(question, inner) => {
+                let (question, is_opened) = self.posed(is_opened, question);
+                Step::Asks(question, Opened { is_opened, inner })
+            }
             Step::Replies(reply) => Step::Replies(reply),
         }
     }
@@ -74,6 +97,7 @@ impl Failure for Late {
 #[derive_where(Drop)]
 #[keyed_by(IntoReply)]
 pub struct Within<W: Drop, O: IntoReply> {
+    is_opened: bool,
     waiting: W,
     output: Writable<O>,
 }
@@ -93,42 +117,48 @@ impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Ask<J, Question, Told>> A
 
     ghost poses = {
         λ timed input request.
-          specs.timed_poses (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+          specs.timed_poses_by Question-MayOpen.opening Question-HasLimit.limit (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
             (H-Ask.poses timed.inner input request) (H-Ask.waits timed.inner input) request
     };
     ghost outputs = {
         λ timed input request.
-          specs.timed_outputs (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
-            (specs.May_pose (H-Ask.poses timed.inner input request) (H-Ask.waits timed.inner input) request) (record { status = timed.status }) (H-Ask.outputs timed.inner input request)
+          specs.timed_outputs_by Question-MayOpen.opening (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+            (specs.May_pose_by Question-MayOpen.opening Question-HasLimit.limit (H-Ask.poses timed.inner input request) (H-Ask.waits timed.inner input) request) (record { status = timed.status }) (H-Ask.outputs timed.inner input request)
     };
     ghost waits = {
         λ timed input within.
-          specs.timed_waits (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
-            (λ request. specs.May_pose (H-Ask.poses timed.inner input request) (H-Ask.waits timed.inner input) request) (H-Ask.waits timed.inner input) within.waiting
+          specs.timed_waits_by Question-MayOpen.opening (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+            (λ request. specs.May_pose_by Question-MayOpen.opening Question-HasLimit.limit (H-Ask.poses timed.inner input request) (H-Ask.waits timed.inner input) request) (H-Ask.waits timed.inner input) (within.is_opened, within.waiting)
     };
     ghost Origin = { H-Ask.Origin };
     ghost came_about = { λ timed input origin within. H-Ask.came_about timed.inner input origin within.waiting };
     ghost leaves = {
         λ timed within told.
-          specs.timed_leaves (specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped within.waiting)
+          specs.timed_leaves (not within.is_opened && specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped within.waiting)
             (H-Ask.leaves timed.inner within.waiting told)
     };
 
     fn begin(&self, journal: &mut J, input: H::Input, request: &Request) -> Turn<Question, Within<H::Waiting, H::Output>, Result<H::Output, Late>> {
         match self.inner.begin(journal, input, request) {
-            Turn::Poses(question, waiting) => Turn::Poses(question.within(self.seconds), Within { waiting, output: Writable { of: PhantomData } }),
+            Turn::Poses(question, waiting) => {
+                let (question, is_opened) = self.posed(false, question);
+                Turn::Poses(question, Within { is_opened, waiting, output: Writable { of: PhantomData } })
+            }
             Turn::Gives(output) => Turn::Gives(Ok(output)),
         }
     }
 
     fn resume(&self, journal: &mut J, waiting: Within<H::Waiting, H::Output>, told: Told) -> Turn<Question, Within<H::Waiting, H::Output>, Result<H::Output, Late>> {
-        let Within { waiting, output: _ } = waiting;
-        if self.is_up(&told) {
+        let Within { is_opened, waiting, output: _ } = waiting;
+        if !is_opened && self.is_up(&told) {
             drop(waiting);
             return Turn::Gives(Err(Late { status: self.status }));
         }
         match self.inner.resume(journal, waiting, told) {
-            Turn::Poses(question, waiting) => Turn::Poses(question.within(self.seconds), Within { waiting, output: Writable { of: PhantomData } }),
+            Turn::Poses(question, waiting) => {
+                let (question, is_opened) = self.posed(is_opened, question);
+                Turn::Poses(question, Within { is_opened, waiting, output: Writable { of: PhantomData } })
+            }
             Turn::Gives(output) => Turn::Gives(Ok(output)),
         }
     }
@@ -137,70 +167,72 @@ impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Ask<J, Question, Told>> A
 /// The same around a whole application, or a part of one that is given every request.
 /// @req REQ-RT-006, REQ-WEB-013
 impl<J, Question: HasLimit, Told: MayExpire + Drop, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Timed<S> {
-    type Waiting = S::Waiting;
+    type Waiting = Opened<S::Waiting>;
 
     ghost moves = {
         λ timed.
-          specs.timed_moves (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
+          specs.timed_moves_by Question-MayOpen.opening Question-HasLimit.limit (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
             (S-Consult.moves timed.inner) (S-Consult.waits timed.inner)
     };
     ghost waits = {
         λ timed.
-          specs.timed_waits (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
-            (specs.May_ask (S-Consult.moves timed.inner) (S-Consult.waits timed.inner)) (S-Consult.waits timed.inner)
+          specs.timed_waits_by Question-MayOpen.opening (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+            (specs.May_ask_by Question-MayOpen.opening Question-HasLimit.limit (S-Consult.moves timed.inner) (S-Consult.waits timed.inner)) (S-Consult.waits timed.inner)
     };
 
-    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, S::Waiting> {
-        self.sent(self.inner.begin(journal, request))
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, Opened<S::Waiting>> {
+        self.sent(false, self.inner.begin(journal, request))
     }
 
-    fn resume(&self, journal: &mut J, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
-        if self.is_up(&told) {
-            drop(waiting);
+    fn resume(&self, journal: &mut J, waiting: Opened<S::Waiting>, told: Told) -> Step<Question, Opened<S::Waiting>> {
+        let Opened { is_opened, inner } = waiting;
+        if !is_opened && self.is_up(&told) {
+            drop(inner);
             return Step::Replies(self.status.into_reply());
         }
-        self.sent(self.inner.resume(journal, waiting, told))
+        self.sent(is_opened, self.inner.resume(journal, inner, told))
     }
 }
 
 /// The same around any handler of a route.
 /// @req REQ-RT-006, REQ-WEB-013
 impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Handle<J, Question, Told>> Handle<J, Question, Told> for Timed<H> {
-    type Waiting = H::Waiting;
+    type Waiting = Opened<H::Waiting>;
 
     ghost reads = { H-Handle.reads };
     ghost tells = { H-Handle.tells };
     ghost moves = {
         λ timed captures.
-          specs.timed_moves (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
+          specs.timed_moves_by Question-MayOpen.opening Question-HasLimit.limit (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
             (H-Handle.moves timed.inner captures) (H-Handle.waits timed.inner captures)
     };
     ghost waits = {
         λ timed captures.
-          specs.timed_waits (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
-            (specs.May_ask (H-Handle.moves timed.inner captures) (H-Handle.waits timed.inner captures)) (H-Handle.waits timed.inner captures)
+          specs.timed_waits_by Question-MayOpen.opening (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+            (specs.May_ask_by Question-MayOpen.opening Question-HasLimit.limit (H-Handle.moves timed.inner captures) (H-Handle.waits timed.inner captures)) (H-Handle.waits timed.inner captures)
     };
     ghost Origin = { H-Handle.Origin };
-    ghost came_about = { λ timed. H-Handle.came_about timed.inner };
+    ghost came_about = { λ timed captures request origin waiting. H-Handle.came_about timed.inner captures request origin waiting.1 };
     ghost leaves = {
         λ timed waiting told reply.
-          specs.timed_left (specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped waiting) (H-Handle.leaves timed.inner waiting told reply)
+          specs.timed_left (not waiting.0 && specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped waiting.1) (H-Handle.leaves timed.inner waiting.1 told reply)
     };
 
     fn reads() -> usize {
         H::reads()
     }
 
-    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, H::Waiting> {
-        self.sent(self.inner.begin(journal, captures, request))
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Question, Opened<H::Waiting>> {
+        self.sent(false, self.inner.begin(journal, captures, request))
     }
 
-    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Told) -> Step<Question, H::Waiting> {
-        if self.is_up(&told) {
-            drop(waiting);
+    fn resume(&self, journal: &mut J, waiting: Opened<H::Waiting>, told: Told) -> Step<Question, Opened<H::Waiting>> {
+        let Opened { is_opened, inner } = waiting;
+        if !is_opened && self.is_up(&told) {
+            drop(inner);
             return Step::Replies(self.status.into_reply());
         }
-        self.sent(self.inner.resume(journal, waiting, told))
+        self.sent(is_opened, self.inner.resume(journal, inner, told))
     }
 
     fn describe(out: &mut Description) {
@@ -212,7 +244,7 @@ impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Handle<J, Question, Told>
 /// @req REQ-RT-006, REQ-WEB-010, REQ-WEB-011, REQ-WEB-013
 impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Protected<J, Question, Told>> Protected<J, Question, Told> for Timed<H> {
     type Access = H::Access;
-    type Waiting = H::Waiting;
+    type Waiting = Opened<H::Waiting>;
 
     ghost relies = { λ timed. H-Protected.relies timed.inner };
     ghost operation = { λ timed. H-Protected.operation timed.inner };
@@ -220,19 +252,19 @@ impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Protected<J, Question, To
     ghost tells = { H-Protected.tells };
     ghost moves = {
         λ timed control who captures.
-          specs.timed_moves (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
+          specs.timed_moves_by Question-MayOpen.opening Question-HasLimit.limit (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds) timed.status
             (H-Protected.moves timed.inner control who captures) (H-Protected.waits timed.inner control who captures)
     };
     ghost waits = {
         λ timed control who captures.
-          specs.timed_waits (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
-            (specs.May_ask (H-Protected.moves timed.inner control who captures) (H-Protected.waits timed.inner control who captures)) (H-Protected.waits timed.inner control who captures)
+          specs.timed_waits_by Question-MayOpen.opening (λ told. specs.is_over timed.seconds (Told-MayExpire.expired told)) (Question-HasLimit.within timed.seconds)
+            (specs.May_ask_by Question-MayOpen.opening Question-HasLimit.limit (H-Protected.moves timed.inner control who captures) (H-Protected.waits timed.inner control who captures)) (H-Protected.waits timed.inner control who captures)
     };
     ghost Origin = { H-Protected.Origin };
-    ghost came_about = { λ timed. H-Protected.came_about timed.inner };
+    ghost came_about = { λ timed who origin waiting. H-Protected.came_about timed.inner who origin waiting.1 };
     ghost leaves = {
         λ timed waiting told reply.
-          specs.timed_left (specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped waiting) (H-Protected.leaves timed.inner waiting told reply)
+          specs.timed_left (not waiting.0 && specs.is_over timed.seconds (Told-MayExpire.expired told)) (H-Waiting-Drop.dropped waiting.1) (H-Protected.leaves timed.inner waiting.1 told reply)
     };
 
     fn reads() -> usize {
@@ -250,16 +282,17 @@ impl<J, Question: HasLimit, Told: MayExpire + Drop, H: Protected<J, Question, To
         who: &<H::Access as Access>::Principal,
         captures: &[Vec<u8>],
         request: &Request,
-    ) -> Step<Question, H::Waiting> {
-        self.sent(self.inner.begin(journal, control, who, captures, request))
+    ) -> Step<Question, Opened<H::Waiting>> {
+        self.sent(false, self.inner.begin(journal, control, who, captures, request))
     }
 
-    fn resume(&self, journal: &mut J, control: &H::Access, waiting: H::Waiting, told: Told) -> Step<Question, H::Waiting> {
-        if self.is_up(&told) {
-            drop(waiting);
+    fn resume(&self, journal: &mut J, control: &H::Access, waiting: Opened<H::Waiting>, told: Told) -> Step<Question, Opened<H::Waiting>> {
+        let Opened { is_opened, inner } = waiting;
+        if !is_opened && self.is_up(&told) {
+            drop(inner);
             return Step::Replies(self.status.into_reply());
         }
-        self.sent(self.inner.resume(journal, control, waiting, told))
+        self.sent(is_opened, self.inner.resume(journal, control, inner, told))
     }
 
     fn describe(out: &mut Description) {

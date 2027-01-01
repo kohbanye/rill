@@ -1,8 +1,12 @@
 use core::marker::Model;
-use rill_http::{Consult, path_of, push_decimal, Field, Reply, Request, Respond, ResponseHead, Step};
+use rill_http::{Consult, MayOpen, path_of, push_decimal, Field, Reply, Request, Respond, ResponseHead, StatusCode, Step};
 
+use crate::middleware::Opened;
 use crate::reply::no_store;
 use crate::router::{owned, refused, same};
+
+ghost { from Rattle.rill_http.specs.Dialogue use sent_opening };
+ghost { from Rattle.rill_http.specs.Streaming use move_of };
 
 /// How many replies there were, by the first digit of their status. A count that has reached `u64::MAX` stays there.
 /// @req REQ-NFR-004
@@ -67,32 +71,33 @@ impl<J: Drop, S: Respond<J> + Drop> Respond<Metrics<J>> for Metered<S> {
             return metrics_answer(request.head.method.as_slice(), &metrics.tally);
         }
         let reply = self.0.respond(&mut metrics.journal, request);
-        metrics.tally.count(reply.head.status);
+        metrics.tally.count(reply.head.status.as_u16());
         reply
     }
 }
 
 /// The same around a handler that asks: `/metrics` is answered before any question, and only replies are counted.
+///
+/// A reply in pieces is counted when the handler inside opens it, by the status that it is opened with. One that breaks off later is counted like one that came whole: the numbers say nothing of how a reply ended. To count
+/// what goes to the client, this layer has to stand around those that change a status, such as `Revalidated`. Whether the client is still there then isn't known to any layer. Whoever needs that
+/// has to count it where the handler asks `Break`.
 /// @req REQ-NFR-004
-impl<J: Drop, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<Metrics<J>, Question, Told> for Metered<S> {
-    type Waiting = S::Waiting;
+impl<J: Drop, Question: MayOpen, Told, S: Consult<J, Question, Told> + Drop> Consult<Metrics<J>, Question, Told> for Metered<S> {
+    type Waiting = Opened<S::Waiting>;
 
-    ghost moves = { λ inner. specs.metered_moves (S-Consult.moves inner) };
-    ghost waits = { λ inner. specs.metered_waits (S-Consult.waits inner) };
+    ghost moves = { λ inner. specs.metered_moves_by Question-MayOpen.opening (S-Consult.moves inner) };
+    ghost waits = { λ inner. specs.metered_waits_by Question-MayOpen.opening (S-Consult.waits inner) };
 
-    fn begin(&self, metrics: &mut Metrics<J>, request: &Request) -> Step<Question, S::Waiting> {
+    fn begin(&self, metrics: &mut Metrics<J>, request: &Request) -> Step<Question, Opened<S::Waiting>> {
         if asks_metrics(request) {
             return Step::Replies(metrics_answer(request.head.method.as_slice(), &metrics.tally));
         }
-        let step = self.0.begin(&mut metrics.journal, request);
-        count_step(&mut metrics.tally, &step);
-        step
+        counted_step(&mut metrics.tally, false, self.0.begin(&mut metrics.journal, request))
     }
 
-    fn resume(&self, metrics: &mut Metrics<J>, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
-        let step = self.0.resume(&mut metrics.journal, waiting, told);
-        count_step(&mut metrics.tally, &step);
-        step
+    fn resume(&self, metrics: &mut Metrics<J>, waiting: Opened<S::Waiting>, told: Told) -> Step<Question, Opened<S::Waiting>> {
+        let Opened { is_opened, inner } = waiting;
+        counted_step(&mut metrics.tally, is_opened, self.0.resume(&mut metrics.journal, inner, told))
     }
 }
 
@@ -118,11 +123,29 @@ impl Tally {
     }
 }
 
-fn count_step<Question, Waiting>(tally: &mut Tally, step: &Step<Question, Waiting>)
-    ensures { tally.new ≡ specs.counted_step step.now tally.old }
+fn counted_step<Question: MayOpen, Waiting: Drop>(tally: &mut Tally, is_opened: bool, step: Step<Question, Waiting>) -> Step<Question, Opened<Waiting>>
+    ensures { result ≡ specs.opened_step Question-MayOpen.opening is_opened step }
+    ensures counted { tally.new ≡ specs.counted_head (sent_opening Question-MayOpen.opening is_opened (move_of step)) tally.old }
 {
-    if let Step::Replies(reply) = step {
-        tally.count(reply.head.status);
+    match step {
+        Step::Asks(question, inner) => {
+            let opens = match question.opening() {
+                None => false,
+                Some((head, _)) => {
+                    if !is_opened {
+                        tally.count(head.status.as_u16());
+                    }
+                    true
+                }
+            };
+            Step::Asks(question, Opened { is_opened: is_opened || opens, inner })
+        }
+        Step::Replies(reply) => {
+            if !is_opened {
+                tally.count(reply.head.status.as_u16());
+            }
+            Step::Replies(reply)
+        }
     }
 }
 
@@ -185,5 +208,5 @@ fn metrics_reply(tally: &Tally) -> Reply
     let mut fields = Vec::new();
     fields.push(Field { name: owned(b"Content-Type"), value: owned(b"text/plain; version=0.0.4; charset=utf-8") });
     fields.push(no_store());
-    Reply { head: ResponseHead { status: 200, reason: owned(b"OK"), fields }, body: exposition(tally) }
+    Reply { head: ResponseHead { status: StatusCode::of(200), reason: owned(b"OK"), fields }, body: exposition(tally) }
 }

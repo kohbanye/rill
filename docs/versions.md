@@ -1,6 +1,6 @@
 # Versions
 
-Nothing is released yet, so nothing here has been promised so far. This page says how versions count from v1.0.0 on (REQ-NFR-009). At v1.0.0 the specifications get the version `1.0`. A version that begins with 0 promises nothing.
+Nothing is released yet, so nothing here has been promised so far. The first release is v0.1.0, and the specifications get the version `0.1` with it. A version that begins with 0 promises no compatibility, so v0.1.0 may be followed by breaking changes. The promises of this page begin with v1.0.0, where the specifications get the version `1.0` (REQ-NFR-009).
 
 Rill has two numbers for the whole repository, since an application takes all of it at one commit:
 

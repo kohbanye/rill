@@ -86,12 +86,12 @@ class ReadRequirements(unittest.TestCase):
             table = Path(directory) / "requirements.md"
             with mock.patch.object(trace, "ROOT", Path(directory)), mock.patch.object(trace, "REQUIREMENTS", table):
                 for row, errors in (
-                    ("| REQ-DB-001 | a | Test | v1 |", 0), (" | REQ-DB-001 | a | Test | v1", 1), ("| REQ_DB-001 | a | Test | v1 |", 1),
-                    ("| RQE-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a | Test |", 1), ("REQ-DB-001 | a | Test | v1 |", 1),
-                    ("| REQ-DB-001 | a | test | v1 |", 1), ("| REQ-DB-001 | a | Test | V1 |", 1), ("\n| RQE-DB-001 | a | Test | v1 |", 1),
-                    ("RQE-DB-001 | a | Test | v1 |", 1), ("| ID | a | Test | v1 |", 1), ("| Test | Proof | v1 |", 1), ("| Method | a | Test | v1 |", 1), ("|| REQ-DB-001 | a | Test | v1 |", 1),
-                    ("| REQ-DB-001 | a \\| b | Test | v1 |", 0), ("| REQ-DB-001 | a \\| Test | v1 |", 1),
-                    ("| REQ-DB-001 | a | Test | v1 ||", 1), ("| REQ-DB-001 | | Test | v1 |", 1), ("| Test | a | Test | v1 |", 1),
+                    ("| REQ-DB-001 | a | Test | v0.1 |", 0), (" | REQ-DB-001 | a | Test | v0.1", 1), ("| REQ_DB-001 | a | Test | v0.1 |", 1),
+                    ("| RQE-DB-001 | a | Test | v0.1 |", 1), ("| REQ-DB-001 | a | Test |", 1), ("REQ-DB-001 | a | Test | v0.1 |", 1),
+                    ("| REQ-DB-001 | a | test | v0.1 |", 1), ("| REQ-DB-001 | a | Test | V0.1 |", 1), ("\n| RQE-DB-001 | a | Test | v0.1 |", 1),
+                    ("RQE-DB-001 | a | Test | v0.1 |", 1), ("| ID | a | Test | v0.1 |", 1), ("| Test | Proof | v0.1 |", 1), ("| Method | a | Test | v0.1 |", 1), ("|| REQ-DB-001 | a | Test | v0.1 |", 1),
+                    ("| REQ-DB-001 | a | Test | v1 |", 1), ("| REQ-DB-001 | a \\| b | Test | v0.1 |", 0), ("| REQ-DB-001 | a \\| Test | v0.1 |", 1),
+                    ("| REQ-DB-001 | a | Test | v0.1 ||", 1), ("| REQ-DB-001 | | Test | v0.1 |", 1), ("| Test | a | Test | v0.1 |", 1),
                 ):
                     table.write_text("| ID | Requirement | Method | Target |\n|---|---|---|---|\n" + row, encoding="utf-8")
                     report = trace.Report()
@@ -101,7 +101,7 @@ class ReadRequirements(unittest.TestCase):
     def test_finds_a_requirement_among_the_methods(self):
         with tempfile.TemporaryDirectory() as directory:
             table = Path(directory) / "requirements.md"
-            table.write_text("| Method | Meaning | Enforced by |\n|---|---|---|\n| Test | a | b |\n| REQ-DB-001 | a | Test | v1 |", encoding="utf-8")
+            table.write_text("| Method | Meaning | Enforced by |\n|---|---|---|\n| Test | a | b |\n| REQ-DB-001 | a | Test | v0.1 |", encoding="utf-8")
             with mock.patch.object(trace, "ROOT", Path(directory)), mock.patch.object(trace, "REQUIREMENTS", table):
                 report = trace.Report()
                 self.assertEqual((list(trace.read_requirements(report)), report.errors), (["REQ-DB-001"], []))
