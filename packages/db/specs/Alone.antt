@@ -1,0 +1,201 @@
+-- @req REQ-DB-006
+-- A SELECT that is a SERIALIZABLE transaction of its own, in one round trip: BEGIN, the SELECT and COMMIT are sent together, with one Sync behind them (PostgreSQL 19,
+-- §54.2.4). After an error the server skips the rest up to the Sync, and then answers once with its state.
+from RattleGenerated.Prelude use [], Bool, Err, List, None, Ok, Option, Result, Some, cond, false, not, true, ⊤, ℕ, ◌&&◌, ◌||◌, ◌++◌, ◌∷◌, ◌≡◌, ◌⊎◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.rill_db.specs.Login use is_text
+from Rattle.rill_db.specs.Query use Act, ask, is_question, proceed
+from Rattle.rill_db.specs.Requests use bind_body, execute_body, named_body, parse_body
+from Rattle.rill_db.specs.Session use AnsweredIn, AsksIn
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use begin_tag, begins_with, commit_text, is_idle, read_only_text, rollback_text, shut
+from Rattle.rill_db.specs.Transitions use Answered, Asked, Visit
+from Rattle.rill_db.specs.Wire use AsksAnew, Clears, Cuts, Sent, Stops, Takes, Unready
+from Rattle.rill_db.specs.Words use message
+from Rattle.rill_db.types use
+  Asked as Unheard, Broken, Ended, Failed, Further, Halfway, Idle, Lost, NotSent, Nothing, Open, OutOfOrder, Outcome, Over, Refused, Rejected, Settled, Shown, Table, ToBegin, ToCommit, ToRead,
+  alone-Alone as Alone, alone-Course as Course, alone-Group as Group, alone-Part as Part, query-Answer as Answer, query-Broken as Disorder, query-Question as Question, query-Rows as Rows,
+  replies-Detail as Detail, replies-Reply as Reply, replies-Status as Status, session-Session as Session, wire-QueryFailure as QueryFailure
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+-- The messages of `question`, without its Sync.
+abbrev pub step : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Bytes
+step text given limit =
+  message 80 (parse_body [] text) ++ message 66 (bind_body [] [] given) ++ message 68 (named_body 80 []) ++ message 69 (execute_body [] limit)
+
+abbrev pub group : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Bytes
+group text given limit = step read_only_text [] 0 ++ step text given limit ++ step commit_text [] 0 ++ message 83 []
+
+-- SELECT and a space
+abbrev pub select_start : Bytes
+select_start = [ 83, 69, 76, 69, 67, 84, 32 ]
+
+abbrev pub ask_alone : (text : Bytes) → List (Option Bytes) → (limit : ℕ) → Result (Bytes × Group) ⊤
+ask_alone text given limit =
+  cond (begins_with select_start text && is_question text given limit)
+    (Ok (group text given limit, record { limit = limit; part = ToBegin; phase = Unheard })) (Err tt)
+
+abbrev pub most_in : (limit : ℕ) → Part → ℕ
+most_in limit ToRead = limit
+most_in _ _ = 0
+
+-- An answer that was cut at the limit has no tag.
+abbrev pub is_selected : Rows → Bool
+is_selected table = table.is_cut || begins_with select_start table.tag
+
+-- One of the three is done, and the answer to the next one follows at once.
+abbrev pub onward : (limit : ℕ) → Part → Rows → Result Course Disorder
+onward limit ToBegin table =
+  cond (is_text begin_tag table.tag) (Ok (Further (record { limit = limit; part = ToRead; phase = Unheard }))) (Err OutOfOrder)
+onward limit ToRead table =
+  cond (is_selected table) (Ok (Further (record { limit = limit; part = ToCommit table; phase = Unheard }))) (Err OutOfOrder)
+onward limit (ToCommit rows) table = Ok (Further (record { limit = limit; part = ToCommit rows; phase = Ended (Table table) }))
+
+abbrev pub is_committed : (tag : Bytes) → Status → Bool
+is_committed tag status = is_text commit_text tag && is_idle status
+
+-- The rows are given only once the server says that the transaction which read them is committed: a 40001 can come after all of them. "Applications must not depend
+-- on results read during a transaction that later aborted" (§13.2.3). An error after COMMIT was done undoes nothing.
+abbrev pub outcome_alone : Part → Answer → Status → Result Course Disorder
+outcome_alone _ (Rejected details None) Open = Err OutOfOrder
+outcome_alone _ (Rejected details None) status = Ok (Outcome (Refused details) status)
+outcome_alone (ToCommit rows) (Table table) status = cond (is_committed table.tag status) (Ok (Outcome (Shown rows) status)) (Err OutOfOrder)
+outcome_alone (ToCommit rows) (Rejected _ (Some tag)) status = cond (is_committed tag status) (Ok (Outcome (Shown rows) status)) (Err OutOfOrder)
+outcome_alone _ _ _ = Err OutOfOrder
+
+abbrev pub taken_on : (limit : ℕ) → Part → Act → Result Course Disorder
+taken_on _ _ (Err reason) = Err reason
+taken_on _ part (Ok (Settled answer status)) = outcome_alone part answer status
+taken_on limit part (Ok (Halfway (Ended (Table table)))) = onward limit part table
+taken_on _ _ (Ok (Halfway (Ended Nothing))) = Err OutOfOrder
+taken_on limit part (Ok (Halfway phase)) = Ok (Further (record { limit = limit; part = part; phase = phase }))
+
+abbrev pub next_alone : Group → Reply → Result Course Disorder
+next_alone asked reply = taken_on asked.limit asked.part (proceed (most_in asked.limit asked.part) asked.phase reply)
+
+-- The messages that take a group to this outcome, and to this state of the session.
+abbrev pub Settles_alone : Group → List Reply → Alone → Status → Type 0
+Settles_alone _ [] _ _ = ⊥
+Settles_alone asked (reply ∷ more) outcome status =
+  elim (next_alone asked reply) [
+    Err _ ↦ ⊥
+  | Ok (Outcome found state) ↦ (found ≡ outcome) × (state ≡ status) × (more ≡ [])
+  | Ok (Further after) ↦ Settles_alone after more outcome status
+  ]
+
+abbrev pub Waits_alone : Group → List Reply → Type 0
+Waits_alone _ [] = ⊤
+Waits_alone asked (reply ∷ more) = elim (next_alone asked reply) [ Err _ ↦ ⊥ | Ok (Outcome _ _) ↦ ⊥ | Ok (Further after) ↦ Waits_alone after more ]
+
+abbrev pub Breaks_alone : Group → List Reply → Disorder → Type 0
+Breaks_alone _ [] _ = ⊥
+Breaks_alone asked (reply ∷ more) reason =
+  elim (next_alone asked reply) [
+    Err found ↦ (found ≡ reason) × (more ≡ [])
+  | Ok (Outcome _ _) ↦ ⊥
+  | Ok (Further after) ↦ Breaks_alone after more reason
+  ]
+
+abbrev pub Heard : Type 0
+Heard = Result (Alone × Status) QueryFailure
+
+-- The bytes that were sent, and what came back of them.
+abbrev pub Answered_alone : (file most : ℕ) (before after : List Exchange) (unread left sent : Bytes) → Group → Heard → Type 0
+Answered_alone file most before after unread left sent asked (Ok (outcome, status)) =
+  (now : List Exchange) × (replies : List Reply) × Sent file before now sent [] × Takes file most now after unread left replies × Settles_alone asked replies outcome status
+Answered_alone file most before after unread left sent asked (Err (Lost reason)) =
+  Cuts file before after sent reason
+    ⊎ ((now : List Exchange) × (last : List Exchange) × (replies : List Reply) × (rest : Bytes) × Sent file before now sent []
+      × Takes file most now last unread rest replies × Waits_alone asked replies × Stops file most last after rest reason)
+Answered_alone file most before after unread left sent asked (Err (Broken reason)) =
+  (now : List Exchange) × (replies : List Reply) × (rest : Bytes) × Sent file before now sent [] × Takes file most now after unread rest replies
+    × Breaks_alone asked replies reason
+Answered_alone _ _ _ _ _ _ _ _ _ = ⊥
+
+abbrev pub Alone_anew : (file most : ℕ) (before after : List Exchange) (unread left : Bytes) → Result (Bytes × Group) ⊤ → Heard → Type 0
+Alone_anew _ _ before after unread left (Err _) heard = (heard ≡ Err NotSent) × (before ≡ after) × (unread ≡ left)
+Alone_anew file most before after unread left (Ok (sent, asked)) heard =
+  ((asides : List Reply) × (cleared : List Exchange) × Clears file most before cleared unread [] asides × Answered_alone file most cleared after [] left sent asked heard)
+    ⊎ ((failure : QueryFailure) × (heard ≡ Err failure) × Unready file most before after unread failure)
+
+abbrev pub fails : Heard → Bool
+fails (Ok _) = false
+fails (Err NotSent) = false
+fails (Err _) = true
+
+abbrev pub status_after : Status → Heard → Status
+status_after _ (Ok (_, status)) = status
+status_after old (Err _) = old
+
+abbrev pub given_back : Heard → Result Alone QueryFailure
+given_back (Ok (outcome, _)) = Ok outcome
+given_back (Err failure) = Err failure
+
+-- The group alone, without the ROLLBACK that may follow.
+abbrev pub Told_alone : (old now : Session) (text : Bytes) → List (Option Bytes) → (limit : ℕ) (before after : List Exchange) → Heard → Type 0
+Told_alone old now text given limit before after heard =
+  (now.file ≡ old.file) × (now.most ≡ old.most) × (now.is_over ≡ fails heard) × (now.status ≡ status_after old.status heard)
+    × Alone_anew old.file old.most before after old.unread now.unread (ask_alone text given limit) heard
+
+-- After an error the transaction is still there, as failed, until a ROLLBACK ends it (§54.2.3).
+abbrev pub has_failed : Session → Bool
+has_failed session = not session.is_over && not (is_idle session.status)
+
+abbrev pub is_undone : Result (Answer × Status) QueryFailure → Bool
+is_undone (Ok (Table table, Idle)) = is_text rollback_text table.tag
+is_undone _ = false
+
+abbrev pub mended : Session → Result (Answer × Status) QueryFailure → Session
+mended session told = cond (is_undone told) session (shut session)
+
+abbrev pub Mends : (now new : Session) (before after : List Exchange) → Type 0
+Mends now new before after =
+  cond (has_failed now)
+    ((told : Result (Answer × Status) QueryFailure) × (asked : Session) × AnsweredIn now asked 0 before after (ask rollback_text [] 0) told × (new ≡ mended asked told))
+    ((new ≡ now) × (before ≡ after))
+
+-- Inside of a transaction BEGIN changes nothing but for a notice, and is tagged as if it had. The SELECT would run at the level of that transaction, and the COMMIT
+-- would commit it. So nothing is sent unless the session is outside of one.
+abbrev pub Reads_alone : (old new : Session) (text : Bytes) → List (Option Bytes) → (limit : ℕ) (before after : List Exchange) → Result Alone QueryFailure → Type 0
+Reads_alone old new text given limit before after result =
+  cond old.is_over ((result ≡ Err Over) × (before ≡ after) × (new ≡ old))
+    (cond (is_idle old.status)
+      ((heard : Heard) × (now : Session) × (between : List Exchange) × Told_alone old now text given limit before between heard × (result ≡ given_back heard)
+        × Mends now new between after)
+      ((result ≡ Err NotSent) × (before ≡ after) × (new ≡ old)))
+
+abbrev pub sent_of : Result (Bytes × Group) ⊤ → Result (Bytes × Question) ⊤
+sent_of (Ok (sent, _)) = Ok (sent, record { limit = 0; phase = Unheard })
+sent_of (Err _) = Err tt
+
+-- What the program may have done at any time meanwhile.
+abbrev pub Asks_alone : Session → (text : Bytes) → List (Option Bytes) → (limit : ℕ) (before after : List Exchange) → Type 0
+Asks_alone old text given limit before after =
+  cond (not old.is_over && is_idle old.status)
+    (AsksAnew old.file old.most before after old.unread (sent_of (ask_alone text given limit))
+      ⊎ ((heard : Heard) × (now : Session) × (between : List Exchange) × Told_alone old now text given limit before between heard × (has_failed now ≡ true)
+        × AsksIn now between after (ask rollback_text [] 0)))
+    (before ≡ after)
+
+abbrev pub as_if : (tag : Bytes) → Status → Answered
+as_if tag status = Some (Table (record { columns = []; rows = []; tag = tag; is_cut = false }), status)
+
+-- The visit that `Transitions`, `Several` and `Beside` take a read for. It isn't what the server said: that told its state once, at the end, so the two answers with
+-- `Open` never came. That the SELECT ran in the transaction is assumed of the server. It rests on `Reads_alone`: the session was outside of one, BEGIN was done, and no
+-- error came before COMMIT was done.
+--
+-- A refused read is one whose BEGIN was refused, wherever the error came: nothing is left of it, and the next question may follow, such as the same read again after a
+-- 40001. One that got no answer is one whose BEGIN got none, and nothing may follow, as the session is over. Both count as `Gone`.
+--
+-- But the COMMIT of the second may have got through, if the connection was lost after that. This makes no difference to the tables: the transaction is READ ONLY, so they
+-- are the same with it and without it, and nobody was shown what it read. Of a transaction that may write this would be false. READ ONLY goes for permanent tables and
+-- sequences only. A function that the SELECT calls can still write to a temporary table, take an advisory lock that outlasts the transaction, change a setting of the
+-- session, or act outside of the database. So the state that `means` speaks of may have none of these in it, and what depends on them `means` leaves open, as
+-- `Meaning` says.
+abbrev pub visit_as_if_told : Asked → Result Alone QueryFailure → Visit
+visit_as_if_told asked (Ok (Shown rows)) =
+  (((statement read_only_text [], 0), as_if begin_tag Open) ∷ (asked, Some (Table rows, Open)) ∷ ((statement commit_text [], 0), as_if commit_text Idle) ∷ [], None)
+visit_as_if_told _ (Ok (Refused details)) = (((statement read_only_text [], 0), Some (Rejected details None, Idle)) ∷ [], None)
+visit_as_if_told _ (Err NotSent) = ([], None)
+visit_as_if_told _ (Err Over) = ([], None)
+visit_as_if_told _ (Err _) = (((statement read_only_text [], 0), None) ∷ [], None)

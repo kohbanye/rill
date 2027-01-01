@@ -1,0 +1,416 @@
+use crate::login::is_text;
+use crate::query::{proceed, write_step, Answer, Broken, Phase, Rows, Turn};
+use crate::replies::{Detail, Reply, Status};
+use crate::requests::{sync, Unsendable};
+use crate::session::Session;
+use crate::table::Statement;
+use crate::transaction::begins_with;
+use crate::wire::{clear, receive, send, QueryFailure};
+
+#[cfg(test)]
+use crate::inquiry::{connected, connected_by_packets, says};
+#[cfg(test)]
+use crate::table::fixed;
+#[cfg(test)]
+use std::io;
+
+/// What came of a read by `Session::read_alone`.
+#[derive(Drop)]
+pub enum Alone {
+    /// The rows, which a transaction read that is committed.
+    Shown(Rows),
+    /// The server's error. Nobody was shown anything. With SQLSTATE 40001 the same read may succeed if it is asked again.
+    Refused(Vec<Detail>),
+}
+
+/// Which of the three statements is being answered. `ToCommit` keeps the rows back.
+#[derive(Drop)]
+pub(crate) enum Part {
+    ToBegin,
+    ToRead,
+    ToCommit(Rows),
+}
+
+/// A read whose answer has not come to its end.
+#[derive(Drop)]
+pub(crate) struct Group {
+    limit: u32,
+    part: Part,
+    phase: Phase,
+}
+
+#[derive(Drop)]
+pub(crate) enum Course {
+    Further(Group),
+    Outcome(Alone, Status),
+}
+
+fn write_group(out: &mut Vec<u8>, text: &str, arguments: &[Option<String>], limit: u32) -> Result<(), Unsendable>
+    ensures {
+        elim result [
+            Ok _ ↦ (specs.is_question text.now arguments.now limit ≡ true) × (out.new ≡ out.old ++ specs.group text.now arguments.now limit)
+          | Err _ ↦ specs.is_question text.now arguments.now limit ≡ false
+        ]
+    }
+{
+    write_step(out, "BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY", &[], 0)?;
+    write_step(out, text, arguments, limit)?;
+    write_step(out, "COMMIT", &[], 0)?;
+    sync(out);
+    Ok(())
+}
+
+/// @req REQ-DB-002, REQ-DB-006
+fn ask_alone(text: &str, arguments: &[Option<String>], limit: u32) -> Result<(Vec<u8>, Group), Unsendable>
+    ensures { result ≡ specs.ask_alone text.now arguments.now limit }
+{
+    if !begins_with(b"SELECT ", text.as_bytes()) {
+        return Err(Unsendable);
+    }
+    let mut out = Vec::new();
+    match write_group(&mut out, text, arguments, limit) {
+        Ok(_) => Ok((out, Group { limit, part: Part::ToBegin, phase: Phase::Asked })),
+        Err(failure) => Err(failure),
+    }
+}
+
+fn most_in(limit: u32, part: &Part) -> u32
+    ensures { result ≡ specs.most_in limit part.now }
+{
+    match part {
+        Part::ToRead => limit,
+        _ => 0,
+    }
+}
+
+fn onward(limit: u32, part: Part, table: Rows) -> Result<Course, Broken>
+    ensures { result ≡ specs.onward limit part table }
+{
+    match part {
+        Part::ToBegin => {
+            if is_text(b"BEGIN", table.tag.as_slice()) {
+                Ok(Course::Further(Group { limit, part: Part::ToRead, phase: Phase::Asked }))
+            } else {
+                Err(Broken::OutOfOrder)
+            }
+        }
+        Part::ToRead => {
+            if table.is_cut || begins_with(b"SELECT ", table.tag.as_slice()) {
+                Ok(Course::Further(Group { limit, part: Part::ToCommit(table), phase: Phase::Asked }))
+            } else {
+                Err(Broken::OutOfOrder)
+            }
+        }
+        Part::ToCommit(rows) => {
+            Ok(Course::Further(Group { limit, part: Part::ToCommit(rows), phase: Phase::Ended(Answer::Table(table)) }))
+        }
+    }
+}
+
+fn is_committed(tag: &[u8], status: Status) -> bool
+    ensures { result ≡ specs.is_committed tag.now status }
+{
+    is_text(b"COMMIT", tag) && matches!(status, Status::Idle)
+}
+
+fn outcome_alone(part: Part, answer: Answer, status: Status) -> Result<Course, Broken>
+    ensures { result ≡ specs.outcome_alone part answer status }
+{
+    match answer {
+        Answer::Rejected(details, None) => match status {
+            Status::Open => Err(Broken::OutOfOrder),
+            _ => Ok(Course::Outcome(Alone::Refused(details), status)),
+        },
+        Answer::Table(table) => match part {
+            Part::ToCommit(rows) => {
+                if is_committed(table.tag.as_slice(), status) {
+                    Ok(Course::Outcome(Alone::Shown(rows), status))
+                } else {
+                    Err(Broken::OutOfOrder)
+                }
+            }
+            _ => Err(Broken::OutOfOrder),
+        },
+        Answer::Rejected(_, Some(tag)) => match part {
+            Part::ToCommit(rows) => {
+                if is_committed(tag.as_slice(), status) {
+                    Ok(Course::Outcome(Alone::Shown(rows), status))
+                } else {
+                    Err(Broken::OutOfOrder)
+                }
+            }
+            _ => Err(Broken::OutOfOrder),
+        },
+        Answer::Nothing => Err(Broken::OutOfOrder),
+    }
+}
+
+fn next(group: Group, reply: Reply) -> Result<Course, Broken>
+    ensures { result ≡ specs.next_alone group reply }
+{
+    let Group { limit, part, phase } = group;
+    match proceed(most_in(limit, &part), phase, reply) {
+        Err(reason) => Err(reason),
+        Ok(Turn::Settled(answer, status)) => outcome_alone(part, answer, status),
+        Ok(Turn::Halfway(phase)) => match phase {
+            Phase::Ended(Answer::Table(table)) => onward(limit, part, table),
+            Phase::Ended(Answer::Nothing) => Err(Broken::OutOfOrder),
+            phase => Ok(Course::Further(Group { limit, part, phase })),
+        },
+    }
+}
+
+#[partial]
+#[never_panics]
+fn converse(file: u32, unread: &mut Vec<u8>, most: usize, sent: &[u8], group: Group) -> Result<(Alone, Status), QueryFailure>
+    always io { specs.Own (λ calls. specs.Asks file io.old calls sent.now) io.log }
+    ensures io { specs.Answered_alone file most io.old io.new unread.old unread.new sent.now group result }
+{
+    match send(file, sent) {
+        Ok(_) => {}
+        Err(reason) => return Err(QueryFailure::Lost(reason)),
+    }
+    let mut group = group;
+    'answering: loop {
+        let reply = match receive(file, unread, most) {
+            Ok(reply) => reply,
+            Err(reason) => return Err(QueryFailure::Lost(reason)),
+        };
+        match next(group, reply) {
+            Err(reason) => return Err(QueryFailure::Broken(reason)),
+            Ok(Course::Outcome(outcome, status)) => return Ok((outcome, status)),
+            Ok(Course::Further(later)) => group = later,
+        }
+    }
+}
+
+#[partial]
+#[never_panics]
+fn exchange(
+    file: u32, unread: &mut Vec<u8>, most: usize, text: &str, arguments: &[Option<String>], limit: u32,
+) -> Result<(Alone, Status), QueryFailure>
+    always io {
+        specs.Own (λ calls. specs.AsksAnew file most io.old calls unread.old (specs.sent_of (specs.ask_alone text.now arguments.now limit))) io.log
+    }
+    ensures io { specs.Alone_anew file most io.old io.new unread.old unread.new (specs.ask_alone text.now arguments.now limit) result }
+{
+    let (sent, group) = match ask_alone(text, arguments, limit) {
+        Ok(asked) => asked,
+        Err(_) => return Err(QueryFailure::NotSent),
+    };
+    match clear(file, unread, most) {
+        Ok(_) => {}
+        Err(failure) => return Err(failure),
+    }
+    converse(file, unread, most, sent.as_slice(), group)
+}
+
+fn is_undone(told: &Result<(Answer, Status), QueryFailure>) -> bool
+    ensures { result ≡ specs.is_undone told.now }
+{
+    match told {
+        Ok((Answer::Table(table), Status::Idle)) => is_text(b"ROLLBACK", table.tag.as_slice()),
+        _ => false,
+    }
+}
+
+impl Session {
+    #[partial]
+    #[never_panics]
+    fn tell_alone(&mut self, asked: &Statement, limit: u32) -> Result<(Alone, Status), QueryFailure>
+        requires { self.old.is_over ≡ false }
+        always io {
+            specs.Own (λ calls. specs.AsksAnew self.old.file self.old.most io.old calls self.old.unread
+              (specs.sent_of (specs.ask_alone asked.now.text asked.now.arguments limit))) io.log
+        }
+        ensures io { specs.Told_alone self.old self.new asked.now.text asked.now.arguments limit io.old io.new result }
+    {
+        match exchange(self.file, &mut self.unread, self.most, asked.text(), asked.arguments(), limit) {
+            Ok((outcome, status)) => {
+                self.status = status;
+                Ok((outcome, status))
+            }
+            Err(QueryFailure::NotSent) => Err(QueryFailure::NotSent),
+            Err(failure) => {
+                self.is_over = true;
+                Err(failure)
+            }
+        }
+    }
+
+    /// Reads by a SELECT in a SERIALIZABLE transaction of its own, which is read-only, in one round trip: `limit` rows at most, or all of
+    /// them if it is 0. Any other statement is `NotSent`, and so is one inside of a transaction. The rows are as some order of all
+    /// SERIALIZABLE transactions has them at one place, which a lone `ask` doesn't promise, as far as they depend on permanent tables only.
+    /// They come only once the transaction is committed. The SELECT can't write to those tables or to sequences, but a function that it
+    /// calls can still write to temporary ones, take an advisory lock or change a setting, and that may outlast a refusal.
+    /// After a refusal this takes one more round trip if the transaction has to be rolled back. The session is then outside of a
+    /// transaction, or over.
+    /// @req REQ-DB-002, REQ-DB-005, REQ-DB-006
+    #[partial]
+    #[never_panics]
+    pub fn read_alone(&mut self, asked: &Statement, limit: u32) -> Result<Alone, QueryFailure>
+        always io { specs.Own (specs.Asks_alone self.old asked.now.text asked.now.arguments limit io.old) io.log }
+        ensures io { specs.Reads_alone self.old self.new asked.now.text asked.now.arguments limit io.old io.new result }
+    {
+        if self.is_over {
+            return Err(QueryFailure::Over);
+        }
+        if !matches!(self.status, Status::Idle) {
+            return Err(QueryFailure::NotSent);
+        }
+        let heard = self.tell_alone(asked, limit);
+        if !self.is_over && !matches!(self.status, Status::Idle) {
+            let told = self.ask_text("ROLLBACK", &[], 0);
+            if !is_undone(&told) {
+                self.is_over = true;
+            }
+        }
+        match heard {
+            Ok((outcome, _)) => Ok(outcome),
+            Err(failure) => Err(failure),
+        }
+    }
+}
+
+#[cfg(test)]
+#[partial]
+fn answers(server: &Session, parts: &[&[u8]])
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    for part in parts {
+        says(server, part);
+    }
+}
+
+#[cfg(test)]
+const BEGUN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x00";
+
+/// No columns, which a SELECT may have, and one row.
+#[cfg(test)]
+const SELECTED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04T\x00\x00\x00\x06\x00\x00D\x00\x00\x00\x06\x00\x00C\x00\x00\x00\x0dSELECT 1\x00";
+
+#[cfg(test)]
+const COMMITTED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00";
+
+/// SQLSTATE 40001.
+#[cfg(test)]
+const UNSERIALIZABLE: &[u8] = b"E\x00\x00\x00\x0cC40001\x00\x00";
+
+/// @req REQ-DB-006
+#[test]
+#[partial]
+fn shows_rows_once_they_are_committed()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"");
+    let mut session = session;
+    answers(&server, &[BEGUN, SELECTED, COMMITTED, b"Z\x00\x00\x00\x05I"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Shown(table)) if table.rows.len() == 1));
+    assert!(!session.is_over());
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-006
+#[test]
+#[partial]
+fn shows_no_rows_whose_commit_was_refused()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"");
+    let mut session = session;
+    answers(&server, &[BEGUN, SELECTED, b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04", UNSERIALIZABLE, b"Z\x00\x00\x00\x05I"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Refused(_))));
+    assert!(!session.is_over());
+    answers(&server, &[BEGUN, SELECTED, COMMITTED, b"Z\x00\x00\x00\x05I"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Shown(_))));
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-006
+#[test]
+#[partial]
+fn shows_no_rows_whose_commit_was_not_heard()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"");
+    let mut session = session;
+    answers(&server, &[BEGUN, SELECTED]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Err(QueryFailure::Lost(_))));
+    assert!(session.is_over());
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-005, REQ-DB-006
+#[test]
+#[partial]
+fn ends_a_session_that_is_not_rolled_back()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"");
+    let mut session = session;
+    answers(&server, &[BEGUN, UNSERIALIZABLE, b"Z\x00\x00\x00\x05E"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Refused(_))));
+    assert!(session.is_over());
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-005, REQ-DB-006
+#[test]
+#[partial]
+fn ends_a_session_whose_rollback_is_refused()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected_by_packets();
+    let mut session = session;
+    answers(&server, &[BEGUN, UNSERIALIZABLE, b"Z\x00\x00\x00\x05E", UNSERIALIZABLE, b"Z\x00\x00\x00\x05E"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Refused(_))));
+    assert!(session.is_over());
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Err(QueryFailure::Over)));
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-005, REQ-DB-006
+#[test]
+#[partial]
+fn keeps_a_session_that_is_rolled_back()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected_by_packets();
+    let mut session = session;
+    answers(&server, &[BEGUN, UNSERIALIZABLE, b"Z\x00\x00\x00\x05E", b"1\x00\x00\x00\x042\x00\x00\x00\x04n\x00\x00\x00\x04C\x00\x00\x00\x0dROLLBACK\x00", b"Z\x00\x00\x00\x05I"]);
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Ok(Alone::Refused(_))));
+    assert!(!session.is_over());
+    session.close();
+    server.close();
+}
+
+/// @req REQ-DB-005, REQ-DB-006
+#[test]
+#[partial]
+fn sends_only_a_select_and_only_outside_of_a_transaction()
+    panics_only_if { ⊤ }
+    always io { ⊤ }
+{
+    let (session, server) = connected(b"");
+    let mut session = session;
+    assert!(matches!(session.read_alone(&fixed("DELETE FROM note"), 0), Err(QueryFailure::NotSent)));
+    session.status = Status::Open;
+    assert!(matches!(session.read_alone(&fixed("SELECT FROM note"), 0), Err(QueryFailure::NotSent)));
+    let mut asked = [0; 10];
+    assert!(server.stop_waiting());
+    assert!(io::read(server.file, &mut asked).is_err());
+    session.close();
+    server.close();
+}
