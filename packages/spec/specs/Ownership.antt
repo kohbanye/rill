@@ -1,0 +1,81 @@
+-- @req REQ-IO-003
+-- What a program owes the kernel for its descriptors, as its system calls tell: it uses and closes only what is open, and in the end it has closed what it opened.
+-- RFC 3128 on Rust's `OwnedFd` asks for the first ("the operation occurs within the lifetime the OS associates with them"), and lets a program forget to close. Here it goes by the numbers in the
+-- log: if the kernel gives a number again, a program that uses it isn't told apart from one that kept the number from before.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleGenerated.Prelude use [], Bool, List, None, Option, Some, cond, drop, eqb, false, leb, length, ltb, not, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ◌||◌
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all, any
+from RattleLinuxDescriptors.Table use argument, is_among
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Descriptors use is_open
+from Rattle.std.specs.System.Io use Exchange
+
+-- The kernel gives no other numbers: a descriptor is an `int`, and none is negative.
+abbrev pub is_descriptor : ℕ → Bool
+is_descriptor file = ltb file 2147483648
+
+abbrev pub is_one_of : List ℕ → ℕ → Bool
+is_one_of files file = any (λ one. eqb one file) files
+
+-- The descriptors of `count` records of `struct pollfd`, each of which begins with one and has 8 bytes. `None` if that isn't what the bytes are.
+abbrev pub polled : (count : ℕ) → Bytes → Option (List ℕ)
+polled zero [] = Some []
+polled (suc count) (a ∷ b ∷ c ∷ d ∷ _ ∷ _ ∷ _ ∷ _ ∷ rest) =
+  elim (polled count rest) [ None ↦ None | Some files ↦ Some ((a + 256 * (b + 256 * (c + 256 * d))) ∷ files) ]
+polled _ _ = None
+
+-- The descriptors that a call uses, but for one that it closes. Nothing is known of a call that isn't among these, so no program that makes one is said to keep to this.
+-- Nor is anything of two forms of calls that are: `signalfd4` with another first argument than -1, which changes the descriptor that it names (signalfd(2)), and `clock_gettime` of a negative clock, which may
+-- stand for a descriptor (clock_getres(2)).
+-- What written bytes mean to the one that reads them isn't looked at: the kernel finds descriptors in some messages to a netlink socket.
+abbrev pub used_by : Exchange → Option (List ℕ)
+used_by call =
+  let asked = call.request in
+  cond (is_among asked
+      [ "read", "write", "connect", "bind", "listen", "accept4", "shutdown", "epoll_wait", "fcntl_dupfd_cloexec", "ioctl_fionbio", "setsockopt_reuseaddr", "setsockopt_reuseport",
+        "setsockopt_rcvtimeo", "setsockopt_sndtimeo", "getsockopt_error", "getsockopt_tcp_info" ])
+    (Some [ argument asked 0 ])
+  (cond (is_among asked [ "epoll_ctl_add", "epoll_ctl_mod" ]) (Some [ argument asked 0, argument asked 2 ])
+  (cond (is_named "poll" asked.name) (elim asked.sent [ [ questions ] ↦ polled (argument asked 0) questions | _ ↦ None ])
+  (cond (is_named "signalfd4" asked.name) (cond (eqb (argument asked 0) 4294967295) (Some []) None)
+  (cond (is_named "clock_gettime" asked.name) (cond (is_descriptor (argument asked 0)) (Some []) None)
+  (cond (is_among asked [ "socket", "epoll_create1", "rt_sigprocmask_block", "getrandom", "close" ]) (Some []) None)))))
+
+-- After `own`, its calls so far, the program may make this one: it uses and closes only what one of them opened and none has closed. So it closes nothing twice, and nothing that somebody else opened.
+abbrev pub may_follow : (own : List Exchange) → Exchange → Bool
+may_follow own call =
+  cond (is_named "close" call.request.name) (is_open (argument call.request 0) own)
+    (elim (used_by call) [ None ↦ false | Some files ↦ all (λ file. is_open file own) files ])
+
+abbrev pub keeps_to_own : (own : List Exchange) → (rest : List Exchange) → Bool
+keeps_to_own _ [] = true
+keeps_to_own own (call ∷ rest) = may_follow own call && keeps_to_own (own ++ [ call ]) rest
+
+-- The first call may be one that uses what the program was given when it started.
+abbrev pub keeps_to_own_after : (borrows : Exchange → Bool) → List Exchange → Bool
+keeps_to_own_after _ [] = true
+keeps_to_own_after borrows (call ∷ rest) = (borrows call || may_follow [] call) && keeps_to_own [ call ] rest
+
+abbrev pub since : (before after : List Exchange) → List Exchange
+since before after = drop (length before) after
+
+abbrev pub Uses_own : (borrows : Exchange → Bool) (before after : List Exchange) → Type 0
+Uses_own borrows before after = (before ++ since before after ≡ after) × (keeps_to_own_after borrows (since before after) ≡ true)
+
+-- Of what the calls from `before` on opened, no more is open than `held`. As the program closes only what it opened (`Uses_own`), all that was open before is open still.
+abbrev pub Has_open : (held : List ℕ) (before calls : List Exchange) → Type 0
+Has_open held before calls = (file : ℕ) → is_descriptor file ≡ true → is_open file (since before calls) ≡ true → is_one_of held file ≡ true
+
+-- Of what these calls opened, `held` is open, and nothing else.
+abbrev pub Leaves_open : (held : List ℕ) (before after : List Exchange) → Type 0
+Leaves_open held before after = (all (λ file. is_open file (since before after)) held ≡ true) × Has_open held before after
+
+-- `F_DUPFD_CLOEXEC` gives the lowest number that is free and not below the one that it is passed (fcntl(2)). As `GivesNew`, that is the kernel's part, and a premise.
+abbrev pub gives_from : Exchange → Bool
+gives_from call =
+  not (is_named "fcntl_dupfd_cloexec" call.request.name) || elim call.result [ pos file ↦ leb (argument call.request 2) file | negsuc _ ↦ true ]
+
+abbrev pub GivesFrom : List Exchange → Type 0
+GivesFrom calls = all gives_from calls ≡ true
