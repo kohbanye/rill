@@ -1,0 +1,154 @@
+//! A hall with 20 places, and windows of time. `GET /places` tells how many places are free, `POST /places` takes one, and
+//! `GET /window?from=..&until=..` tells how long a window is.
+#![total]
+#![targets("x86_64-linux")]
+
+use rill_codec::{FromForm, Property};
+#[cfg(test)]
+use rill_http::RequestHead;
+use rill_http::{Reply, Request, Respond, push_decimal};
+use rill_web::{Answer, End, Query, Route, Router, Status, Track, Tracking, With};
+
+#[derive(Drop, rill_codec::FromForm)]
+struct Bounds {
+    from: u64,
+    until: u64,
+}
+
+/// A window that doesn't end before it starts. A request with another one never gets to a handler.
+/// @req REQ-WEB-008
+#[derive(Drop)]
+pub struct Window {
+    from: u64,
+    until: u64,
+    ghost ordered: { from ≤ until },
+}
+
+impl FromForm for Window {
+    ghost read = { specs.window_of };
+
+    fn from_form(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Option<Window> {
+        match Bounds::from_form(pairs) {
+            None => None,
+            Some(Bounds { from, until }) => if from <= until { Some(Window { from, until }) } else { None },
+        }
+    }
+
+    fn properties() -> Vec<Property> {
+        Bounds::properties()
+    }
+}
+
+fn line(count: u64) -> Vec<u8>
+    ensures { result ≡ specs.line count }
+{
+    let mut text = Vec::new();
+    push_decimal(count, &mut text);
+    text.push(b'\n');
+    text
+}
+
+#[derive(Drop)]
+pub struct Length;
+
+/// @req REQ-WEB-008
+impl Answer for Length {
+    type Input = Query<Window>;
+    type Output = Vec<u8>;
+
+    ghost outputs = { λ _ window _ text. text ≡ specs.line (window.until - window.from) };
+
+    fn answer(&self, input: Query<Window>, request: &Request) -> Vec<u8> {
+        let Query(window) = input;
+        line(window.until - window.from)
+    }
+}
+
+#[derive(Drop)]
+pub struct Places {
+    free: u64,
+    taken: u64,
+}
+
+#[derive(Drop)]
+pub struct Look;
+
+/// @req REQ-WEB-008
+impl Track<Places> for Look {
+    type Input = ();
+    type Output = Vec<u8>;
+
+    ghost outputs = { λ _ _ _. specs.if_all_there specs.shows };
+
+    fn answer(&self, places: &mut Places, input: (), request: &Request) -> Vec<u8> {
+        line(places.free)
+    }
+}
+
+#[derive(Drop)]
+pub struct Take;
+
+/// @req REQ-WEB-008
+impl Track<Places> for Take {
+    type Input = ();
+    type Output = Status;
+
+    ghost outputs = { λ _ _ _. specs.if_all_there specs.takes };
+
+    fn answer(&self, places: &mut Places, input: (), request: &Request) -> Status {
+        if places.free == 0 {
+            return Status::conflict();
+        }
+        places.free = places.free - 1;
+        places.taken = if places.taken == u64::MAX { u64::MAX } else { places.taken + 1 };
+        Status::no_content()
+    }
+}
+
+/// @req REQ-WEB-008
+#[partial]
+#[never_panics]
+pub fn answer(places: &mut Places, request: &Request) -> Reply
+    ensures { specs.does_if_all_there places.old request.now result places.new }
+{
+    let window = Route::get(b"/window", With(Length), End);
+    let take = Route::post(b"/places", Tracking(Take), window);
+    Router::new(Route::get(b"/places", Tracking(Look), take)).respond(places, request)
+}
+
+#[cfg(test)]
+fn request(method: &[u8], target: &[u8]) -> Request
+    requires { specs.is_request_head (specs.request_head method.now target.now 1 1 []) ≡ true }
+{
+    let head = RequestHead { method: method.to_vec(), target: target.to_vec(), major: 1, minor: 1, fields: Vec::new() };
+    Request { head, body: Vec::new() }
+}
+
+/// @req REQ-WEB-008
+#[test]
+#[partial]
+fn measures_only_windows_in_order()
+    panics_only_if { ⊤ }
+{
+    let mut places = Places { free: 20, taken: 0 };
+    let reply = answer(&mut places, &request(b"GET", b"/window?from=3&until=15"));
+    assert!(reply.head.status == 200 && reply.body.as_slice() == b"12\n");
+    let reply = answer(&mut places, &request(b"GET", b"/window?from=15&until=15"));
+    assert!(reply.head.status == 200 && reply.body.as_slice() == b"0\n");
+    assert!(answer(&mut places, &request(b"GET", b"/window?from=15&until=3")).head.status == 400);
+    assert!(answer(&mut places, &request(b"GET", b"/window?from=15")).head.status == 400);
+}
+
+/// @req REQ-WEB-008
+#[test]
+#[partial]
+fn takes_places_until_none_is_free()
+    panics_only_if { ⊤ }
+{
+    let mut places = Places { free: 2, taken: 18 };
+    assert!(answer(&mut places, &request(b"POST", b"/places")).head.status == 204);
+    assert!(answer(&mut places, &request(b"GET", b"/places")).body.as_slice() == b"1\n");
+    assert!(answer(&mut places, &request(b"POST", b"/places")).head.status == 204);
+    assert!(answer(&mut places, &request(b"POST", b"/places")).head.status == 409);
+    assert!(answer(&mut places, &request(b"GET", b"/places")).body.as_slice() == b"0\n");
+}

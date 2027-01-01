@@ -295,6 +295,7 @@ It ends with a `Reply` that has the head it opened and the last piece. The build
 |---|---|
 | Parts of the path, and what `main` sets up, as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
+| An argument that checks two values against each other, and a promise that needs an invariant | `tests/windows`, and rill-web in [architecture.md](architecture.md#rill-web) |
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Rows of a database that only one principal may see | `tests/letters` |
 | An `async fn` handler behind an access control | `tests/letters_server` |
