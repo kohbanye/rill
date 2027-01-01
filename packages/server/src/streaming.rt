@@ -1,17 +1,13 @@
-use rill_http::{Consult, Request, Reply, Step};
+use rill_http::{Awaited, Consult, Reply, Request, Step};
+use std::marker::PhantomData;
 
 use crate::answering::note_bytes;
-use crate::link::{Question, Told};
+use crate::link::{Ask, Feedback, Question, Told};
 
 ghost { from Rattle.rill_http.specs.Connection use Reply, Request };
 ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Moves };
-ghost { from Rattle.rill_http.types use Replies };
+ghost { from Rattle.rill_http.types use Asks, Replies };
 ghost { from Rattle.rill_spec.specs.Bytes use all, between };
-
-/// What a handler of this server asks before its reply is whole.
-/// @req REQ-HTTP-010, REQ-RT-006
-pub type Ask = rill_http::Ask<Question>;
-pub type Feedback = rill_http::Feedback<Told>;
 
 /// A handler that may give its reply in pieces, and may ask the database, also between two pieces. As for `Consult`, `moves` is its contract, and `waits`
 /// says what it keeps while it waits.
@@ -44,14 +40,26 @@ pub trait Stream<J> {
 
 /// A handler that gives its whole reply at once.
 #[derive(Drop)]
-pub struct Whole<'a, H>(pub &'a H);
+pub(crate) struct Whole<'a, H, Q> {
+    pub(crate) handler: &'a H,
+    pub(crate) asks: PhantomData<Q>,
+}
 
-fn asked<W>(step: Step<Question, W>) -> Step<Ask, W>
-    ensures { result ≡ specs.as_ask step }
+impl<'a, H, Q> Whole<'a, H, Q> {
+    pub(crate) fn new(handler: &'a H) -> Whole<'a, H, Q>
+        ensures { result.handler.now ≡ handler.now }
+    {
+        Whole { handler, asks: PhantomData }
+    }
+}
+
+fn asked<Q: Awaited<Question, Told>, W>(step: Step<Q, W>) -> Step<Ask, W>
+    ensures { result ≡ specs.step_as Q-Awaited.ask_for step }
     ensures whole { (reply : Reply) → result ≡ Replies reply → all (between 0 255) reply.body ≡ true }
+    ensures short { (own : Q) (waiting : W) → step ≡ Asks own waiting → specs.Can_wait (Q-Awaited.ask_for own) }
 {
     match step {
-        Step::Asks(question, waiting) => Step::Asks(Ask::Database(question), waiting),
+        Step::Asks(own, waiting) => Step::Asks(own.into_ask(), waiting),
         Step::Replies(reply) => {
             note_bytes(&reply);
             Step::Replies(reply)
@@ -59,20 +67,17 @@ fn asked<W>(step: Step<Question, W>) -> Step<Ask, W>
     }
 }
 
-impl<J, H: Consult<J, Question, Told>> Stream<J> for Whole<'_, H> {
+impl<J, Q: Awaited<Question, Told>, H: Consult<J, Q, Q::Answer>> Stream<J> for Whole<'_, H, Q> {
     type Waiting = H::Waiting;
 
-    ghost moves = { λ self. specs.whole (H-Consult.moves self.field-0.now) };
-    ghost waits = { λ self. specs.whole_waits (H-Consult.waits self.field-0.now) };
+    ghost moves = { λ self. specs.waited_moves Q-Awaited.asked_in Q-Awaited.told_in (H-Consult.moves self.handler.now) };
+    ghost waits = { λ self. specs.waited_waits Q-Awaited.asked_in Q-Awaited.told_in (H-Consult.waits self.handler.now) };
 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Ask, H::Waiting> {
-        asked(self.0.begin(journal, request))
+        asked(self.handler.begin(journal, request))
     }
 
     fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Feedback) -> Step<Ask, H::Waiting> {
-        match told {
-            Feedback::Database(told) => asked(self.0.resume(journal, waiting, told)),
-            Feedback::Room | Feedback::Slept | Feedback::Overslept(_) => unreachable!(),
-        }
+        asked(self.handler.resume(journal, waiting, Q::answer(told)))
     }
 }
