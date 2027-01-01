@@ -1,0 +1,110 @@
+//! What `Revalidated` drops of a handler whose opening depends on the journal. The contract of `Consult` can't say which of two openings was made if both lead to the same 304, so this counts what is still held.
+
+use rill_http::{Consult, Field, Length, Request, RequestHead, ResponseHead, Step};
+use rill_server::{Ask, Feedback};
+use rill_web::Revalidated;
+use std::rc::Rc;
+
+use crate::{head, owned};
+
+/// It opens one of two replies with the same version, and keeps something else for each. If `asks_first`, it does so after a question. Its contract says nothing.
+/// @req REQ-WEB-026, REQ-RT-006
+#[derive(Drop)]
+struct ByJournal {
+    asks_first: bool,
+    left: Rc<u8>,
+    right: Rc<u8>,
+}
+
+impl ByJournal {
+    fn opening(&self, goes_left: bool) -> (Ask, Rc<u8>) {
+        if goes_left {
+            (Ask::Open(typed(b"text/plain"), Length::Known(1)), self.left.clone())
+        } else {
+            (Ask::Open(typed(b"text/html"), Length::Known(2)), self.right.clone())
+        }
+    }
+}
+
+fn typed(media_type: &[u8]) -> ResponseHead
+    requires { specs.is_field (specs.field [ 99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101 ] media_type.now) ≡ true }
+{
+    let mut head = head();
+    head.fields.push(Field { name: owned(b"content-type"), value: owned(media_type) });
+    head
+}
+
+impl Consult<bool, Ask, Feedback> for ByJournal {
+    type Waiting = Option<Rc<u8>>;
+
+    ghost moves = { λ _ _ _ _ _ _. ⊤ };
+    ghost waits = { λ _ _ _ _ _. ⊤ };
+
+    fn begin(&self, journal: &mut bool, request: &Request) -> Step<Ask, Option<Rc<u8>>> {
+        if self.asks_first {
+            return Step::Asks(Ask::Sleep(1, 0), None);
+        }
+        let (question, held) = self.opening(*journal);
+        Step::Asks(question, Some(held))
+    }
+
+    fn resume(&self, journal: &mut bool, waiting: Option<Rc<u8>>, told: Feedback) -> Step<Ask, Option<Rc<u8>>> {
+        match waiting {
+            None => {
+                let (question, held) = self.opening(*journal);
+                Step::Asks(question, Some(held))
+            }
+            Some(held) => Step::Asks(Ask::Break, Some(held)),
+        }
+    }
+}
+
+type Kept = <Revalidated<ByJournal> as Consult<bool, Ask, Feedback>>::Waiting;
+
+fn opens(service: &Revalidated<ByJournal>, request: &Request, goes_left: bool) -> Step<Ask, Kept> {
+    let mut journal = goes_left != service.0.asks_first;
+    match service.begin(&mut journal, request) {
+        Step::Asks(Ask::Sleep(_, _), waiting) => {
+            journal = goes_left;
+            service.resume(&mut journal, waiting, Feedback::Slept)
+        }
+        step => step,
+    }
+}
+
+fn asking(fields: Vec<Field>) -> Request
+    requires { specs.is_served_head (specs.request_head [ 71, 69, 84 ] [ 47 ] 1 1 fields) ≡ true }
+{
+    Request { head: RequestHead::of(owned(b"GET"), owned(b"/"), fields), body: Vec::new() }
+}
+
+#[partial]
+fn gives_up_what_it_opened(asks_first: bool, goes_left: bool)
+    panics_only_if { ⊤ }
+{
+    let left = Rc::new(0u8);
+    let right = Rc::new(0u8);
+    let service = Revalidated(ByJournal { asks_first, left: left.clone(), right: right.clone() });
+    let opened = opens(&service, &asking(Vec::new()), goes_left);
+    assert!(matches!(&opened, Step::Asks(Ask::Open(_, _), _)));
+    assert!(Rc::strong_count(&left) == if goes_left { 3 } else { 2 });
+    assert!(Rc::strong_count(&right) == if goes_left { 2 } else { 3 });
+    drop(opened);
+    let mut fields = Vec::new();
+    fields.push(Field { name: owned(b"if-none-match"), value: owned(b"*") });
+    let replaced = opens(&service, &asking(fields), goes_left);
+    assert!(matches!(&replaced, Step::Replies(reply) if reply.head.status.as_u16() == 304));
+    assert!(Rc::strong_count(&left) == 2 && Rc::strong_count(&right) == 2);
+}
+
+/// @req REQ-WEB-026, REQ-RT-006
+#[test]
+#[partial]
+fn what_the_opening_kept_is_dropped_with_it()
+    panics_only_if { ⊤ }
+{
+    gives_up_what_it_opened(false, true);
+    gives_up_what_it_opened(false, false);
+    gives_up_what_it_opened(true, true);
+    gives_up_what_it_opened(true, false);
+}
