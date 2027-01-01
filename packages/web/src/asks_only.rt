@@ -1,0 +1,75 @@
+use std::marker::{Model, PhantomData};
+
+use rill_http::{Ask, Awaited, Feedback, HasLimit, MayExpire, Request, Step};
+
+use crate::asking::Handle;
+use crate::describe::Description;
+use crate::reply::{IntoReply, Status};
+
+/// A handler that gives its whole reply at once, for a table in which others may open theirs. All handlers of such a table ask in the type `rill_http::Ask`, and this one in a type of its own.
+///
+/// Whoever resumes it has to tell it what answers its question, as Rill's server does. What the handler promises holds only then. If `Awaited::answer` finds that what it is told answers no question of
+/// the handler's type, it replies 500.
+/// @req REQ-HTTP-010, REQ-WEB-003, REQ-WEB-008
+#[derive(Drop)]
+pub struct AsksOnly<H, Own> {
+    handler: H,
+    asks: PhantomData<Own>,
+}
+
+impl<H, Own> Model for AsksOnly<H, Own> {
+    ghost Value = { H };
+    ghost AsksOnly = { λ handler _. handler };
+}
+
+impl<H, Own> AsksOnly<H, Own> {
+    pub fn new(handler: H) -> AsksOnly<H, Own>
+        ensures { result ≡ handler }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        AsksOnly { handler, asks: PhantomData }
+    }
+}
+
+fn asked<Question: HasLimit, Told: MayExpire, Own: Awaited<Question, Told>, W>(step: Step<Own, W>) -> Step<Ask<Question>, W>
+    ensures { result ≡ specs.step_as Own-Awaited.ask_for step }
+{
+    match step {
+        Step::Asks(own, waiting) => Step::Asks(own.into_ask(), waiting),
+        Step::Replies(reply) => Step::Replies(reply),
+    }
+}
+
+impl<J, Question: HasLimit, Told: MayExpire, Own: Awaited<Question, Told>, H: Handle<J, Own, Own::Answer>> Handle<J, Ask<Question>, Feedback<Told>> for AsksOnly<H, Own> {
+    type Waiting = H::Waiting;
+
+    ghost moves = { λ handler captures. specs.asks_only_moves Own-Awaited.asked_in Own-Awaited.told_in (H-Handle.moves handler captures) };
+    ghost waits = { λ handler captures. specs.asks_only_waits Own-Awaited.asked_in Own-Awaited.told_in (H-Handle.waits handler captures) };
+    ghost reads = { H-Handle.reads };
+    ghost tells = { H-Handle.tells };
+    ghost Origin = { H-Handle.Origin };
+    ghost came_about = { H-Handle.came_about };
+    ghost leaves = {
+        λ handler waiting told reply. (own : Own) (answer : Own-Answer) → Own-Awaited.told_in own told ≡ Some answer → H-Handle.leaves handler waiting answer reply
+    };
+
+    fn reads() -> usize {
+        H::reads()
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<Ask<Question>, H::Waiting> {
+        asked(self.handler.begin(journal, captures, request))
+    }
+
+    fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Feedback<Told>) -> Step<Ask<Question>, H::Waiting> {
+        let Some(answer) = Own::answer(told) else {
+            return Step::Replies(Status::internal_server_error().into_reply());
+        };
+        asked(self.handler.resume(journal, waiting, answer))
+    }
+
+    fn describe(out: &mut Description) {
+        H::describe(out);
+    }
+}
