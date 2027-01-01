@@ -31,7 +31,7 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 | S1 | Can a socket server prove an `always io` invariant using `os::linux` directly? | An echo server proves that each connection's output is a prefix of its input |
 | S2 | Can an epoll loop that treats readiness as a hint keep that proof? | S1 holds with non-blocking sockets and epoll |
 | S3 | Can a single-core executor prove its task invariants? | Two tasks waking each other verify, including "never polled after completion" |
-| S4 | Do `Waker`'s bounds and leveled locks allow the cross-core inbox design? | Cross-core spawn through an eventfd verifies |
+| S4 | Do `Waker`'s bounds and leveled locks allow the cross-core inbox design? | Cross-core spawn through an eventfd verifies (after the first release) |
 | S5 | Does a handler's `async fn` contract survive a generic `Handler` trait? | A caller's proof uses the handler's `ensures` through the trait |
 | S6 | Can AnTT decide route conflicts for a constant table, and how large can it be? | A 50-route table proves `NoConflict` automatically in acceptable time |
 | S7 | What does a sound and complete HTTP/1.1 head parser cost to prove? | A verified parser, with code and proof sizes recorded |
@@ -49,7 +49,7 @@ These settle the open questions in [architecture.md](architecture.md) before Pha
 |---|---|---|
 | D1 | License | Decided: [Apache-2.0](../LICENSE), as Rattle |
 | D2 | Databases | PostgreSQL only, in Rattle |
-| D3 | TLS | Reverse proxy in v1 |
+| D3 | TLS | Reverse proxy in v0.1 |
 | D4 | Application specification language | AnTT with templates; design a DSL in Phase 5 from real examples |
 | D5 | AI proof generation | Rattle's agent skills plus Rill-specific ones |
 | D6 | Rattle maintenance | Pinned submodule; move to a fork when Rill needs changes to Rattle |

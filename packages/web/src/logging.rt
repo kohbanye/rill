@@ -1,5 +1,5 @@
 use core::marker::Model;
-use rill_http::{Consult, Reply, Request, Respond, Step, names_server, path_text, push_decimal};
+use rill_http::{Consult, Length, MayOpen, Reply, Request, Respond, Step, names_server, path_text, push_decimal};
 
 use crate::router::{owned, same};
 
@@ -43,17 +43,20 @@ impl Log {
         lines
     }
 
-    fn note(&mut self, start: &[u8], reply: &Reply)
-        ensures { self.new ≡ specs.noted (start.now ++ specs.line_end reply.now) self.old }
+    fn note(&mut self, start: &[u8], status: u16, length: Length)
+        ensures { self.new ≡ specs.noted (start.now ++ specs.line_end_of status length) self.old }
     {
         if !self.has_room(start.len()) {
             return self.leave_out();
         }
         let mut line = owned(start);
         append(b",\"status\":", &mut line);
-        push_decimal(reply.head.status as u64, &mut line);
+        push_decimal(status as u64, &mut line);
         append(b",\"content_length\":", &mut line);
-        push_decimal(reply.body.len() as u64, &mut line);
+        match length {
+            Length::Known(size) => push_decimal(size, &mut line),
+            Length::Unknown => append(b"null", &mut line),
+        }
         append(b"}\n", &mut line);
         if self.has_room(line.len()) {
             append(line.as_slice(), &mut self.lines);
@@ -73,14 +76,6 @@ impl Log {
     {
         if self.dropped < u64::MAX {
             self.dropped += 1;
-        }
-    }
-
-    fn note_step<Question, Waiting>(&mut self, start: &[u8], step: &Step<Question, Waiting>)
-        ensures { self.new ≡ specs.noted_step start.now step.now self.old }
-    {
-        if let Step::Replies(reply) = step {
-            self.note(start, reply);
         }
     }
 }
@@ -122,52 +117,74 @@ impl<J: Drop, S: Respond<J> + Drop> Respond<Logs<J>> for Logged<S> {
 
     fn respond(&self, logs: &mut Logs<J>, request: &Request) -> Reply {
         let reply = self.0.respond(&mut logs.journal, request);
-        logs.log.note(line_start(request).as_slice(), &reply);
+        logs.log.note(line_start(request).as_slice(), reply.head.status.as_u16(), Length::Known(reply.body.len() as u64));
         reply
     }
 }
 
-/// What `Logged` keeps while its inner handler waits for an answer: the start of the line.
-#[derive(Drop)]
-pub struct LoggedWaiting<Waiting> {
-    start: Vec<u8>,
+/// What `Logged` keeps while its inner handler waits for an answer: the start of the line, until the line is noted.
+pub struct LoggedWaiting<Waiting: Drop> {
+    start: Option<Vec<u8>>,
     inner: Waiting,
 }
 
-impl<Waiting> Model for LoggedWaiting<Waiting> {
-    ghost Value = { List ℕ × Waiting };
+impl<Waiting: Drop> Model for LoggedWaiting<Waiting> {
+    ghost Value = { Option (List ℕ) × Waiting };
     ghost LoggedWaiting = { λ start inner. (start, inner) };
 }
 
+impl<Waiting: Drop> Drop for LoggedWaiting<Waiting> {
+    ghost dropped = { λ kept. Waiting-Drop.dropped kept.1 };
+
+    fn drop(&mut self);
+}
+
 /// The same around a handler that asks: only its reply is noted.
+///
+/// A reply in pieces has its line when the handler inside opens it, with the status that it is opened with. As for `Metered`, a layer around this one can still change it, and the client can be gone. `content_length` is the length that the handler stated, or `null` if it stated none.
+/// So the line of a reply that breaks off later looks like that of one that came whole. Whoever needs to see the difference has to note it where the handler asks `Break`.
 /// @req REQ-NFR-004, REQ-WEB-013
-impl<J: Drop, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<Logs<J>, Question, Told> for Logged<S> {
+impl<J: Drop, Question: MayOpen, Told, S: Consult<J, Question, Told> + Drop> Consult<Logs<J>, Question, Told> for Logged<S> {
     type Waiting = LoggedWaiting<S::Waiting>;
 
-    ghost moves = { λ inner. specs.logged_moves (S-Consult.moves inner) };
-    ghost waits = { λ inner. specs.logged_waits (S-Consult.waits inner) };
+    ghost moves = { λ inner. specs.logged_moves_by Question-MayOpen.opening (S-Consult.moves inner) };
+    ghost waits = { λ inner. specs.logged_waits_by Question-MayOpen.opening (S-Consult.waits inner) };
 
     fn begin(&self, logs: &mut Logs<J>, request: &Request) -> Step<Question, LoggedWaiting<S::Waiting>> {
         let step = self.0.begin(&mut logs.journal, request);
-        let start = line_start(request);
-        logs.log.note_step(start.as_slice(), &step);
-        with_start(start, step)
+        noted_step(&mut logs.log, Some(line_start(request)), step)
     }
 
     fn resume(&self, logs: &mut Logs<J>, waiting: LoggedWaiting<S::Waiting>, told: Told) -> Step<Question, LoggedWaiting<S::Waiting>> {
         let LoggedWaiting { start, inner } = waiting;
         let step = self.0.resume(&mut logs.journal, inner, told);
-        logs.log.note_step(start.as_slice(), &step);
-        with_start(start, step)
+        noted_step(&mut logs.log, start, step)
     }
 }
 
-fn with_start<Question, Waiting>(start: Vec<u8>, step: Step<Question, Waiting>) -> Step<Question, LoggedWaiting<Waiting>>
-    ensures { result ≡ specs.with_start start step }
+fn noted_step<Question: MayOpen, Waiting: Drop>(log: &mut Log, start: Option<Vec<u8>>, step: Step<Question, Waiting>) -> Step<Question, LoggedWaiting<Waiting>>
+    ensures { result ≡ specs.with_start_by Question-MayOpen.opening start step }
+    ensures noted { log.new ≡ specs.noted_step_by Question-MayOpen.opening start step log.old }
 {
     match step {
-        Step::Asks(question, inner) => Step::Asks(question, LoggedWaiting { start, inner }),
-        Step::Replies(reply) => Step::Replies(reply),
+        Step::Asks(question, inner) => {
+            let start = match question.opening() {
+                None => start,
+                Some((head, length)) => {
+                    if let Some(start) = start {
+                        log.note(start.as_slice(), head.status.as_u16(), length);
+                    }
+                    None
+                }
+            };
+            Step::Asks(question, LoggedWaiting { start, inner })
+        }
+        Step::Replies(reply) => {
+            if let Some(start) = start {
+                log.note(start.as_slice(), reply.head.status.as_u16(), Length::Known(reply.body.len() as u64));
+            }
+            Step::Replies(reply)
+        }
     }
 }
 

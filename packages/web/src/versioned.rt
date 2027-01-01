@@ -1,13 +1,15 @@
 //! Which version of a resource a reply holds, and the 304 for a client that has it.
 
 use core::marker::Model;
-use rill_http::{count_named, is_named, Consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, Step};
+use rill_http::{Length, MayOpen, count_named, is_named, Consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, StatusCode, Step};
 
 use crate::header::values_named;
-use crate::middleware::first_named;
+use crate::middleware::{copied, first_named};
 use crate::precondition::{any_weakly, condition_of, tag_of, with_etagc, Condition, Current, EntityTag};
 use crate::reply::{no_store, Failure, IntoReply, NamedReply, NamesReplies};
 use crate::router::{owned, with_bytes};
+
+ghost { from Rattle.rill_http.types use Asks, Replies };
 
 /// Who may keep a reply.
 /// @req REQ-WEB-026
@@ -90,7 +92,7 @@ fn versioned(tag: &EntityTag, storage: Storage, reply: Reply) -> Reply
     requires { specs.all specs.is_etagc tag.now.opaque ≡ true }
     ensures { result ≡ specs.versioned (record { tag = tag.now; storage = storage }) reply }
 {
-    if reply.head.status != 200 {
+    if reply.head.status.as_u16() != 200 {
         return reply;
     }
     let Reply { head, body } = reply;
@@ -144,7 +146,7 @@ pub(crate) fn is_override(name: &[u8]) -> bool
 /// that can't be read a 400. Every other reply stays as it is, also one with
 /// an `ETag` that a handler wrote itself and that is no entity tag.
 ///
-/// The inner service does all its work first. This saves the transfer, and undoes nothing that a handler changed.
+/// The inner service does all its work first, or all that comes before it opens its reply. This saves the transfer, and undoes nothing that a handler changed.
 ///
 /// Put it inside `Cors`, as `Cors::new(policy, Revalidated(router))`: a script of another origin can then also read a 412 or
 /// 400 from here. If scripts write the two fields themselves, the policy has to allow the `headers` `If-None-Match` and `If-Match`,
@@ -187,28 +189,38 @@ impl Model for Asked {
     };
 }
 
-/// What `Revalidated` keeps while its inner handler waits for an answer: what the request asks about the version.
-#[derive(Drop)]
-pub struct RevalidatedWaiting<Waiting> {
-    asked: Asked,
+/// What `Revalidated` keeps while its inner handler waits for an answer: what the request asks about the version, until the reply is opened.
+pub struct RevalidatedWaiting<Waiting: Drop> {
+    asked: Option<Asked>,
     inner: Waiting,
 }
 
-impl<Waiting> Model for RevalidatedWaiting<Waiting> {
-    ghost Value = { specs.Asked × Waiting };
+impl<Waiting: Drop> Model for RevalidatedWaiting<Waiting> {
+    ghost Value = { Option specs.Asked × Waiting };
     ghost RevalidatedWaiting = { λ asked inner. (asked, inner) };
 }
 
+impl<Waiting: Drop> Drop for RevalidatedWaiting<Waiting> {
+    ghost dropped = { λ kept. Waiting-Drop.dropped kept.1 };
+
+    fn drop(&mut self);
+}
+
 /// The same around a handler that asks: its questions stay as they are.
+///
+/// An opened reply is compared as a whole one with its head would be, before the head is sent. If a 304, a 412 or a 400 goes out instead, the handler is dropped where it opens the reply. What it did until then
+/// stands, as it does for a whole reply: what it has committed stays, and a transaction that is still open is rolled back. That it is dropped isn't part of the contract of `Consult`, as for a `Timed` around an application.
+/// The contract lets a reply go out in place of an opening only if the length that this states is below 2 ^ 64. With a larger one neither the opening nor a
+/// 304 for it could go out, but no program states one, since `Length::Known` holds a `u64`. Where nothing replaces the opening, it goes out as it is.
 /// @req REQ-WEB-026
-impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Revalidated<S> {
+impl<J, Question: MayOpen + Drop, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Revalidated<S> {
     type Waiting = RevalidatedWaiting<S::Waiting>;
 
-    ghost moves = { λ inner. specs.revalidating_moves (S-Consult.moves inner) };
-    ghost waits = { λ inner. specs.revalidating_waits (S-Consult.waits inner) };
+    ghost moves = { λ inner. specs.revalidating_moves_by Question-MayOpen.opening (S-Consult.moves inner) (S-Consult.waits inner) };
+    ghost waits = { λ inner. specs.revalidating_waits_by Question-MayOpen.opening (S-Consult.waits inner) };
 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, RevalidatedWaiting<S::Waiting>> {
-        revalidated_step(asked_in(&request.head), self.0.begin(journal, request))
+        revalidated_step(Some(asked_in(&request.head)), self.0.begin(journal, request))
     }
 
     fn resume(&self, journal: &mut J, waiting: RevalidatedWaiting<S::Waiting>, told: Told) -> Step<Question, RevalidatedWaiting<S::Waiting>> {
@@ -217,14 +229,64 @@ impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Questio
     }
 }
 
-fn revalidated_step<Question, Waiting>(asked: Asked, step: Step<Question, Waiting>) -> Step<Question, RevalidatedWaiting<Waiting>>
-    ensures { result ≡ specs.revalidated_step asked step }
+fn revalidated_step<Question: MayOpen + Drop, Waiting: Drop>(asked: Option<Asked>, step: Step<Question, Waiting>) -> Step<Question, RevalidatedWaiting<Waiting>>
+    ensures { result ≡ specs.revalidated_step_by Question-MayOpen.opening asked step }
     ensures exists { specs.is_held step }
+    ensures sound { specs.opens_what_exists Question-MayOpen.opening step }
+    ensures dropped { (question : Question) (inner : Waiting) (reply : specs.Reply) → step ≡ Asks question inner → result ≡ Replies reply → Waiting-Drop.dropped inner }
+    ensures measured { specs.opens_with_a_length Question-MayOpen.opening step }
 {
     match step {
-        Step::Asks(question, inner) => Step::Asks(question, RevalidatedWaiting { asked, inner }),
-        Step::Replies(reply) => Step::Replies(revalidated(&asked, with_bytes(reply))),
+        Step::Asks(question, inner) => {
+            let (asked, instead) = match question.opening() {
+                None => (asked, None),
+                Some((head, length)) => {
+                    head.note();
+                    note_length(length);
+                    let instead = match &asked {
+                        None => None,
+                        Some(asked) => in_place_of(asked, head),
+                    };
+                    (None, instead)
+                }
+            };
+            match instead {
+                None => Step::Asks(question, RevalidatedWaiting { asked, inner }),
+                Some(reply) => {
+                    drop(inner);
+                    Step::Replies(reply)
+                }
+            }
+        }
+        Step::Replies(reply) => {
+            let reply = with_bytes(reply);
+            Step::Replies(match &asked {
+                None => reply,
+                Some(asked) => revalidated(asked, reply),
+            })
+        }
     }
+}
+
+fn note_length(length: Length)
+    ensures { specs.length_exists length }
+{
+    match length {
+        Length::Known(size) => note_size(size),
+        Length::Unknown => {}
+    }
+}
+
+fn note_size(size: u64)
+    ensures { size < 2 ^ 64 }
+{
+}
+
+fn in_place_of(asked: &Asked, head: &ResponseHead) -> Option<Reply>
+    ensures { result ≡ specs.replaces asked.now head.now }
+{
+    let instead = revalidated(asked, Reply { head: copied(head), body: Vec::new() });
+    if instead.head.status.as_u16() == head.status.as_u16() { None } else { Some(instead) }
 }
 
 fn asked_in(head: &RequestHead) -> Asked
@@ -262,7 +324,7 @@ fn revalidated(asked: &Asked, reply: Reply) -> Reply
 fn is_compared(asked: &Asked, reply: &Reply) -> bool
     ensures { result ≡ specs.is_compared asked.now reply.now }
 {
-    asked.is_read && reply.head.status == 200 && !waits_on_date(asked, reply.head.fields.as_slice())
+    asked.is_read && reply.head.status.as_u16() == 200 && !waits_on_date(asked, reply.head.fields.as_slice())
 }
 
 fn waits_on_date(asked: &Asked, fields: &[Field]) -> bool
@@ -310,7 +372,7 @@ fn not_modified(reply: Reply) -> Reply
             fields.push(field);
         }
     }
-    Reply { head: ResponseHead { status: 304, reason: owned(b"Not Modified"), fields }, body: Vec::new() }
+    Reply { head: ResponseHead { status: StatusCode::of(304), reason: owned(b"Not Modified"), fields }, body: Vec::new() }
 }
 
 pub(crate) fn describes_content(name: &[u8]) -> bool

@@ -15,7 +15,7 @@ REQUIREMENT_ID = r"REQ-[A-Z]+-\d{3}"
 HEADER = ["ID", "Requirement", "Method", "Target"]
 METHODS_HEADER = ["Method", "Meaning", "Enforced by"]
 METHODS = {"Proof", "Test", "Review", "Operations"}
-TARGETS = {"v1", "later"}
+TARGETS = {"v0.1", "later"}
 AREA = "(?:APP|CODEC|DB|DX|HTTP|IO|NFR|PROC|REL|RT|VER|WEB)"
 SHORT_ID = AREA + r"-\d{1,3}(?!\w)"
 NUMBER = r"\d{1,3}(?!\w)"
@@ -149,7 +149,7 @@ def wrong_version_problems(stated, tried, excepted):
 def main():
     parser = argparse.ArgumentParser(description="Check that @req tags match docs/requirements.md.")
     parser.add_argument("--strict", action="store_true",
-                        help="fail when a v1 proof requirement is not cited by any specification")
+                        help="fail when a v0.1 proof requirement is not cited by any specification")
     arguments = parser.parse_args()
 
     report = Report()
@@ -172,7 +172,7 @@ def main():
         elif requirement_id not in specified:
             report.error("{}: no specification cites {}".format(PARTIAL.relative_to(ROOT), requirement_id))
 
-    proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v1"]
+    proof_requirements = [rid for rid, r in requirements.items() if r["method"] == "Proof" and r["target"] == "v0.1"]
     partial = [rid for rid in proof_requirements if rid in gaps]
     unspecified = [rid for rid in proof_requirements if rid not in specified]
     versions = json.loads(WRONG_VERSIONS.read_text(encoding="utf-8"))
@@ -191,18 +191,18 @@ def main():
         "|---|---|",
         "| Requirements | {} |".format(len(requirements)),
         "| `@req` citations | {} |".format(len(citations)),
-        "| v1 proof requirements | {} |".format(len(proof_requirements)),
+        "| v0.1 proof requirements | {} |".format(len(proof_requirements)),
         "| ... cited by a specification | {} |".format(len(proof_requirements) - len(unspecified)),
         "| ... stated only in part | {} |".format(len(partial)),
         "| Wrong versions that count as evidence | {} |".format(len(versions) - len(uncounted)),
         "| ... that don't | {} |".format(len(uncounted)),
     ]
     if unspecified:
-        report.lines += ["", "<details><summary>v1 proof requirements without a specification</summary>", ""]
+        report.lines += ["", "<details><summary>v0.1 proof requirements without a specification</summary>", ""]
         report.lines += ["- {}: {}".format(rid, requirements[rid]["text"]) for rid in unspecified]
         report.lines += ["", "</details>"]
     if partial:
-        report.lines += ["", "<details><summary>v1 proof requirements stated only in part, and what is missing</summary>", ""]
+        report.lines += ["", "<details><summary>v0.1 proof requirements stated only in part, and what is missing</summary>", ""]
         report.lines += ["- {}: {}".format(rid, gaps[rid]) for rid in partial]
         report.lines += ["", "</details>"]
     if uncounted:
@@ -212,9 +212,9 @@ def main():
         ]
         report.lines += ["", "</details>"]
     if arguments.strict and unspecified:
-        report.error("{} v1 proof requirements have no specification".format(len(unspecified)))
+        report.error("{} v0.1 proof requirements have no specification".format(len(unspecified)))
     if arguments.strict and partial:
-        report.error("{} v1 proof requirements are stated only in part".format(len(partial)))
+        report.error("{} v0.1 proof requirements are stated only in part".format(len(partial)))
 
     report.emit()
     return 1 if report.errors else 0

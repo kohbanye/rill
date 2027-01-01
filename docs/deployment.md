@@ -35,7 +35,7 @@ There has been no release yet. Each one will have the file `evidence.tar.gz`, wi
 ```sh
 set -e
 cd "$(mktemp -d)"
-tag=v1.0.0
+tag=v0.1.0
 installed=/usr/local/bin/configured
 commit=$(gh api "repos/kohbanye/rill/commits/tags/$tag" --jq .sha)
 status=$(gh api "repos/kohbanye/rill/compare/$commit...main" --jq .status)

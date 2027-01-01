@@ -1,8 +1,11 @@
 use core::marker::Model;
-use rill_http::{Consult, Field, Reply, Request, Respond, ResponseHead, Step, count_named, is_named, is_tchar};
+use rill_http::{Consult, Field, MayOpen, Reply, Request, Respond, ResponseHead, StatusCode, Step, count_named, is_named, is_tchar};
 
 use crate::reply::{IntoReply, Status};
 use crate::router::{owned, same};
+
+ghost { from Rattle.rill_http.specs.Pieces use Opening };
+ghost { from Rattle.rill_http.specs.Response use is_response_head };
 
 /// A service that refuses a request whose content is longer than `max` with a 413, and otherwise answers as `inner`.
 /// @req REQ-WEB-013
@@ -48,6 +51,23 @@ impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Questio
     fn resume(&self, journal: &mut J, waiting: S::Waiting, told: Told) -> Step<Question, S::Waiting> {
         self.inner.resume(journal, waiting, told)
     }
+}
+
+/// What a layer keeps that does nothing more once the reply is opened: whether it is, and what its inner handler keeps.
+pub struct Opened<Waiting: Drop> {
+    pub(crate) is_opened: bool,
+    pub(crate) inner: Waiting,
+}
+
+impl<Waiting: Drop> Model for Opened<Waiting> {
+    ghost Value = { Bool × Waiting };
+    ghost Opened = { λ is_opened inner. (is_opened, inner) };
+}
+
+impl<Waiting: Drop> Drop for Opened<Waiting> {
+    ghost dropped = { λ kept. Waiting-Drop.dropped kept.1 };
+
+    fn drop(&mut self);
 }
 
 /// What a CORS service allows: see `specs.CorsPolicy`.
@@ -115,25 +135,33 @@ impl<J, S: Respond<J> + Drop> Respond<J> for Cors<S> {
 }
 
 /// What `Cors` keeps while its inner handler waits for an answer: the origin that the reply will allow, if any.
-#[derive(Drop)]
-pub struct CorsWaiting<Waiting> {
+pub struct CorsWaiting<Waiting: Drop> {
     origin: Option<Vec<u8>>,
     inner: Waiting,
     ghost valid: { specs.is_origin_value origin ≡ true },
 }
 
-impl<Waiting> Model for CorsWaiting<Waiting> {
+impl<Waiting: Drop> Model for CorsWaiting<Waiting> {
     ghost Value = { Option (List ℕ) × Waiting };
     ghost CorsWaiting = { λ origin inner. (origin, inner) };
 }
 
-/// The same around a handler that asks: a preflight is answered before any question.
+impl<Waiting: Drop> Drop for CorsWaiting<Waiting> {
+    ghost dropped = { λ kept. Waiting-Drop.dropped kept.1 };
+
+    fn drop(&mut self);
+}
+
+/// The same around a handler that asks: a preflight is answered before any question. The head of an opened reply gets the fields that a whole reply with this head would.
+///
+/// What goes out isn't quite what the handler asked then. So the contract speaks of the handler's own questions, each of which it can ask after the ones before it. Around one that never opens its reply these are
+/// the questions that went out.
 /// @req REQ-WEB-013
-impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Cors<S> {
+impl<J, Question: MayOpen, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Question, Told> for Cors<S> {
     type Waiting = CorsWaiting<S::Waiting>;
 
-    ghost moves = { λ cors. specs.cors_moves cors.0 (S-Consult.moves cors.1) };
-    ghost waits = { λ cors. specs.cors_waits cors.0 (S-Consult.waits cors.1) };
+    ghost moves = { λ cors. specs.cors_moves_by Question-MayOpen.opening Question-MayOpen.headed cors.0 (S-Consult.moves cors.1) (S-Consult.waits cors.1) };
+    ghost waits = { λ cors. specs.cors_waits_by Question-MayOpen.opening Question-MayOpen.headed cors.0 (S-Consult.moves cors.1) (S-Consult.waits cors.1) };
 
     fn begin(&self, journal: &mut J, request: &Request) -> Step<Question, CorsWaiting<S::Waiting>> {
         let origin = allowed_origin(&self.policy, request);
@@ -151,17 +179,68 @@ impl<J, Question, Told, S: Consult<J, Question, Told> + Drop> Consult<J, Questio
     }
 }
 
-fn decorated_step<Question, Waiting>(
+fn decorated_step<Question: MayOpen, Waiting: Drop>(
     policy: &CorsPolicy, origin: Option<Vec<u8>>, step: Step<Question, Waiting>,
 ) -> Step<Question, CorsWaiting<Waiting>>
     requires valid { specs.is_cors_policy policy.now ≡ true }
     requires allowed { specs.is_origin_value origin ≡ true }
-    ensures { result ≡ specs.decorated_step policy.now origin step }
+    ensures { result ≡ specs.decorated_step_by Question-MayOpen.opening Question-MayOpen.headed policy.now origin step }
+    ensures sound { specs.opens_what_exists Question-MayOpen.opening step }
 {
     match step {
-        Step::Asks(question, inner) => Step::Asks(question, CorsWaiting { origin, inner }),
+        Step::Asks(question, inner) => {
+            let question = with_cors(policy, &origin, question);
+            Step::Asks(question, CorsWaiting { origin, inner })
+        }
         Step::Replies(reply) => Step::Replies(decorated(policy, origin, reply)),
     }
+}
+
+fn with_cors<Question: MayOpen>(policy: &CorsPolicy, origin: &Option<Vec<u8>>, question: Question) -> Question
+    requires valid { specs.is_cors_policy policy.now ≡ true }
+    requires allowed { specs.is_origin_value origin.now ≡ true }
+    ensures { result ≡ specs.with_cors policy.now origin.now Question-MayOpen.opening Question-MayOpen.headed question }
+    ensures sound { (opening : Opening) → Question-MayOpen.opening question ≡ Some opening → is_response_head opening.head ≡ true }
+{
+    let head = match question.opening() {
+        None => None,
+        Some((head, _)) => {
+            head.note();
+            Some(decorated_head(policy, origin, head))
+        }
+    };
+    match head {
+        None => question,
+        Some(head) => question.with_head(head),
+    }
+}
+
+pub(crate) fn copied(head: &ResponseHead) -> ResponseHead
+    ensures { result ≡ head.now }
+{
+    ResponseHead { status: head.status, reason: owned(head.reason.as_slice()), fields: copied_fields(head.fields.as_slice()) }
+}
+
+fn copied_fields(fields: &[Field]) -> Vec<Field>
+    ensures { result ≡ fields.now }
+{
+    let mut copied = Vec::new();
+    for field in fields {
+        copied.push(Field { name: owned(field.name.as_slice()), value: owned(field.value.as_slice()) });
+    }
+    copied
+}
+
+fn decorated_head(policy: &CorsPolicy, origin: &Option<Vec<u8>>, head: &ResponseHead) -> ResponseHead
+    requires valid { specs.is_cors_policy policy.now ≡ true }
+    requires allowed { specs.is_origin_value origin.now ≡ true }
+    ensures { result ≡ specs.decorated_head policy.now origin.now head.now }
+{
+    let origin = match origin {
+        None => None,
+        Some(origin) => Some(owned(origin.as_slice())),
+    };
+    decorated(policy, origin, Reply { head: copied(head), body: Vec::new() }).head
 }
 
 pub(crate) fn first_named(fields: &[Field], name: &[u8]) -> Option<Vec<u8>>
@@ -348,5 +427,5 @@ fn preflight_reply(policy: &CorsPolicy, origin: Vec<u8>) -> Reply
     if policy.max_age.len() != 0 {
         fields.push(field(b"Access-Control-Max-Age", owned(policy.max_age.as_slice())));
     }
-    Reply { head: ResponseHead { status: 204, reason: owned(b"No Content"), fields }, body: Vec::new() }
+    Reply { head: ResponseHead { status: StatusCode::of(204), reason: owned(b"No Content"), fields }, body: Vec::new() }
 }

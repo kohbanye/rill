@@ -1,8 +1,9 @@
 use core::marker::Model;
 
-use crate::accept::RequestFault;
+use crate::accept::{RequestFault, count_named, is_named};
+use crate::authority::is_host_value;
 use crate::machine::{Field, ParsedHead, is_tchar};
-use crate::target::{Target, is_asterisk, names_server, path_of, target_fits};
+use crate::target::{Target, authority_in, is_asterisk, names_server, path_of, target_fits};
 
 ghost { from Rattle.rill_http.types use Resource, Server };
 
@@ -57,8 +58,26 @@ fn is_token(name: &[u8]) -> bool
     true
 }
 
+/// The value of `Host`, if there is one alone and it names a host.
+/// @req REQ-HTTP-027
+fn host_of(fields: &[Field]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.host_of (specs.values_named specs.host fields.now) }
+{
+    if count_named(fields, b"host") != 1 {
+        return None;
+    }
+    for field in fields {
+        if is_named(field.name.as_slice(), b"host") {
+            let value = field.value.as_slice();
+            return if value.len() != 0 && is_host_value(value) { Some(value.to_vec()) } else { None };
+        }
+    }
+    None
+}
+
 /// The head of a request with a method and a target that go together: no CONNECT, and `*` only with OPTIONS. Every head that the server
 /// hands to a handler is one that `accept` took.
+/// The type alone doesn't say that there is a `Host`: an HTTP/1.0 request needs none, and `accept` asks for it of the others.
 /// @req REQ-HTTP-001
 #[derive(Drop)]
 pub struct RequestHead {
@@ -66,7 +85,7 @@ pub struct RequestHead {
     pub target: Target,
     pub major: u8,
     pub minor: u8,
-    /// With a target in absolute-form, `Host` is not the authority of the request: the target's is (RFC 9112 §3.2.2).
+    /// `Host` is not always the authority of the request: ask `authority`.
     pub fields: Vec<Field>,
     ghost valid: { specs.is_served_head (specs.request_head method target major minor fields) ≡ true },
 }
@@ -108,6 +127,18 @@ impl RequestHead {
         match path_of(target) {
             Some(path) => Place::Resource(path),
             None => Place::Server,
+        }
+    }
+
+    /// The host and the port that the request is for, as the client sent them: the target's if it names one, and `Host`'s otherwise. Compare
+    /// it with the names that you serve before you rely on it. What a proxy says in `Forwarded` or `X-Forwarded-Host` isn't looked at.
+    /// @req REQ-HTTP-027
+    pub fn authority(&self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.authority self.now }
+    {
+        match authority_in(self.target.as_slice()) {
+            Some(named) => Some(named),
+            None => host_of(self.fields.as_slice()),
         }
     }
 
@@ -193,4 +224,33 @@ fn place_of(method: &[u8], target: &[u8]) -> Place
     requires { specs.is_served_head (specs.request_head method.now target.now 1 1 []) ≡ true }
 {
     RequestHead::of(method.to_vec(), target.to_vec(), Vec::new()).place()
+}
+
+/// @req REQ-HTTP-027
+#[test]
+fn says_which_authority_a_request_is_for()
+    panics_only_if { ⊤ }
+{
+    assert!(authority_of(b"GET", b"/", one(b"Host", b"b.example:8080")).is_some_and(|named| named == b"b.example:8080"));
+    assert!(authority_of(b"GET", b"http://a.example:81/x?y", one(b"Host", b"b.example")).is_some_and(|named| named == b"a.example:81"));
+    assert!(authority_of(b"GET", b"/", one(b"Host", b"")).is_none());
+    assert!(authority_of(b"GET", b"/", one(b"Host", b"a b")).is_none());
+    assert!(authority_of(b"GET", b"/", one(b"X-Forwarded-Host", b"c.example")).is_none());
+}
+
+#[cfg(test)]
+fn authority_of(method: &[u8], target: &[u8], fields: Vec<Field>) -> Option<Vec<u8>>
+    requires { specs.is_served_head (specs.request_head method.now target.now 1 1 fields) ≡ true }
+{
+    RequestHead::of(method.to_vec(), target.to_vec(), fields).authority()
+}
+
+#[cfg(test)]
+fn one(name: &[u8], value: &[u8]) -> Vec<Field>
+    requires { specs.is_field (specs.field name.now value.now) ≡ true }
+    ensures { result ≡ [ specs.field name.now value.now ] }
+{
+    let mut fields = Vec::new();
+    fields.push(Field { name: name.to_vec(), value: value.to_vec() });
+    fields
 }
