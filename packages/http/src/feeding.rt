@@ -1,0 +1,172 @@
+use crate::accept::Framing;
+use crate::connection::BodyLimits;
+use crate::dechunk::{ChunkError, ChunkState, ChunkStep, step};
+use std::marker::Model;
+
+#[derive(Drop)]
+enum Way {
+    Chunks { limit: u64, wire_limit: usize, state: ChunkState },
+    Sized { left: u64 },
+}
+
+impl Model for Way {
+    ghost Value = { specs.feeding.Way };
+    ghost Chunks = { λ limit wire_limit state. specs.feeding.in_chunks_at limit wire_limit state };
+    ghost Sized = { λ left. specs.feeding.of_length left };
+}
+
+/// A body whose bytes are still arriving. It keeps nothing of what it gave, only how much that was.
+/// @req REQ-HTTP-010, REQ-HTTP-005
+#[derive(Drop)]
+pub struct Pieces {
+    way: Way,
+    given: u64,
+    used: u64,
+    ghost fed: { specs.feeding.CanBeFed (specs.feeding.pieces way given used) },
+}
+
+impl Model for Pieces {
+    ghost Value = { specs.feeding.Pieces };
+    ghost Pieces = { λ way given used. specs.feeding.pieces way given used };
+}
+
+/// What one arrival comes to.
+#[derive(Drop)]
+pub enum Fed {
+    /// All of it was part of the body, which goes on. The piece is empty if only sizes, extensions or trailers arrived.
+    More(Pieces, Vec<u8>),
+    /// The last piece, and how many bytes of this arrival belong to the body.
+    End(Vec<u8>, usize),
+    /// The body is refused. Content that came before the fault in this arrival isn't given, so
+    /// how much was given by then depends on how the bytes arrived.
+    Invalid(ChunkError),
+}
+
+impl Model for Fed {
+    ghost Value = { specs.feeding.Fed };
+    ghost More = { λ next piece. specs.feeding.goes_on next piece };
+    ghost End = { λ piece taken. specs.feeding.ends piece taken };
+    ghost Invalid = { λ error. specs.feeding.faulty error };
+}
+
+impl Pieces {
+    /// The body of a request whose head was read, before any of it has arrived. Whoever makes one has refused a stated length beyond its limit.
+    pub fn new(limits: &BodyLimits, framing: &Framing) -> Pieces
+        requires { limits.now.max_body < 2 ^ 59 }
+        requires within { specs.feeding.IsWithin limits.now framing.now }
+        ensures { result ≡ specs.feeding.pieces_for limits.now framing.now }
+    {
+        let way = match framing {
+            Framing::WithoutBody => Way::Sized { left: 0 },
+            Framing::WithLength(size) => Way::Sized { left: *size },
+            Framing::Chunked => Way::Chunks { limit: limits.max_body, wire_limit: limits.max_chunked, state: ChunkState::SizeStart },
+        };
+        Pieces { way, given: 0, used: 0 }
+    }
+
+    /// How many bytes the body took so far.
+    pub fn used(&self) -> u64
+        ensures { result ≡ self.now.used }
+    {
+        self.used
+    }
+
+    /// Goes on with what has newly arrived, and with that alone. Only `More` gives the body back, so nothing is fed after its end or a fault. No
+    /// body, and one with the stated length 0, ends at the first call, also with no bytes.
+    /// @req REQ-HTTP-010, REQ-HTTP-005
+    pub fn feed(self, input: &[u8]) -> Fed
+        ensures { result ≡ specs.feeding.feed self input.now }
+    {
+        let Pieces { way, given, used } = self;
+        match way {
+            Way::Chunks { limit, wire_limit, state } => feed_chunks(limit, wire_limit, state, given, used, input),
+            Way::Sized { left } => {
+                let mut piece = Vec::new();
+                if left <= input.len() as u64 {
+                    piece.extend_from_slice(&input[..left as usize]);
+                    return Fed::End(piece, left as usize);
+                }
+                let arrived = input.len() as u64;
+                piece.extend_from_slice(input);
+                Fed::More(Pieces { way: Way::Sized { left: left - arrived }, given: given + arrived, used: used + arrived }, piece)
+            }
+        }
+    }
+}
+
+fn feed_chunks(limit: u64, wire_limit: usize, start: ChunkState, given: u64, used: u64, input: &[u8]) -> Fed
+    requires { specs.feeding.CanBeFed (specs.feeding.pieces (specs.feeding.in_chunks_at limit wire_limit start) given used) }
+    ensures { result ≡ specs.feeding.feed_chunks limit wire_limit given used start [] 0 input.now }
+{
+    let mut state = start;
+    let mut piece = Vec::new();
+    let mut read = given;
+    let mut reached = used;
+    let mut taken = 0;
+    for &byte in input {
+        if wire_limit as u64 <= reached {
+            return Fed::Invalid(ChunkError::TooLarge);
+        }
+        match step(limit, read, state, byte) {
+            ChunkStep::Move(next) => state = next,
+            ChunkStep::Keep(next) => {
+                piece.push(byte);
+                read += 1;
+                state = next;
+            }
+            ChunkStep::Finish => return Fed::End(piece, taken + 1),
+            ChunkStep::Fail(error) => return Fed::Invalid(error),
+        }
+        reached += 1;
+        taken += 1;
+    }
+    Fed::More(Pieces { way: Way::Chunks { limit, wire_limit, state }, given: read, used: reached }, piece)
+}
+
+#[cfg(test)]
+fn chunks(max_body: u64, max_chunked: usize) -> Pieces
+    requires { max_body < 2 ^ 59 }
+{
+    Pieces::new(&BodyLimits { max_body, max_chunked }, &Framing::Chunked)
+}
+
+/// @req REQ-HTTP-010
+#[test]
+fn gives_a_body_in_pieces()
+    panics_only_if { ⊤ }
+{
+    let Fed::More(pieces, piece) = chunks(100, 1000).feed(b"4\r\nWi") else { panic!() };
+    assert!(piece.as_slice() == b"Wi");
+    assert!(pieces.used() == 5);
+    let Fed::More(pieces, piece) = pieces.feed(b"") else { panic!() };
+    assert!(piece.len() == 0);
+    let Fed::More(pieces, piece) = pieces.feed(b"ki\r\n5\r\npedia\r") else { panic!() };
+    assert!(piece.as_slice() == b"kipedia");
+    let Fed::End(piece, taken) = pieces.feed(b"\n0\r\n\r\nNEXT") else { panic!() };
+    assert!(piece.len() == 0);
+    assert!(taken == 6);
+}
+
+/// @req REQ-HTTP-010
+#[test]
+fn gives_a_body_of_a_stated_length()
+    panics_only_if { ⊤ }
+{
+    let Fed::More(pieces, piece) = Pieces::new(&BodyLimits { max_body: 100, max_chunked: 1000 }, &Framing::WithLength(5)).feed(b"Wiki") else { panic!() };
+    assert!(piece.as_slice() == b"Wiki");
+    let Fed::End(piece, taken) = pieces.feed(b"pedia") else { panic!() };
+    assert!(piece.as_slice() == b"p");
+    assert!(taken == 1);
+    assert!(matches!(Pieces::new(&BodyLimits { max_body: 100, max_chunked: 1000 }, &Framing::WithLength(0)).feed(b""), Fed::End(_, 0)));
+}
+
+/// @req REQ-HTTP-005, REQ-HTTP-010
+#[test]
+fn refuses_a_body_that_goes_wrong()
+    panics_only_if { ⊤ }
+{
+    let Fed::More(pieces, _) = chunks(5, 1000).feed(b"4\r\nWiki\r\n") else { panic!() };
+    assert!(matches!(pieces.feed(b"2\r\n"), Fed::Invalid(ChunkError::TooLarge)));
+    assert!(matches!(chunks(5, 1000).feed(b"1\nx"), Fed::Invalid(ChunkError::Malformed)));
+    assert!(matches!(chunks(5, 2).feed(b"1\r\nx"), Fed::Invalid(ChunkError::TooLarge)));
+}
