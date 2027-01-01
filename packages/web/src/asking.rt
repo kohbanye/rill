@@ -2,7 +2,7 @@
 //! router whose handlers reply at once, and `End` is the same.
 
 use core::marker::{Model, PhantomData};
-use rill_http::{Consult, Reply, Request, Step};
+use rill_http::{Consult, MayOpen, Reply, Request, Step};
 
 pub use crate::asking_group::{Behind, Secured, SecuredRoutes};
 pub use crate::asking_merged::{Merged, Nested};
@@ -14,7 +14,7 @@ use crate::extract::Extract;
 use crate::openapi::{Endpoint, openapi};
 use crate::reply::IntoReply;
 pub use crate::asks_only::AsksOnly;
-pub use crate::orderly::{Orderly, OrderlyRoutes};
+pub use crate::orderly::{Orderly, OrderlyProtected, OrderlyRoutes, OrderlySecuredRoutes};
 use crate::router::{
     asked_path, capture_into, copy_pattern, matches, missed, owned, pattern, same, split_captures, with_bytes, End, Segment,
 };
@@ -707,9 +707,9 @@ fn step<Question, Waiting, Output: IntoReply>(turn: Turn<Question, Waiting, Outp
 /// then code that calls `resume` by itself may name another request than the one that was admitted. It may also give another access
 /// value than `begin` got, if both admit the request, unless `waits` says which one the handler began with. `Guard` and `Behind` give the
 /// same one each time. Its replies are kept from
-/// caches, as those of `rill_web::Protected`.
+/// caches, as those of `rill_web::Protected`, and so is one that it opens with a question, by the head that it opens it with.
 /// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
-pub trait Protected<level l, J, Question, Told>: Drop {
+pub trait Protected<level l, J, Question: MayOpen, Told>: Drop {
     type Access: Access;
     type Waiting: Drop;
 
@@ -752,7 +752,7 @@ pub trait Protected<level l, J, Question, Told>: Drop {
               request.now [] result journal.old journal.new
         }
         ensures began { (question : Question) (waiting : Self-Waiting) → result ≡ Asks question waiting → (origin : Self-Protected.Origin) × Self-Protected.came_about self.now who.now origin waiting }
-        ensures uncached { specs.gives_uncached result };
+        ensures uncached { specs.gives_uncached_by Question-MayOpen.opening result };
 
     fn resume(
         &self, journal: &mut J, control: &Self::Access, waiting: Self::Waiting, told: Told,
@@ -783,7 +783,7 @@ pub trait Protected<level l, J, Question, Told>: Drop {
               → (question : Question) (after : Self-Waiting) → result ≡ Asks question after → Self-Protected.came_about self.now who origin after
         }
         ensures left { (reply : specs.Reply) → result ≡ Replies reply → Self-Protected.leaves self.now waiting told reply }
-        ensures uncached { specs.gives_uncached result };
+        ensures uncached { specs.gives_uncached_by Question-MayOpen.opening result };
 
     /// Tells OpenAPI what the handler reads. By default it tells nothing. `tells` says what it adds to the
     /// description.
@@ -799,7 +799,7 @@ pub trait Protected<level l, J, Question, Told>: Drop {
 /// nothing and leaves the journal as it was.
 /// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011, REQ-WEB-027
 #[keyed_by(Protected)]
-pub struct Guard<J, Question, Told, H: Protected<J, Question, Told>> {
+pub struct Guard<J, Question: MayOpen, Told, H: Protected<J, Question, Told>> {
     access: H::Access,
     handler: H,
     dialogue: PhantomData<(J, Question, Told)>,
@@ -808,7 +808,7 @@ pub struct Guard<J, Question, Told, H: Protected<J, Question, Told>> {
 
 unsafe impl<
     #[may_dangle] J,
-    #[may_dangle] Question,
+    #[may_dangle] Question: MayOpen,
     #[may_dangle] Told,
     #[may_dangle] H: Protected<J, Question, Told>,
 > Drop for Guard<J, Question, Told, H> {
@@ -823,13 +823,13 @@ unsafe impl<
         }
         spec defaults {
             record {
-              ends = λ bounds. ((bounds.1.0).0, (bounds.0).0);
-              panics = λ cause. elim cause [ inl it ↦ inr (inl (inl it)) | inr it ↦ inl (inl it) ];
+              ends = λ bounds. ((bounds.1.1.1.1.1.0).0, (bounds.1.1.0).0);
+              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inl (inl it)))))) | inr it ↦ inr (inr (inl (inl it))) ];
             }
         };
 }
 
-impl<J, Question, Told, H: Protected<J, Question, Told>> Guard<J, Question, Told, H> {
+impl<J, Question: MayOpen, Told, H: Protected<J, Question, Told>> Guard<J, Question, Told, H> {
     /// @req REQ-WEB-010, REQ-WEB-011
     pub fn new(access: H::Access, handler: H) -> Guard<J, Question, Told, H>
         requires { H-Protected.relies handler access }
@@ -839,19 +839,19 @@ impl<J, Question, Told, H: Protected<J, Question, Told>> Guard<J, Question, Told
     }
 }
 
-impl<J, Question, Told, H: Protected<J, Question, Told>> Model for Guard<J, Question, Told, H> {
+impl<J, Question: MayOpen, Told, H: Protected<J, Question, Told>> Model for Guard<J, Question, Told, H> {
     ghost Value = { H-Access × H };
     ghost Guard = { λ access handler dialogue. (access, handler) };
 }
 
-impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Told> for Guard<J, Question, Told, H> {
+impl<J, Question: MayOpen, Told, H: Protected<J, Question, Told>> Handle<J, Question, Told> for Guard<J, Question, Told, H> {
     type Waiting = H::Waiting;
 
     ghost reads = { H-Protected.reads };
     ghost tells = { H-Protected.tells };
     ghost moves = {
         λ guard captures.
-          specs.guarded_moves (H-Access-Access.authenticated guard.0)
+          specs.guarded_by Question-MayOpen.opening (H-Access-Access.authenticated guard.0)
             (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures)
             (H-Access-Access.challenge guard.0) (H-Access-Access.denial guard.0) (λ who. H-Protected.moves guard.1 guard.0 who captures)
     };
@@ -894,8 +894,8 @@ impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Tol
         }
         spec defaults {
             record {
-              ends = λ bounds. ((bounds.1.1.1.1.0).0, (bounds.1.1.1.1.0).1.1.0, (bounds.1.1.1.1.0).1.0, (bounds.1.1.1.1.0).1.1.1.0, (bounds.1.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.1.0).1.1.0, (bounds.1.1.0).0, (bounds.1.1.1.0).0);
-              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inl (inl (it.0, (it.1, it.2))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, it.2))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inl (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, it.5))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inl (inr (inl it)))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inl (inl it))) | inr it ↦ inr (inr (inr (inl (inl it)))) ] ] ] ] ] ] ];
+              ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.1.1.1.0).1.1.0, (bounds.1.1.1.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.1.1.1.0).1.1.1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.1.0, (bounds.1.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.1.1.0).0);
+              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, it.2))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, it.2))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, it.5))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inl it)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6))))))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inl (inl it))))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inl (inl it)))))))) ] ] ] ] ] ] ];
             }
         }
     {
@@ -911,14 +911,14 @@ impl<J, Question, Told, H: Protected<J, Question, Told>> Handle<J, Question, Tol
     }
 }
 
-pub(crate) fn guarded<J, Question, Told, H: Protected<J, Question, Told>>(
+pub(crate) fn guarded<J, Question: MayOpen, Told, H: Protected<J, Question, Told>>(
     handler: &H, journal: &mut J, control: &H::Access, captures: &[Vec<u8>], request: &Request,
 ) -> Step<Question, H::Waiting>
     requires relied { H-Protected.relies handler.now control.now }
     requires captures { length captures.now ≡ H-Protected.reads }
     ensures {
         specs.Steps_on
-          (specs.guarded_moves (H-Access-Access.authenticated control.now)
+          (specs.guarded_by Question-MayOpen.opening (H-Access-Access.authenticated control.now)
             (λ who. H-Access-Access.permits control.now who (H-Protected.operation handler.now) captures.now)
             (H-Access-Access.challenge control.now) (H-Access-Access.denial control.now)
             (λ who. H-Protected.moves handler.now control.now who captures.now))

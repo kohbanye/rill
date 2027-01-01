@@ -1,0 +1,164 @@
+-- @req REQ-HTTP-010, REQ-WEB-003, REQ-WEB-008, REQ-WEB-011, REQ-WEB-027
+-- Access control, groups and prefixes keep to the order of a reply if the handlers do.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, true, ⊤, ◌++◌, ◌∷◌, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Move, Moves, asks, replies
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Pieces use Opening
+from Rattle.rill_http.specs.Streaming use Ask, Feedback, Fits_next, In_order, Is_sendable, Keeps_order, Story, opened_by, to_open
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.specs.Access use forbidden, may_deny, unauthorized, uncached
+from Rattle.rill_web.specs.Asking use Each, MovesTable, Opens_well
+from Rattle.rill_web.specs.AskingAccess use Opens_uncached, guarded_by, is_uncached_by, refuses
+from Rattle.rill_web.specs.Challenges use are_challenges
+from Rattle.rill_web.specs.Dispatch use is_answer_head
+from Rattle.rill_web.specs.Groups use Each_secured, SecuredEntry, asking_behind_by, read_of
+from Rattle.rill_web.specs.Nesting use nested
+from std.Path use refl
+
+mod _ {Journal Question Told : Type 0} where
+  abbrev Moving : Type 1
+  Moving = Moves Journal (Ask Question) (Feedback Told)
+
+  pub each_joined : (Holds : Moving → Type 0) (first others : MovesTable Journal (Ask Question) (Feedback Told)) → Each Holds first → Each Holds others → Each Holds (first ++ others)
+  each_joined _ [] _ _ held = held
+  each_joined Holds (_ ∷ more) others (here, there) held = (here, each_joined Holds more others there held)
+
+  pub each_nested : (Holds : Moving → Type 0) (name : Bytes) (table : MovesTable Journal (Ask Question) (Feedback Told)) → Each Holds table → Each Holds (nested name table)
+  each_nested _ _ [] _ = tt
+  each_nested Holds name (_ ∷ more) (here, there) = (here, each_nested Holds name more there)
+
+  -- What is done next, where either a handler goes on or a refusal is all there is.
+  abbrev Goes : Option Moving → Moving
+  Goes None _ _ story move _ = (story ≡ []) × (reply : Reply) × (move ≡ replies reply)
+  Goes (Some moves) first request story move last = moves first request story move last
+
+  asks-no-reply : {ask : Ask Question} {reply : Reply} → asks ask ≡ replies reply → ⊥
+  asks-no-reply never = cc never
+
+  abbrev Kept : (Moving → Type 0) → Option Moving → Type 0
+  Kept _ None = ⊤
+  Kept Holds (Some moves) = Holds moves
+
+  abbrev Opens : (Opening → Type 0) → Moving → Type 0
+  Opens Holds moves = (first : Journal) (request : Request) (before : Story Question Told) (opening : Opening) (last : Journal)
+      → moves first request before (asks (to_open opening)) last → In_order moves request before → Holds opening
+
+  mod _ (outer : Moving) (request : Request) (chosen : Option Moving)
+      (goes : (first last : Journal) (story : Story Question Told) (move : Move (Ask Question)) → outer first request story move last → Goes chosen first request story move last) where
+    went : (story : Story Question Told) → In_order outer request story → In_order (Goes chosen) request story
+    went story in_order earlier later ask told is = let ((first, last, moved), fits, answers) = in_order earlier later ask told is in ((first, last, goes first last earlier (asks ask) moved), fits, answers)
+
+    keeps : Kept Keeps_order chosen → (first : Journal) (before : Story Question Told) (move : Move (Ask Question)) (last : Journal)
+        → outer first request before move last → In_order outer request before → Is_sendable move → Fits_next before move
+    keeps kept first before move last moved in_order = by chosen kept before move (goes first last before move moved) (went before in_order)
+      where
+        by : (chosen : Option Moving) → Kept Keeps_order chosen → (before : Story Question Told) (move : Move (Ask Question)) → Goes chosen first request before move last
+            → In_order (Goes chosen) request before → Is_sendable move → Fits_next before move
+        by None _ [] (asks _) (_, _, never) _ _ = absurd (asks-no-reply never)
+        by None _ [] (replies _) _ _ whole = whole
+        by None _ ((ask, told) ∷ rest) _ _ in_order _ = absurd (asks-no-reply (in_order [] rest ask told refl).0.2.2)
+        by (Some _) kept before move moved in_order sendable = kept first request before move last moved in_order sendable
+
+    opens : {Holds : Opening → Type 0} → Kept (Opens Holds) chosen → (first : Journal) (before : Story Question Told) (opening : Opening) (last : Journal)
+        → outer first request before (asks (to_open opening)) last → In_order outer request before → Holds opening
+    opens {Holds} kept first before opening last moved in_order = by chosen kept (goes first last before (asks (to_open opening)) moved) (went before in_order)
+      where
+        by : (chosen : Option Moving) → Kept (Opens Holds) chosen → Goes chosen first request before (asks (to_open opening)) last → In_order (Goes chosen) request before → Holds opening
+        by None _ (_, _, never) _ = absurd (asks-no-reply never)
+        by (Some _) kept moved in_order = kept first request before opening last moved in_order
+
+  mod _ {Principal : Type 0} (opens_by : Ask Question → Option Opening) (authenticated : RequestHead → Option Principal) (permits : Principal → Request → Bool) (challenge : RequestHead → Bytes) (denial : Principal → Request → Option Bytes)
+      (moves : Principal → Moving) where
+    abbrev admitted : Request → Option Principal → Option Moving
+    admitted _ None = None
+    admitted request (Some who) = cond (permits who request) (Some (moves who)) None
+
+    admitted-keeps : (Holds : Moving → Type 0) → ((who : Principal) → Holds (moves who)) → (request : Request) (who : Option Principal) → Kept Holds (admitted request who)
+    admitted-keeps _ _ _ None = tt
+    admitted-keeps Holds each request (Some who) = by (permits who request)
+      where
+        by : (may : Bool) → Kept Holds (cond may (Some (moves who)) None)
+        by true = each who
+        by false = tt
+
+    goes-on : (request : Request) (first last : Journal) (story : Story Question Told) (move : Move (Ask Question))
+        → guarded_by opens_by authenticated permits challenge denial moves first request story move last → Goes (admitted request (authenticated request.head)) first request story move last
+    goes-on request first last story move = by (authenticated request.head)
+      where
+        permitted : (who : Principal) (may : Bool)
+            → cond may (moves who first request story move last × is_uncached_by opens_by move) (may_deny (denial who request) × refuses (forbidden (denial who request)) story first move last)
+            → Goes (cond may (Some (moves who)) None) first request story move last
+        permitted _ true (moved, _) = moved
+        permitted who false (_, (empty, is, _)) = (empty, forbidden (denial who request), is)
+        by : (who : Option Principal)
+            → elim who as (λ _. Type 0) [
+                None ↦ (are_challenges (challenge request.head) ≡ true) × refuses (unauthorized (challenge request.head)) story first move last
+              | Some who ↦ cond (permits who request) (moves who first request story move last × is_uncached_by opens_by move) (may_deny (denial who request) × refuses (forbidden (denial who request)) story first move last)
+              ]
+            → Goes (admitted request who) first request story move last
+        by None (_, (empty, is, _)) = (empty, unauthorized (challenge request.head), is)
+        by (Some who) moved = permitted who (permits who request) moved
+
+    -- @req REQ-HTTP-010, REQ-WEB-008
+    pub guarded_keeps_order : ((who : Principal) → Keeps_order (moves who)) → Keeps_order (guarded_by opens_by authenticated permits challenge denial moves)
+    guarded_keeps_order each first request = keeps (guarded_by opens_by authenticated permits challenge denial moves) request (admitted request (authenticated request.head)) (goes-on request)
+        (admitted-keeps Keeps_order each request (authenticated request.head)) first
+
+    guarded-opens : (Holds : Opening → Type 0) → ((who : Principal) → Opens Holds (moves who)) → Opens Holds (guarded_by opens_by authenticated permits challenge denial moves)
+    guarded-opens Holds each first request = opens (guarded_by opens_by authenticated permits challenge denial moves) request (admitted request (authenticated request.head)) (goes-on request)
+        {Holds = Holds} (admitted-keeps (Opens Holds) each request (authenticated request.head)) first
+
+    pub guarded_opens_well : ((who : Principal) → Opens_well (moves who)) → Opens_well (guarded_by opens_by authenticated permits challenge denial moves)
+    guarded_opens_well = guarded-opens (λ opening. is_answer_head opening.head ≡ true)
+
+  mod _ {Principal : Type 0} (authenticated : RequestHead → Option Principal) (permits : Principal → Request → Bool) (challenge : RequestHead → Bytes) (denial : Principal → Request → Option Bytes)
+      (moves : Principal → Moving) where
+    -- @req REQ-WEB-027
+    -- A guard opens no reply that a cache may keep, whatever its handler is.
+    pub guarded_opens_uncached : Opens_uncached (guarded_by opened_by authenticated permits challenge denial moves)
+    guarded_opens_uncached first request before opening last = by (authenticated request.head)
+      where
+        permitted : (who : Principal) (may : Bool)
+            → cond may (moves who first request before (asks (to_open opening)) last × (uncached opening.head.fields ≡ true))
+                (may_deny (denial who request) × refuses (forbidden (denial who request)) before first (asks (to_open opening)) last)
+            → uncached opening.head.fields ≡ true
+        permitted _ true (_, kept) = kept
+        permitted _ false (_, (_, never, _)) = absurd (asks-no-reply never)
+        by : (who : Option Principal)
+            → elim who as (λ _. Type 0) [
+                None ↦ (are_challenges (challenge request.head) ≡ true) × refuses (unauthorized (challenge request.head)) before first (asks (to_open opening)) last
+              | Some who ↦ cond (permits who request) (moves who first request before (asks (to_open opening)) last × (uncached opening.head.fields ≡ true))
+                  (may_deny (denial who request) × refuses (forbidden (denial who request)) before first (asks (to_open opening)) last)
+              ]
+            → uncached opening.head.fields ≡ true
+        by None (_, (_, never, _)) = absurd (asks-no-reply never)
+        by (Some who) moved = permitted who (permits who request) moved
+
+  mod _ {Principal Operation : Type 0} (opens_by : Ask Question → Option Opening) (authenticated : RequestHead → Option Principal) (permits : Principal → Operation → List Bytes → Request → Bool) (challenge : RequestHead → Bytes)
+      (denial : Principal → Request → Option Bytes) where
+    abbrev Entry : Type 1
+    Entry = SecuredEntry Principal Operation Moving
+
+    each-behind : (Holds : Moving → Type 0)
+        → ((permits : Principal → Request → Bool) (moves : Principal → Moving) → ((who : Principal) → Holds (moves who)) → Holds (guarded_by opens_by authenticated permits challenge denial moves))
+        → (entries : List Entry) → Each_secured Holds entries → Each Holds (asking_behind_by opens_by authenticated permits challenge denial entries)
+    each-behind _ _ [] _ = tt
+    each-behind Holds guards (entry ∷ more) (here, there) =
+        ((λ captures. guards (λ who. permits who entry.operation (read_of entry captures)) (λ who. entry.handled who (read_of entry captures)) (λ who. here who (read_of entry captures))),
+         each-behind Holds guards more there)
+
+    pub behind_keeps_order : (entries : List Entry) → Each_secured Keeps_order entries → Each Keeps_order (asking_behind_by opens_by authenticated permits challenge denial entries)
+    behind_keeps_order = each-behind Keeps_order (λ permits moves. guarded_keeps_order opens_by authenticated permits challenge denial moves)
+
+    pub behind_opens_well : (entries : List Entry) → Each_secured Opens_well entries → Each Opens_well (asking_behind_by opens_by authenticated permits challenge denial entries)
+    behind_opens_well = each-behind Opens_well (λ permits moves. guarded_opens_well opens_by authenticated permits challenge denial moves)
+
+  mod _ {Principal Operation : Type 0} (authenticated : RequestHead → Option Principal) (permits : Principal → Operation → List Bytes → Request → Bool) (challenge : RequestHead → Bytes)
+      (denial : Principal → Request → Option Bytes) where
+    -- @req REQ-WEB-027
+    pub behind_opens_uncached : (entries : List (SecuredEntry Principal Operation Moving)) → Each Opens_uncached (asking_behind_by opened_by authenticated permits challenge denial entries)
+    behind_opens_uncached [] = tt
+    behind_opens_uncached (entry ∷ more) =
+        ((λ captures. guarded_opens_uncached authenticated (λ who. permits who entry.operation (read_of entry captures)) challenge denial (λ who. entry.handled who (read_of entry captures))),
+         behind_opens_uncached more)
