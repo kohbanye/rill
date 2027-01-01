@@ -1,0 +1,1021 @@
+-- @req REQ-RT-012
+-- How much accepted work the server has at most: `waits-bounded` at the end.
+--
+-- `recent` are the connections that were there when the server last waited, and those that it has accepted since. There are at most
+-- `config.places + most_accepts` of them. A request without a connection to the database got to where it is while its client was connected, so each belongs to
+-- one of these, and no two belong to the same. Each other request has one of the links.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌*◌, ◌^◌
+from Rattle.rill_http.specs.Date use Time
+from Rattle.rill_http.specs.Dialogue use Awaits, Moves
+from Rattle.rill_http.specs.Interleaving use Talk, told_with
+from Rattle.rill_db.types use Idle
+from Rattle.rill_server.specs.Accounts use
+  AllHeld, CanWake, Dealings, Done, Finished_ones, HasConnection, HasLeft, HasRoom, HasTended, IsAwake, IsLinePresent, IsStopping, MayAbandon, MayPose, NoneUp, Place, Runs, Views, Waiting_ones, is_over_after, is_up_at,
+  milliseconds_of, poller_of, rules_of, service_from, tasks_of, woken_after
+from Rattle.rill_server.specs.Asides use AsidesOf, OnlyAsides, makes, no_call, one_aside
+from Rattle.rill_server.specs.Consulting use
+  Caller, Consults, Footing, begun_by, first_asked, HoldsWorking, KeepsAmid, NoneTold, Spare, TakesUp, Trials, Turned, asks_more, asks_on, begins_asking, calls_own, concludes, concludes_unasked, cuts_entrance, deadline_of, footing_after, footing_of,
+  gets_room, gives_up, has_given, has_nobody_to_answer, has_nobody_to_ask, has_nobody_to_tell_late, hears, hears_entrance, in_line, is_answered, is_dropped, is_dropped_asleep, is_late_in_line, is_leaving_entrance,
+  is_letting_go, is_midway, is_refused, is_told, is_told_late, is_turned_away, leaves_entrance, leaves_line, lets_go, looks_at, most_resumed, none_asked, fails_with, parts_asleep, parts_with, puts_off, puts_on, refusal_at, refusal_of,
+  rested, runs_out, sleeps, starts_to_enter, tells, tells_entrance, turned_by, wakes_up, works_on_entrance
+from Rattle.rill_server.specs.Conversations use Config, Service, Stops, clock_answer, first_reading, is_empty, on, reads_clock, reads_wall_clock, wall_time
+from Rattle.rill_server.specs.Desk use is_past, remaining_of
+from Rattle.rill_server.specs.Holding use Pause, is_starting, just_begun, pause_read, paused_by, paused_since, server_in
+from Rattle.rill_server.specs.Lemmas.Counting use all-counted, has_link, have_links
+from Rattle.rill_server.specs.Lemmas.Dated use either-way
+from Rattle.rill_server.specs.Lemmas.Distinct use AreDistinct, accepted, all-distinct, is_missing
+from Rattle.rill_server.specs.Lemmas.Ended use numbered
+from Rattle.rill_server.specs.Lemmas.Footing use footing-then, refused-again
+from Rattle.rill_server.specs.Lemmas.Pausing use paused-more
+from Rattle.rill_server.specs.Lemmas.Placing use placed-back, posed-either
+from Rattle.rill_server.specs.Lemmas.Sockets use Each, each-in, each-out
+from Rattle.rill_server.specs.Lemmas.Turning use length-set, without-here, without-others
+from Rattle.rill_server.specs.Lemmas.Waking use by-roused
+from Rattle.rill_server.specs.Lemmas.Watching use over-is
+from Rattle.rill_server.specs.Link use Told, can_answer
+from Rattle.rill_server.specs.Loop use
+  Leaving, Peer, Permits, Server, Stage, about, accepts, accepts_more, after_accept, after_clock, after_dating, after_hearing, after_peer, after_reuse, after_signal, after_wait, after_waking, all_dated, all_read_time,
+  all_woken, woken, and_done, and_made, arms_any, asking, asks_for_room, bound, closing, created, dated_at, dating, fails, fresh, hearing, holds_file, ignores, is_broken, is_descriptor, is_interrupted, is_leaving, is_passing,
+  is_ready, is_stop_signal, is_zero, left, listening, may_leave_more, minding, most_accepts, new_server, next, opening, pausing, peer_at, peer_next, polling, reads_signal, resuming, reusing, serve_next, serving, sharing,
+  shutting, stopping, takes_leave, turning_away, unheard, waits, waking, watches, watching_first, without, writes_lines
+from Rattle.rill_server.specs.Streaming use Ask, Feedback, from_database, of_database, to_break, to_give, to_open, to_sleep
+from Rattle.rill_server.specs.Tending use is_silent
+from Rattle.rill_server.specs.Underway use cut_off
+from Rattle.rill_server.types use
+  Answered, ClientLeft, NoDatabase, Waits, link-AskFailure as AskFailure, link-Link as Link, link-Question as Question, underway-Standing as Standing
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange, bytes_read
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some, ⊤
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, length-append, length-replicate, replicate, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+either-case : {A : Type 0} (test : Bool) (yes no : A) (P : A → Type 0) → (test ≡ true → P yes) → (test ≡ false → P no) → P (cond test yes no)
+either-case true _ _ _ one _ = one refl
+either-case false _ _ _ _ other = other refl
+
+-- ---- The connections since the last wait
+
+abbrev Is_in : List ℕ → ℕ → Type 0
+Is_in recent at = holds_file recent at ≡ true
+
+in-more : (recent : List ℕ) (new at : ℕ) → Is_in recent at → Is_in (new ∷ recent) at
+in-more recent new at here = by (eqb new at)
+  where
+    by : (same : Bool) → same || holds_file recent at ≡ true
+    by true = refl
+    by false = here
+
+in-first : (recent : List ℕ) (at : ℕ) → Is_in (at ∷ recent) at
+in-first recent at = grind
+
+abbrev Is_known : List ℕ → Option Peer → Type 0
+Is_known _ None = ⊤
+Is_known recent (Some peer) = Is_in recent peer.accepted_at
+
+abbrev All_known : List ℕ → List (Option Peer) → Type 0
+All_known _ [] = ⊤
+All_known recent (place ∷ rest) = Is_known recent place × All_known recent rest
+
+known-at : (recent : List ℕ) (peers : List (Option Peer)) → All_known recent peers → (file : ℕ) (peer : Peer) → get_or peers file None ≡ Some peer → Is_in recent peer.accepted_at
+known-at _ [] _ zero _ never = absurd (cc never)
+known-at _ [] _ (suc _) _ never = absurd (cc never)
+known-at recent (_ ∷ _) (here, _) zero _ is = subst (Is_known recent) is here
+known-at recent (_ ∷ rest) (_, more) (suc file) peer is = known-at recent rest more file peer is
+
+known-set : (recent : List ℕ) (peers : List (Option Peer)) (file : ℕ) (place : Option Peer) → All_known recent peers → Is_known recent place → All_known recent (set peers file place)
+known-set _ [] _ _ _ _ = tt
+known-set _ (_ ∷ _) zero _ (_, more) new = (new, more)
+known-set recent (_ ∷ rest) (suc file) place (here, more) new = (here, known-set recent rest file place more new)
+
+known-more : (recent : List ℕ) (new : ℕ) (peers : List (Option Peer)) → All_known recent peers → All_known (new ∷ recent) peers
+known-more _ _ [] _ = tt
+known-more recent new (None ∷ rest) (_, more) = (tt, known-more recent new rest more)
+known-more recent new (Some peer ∷ rest) (here, more) = (in-more recent new peer.accepted_at here, known-more recent new rest more)
+
+known-none : (recent : List ℕ) (places : ℕ) → All_known recent (replicate places None)
+unfolding replicate
+known-none _ zero = tt
+known-none recent (suc places) = (tt, known-none recent places)
+
+known-read : (recent : List ℕ) (config : Config) (now : ℕ) (peers : List (Option Peer)) → All_known recent peers → All_known recent (all_read_time config now peers)
+known-read _ _ _ [] _ = tt
+known-read recent config now (None ∷ rest) (_, more) = (tt, known-read recent config now rest more)
+known-read recent config now (Some peer ∷ rest) (here, more) = (either-way peer.is_muted _ _ (λ (one : Peer). Is_in recent one.accepted_at) here here, known-read recent config now rest more)
+
+known-woken : (recent : List ℕ) (config : Config) (now : ℕ) (peers : List (Option Peer)) → All_known recent peers → All_known recent (all_woken config now peers)
+known-woken _ _ _ [] _ = tt
+known-woken recent config now (None ∷ rest) (_, more) = (tt, known-woken recent config now rest more)
+known-woken recent config now (Some peer ∷ rest) (here, more) = (by, known-woken recent config now rest more)
+  where
+    by : Is_known recent (woken config now (Some peer))
+    by = either-way peer.is_muted _ _ (λ (one : Peer). Is_in recent one.accepted_at) here here
+
+known-dated : (recent : List ℕ) (time : Time) (peers : List (Option Peer)) → All_known recent peers → All_known recent (all_dated time peers)
+known-dated _ _ [] _ = tt
+known-dated recent time (None ∷ rest) (_, more) = (tt, known-dated recent time rest more)
+known-dated recent time (Some _ ∷ rest) (here, more) = (here, known-dated recent time rest more)
+
+length-read : (config : Config) (now : ℕ) (peers : List (Option Peer)) → length (all_read_time config now peers) ≡ length peers
+length-read _ _ [] = refl
+length-read config now (_ ∷ rest) = ap suc (length-read config now rest)
+
+length-woken : (config : Config) (now : ℕ) (peers : List (Option Peer)) → length (all_woken config now peers) ≡ length peers
+length-woken _ _ [] = refl
+length-woken config now (_ ∷ rest) = ap suc (length-woken config now rest)
+
+length-dated : (time : Time) (peers : List (Option Peer)) → length (all_dated time peers) ≡ length peers
+length-dated _ [] = refl
+length-dated time (None ∷ rest) = ap suc (length-dated time rest)
+length-dated time (Some _ ∷ rest) = ap suc (length-dated time rest)
+
+-- Those that are there now.
+abbrev present : List (Option Peer) → List ℕ
+present [] = []
+present (None ∷ rest) = present rest
+present (Some peer ∷ rest) = peer.accepted_at ∷ present rest
+
+few-present : (peers : List (Option Peer)) → length (present peers) ≤ length peers
+few-present [] = omega
+few-present (None ∷ rest) = omega (few-present rest)
+few-present (Some _ ∷ rest) = omega (few-present rest)
+
+all-present : (peers : List (Option Peer)) → All_known (present peers) peers
+all-present [] = tt
+all-present (None ∷ rest) = (tt, all-present rest)
+all-present (Some peer ∷ rest) = (in-first (present rest) peer.accepted_at, known-more (present rest) peer.accepted_at rest (all-present rest))
+
+less-ready : (files : List ℕ) (gone file : ℕ) → holds_file (without files gone) file ≡ true → holds_file files file ≡ true
+less-ready [] _ _ = λ never. absurd (cc never)
+less-ready (one ∷ rest) gone file = by (less-ready rest gone file) (eqb one gone) (eqb one file) refl
+  where
+    by : (holds_file (without rest gone) file ≡ true → holds_file rest file ≡ true) → (drops same : Bool) → eqb one file ≡ same
+        → holds_file (cond drops (without rest gone) (one ∷ without rest gone)) file ≡ true → holds_file (one ∷ rest) file ≡ true
+    by more true true is _ = rw is refl
+    by more true false is there = rw is (more there)
+    by more false true is _ = rw is refl
+    by more false false is there = (subst (λ same. (same || holds_file (without rest gone) file ≡ true) → same || holds_file rest file ≡ true) (sym is) more) there
+
+-- ---- A server and those connections
+
+record Bounded (config : Config) (poller : ℕ) (recent : List ℕ) (server : Server) : Type 0 where
+  polls : server.poller ≡ poller
+  few : length recent ≤ config.places + server.accepted
+  sized : length server.peers ≡ config.places
+  tries : is_ready server server.listener ≡ true → server.accepted < most_accepts
+  tried : server.accepted ≤ most_accepts
+  known : All_known recent server.peers
+
+abbrev Is_fresh : Stage → Type 0
+Is_fresh (waking server) = server.accepted ≡ 0
+Is_fresh (minding server) = server.accepted ≡ 0
+Is_fresh _ = ⊤
+
+abbrev is_awaking : Stage → Bool
+is_awaking (waking _) = true
+is_awaking _ = false
+
+abbrev Fits : Config → (poller : ℕ) → List ℕ → Stage → Type 0
+Fits config poller recent stage = elim (server_in stage) as (λ _. Type 0) [ None ↦ is_starting stage ≡ false | Some server ↦ Bounded config poller recent server ] × Is_fresh stage
+
+mod _ (config : Config) (poller : ℕ) (recent : List ℕ) (call : Exchange) where
+  -- The server goes on with the same connections and fewer of them, or has just waited.
+  abbrev Follows : Option Stage → Type 0
+  Follows None = ⊤
+  Follows (Some stage) =
+    ((more : List ℕ) × ((at : ℕ) → Is_in recent at → Is_in more at) × Fits config poller more stage)
+      ⊎ ((waits poller call ≡ true) × (is_awaking stage ≡ true) × (more : List ℕ) × Fits config poller more stage)
+
+  follows : (stage : Stage) → Fits config poller recent stage → Follows (Some stage)
+  follows _ fits = inl (recent, λ _ here. here, fits)
+
+  over-then : (server : Server) → Follows (Some (stopping server))
+  over-then server = follows (stopping server) (refl, tt)
+
+  mod _ (made : ℕ) (server : Server) (bounded : Bounded config poller recent server) where
+    accepted-then : is_ready server server.listener ≡ true → Follows (Some (after_accept made server call))
+    accepted-then ready = by call.result refl (accepts_more server call) refl
+      where
+        early : server.accepted < most_accepts
+        early = bounded.tries ready
+
+        more : List ℕ
+        more = suc made ∷ recent
+
+        -- It goes on accepting only as long as it may.
+        goes-on : (again : Bool) → accepts_more server call ≡ again → again ≡ true → suc server.accepted < most_accepts
+        goes-on again is holds = by (may_leave_more call.result) (ltb (suc server.accepted) most_accepts) refl (sym (is ∙ holds))
+          where
+            by : (may below : Bool) → ltb (suc server.accepted) most_accepts ≡ below → true ≡ may && below → suc server.accepted < most_accepts
+            by true true is _ = grind is
+            by true false _ never = absurd (cc never)
+            by false _ _ never = absurd (cc never)
+
+        bounds : (ready : List ℕ) (peers : List (Option Peer)) → (holds_file ready server.listener ≡ true → suc server.accepted < most_accepts) → length peers ≡ length server.peers → All_known more peers
+            → Bounded config poller more (record server { now = None; ready = ready; accepted = suc server.accepted; peers = peers })
+        bounds _ _ tries same known = record { polls = bounded.polls; few = omega bounded.few; sized = same ∙ bounded.sized; tries = tries; tried = omega early; known = known }
+
+        same-peers : All_known more server.peers
+        same-peers = known-more recent (suc made) server.peers bounded.known
+
+        left_ready : (again : Bool) → List ℕ
+        left_ready again = cond again server.ready (without server.ready server.listener)
+
+        tries-on : (again : Bool) → accepts_more server call ≡ again → holds_file (left_ready again) server.listener ≡ true → suc server.accepted < most_accepts
+        tries-on true is _ = goes-on true is refl
+        tries-on false _ there = absurd (cc (without-here server.ready server.listener, there))
+
+        turned : Bool → Server
+        turned again = record server { now = None; ready = left_ready again; accepted = suc server.accepted }
+
+        turned-fits : (again : Bool) → accepts_more server call ≡ again → Bounded config poller more (turned again)
+        turned-fits again goes = bounds (left_ready again) server.peers (tries-on again goes) refl same-peers
+
+        held : (stage : Stage) → Fits config poller more stage → Follows (Some stage)
+        held _ fits = inl (more, in-more recent (suc made), fits)
+
+        by : (result : ℤ) → call.result ≡ result → (again : Bool) → accepts_more server call ≡ again → Follows (Some (after_accept made server call))
+        by (pos file) is again goes =
+            rw (is, subst (λ result. accepts_more server (record call { result = result }) ≡ again) is goes)
+              (either-way (ltb file (length server.peers)) _ _ (λ stage. Follows (Some stage))
+                (held (serving (record (turned again) { ready = without (left_ready again) file; peers = set server.peers file (Some (fresh (suc made) server.time)) }))
+                  (bounds (without (left_ready again) file) (set server.peers file (Some (fresh (suc made) server.time)))
+                    (λ there. tries-on again goes (less-ready (left_ready again) file server.listener there)) (length-set server.peers file (Some (fresh (suc made) server.time)))
+                    (known-set more server.peers file (Some (fresh (suc made) server.time)) same-peers (in-first recent (suc made))), tt))
+                (either-way (is_descriptor file) _ _ (λ stage. Follows (Some stage))
+                  (held (turning_away (record (turned again) { ready = without (left_ready again) file }) file)
+                    (bounds (without (left_ready again) file) server.peers (λ there. tries-on again goes (less-ready (left_ready again) file server.listener there)) refl same-peers, tt))
+                  (over-then server)))
+        by (negsuc errno) is again goes =
+            rw (is, subst (λ result. accepts_more server (record call { result = result }) ≡ again) is goes)
+              (either-way (is_broken (suc errno)) _ _ (λ stage. Follows (Some stage)) (over-then server)
+                (either-way (is_passing (suc errno)) _ _ (λ stage. Follows (Some stage)) (held (serving (turned again)) (turned-fits again goes, tt)) (held (pausing (turned again)) (turned-fits again goes, tt))))
+
+    -- Nothing changed of what is counted here.
+    abbrev alike : (now : Option ℕ) (ready : List ℕ) (leaving : Option Leaving) → Server
+    alike now ready leaving = record server { now = now; ready = ready; leaving = leaving }
+
+    alike-fits : (now : Option ℕ) (ready : List ℕ) (leaving : Option Leaving) → (holds_file ready server.listener ≡ true → is_ready server server.listener ≡ true) → Bounded config poller recent (alike now ready leaving)
+    alike-fits _ _ _ fewer = record { polls = bounded.polls; few = bounded.few; sized = bounded.sized; tries = λ there. bounded.tries (fewer there); tried = bounded.tried; known = bounded.known }
+
+    waited-then : waits server.poller call ≡ true → Follows (Some (after_wait server call))
+    waited-then waited = by call.result
+      where
+        here : waits poller call ≡ true
+        here = subst (λ file. waits file call ≡ true) bounded.polls waited
+
+        fresh-one : (ready : List ℕ) → Fits config poller (present server.peers) (waking (record server { now = None; ready = ready; accepted = 0 }))
+        fresh-one _ = (record { polls = bounded.polls; few = omega (few-present server.peers, bounded.sized); sized = bounded.sized; tries = λ _. omega; tried = omega; known = all-present server.peers }, refl)
+
+        by : (result : ℤ) → Follows (Some (after_wait server (record call { result = result })))
+        by (pos _) = inr (here, refl, present server.peers, fresh-one _)
+        by (negsuc errno) = either-way (eqb errno 3) _ _ (λ stage. Follows (Some stage)) (inr (here, refl, present server.peers, fresh-one _)) (over-then server)
+
+    clocked-then : Follows (Some (after_clock config server call))
+    clocked-then = by (clock_answer call)
+      where
+        by : (told : Result ℕ ℕ) → Follows (Some (elim told [ Ok now ↦ serving (record server { now = Some now; peers = all_read_time config now server.peers }) | Err _ ↦ stopping server ]))
+        by (Ok now) = follows (serving (record server { now = Some now; peers = all_read_time config now server.peers })) (record { polls = bounded.polls; few = bounded.few; sized = length-read config now server.peers ∙ bounded.sized; tries = bounded.tries; tried = bounded.tried; known = known-read recent config now server.peers bounded.known }, tt)
+        by (Err _) = over-then server
+
+    unheard-less : holds_file (unheard config server.ready) server.listener ≡ true → is_ready server server.listener ≡ true
+    unheard-less = by config.stops
+      where
+        by : (stops : Option Stops) → holds_file (elim stops [ None ↦ server.ready | Some stops ↦ without server.ready stops.signals ]) server.listener ≡ true → holds_file server.ready server.listener ≡ true
+        by None there = there
+        by (Some stops) there = less-ready server.ready stops.signals server.listener there
+
+    signalled-then : Follows (Some (after_signal config server call))
+    signalled-then =
+        either-way (is_zero call || fails call) _ _ (λ stage. Follows (Some stage)) (over-then server)
+          (either-way (is_stop_signal call) _ _ (λ stage. Follows (Some stage)) (by server.leaving) (follows (serving read) (alike-fits None read.ready server.leaving (kept is_kept), tt)))
+      where
+        kept : (same : Bool) → holds_file (cond same server.ready (unheard config server.ready)) server.listener ≡ true → is_ready server server.listener ≡ true
+        kept true there = there
+        kept false there = unheard-less there
+
+        is_kept : Bool
+        is_kept = is_interrupted call || not (is_empty (bytes_read call))
+
+        read : Server
+        read = record server { now = None; ready = cond is_kept server.ready (unheard config server.ready) }
+
+        by : (leaving : Option Leaving) → Follows (Some (elim leaving [
+              None ↦ hearing read
+            | Some leaving ↦ serving (record read { leaving = Some (record leaving { is_over = true; is_told_again = true }); ready = unheard config server.ready })
+            ]))
+        by None = follows (hearing read) (alike-fits None read.ready server.leaving (kept is_kept), tt)
+        by (Some leaving) =
+            follows (serving (record read { leaving = Some (record leaving { is_over = true; is_told_again = true }); ready = unheard config server.ready }))
+              (alike-fits None (unheard config server.ready) (Some (record leaving { is_over = true; is_told_again = true })) unheard-less, tt)
+
+    heard-then : Follows (Some (after_hearing config server call))
+    heard-then = by (clock_answer call) config.stops
+      where
+        by : (answer : Result ℕ ℕ) (stops : Option Stops) → Follows (Some (elim answer [
+              Ok now ↦ elim stops [
+                  None ↦ stopping server
+                | Some stops ↦ shutting (record server { leaving = Some (record { until = now + stops.time * 10 ^ 9; is_over = false; is_told_again = false }) })
+                ]
+            | Err _ ↦ stopping server
+            ]))
+        by (Ok _) None = over-then server
+        by (Ok now) (Some stops) =
+            follows (shutting (record server { leaving = Some (record { until = now + stops.time * 10 ^ 9; is_over = false; is_told_again = false }) }))
+              (alike-fits server.now server.ready (Some (record { until = now + stops.time * 10 ^ 9; is_over = false; is_told_again = false })) (λ there. there), tt)
+        by (Err _) _ = over-then server
+
+    turned-then : (peer : Peer) → peer_at server (about call) ≡ Some peer
+        → Follows (elim (peer_next config server.time server.poller (about call) (is_ready server (about call)) peer call) [ None ↦ None | Some later ↦ Some (after_peer server (about call) later call) ])
+    turned-then peer here = by (peer_next config server.time server.poller (about call) (is_ready server (about call)) peer call) refl
+      where
+        placed : (later : Option Peer) → Is_known recent later → Follows (Some (after_peer server (about call) later call))
+        placed later new =
+            follows (after_peer server (about call) later call) (record {
+              polls = bounded.polls; few = bounded.few; sized = length-set server.peers (about call) later ∙ bounded.sized; tries = λ there. bounded.tries (fewer _ there); tried = bounded.tried;
+              known = known-set recent server.peers (about call) later bounded.known new
+            }, tt)
+          where
+            fewer : (same : Bool) → holds_file (cond same server.ready (without server.ready (about call))) server.listener ≡ true → is_ready server server.listener ≡ true
+            fewer true there = there
+            fewer false there = less-ready server.ready (about call) server.listener there
+
+        by : (left : Option (Option Peer)) → peer_next config server.time server.poller (about call) (is_ready server (about call)) peer call ≡ left
+            → Follows (elim left as (λ _. Option Stage) [ None ↦ None | Some later ↦ Some (after_peer server (about call) later call) ])
+        by None _ = tt
+        by (Some None) _ = placed None tt
+        by (Some (Some later)) is =
+            placed (Some later) (subst (Is_in recent) (sym (numbered config server.time server.poller (about call) (is_ready server (about call)) peer call later is)) (known-at recent server.peers bounded.known (about call) peer here))
+
+    serving-then : (accepts server.listener call ≡ true → is_ready server server.listener ≡ true) → Follows (serve_next config made server call)
+    serving-then may_accept =
+        either-way (reads_signal config call) _ _ Follows signalled-then
+          (either-way (takes_leave server call) _ _ Follows (follows left (refl, tt))
+            (either-way (reads_clock call) _ _ Follows clocked-then
+              (either-case (waits server.poller call) _ _ Follows waited-then
+                (λ _. either-case (not (is_leaving server) && accepts server.listener call) _ _ Follows (λ takes. accepted-then (may_accept (second (not (is_leaving server)) _ takes)))
+                  (λ _. either-way (arms_any server.poller (about call) call) _ _ Follows quiet
+                    (either-way (asks_for_room config call) _ _ Follows quiet (by (peer_at server (about call)) refl)))))))
+      where
+        second : (one other : Bool) → one && other ≡ true → other ≡ true
+        second true _ is = is
+        second false _ never = absurd (cc never)
+
+        quiet : Follows (Some (serving (record server { now = None })))
+        quiet = follows (serving (record server { now = None })) (alike-fits None server.ready server.leaving (λ there. there), tt)
+
+        by : (there : Option Peer) → peer_at server (about call) ≡ there
+            → Follows (elim there as (λ _. Option Stage) [
+                None ↦ cond (writes_lines config call) (Some (serving (record server { now = None }))) None
+              | Some peer ↦ elim (peer_next config server.time server.poller (about call) (is_ready server (about call)) peer call) [ None ↦ None | Some later ↦ Some (after_peer server (about call) later call) ]
+              ])
+        by None _ = either-way (writes_lines config call) _ _ Follows quiet tt
+        by (Some peer) here = turned-then peer here
+
+-- ---- The requests without a connection to the database
+
+-- What the clock has said since so many calls had been made.
+abbrev Pause_at : (poller asked_at : ℕ) → List Exchange → Pause
+Pause_at poller asked_at calls = paused_since poller just_begun (drop asked_at calls)
+
+kept-by : (poller : ℕ) (call : Exchange) (it : Pause) → (paused_by poller call it).awake ≡ None → it.awake ≡ None
+kept-by poller call it = by (waits poller call) (reads_clock call) (clock_answer call) it.is_waking refl
+  where
+    by : (waited reads : Bool) (answer : Result ℕ ℕ) (waking : Bool) → it.is_waking ≡ waking
+        → (cond waited (record it { is_waking = true }) (cond reads (elim answer as (λ _. Pause) [ Ok now ↦ pause_read now it | Err _ ↦ it ]) it)).awake ≡ None → it.awake ≡ None
+    by true _ _ _ _ none = none
+    by false false _ _ _ none = none
+    by false true (Err _) _ _ none = none
+    by false true (Ok _) false is none = by_waking is none
+      where
+        by_waking : {now : ℕ} → it.is_waking ≡ false → cond it.is_waking (Some now) it.awake ≡ None → it.awake ≡ None
+        by_waking is none = subst (λ (waking : Bool). cond waking (Some _) it.awake ≡ None) is none
+    by false true (Ok now) true is none = absurd (cc (subst (λ (waking : Bool). cond waking (Some now) it.awake ≡ None) is none))
+
+kept-since : (poller : ℕ) (it : Pause) (calls : List Exchange) → (paused_since poller it calls).awake ≡ None → it.awake ≡ None
+kept-since _ _ [] none = none
+kept-since poller it (call ∷ rest) none = kept-by poller call it (kept-since poller (paused_by poller call it) rest none)
+
+earlier-none : (poller asked_at : ℕ) (calls more : List Exchange) (it : Pause) → asked_at ≤ length calls
+    → (paused_since poller it (drop asked_at (calls ++ more))).awake ≡ None → (paused_since poller it (drop asked_at calls)).awake ≡ None
+earlier-none poller zero [] more it _ none = kept-since poller it more none
+earlier-none poller zero (call ∷ rest) more it _ none = earlier-none poller zero rest more (paused_by poller call it) omega none
+earlier-none _ (suc _) [] _ _ never _ = absurd (omega never)
+earlier-none poller (suc asked_at) (_ ∷ rest) more it early none = earlier-none poller asked_at rest more it (omega early) none
+
+abbrev Is_question : Ask → Type 0
+Is_question ask = (question : Question) × (ask ≡ of_database question)
+
+-- Where a request without a connection to the database is, its client was among the recent ones. One that was put off before the last wait is told so before the next.
+abbrev Near : (poller : ℕ) → List ℕ → List Exchange → (is_awaking : Bool) → Caller Place Done → Type 0
+Near poller recent calls awakes caller =
+  elim caller.turned as (λ _. Type 0) [
+    in_line _ ↦ Is_question caller.talk.question
+  | puts_off asked_at None ↦
+      Is_question caller.talk.question × (asked_at ≤ length calls)
+        × (((awakes ≡ true) × ((Pause_at poller asked_at calls).is_waking ≡ true)) ⊎ ((Pause_at poller asked_at calls).awake ≡ None → Is_in recent caller.talk.place.accepted_at))
+  | is_told None answer ↦ refusal_of (told_with caller.talk answer) ≡ None → Is_in recent caller.talk.place.accepted_at
+  | _ ↦ ⊤
+  ]
+
+near-on : (poller : ℕ) (recent more : List ℕ) (calls others : List Exchange) (awakes : Bool) → ((at : ℕ) → Is_in recent at → Is_in more at) → (caller : Caller Place Done)
+    → Near poller recent calls false caller → Near poller more (calls ++ others) awakes caller
+near-on poller recent more calls others awakes wider caller = by caller.turned
+  where
+    by : (turned : Turned) → Near poller recent calls false (record caller { turned = turned }) → Near poller more (calls ++ others) awakes (record caller { turned = turned })
+    by (in_line _) near = near
+    by (puts_off asked_at None) (asks, early, inl (never, _)) = absurd (cc never)
+    by (puts_off asked_at None) (asks, early, inr near) =
+        (asks, omega (early, length-append calls others), inr (λ none. wider caller.talk.place.accepted_at (near (earlier-none poller asked_at calls others just_begun early none))))
+    by (puts_off _ (Some _)) _ = tt
+    by (is_told None _) near = λ none. wider caller.talk.place.accepted_at (near none)
+    by (is_told (Some _) _) _ = tt
+    by (asks_on _ _) _ = tt
+    by (has_given _) _ = tt
+    by (sleeps _ _) _ = tt
+
+each-near : {P Q : Caller Place Done → Type 0} (callers : Waiting_ones) → ((caller : Caller Place Done) → P caller → Q caller) → Each P callers → Each Q callers
+each-near [] _ _ = tt
+each-near (caller ∷ rest) each (here, more) = (each caller here, each-near rest each more)
+
+rested-near : (poller : ℕ) (recent : List ℕ) (calls : List Exchange) (awakes waited : Bool) (callers : Waiting_ones)
+    → Each (Near poller recent calls awakes) callers → Each (Near poller recent calls awakes) (cond waited (rested callers) callers)
+rested-near _ _ _ _ false _ all = all
+rested-near _ _ _ _ true [] _ = tt
+rested-near poller recent calls awakes true (_ ∷ rest) (here, more) = (here, rested-near poller recent calls awakes true rest more)
+
+-- The server waits, so what was put off before is to be told after the next reading of the clock.
+near-waits : (poller : ℕ) (recent more : List ℕ) (calls : List Exchange) (call : Exchange) → waits poller call ≡ true → (caller : Caller Place Done) → is_answered caller.turned ≡ false
+    → Near poller recent calls false caller → Near poller more (calls ++ [ call ]) true caller
+near-waits poller recent more calls call waited caller = by caller.turned
+  where
+    by : (turned : Turned) → is_answered turned ≡ false → Near poller recent calls false (record caller { turned = turned }) → Near poller more (calls ++ [ call ]) true (record caller { turned = turned })
+    by (in_line _) _ near = near
+    by (puts_off asked_at None) _ (asks, early, _) =
+        (asks, omega (early, length-append calls [ call ]),
+          inl (refl, ap (λ (it : Pause). it.is_waking) (paused-more poller call asked_at calls just_begun early) ∙ subst (λ (waited : Bool).
+            (cond waited (record (Pause_at poller asked_at calls) { is_waking = true })
+              (cond (reads_clock call) (elim (clock_answer call) [ Ok now ↦ pause_read now (Pause_at poller asked_at calls) | Err _ ↦ Pause_at poller asked_at calls ]) (Pause_at poller asked_at calls))).is_waking
+              ≡ true) (sym waited) refl))
+    by (puts_off _ (Some _)) _ _ = tt
+    by (is_told _ _) never _ = absurd (cc never)
+    by (asks_on _ _) _ _ = tt
+    by (has_given _) _ _ = tt
+    by (sleeps _ _) _ _ = tt
+
+all-wait : (poller : ℕ) (recent more : List ℕ) (calls : List Exchange) (call : Exchange) → waits poller call ≡ true → (callers : Waiting_ones) → NoneTold callers
+    → Each (Near poller recent calls false) callers → Each (Near poller more (calls ++ [ call ]) true) callers
+all-wait _ _ _ _ _ _ [] _ _ = tt
+all-wait poller recent more calls call waited (caller ∷ rest) (untold, none) (here, others) =
+    (near-waits poller recent more calls call waited caller untold here, all-wait poller recent more calls call waited rest none others)
+
+no-wait-then : (poller : ℕ) (call : Exchange) → reads_clock call ≡ true → waits poller call ≡ false
+no-wait-then poller call is = by call.request.name refl
+  where
+    by : (name : _) → call.request.name ≡ name → waits poller call ≡ false
+    by _ _ = grind only (is)
+
+-- The clock is read right after the wait.
+near-wakes : (poller : ℕ) (recent : List ℕ) (calls : List Exchange) (call : Exchange) (now : ℕ) → reads_clock call ≡ true → clock_answer call ≡ Ok now → (caller : Caller Place Done)
+    → Near poller recent calls true caller → Near poller recent (calls ++ [ call ]) false caller
+near-wakes poller recent calls call now reads gives caller = by caller.turned
+  where
+    read : (it : Pause) → paused_by poller call it ≡ pause_read now it
+    read it = rw (no-wait-then poller call reads, reads, gives) refl
+
+    by : (turned : Turned) → Near poller recent calls true (record caller { turned = turned }) → Near poller recent (calls ++ [ call ]) false (record caller { turned = turned })
+    by (in_line _) near = near
+    by (puts_off asked_at None) (asks, early, inl (_, waited)) =
+        (asks, omega (early, length-append calls [ call ]), inr (λ none.
+          absurd (cc (subst (λ (waking : Bool). cond waking (Some now) (Pause_at poller asked_at calls).awake ≡ None) waited
+            (sym (ap (λ (it : Pause). it.awake) (paused-more poller call asked_at calls just_begun early ∙ read (Pause_at poller asked_at calls))) ∙ none)))))
+    by (puts_off asked_at None) (asks, early, inr near) =
+        (asks, omega (early, length-append calls [ call ]), inr (λ none. near (earlier-none poller asked_at calls [ call ] just_begun early none)))
+    by (puts_off _ (Some _)) _ = tt
+    by (is_told None _) near = near
+    by (is_told (Some _) _) _ = tt
+    by (asks_on _ _) _ = tt
+    by (has_given _) _ = tt
+    by (sleeps _ _) _ = tt
+
+-- ---- What holds of a server and its requests as it goes on
+
+abbrev Holds : Config → List Exchange → Stage → Waiting_ones → Type 0
+Holds config calls stage callers =
+  elim (server_in stage) as (λ _. Type 0) [
+    None ↦ is_starting stage ≡ true → callers ≡ []
+  | Some server ↦ (poller : ℕ) × (recent : List ℕ) × Bounded config poller recent server × Is_fresh stage × Each (Near poller recent calls (is_awaking stage)) callers
+  ]
+
+holds-with : (config : Config) (poller : ℕ) (recent : List ℕ) (calls : List Exchange) (stage : Stage) (callers : Waiting_ones) → Fits config poller recent stage → Each (Near poller recent calls (is_awaking stage)) callers
+    → Holds config calls stage callers
+holds-with config poller recent calls stage callers (fits, fresh) near = by (server_in stage) fits
+  where
+    by : (it : Option Server) → elim it as (λ _. Type 0) [ None ↦ is_starting stage ≡ false | Some server ↦ Bounded config poller recent server ]
+        → elim it as (λ _. Type 0) [
+            None ↦ is_starting stage ≡ true → callers ≡ []
+          | Some server ↦ (poller : ℕ) × (recent : List ℕ) × Bounded config poller recent server × Is_fresh stage × Each (Near poller recent calls (is_awaking stage)) callers
+          ]
+    by None started = λ starts. absurd (cc (started, starts))
+    by (Some _) bounded = (poller, recent, bounded, fresh, near)
+
+mod _ (config : Config) (made : ℕ) (call : Exchange) (calls : List Exchange) (callers : Waiting_ones) (waited : Bool) (none : NoneTold callers) where
+  abbrev later_callers : Waiting_ones
+  later_callers = cond waited (rested callers) callers
+
+  abbrev Leads : Option Stage → Type 0
+  Leads None = ⊤
+  Leads (Some later) = Holds config (calls ++ [ call ]) later later_callers
+
+  goes-on : (poller : ℕ) (recent : List ℕ) (later : Option Stage) → Each (Near poller recent calls false) callers → Follows config poller recent call later → Leads later
+  goes-on _ _ None _ _ = tt
+  goes-on poller recent (Some stage) near (inl (more, wider, fits)) =
+      holds-with config poller more (calls ++ [ call ]) stage later_callers fits
+        (rested-near poller more (calls ++ [ call ]) (is_awaking stage) waited callers (each-near callers (near-on poller recent more calls [ call ] (is_awaking stage) wider) near))
+  goes-on poller recent (Some stage) near (inr (waits_so, awakes, more, fits)) =
+      holds-with config poller more (calls ++ [ call ]) stage later_callers fits
+        (rested-near poller more (calls ++ [ call ]) (is_awaking stage) waited callers
+          (subst (λ (awakes : Bool). Each (Near poller more (calls ++ [ call ]) awakes) callers) (sym awakes) (all-wait poller recent more calls call waits_so callers none near)))
+
+  mod _ (nobody : callers ≡ []) where
+    nobody-later : later_callers ≡ []
+    nobody-later = by waited
+      where
+        by : (waited : Bool) → cond waited (rested callers) callers ≡ []
+        by true = ap rested nobody
+        by false = nobody
+
+    begins-with : (given : Stage) (failed : List ℕ) → Leads (Some given) → Leads (Some (and_done given failed call))
+    begins-with given failed held = either-way (is_zero call) _ _ (λ stage. Leads (Some stage)) held (λ never. absurd (cc never))
+
+    makes-one : (given : ℕ → Stage) (failed : List ℕ) → ((file : ℕ) → Leads (Some (given file))) → Leads (Some (and_made given failed call))
+    makes-one given failed held = by call.result
+      where
+        by : (result : ℤ) → Leads (Some (and_made given failed (record call { result = result })))
+        by (pos it) = either-way (is_descriptor it) _ _ (λ stage. Leads (Some stage)) (held it) (λ never. absurd (cc never))
+        by (negsuc _) = λ never. absurd (cc never)
+
+    first-server : (listener poller : ℕ) → Bounded config poller [] (new_server config listener poller)
+    first-server _ _ = record { polls = refl; few = omega; sized = length-replicate config.places None; tries = λ _. omega; tried = omega; known = known-none [] config.places }
+
+    nobody-near : (poller : ℕ) (awakes : Bool) → Each (Near poller [] (calls ++ [ call ]) awakes) later_callers
+    nobody-near poller awakes = subst (Each (Near poller [] (calls ++ [ call ]) awakes)) (sym nobody-later) tt
+
+  any-serving : (poller : ℕ) (recent : List ℕ) (server : Server) → Bounded config poller recent server → (accepts server.listener call ≡ true → is_ready server server.listener ≡ true)
+      → Each (Near poller recent calls false) callers → Leads (serve_next config made server call)
+  any-serving poller recent server bounded may near = goes-on poller recent (serve_next config made server call) near (serving-then config poller recent call made server bounded may)
+
+  leads-on : (stage : Stage) → Holds config calls stage callers → (service : Service) → Permits service stage call → Leads (next config made stage call)
+  leads-on (opening address) held _ _ = either-way (makes "socket" [ 2, 526337, 0 ] [] call) _ _ Leads (makes-one (held refl) (created address) [] (λ _ _. nobody-later (held refl))) tt
+  leads-on (created address listener) held _ _ =
+      either-way (makes "setsockopt_reuseaddr" [ listener, 1, 2, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call) _ _ Leads
+        (begins-with (held refl) (after_reuse config address listener) [ listener ]
+          (either-way config.reuse_port (sharing address listener) (reusing address listener) (λ stage. Leads (Some stage)) (λ _. nobody-later (held refl)) (λ _. nobody-later (held refl)))) tt
+  leads-on (sharing address listener) held _ _ =
+      either-way (makes "setsockopt_reuseport" [ listener, 1, 15, 1, 4 ] [ [ 1, 0, 0, 0 ] ] call) _ _ Leads
+        (begins-with (held refl) (reusing address listener) [ listener ] (λ _. nobody-later (held refl))) tt
+  leads-on (reusing address listener) held _ _ =
+      either-way (makes "bind" [ listener, 1, 16 ] [ address ] call) _ _ Leads (begins-with (held refl) (bound listener) [ listener ] (λ _. nobody-later (held refl))) tt
+  leads-on (bound listener) held _ _ =
+      either-way (makes "listen" [ listener, 1024 ] [] call) _ _ Leads (begins-with (held refl) (listening listener) [ listener ] (λ _. nobody-later (held refl))) tt
+  leads-on (listening listener) held _ _ =
+      either-way (makes "epoll_create1" [ 524288 ] [] call) _ _ Leads (makes-one (held refl) (polling listener) [ listener ] (λ _ _. nobody-later (held refl))) tt
+  leads-on (polling listener poller) held _ _ =
+      either-way (watches "epoll_ctl_add" 1 poller listener false call) _ _ Leads
+        (begins-with (held refl) (watching_first config listener poller) [ poller, listener ] (by config.stops)) tt
+    where
+      by : (stops : Option Stops) → Leads (Some (elim stops [ None ↦ waking (new_server config listener poller) | Some _ ↦ minding (new_server config listener poller) ]))
+      by None = (poller, [], first-server (held refl) listener poller, refl, nobody-near (held refl) poller true)
+      by (Some _) = (poller, [], first-server (held refl) listener poller, refl, nobody-near (held refl) poller false)
+  leads-on (waking server) (poller, recent, bounded, fresh, near) _ _ =
+      either-case (reads_clock call) _ _ Leads (λ reads. by reads (clock_answer call) refl) (λ _. tt)
+    where
+      by : reads_clock call ≡ true → (answer : Result ℕ ℕ) → clock_answer call ≡ answer → Leads (Some (after_waking config server call))
+      by _ (Err _) is = rw is (λ never. absurd (cc never))
+      by reads (Ok now) is =
+          rw is (poller, recent,
+            by-roused config server now (Bounded config poller recent) (λ _. record {
+              polls = bounded.polls; few = bounded.few; sized = length-woken config now server.peers ∙ bounded.sized; tries = λ _. omega fresh; tried = bounded.tried;
+              known = known-woken recent config now server.peers bounded.known
+            }), tt,
+            rested-near poller recent (calls ++ [ call ]) false waited callers (each-near callers (near-wakes poller recent calls call now reads is) near))
+  leads-on (dating server) (poller, recent, bounded, _, near) _ _ =
+      either-way (reads_wall_clock call) _ _ Leads
+        (either-way server.rests _ _ (λ stage. Leads (Some stage)) (goes-on poller recent (Some (resuming later)) near (follows config poller recent call (resuming later) (still, tt)))
+          (goes-on poller recent (Some (serving later)) near (follows config poller recent call (serving later) (still, tt)))) tt
+    where
+      later : Server
+      later = dated_at server (wall_time call)
+
+      still : Bounded config poller recent later
+      still = record {
+        polls = bounded.polls; few = bounded.few; sized = length-dated (wall_time call) server.peers ∙ bounded.sized; tries = bounded.tries; tried = bounded.tried;
+        known = known-dated recent (wall_time call) server.peers bounded.known
+      }
+  leads-on (serving server) (poller, recent, bounded, _, near) _ may = any-serving poller recent server bounded may.3 near
+  leads-on (resuming server) (poller, recent, bounded, _, near) _ _ =
+      either-way (watches "epoll_ctl_mod" 3 server.poller server.listener false call) _ _ Leads (goes-on poller recent (Some (serving (record server { rests = not (is_zero call) }))) near
+        (follows config poller recent call (serving (record server { rests = not (is_zero call) })) (record { polls = bounded.polls; few = bounded.few; sized = bounded.sized; tries = bounded.tries; tried = bounded.tried; known = bounded.known }, tt))) tt
+  leads-on (pausing server) (poller, recent, bounded, _, near) _ _ =
+      either-way (ignores server.poller server.listener call) _ _ Leads (goes-on poller recent (Some (serving (record server { rests = true }))) near
+        (follows config poller recent call (serving (record server { rests = true })) (record { polls = bounded.polls; few = bounded.few; sized = bounded.sized; tries = bounded.tries; tried = bounded.tried; known = bounded.known }, tt))) tt
+  leads-on (turning_away server connection) (poller, recent, bounded, _, near) _ _ =
+      either-way (on "close" connection call) _ _ Leads (goes-on poller recent (Some (serving server)) near (follows config poller recent call (serving server) (bounded, tt))) tt
+  leads-on asking _ _ _ = tt
+  leads-on (minding server) (poller, recent, bounded, fresh, near) _ _ = by config.stops
+    where
+      by : (stops : Option Stops) → Leads (elim stops [
+            None ↦ None
+          | Some stops ↦ cond (watches "epoll_ctl_add" 1 server.poller stops.signals false call) (Some (and_done (waking server) [ server.poller, server.listener ] call)) None
+          ])
+      by None = tt
+      by (Some stops) =
+          either-way (watches "epoll_ctl_add" 1 server.poller stops.signals false call) _ _ Leads
+            (either-way (is_zero call) _ _ (λ stage. Leads (Some stage)) (goes-on poller recent (Some (waking server)) near (follows config poller recent call (waking server) (bounded, fresh))) (λ never. absurd (cc never))) tt
+  leads-on (hearing server) (poller, recent, bounded, _, near) _ _ =
+      either-way (reads_clock call) _ _ Leads (goes-on poller recent (Some (after_hearing config server call)) near (heard-then config poller recent call made server bounded)) tt
+  leads-on (shutting server) (poller, recent, bounded, _, near) _ _ =
+      either-way (on "close" server.listener call) _ _ Leads (goes-on poller recent (Some (serving (record server { rests = false }))) near
+        (follows config poller recent call (serving (record server { rests = false })) (record { polls = bounded.polls; few = bounded.few; sized = bounded.sized; tries = bounded.tries; tried = bounded.tried; known = bounded.known }, tt))) tt
+  leads-on left _ _ _ = tt
+  leads-on (closing []) _ _ _ = tt
+  leads-on (closing (file ∷ _)) _ _ _ = either-way (on "close" file call) _ _ Leads (λ never. absurd (cc never)) tt
+
+-- ---- What the application and its database do
+
+abbrev Recently : Config → Stage → Place → Type 0
+Recently config stage place = (server : Server) (poller : ℕ) (recent : List ℕ) → server_in stage ≡ Some server → Bounded config poller recent server → Is_in recent place.accepted_at
+
+-- The stage has a server, and this connection is one of its.
+abbrev Is_there : Stage → Place → Type 0
+Is_there (serving server) place = (file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ place.accepted_at)
+Is_there _ _ = ⊥
+
+there-recently : (config : Config) (stage : Stage) (place : Place) → Is_there stage place → Recently config stage place
+there-recently config (serving own) place (file, peer, here, same) = λ server poller recent is bounded.
+    subst (Is_in recent) same (known-at recent server.peers bounded.known file peer (subst (λ (it : Option Server). elim it [ None ↦ None | Some one ↦ peer_at one file ] ≡ Some peer) is here))
+there-recently _ _ _ never = absurd never
+
+posed-there : (stage : Stage) (place : Place) → MayPose stage place → Is_there stage place
+posed-there (serving _) _ (file, peer, here, same, _, _) = (file, peer, here, same)
+posed-there _ _ never = absurd never
+
+room-there : (config : Config) (callers : Waiting_ones) (finished : Finished_ones) (stage : Stage) (talk : Talk Place Ask Feedback) → HasRoom config callers finished stage talk → Is_there stage talk.place
+room-there _ _ _ (serving _) _ (file, peer, here, same, _, _, _, _, _, _) = (file, peer, here, same)
+room-there _ _ _ _ _ never = absurd never
+
+wakes-there : (links : List Link) (callers : Waiting_ones) (stage : Stage) (place : Place) → CanWake links callers stage place → Is_there stage place
+wakes-there _ _ (serving _) _ (_, file, peer, here, same, _, _, _) = (file, peer, here, same)
+wakes-there _ _ _ _ never = absurd never
+
+-- It can be told that it asked too late only as long as its client hasn't left.
+unless-left : (config : Config) (stage : Stage) (place : Place) → IsAwake config stage → (HasLeft stage place → ⊥) → Recently config stage place
+unless-left config (serving own) place _ stays = λ server poller recent is bounded. by server poller recent is bounded (holds_file recent place.accepted_at) refl
+  where
+    by : (server : Server) (poller : ℕ) (recent : List ℕ) → server_in (serving own) ≡ Some server → Bounded config poller recent server → (known : Bool) → holds_file recent place.accepted_at ≡ known → known ≡ true
+    by _ _ _ _ _ true _ = refl
+    by server poller recent is bounded false missing = absurd (stays (λ (file, peer, here, same, _).
+        cc (missing, there-recently config (serving own) place (file, peer, here, same) server poller recent is bounded)))
+unless-left _ _ _ never _ = absurd never
+
+awake-so : (config : Config) (stage : Stage) → IsAwake config stage → is_awaking stage ≡ false
+awake-so _ (serving _) _ = refl
+awake-so _ _ never = absurd never
+
+stopping-so : (config : Config) (stage : Stage) → IsStopping config stage → is_awaking stage ≡ false
+stopping-so _ (serving _) _ = refl
+stopping-so _ (closing _) _ = refl
+stopping-so _ _ never = absurd never
+
+never-starts : (config : Config) (stage : Stage) → IsAwake config stage → is_starting stage ≡ true → ⊥
+never-starts _ (serving _) _ never = cc never
+never-starts _ _ never _ = absurd never
+
+abandons-so : (config : Config) (callers : Waiting_ones) (stage : Stage) → MayAbandon config callers stage → is_awaking stage ≡ false
+abandons-so config _ stage (inl stops) = stopping-so config stage stops
+abandons-so _ _ (serving _) (inr _) = refl
+abandons-so _ _ _ (inr never) = absurd never
+
+-- A handler that was told one of these is refused every later question until it has a reply, so it isn't put off.
+told-off : (talk : Talk Place Ask Feedback) (told : Told) → ((footing : Footing) (question : Question) → refusal_at (footing_after footing question told) ≡ None → ⊥) → Is_question talk.question
+    → refusal_of (told_with talk (from_database told)) ≡ None → ⊥
+told-off talk told refuses (question, is) none =
+    refuses (footing_of talk.told) question
+      (sym (ap refusal_at (footing-then (puts_on Idle) talk.told question told)) ∙ subst (λ ask. refusal_of (talk.told ++ [ (ask, from_database told) ]) ≡ None) is none)
+
+no-client : (footing : Footing) (question : Question) → refusal_at (footing_after footing question (Err ClientLeft)) ≡ None → ⊥
+no-client (fails_with _) _ never = cc never
+no-client (puts_on _) _ never = cc never
+
+no-database : (footing : Footing) (question : Question) → refusal_at (footing_after footing question (Err NoDatabase)) ≡ None → ⊥
+no-database (fails_with _) _ never = cc never
+no-database (puts_on _) _ never = cc never
+
+mod _ (config : Config) where
+  grown : (poller : ℕ) (recent : List ℕ) (calls more : List Exchange) (awakes : Bool) (callers : Waiting_ones) → (more ≡ []) ⊎ (awakes ≡ false) → Each (Near poller recent calls awakes) callers
+      → Each (Near poller recent (calls ++ more) awakes) callers
+  grown poller recent calls more awakes callers (inl none) near = subst (λ calls. Each (Near poller recent calls awakes) callers) (sym (ap (calls ++◌) none ∙ append-nil calls)) near
+  grown poller recent calls more awakes callers (inr dozes) near =
+      each-near callers (near-on poller recent recent calls more awakes (λ _ here. here)) (subst (λ awakes. Each (Near poller recent calls awakes) callers) dozes near)
+
+  -- All that the database does between two calls of the server.
+  abbrev Grows : List Exchange → List Exchange → Stage → Type 0
+  Grows calls after stage = (more : List Exchange) × (after ≡ calls ++ more) × ((more ≡ []) ⊎ (is_awaking stage ≡ false))
+
+  unmoved : (calls : List Exchange) (stage : Stage) → Grows calls calls stage
+  unmoved calls _ = ([], sym (append-nil calls), inl refl)
+
+  moved : (calls after : List Exchange) (stage : Stage) → is_awaking stage ≡ false → AsidesOf config.database calls after → Grows calls after stage
+  moved calls after stage awake = by config.database
+    where
+      extends : {address : Bytes} {before after : List Exchange} → OnlyAsides address before after → (more : List Exchange) × (after ≡ before ++ more)
+      extends {before} no_call = ([], sym (append-nil before))
+      extends {before} (one_aside _ call made _) = let (more, is) = extends made in (more ++ [ call ], ap (◌++ [ call ]) is ∙ append_assoc before more [ call ])
+
+      by : (database : Option Bytes) → AsidesOf database calls after → Grows calls after stage
+      by None same = ([], same ∙ sym (append-nil calls), inl refl)
+      by (Some _) made = let (more, is) = extends made in (more, is, inr awake)
+
+  -- The requests change, and the server doesn't.
+  holds-on : (calls after : List Exchange) (stage : Stage) (callers later : Waiting_ones) → Grows calls after stage → (is_starting stage ≡ true → callers ≡ [] → later ≡ [])
+      → ((server : Server) (poller : ℕ) (recent : List ℕ) → server_in stage ≡ Some server → Bounded config poller recent server → Each (Near poller recent after (is_awaking stage)) callers
+        → Each (Near poller recent after (is_awaking stage)) later)
+      → Holds config calls stage callers → Holds config after stage later
+  holds-on calls after stage callers later (more, is, quiet) nobody change = by (server_in stage) refl
+    where
+      by : (it : Option Server) → server_in stage ≡ it
+          → elim it as (λ _. Type 0) [
+              None ↦ is_starting stage ≡ true → callers ≡ []
+            | Some server ↦ (poller : ℕ) × (recent : List ℕ) × Bounded config poller recent server × Is_fresh stage × Each (Near poller recent calls (is_awaking stage)) callers
+            ]
+          → elim it as (λ _. Type 0) [
+              None ↦ is_starting stage ≡ true → later ≡ []
+            | Some server ↦ (poller : ℕ) × (recent : List ℕ) × Bounded config poller recent server × Is_fresh stage × Each (Near poller recent after (is_awaking stage)) later
+            ]
+      by None _ held = λ starts. nobody starts (held starts)
+      by (Some server) here (poller, recent, bounded, fresh, near) =
+          (poller, recent, bounded, fresh, change server poller recent here bounded
+            (subst (λ calls. Each (Near poller recent calls (is_awaking stage)) callers) (sym is) (grown poller recent calls more (is_awaking stage) callers quiet near)))
+
+  somebody : (earlier later : Waiting_ones) (one : Caller Place Done) {A : Type 0} → earlier ++ one ∷ later ≡ [] → A
+  somebody [] _ _ never = absurd (cc never)
+  somebody (_ ∷ _) _ _ never = absurd (cc never)
+
+  holds-swap : (calls after : List Exchange) (stage : Stage) (earlier later : Waiting_ones) (one other : Caller Place Done) → Grows calls after stage
+      → ((awakes : Bool) (server : Server) (poller : ℕ) (recent : List ℕ) → server_in stage ≡ Some server → Bounded config poller recent server → Near poller recent after awakes one → Near poller recent after awakes other)
+      → Holds config calls stage (earlier ++ one ∷ later) → Holds config after stage (earlier ++ other ∷ later)
+  holds-swap calls after stage earlier later one other grows change =
+      holds-on calls after stage (earlier ++ one ∷ later) (earlier ++ other ∷ later) grows (λ _. somebody earlier later one) (λ server poller recent here bounded near.
+        let (own, others) = each-out (Near poller recent after (is_awaking stage)) earlier later near in
+        each-in (Near poller recent after (is_awaking stage)) earlier later (change (is_awaking stage) server poller recent here bounded own) others)
+
+  holds-without : (calls after : List Exchange) (stage : Stage) (earlier later : Waiting_ones) (one : Caller Place Done) → Grows calls after stage
+      → Holds config calls stage (earlier ++ one ∷ later) → Holds config after stage (earlier ++ later)
+  holds-without calls after stage earlier later one grows =
+      holds-on calls after stage (earlier ++ one ∷ later) (earlier ++ later) grows (λ _. somebody earlier later one) (λ _ poller recent _ _ near. (each-out (Near poller recent after (is_awaking stage)) earlier later near).1)
+
+  holds-same : (calls after : List Exchange) (stage : Stage) (callers : Waiting_ones) → Grows calls after stage → Holds config calls stage callers → Holds config after stage callers
+  holds-same calls after stage callers grows = holds-on calls after stage callers callers grows (λ _ none. none) (λ _ _ _ _ _ near. near)
+
+  -- A question of a request without a connection gets in line, is put off or is refused.
+  new-asked : (calls : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (is_up : Bool) (link : Option Link) (turned : Turned)
+      → TakesUp is_up link talk.told calls talk.question turned → (poller : ℕ) (recent : List ℕ)
+      → (link ≡ None → refusal_of talk.told ≡ None → is_up ≡ true → Is_in recent talk.place.accepted_at)
+      → Near poller recent calls (is_awaking stage) (record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = turned })
+  new-asked calls stage talk begun resumed asked_first is_up link turned takes poller recent there = by talk.question refl link turned takes there
+    where
+      Fine : Turned → Type 0
+      Fine turned = Near poller recent calls (is_awaking stage) (record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = turned })
+
+      stands-with : (standing : Standing) → Fine (turned_by (length calls) standing)
+      stands-with (Waits _) = tt
+      stands-with (Answered _ _) = tt
+
+      without : (question : Question) → talk.question ≡ of_database question → (refusal_of talk.told ≡ None → is_up ≡ true → Is_in recent talk.place.accepted_at) → (failure : Option AskFailure) → refusal_of talk.told ≡ failure
+          → (up : Bool) → is_up ≡ up → Fine (elim failure as (λ _. Turned) [ None ↦ cond up (puts_off (length calls) None) (in_line (length calls)) | Some why ↦ is_told None (from_database (Err why)) ])
+      without question asks there None none true late =
+          ((question, asks), omega, inr (λ _. there none late))
+      without question asks _ None _ false _ = (question, asks)
+      without question asks _ (Some why) refused _ _ =
+          λ none. absurd (cc (sym (refused-again (footing_of talk.told) question why refused)
+            ∙ sym (ap refusal_at (footing-then (puts_on Idle) talk.told question (Err why))) ∙ subst (λ ask. refusal_of (talk.told ++ [ (ask, from_database (Err why)) ]) ≡ None) asks none))
+
+      by : (ask : Ask) → talk.question ≡ ask → (link : Option Link) (turned : Turned) → TakesUp is_up link talk.told calls ask turned
+          → (link ≡ None → refusal_of talk.told ≡ None → is_up ≡ true → Is_in recent talk.place.accepted_at) → Fine turned
+      by (of_database question) asks None _ takes there = subst Fine (sym takes) (without question asks (there refl) (refusal_of talk.told) refl is_up refl)
+      by (of_database _) _ (Some link) _ takes _ =
+          posed-either (is_up && can_answer link) takes (λ late. subst Fine (sym late) tt) (λ (standing, _, turns). subst Fine (sym turns) (stands-with standing))
+      by (to_open _) _ _ _ takes _ = subst Fine (sym takes) tt
+      by (to_give _) _ _ _ takes _ = subst Fine (sym takes) tt
+      by (to_sleep _ _) _ _ _ takes _ = subst Fine (sym takes) tt
+      by to_break _ _ _ never _ = absurd never
+
+  stands-near : (poller : ℕ) (recent : List ℕ) (calls : List Exchange) (awakes : Bool) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (asked_at : ℕ) (standing : Standing)
+      → Near poller recent calls awakes (record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = turned_by asked_at standing })
+  stands-near _ _ _ _ _ _ _ _ _ (Waits _) = tt
+  stands-near _ _ _ _ _ _ _ _ _ (Answered _ _) = tt
+
+  told-near : (poller : ℕ) (recent : List ℕ) (calls : List Exchange) (awakes : Bool) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (link : Option Link) (answer : Feedback)
+      → (link ≡ None → refusal_of (told_with talk answer) ≡ None → Is_in recent talk.place.accepted_at)
+      → Near poller recent calls awakes (record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = is_told link answer })
+  told-near _ _ _ _ _ _ _ _ None _ there = there refl
+  told-near _ _ _ _ _ _ _ _ (Some _) _ _ = tt
+
+  mod _ {Journal Waiting : Type 0} {moves : Moves Journal Ask Feedback} {waits_for : Awaits Ask Feedback Waiting} {links : List Link} {address : Bytes} {before : List Exchange} {first : Journal} where
+    all-near : {callers : Waiting_ones} {finished : Finished_ones} {last : Journal} {free : List Spare} {trials : Trials} {calls : List Exchange} {stage : Stage}
+        → Consults moves waits_for links (rules_of config links) first before (opening address) callers finished last free trials calls stage → Holds config calls stage callers
+    all-near (none_asked _) = λ _. refl
+    all-near (calls_own callers finished _ free trials calls stage later call runs none (is, (seen, _, permits, _), _, _, _) _) =
+        subst (Leads config (length calls) call calls callers (waits (poller_of stage) call) none) is
+          (leads-on config (length calls) call calls callers (waits (poller_of stage) call) none stage (all-near runs)
+            (service_from config (tasks_of config calls seen callers free trials) callers finished) permits)
+    all-near (concludes_unasked _ _ _ _ _ _ _ _ _ _ _ runs _ _ _ _) = all-near runs
+    all-near (begins_asking callers _ _ _ _ _ calls stage place request ask turned runs _ awake _ _ turns) =
+        holds-on calls calls stage callers _ (unmoved calls stage) (λ starts _. absurd (never-starts config stage awake starts)) (λ server poller recent here bounded near.
+          let Fine = Near poller recent calls (is_awaking stage) in
+          let begun_then : Option Done = begun_by ask ((rules_of config links).done_at stage place) None in
+          let asked_then = first_asked {Done = Done} None ask None (length calls) in
+          let one : Caller Place Done = record { talk = record { place = place; request = request; told = []; question = ask }; turned = turned; begun = begun_then; resumed = 0; asked_first = asked_then } in
+          let new : Fine one = new-asked calls stage (record { place = place; request = request; told = []; question = ask }) begun_then 0 asked_then false None turned turns poller recent
+                (λ _ _ never. absurd (cc never)) in
+          placed-back (Each Fine) [] callers one
+            (each-in Fine callers [] new (subst (Each Fine) (sym (append-nil callers)) near)) (new, near) (new, near)
+            (λ first second is. each-in Fine first second new (subst (Each Fine) is near))) (all-near runs)
+    all-near (starts_to_enter callers _ _ _ _ _ calls after stage _ _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (hears_entrance callers _ _ _ _ _ calls after stage _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (tells_entrance callers _ _ _ _ _ calls after stage _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (works_on_entrance callers _ _ _ _ _ calls after stage _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (cuts_entrance callers _ _ _ _ _ calls after stage _ _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (looks_at callers _ _ _ _ _ calls after stage _ _ _ _ runs _ awake _ _ made) = holds-same calls after stage callers (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (is_refused earlier later _ _ _ _ calls stage talk begun resumed asked_first _ reason runs _ _ _ may _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ server poller recent here bounded _ _. there-recently config stage talk.place (posed-there stage talk.place may) server poller recent here bounded) (all-near runs)
+    all-near (leaves_line earlier later _ _ _ _ _ calls stage talk begun resumed asked_first _ _ _ _ standing runs _ _ _ _ _ _ _ _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ awakes _ poller recent _ _ _. stands-near poller recent calls awakes talk begun resumed asked_first (length calls) standing) (all-near runs)
+    all-near (has_nobody_to_ask earlier later _ _ _ _ calls stage talk _ _ _ _ runs _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ _ _ _ _ _ asks none. absurd (told-off talk (Err NoDatabase) no-database asks none)) (all-near runs)
+    all-near (hears earlier later _ _ _ _ calls after stage talk begun resumed asked_first asked_at _ standing runs _ awake _ _ made) =
+        holds-swap calls after stage earlier later _ _ (moved calls after stage (awake-so config stage awake) made)
+          (λ awakes _ poller recent _ _ _. stands-near poller recent after awakes talk begun resumed asked_first asked_at standing) (all-near runs)
+    all-near (tells earlier later _ _ _ _ calls after stage talk begun resumed asked_first asked_at _ standing runs _ awake _ _ made) =
+        holds-swap calls after stage earlier later _ _ (moved calls after stage (awake-so config stage awake) made)
+          (λ awakes _ poller recent _ _ _. stands-near poller recent after awakes talk begun resumed asked_first asked_at standing) (all-near runs)
+    all-near (gives_up earlier later _ _ _ _ calls stage talk begun resumed asked_first asked_at open_one reason runs _ _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage)
+          (λ awakes _ poller recent _ _ _. stands-near poller recent calls awakes talk begun resumed asked_first asked_at (cut_off open_one reason)) (all-near runs)
+    all-near (has_nobody_to_answer earlier later _ _ _ _ calls stage talk _ _ _ _ runs _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ _ _ _ _ _ asks none. absurd (told-off talk (Err ClientLeft) no-client asks none)) (all-near runs)
+    all-near (is_turned_away earlier later _ _ _ _ calls stage talk _ _ _ _ runs _ _ may _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ server poller recent here bounded _ _. there-recently config stage talk.place (posed-there stage talk.place may) server poller recent here bounded) (all-near runs)
+    all-near (is_late_in_line earlier later _ _ _ _ calls stage talk _ _ _ _ _ runs _ _ _ _ may) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ server poller recent here bounded _ _. there-recently config stage talk.place (posed-there stage talk.place may) server poller recent here bounded) (all-near runs)
+    all-near (runs_out earlier later _ _ _ _ calls stage _ _ _ _ _ _ _ runs _ _ _ _ _) = holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ _ _ _ _ _ _. tt) (all-near runs)
+    all-near (is_told_late earlier later _ _ _ _ calls stage talk begun resumed asked_first _ link _ runs _ awake _ stays _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ awakes server poller recent here bounded _. told-near poller recent calls awakes talk begun resumed asked_first link _
+          (λ without _. unless-left config stage talk.place awake (stays without) server poller recent here bounded)) (all-near runs)
+    all-near (has_nobody_to_tell_late earlier later _ _ _ _ calls stage talk _ _ _ _ runs _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ _ _ _ _ _ _ (asks, _, _) none. absurd (told-off talk (Err ClientLeft) no-client asks none)) (all-near runs)
+    all-near (asks_more earlier later _ _ _ _ _ calls stage talk begun resumed asked_first link answer ask turned runs _ _ turns) =
+        holds-on calls calls stage (earlier ++ _ ∷ later) _ (unmoved calls stage) (λ _. somebody earlier later _) (λ server poller recent here bounded near.
+          let Fine = Near poller recent calls (is_awaking stage) in
+          let (own, others) = each-out Fine earlier later near in
+          let begun_then = begun_by ask ((rules_of config links).done_at stage talk.place) begun in
+          let asked_then = first_asked begun ask asked_first (length calls) in
+          let one : Caller Place Done = record { talk = record talk { told = told_with talk answer; question = ask }; turned = turned; begun = begun_then; resumed = resumed; asked_first = asked_then } in
+          let new : Fine one = new-asked calls stage (record talk { told = told_with talk answer; question = ask }) begun_then resumed asked_then _ link turned turns poller recent
+                (λ without none _. was-there poller recent (is_awaking stage) link without none own) in
+          placed-back (Each Fine) earlier later one
+            (each-in Fine (earlier ++ later) [] new (subst (Each Fine) (sym (append-nil (earlier ++ later))) others)) (new, others) (each-in Fine earlier later new others)
+            (λ first second is. each-in Fine first second new (subst (Each Fine) is others))) (all-near runs)
+      where
+        was-there : (poller : ℕ) (recent : List ℕ) (awakes : Bool) (link : Option Link) → link ≡ None → refusal_of (told_with talk answer) ≡ None
+            → Near poller recent calls awakes (record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = is_told link answer }) → Is_in recent talk.place.accepted_at
+        was-there _ _ _ (Some _) never _ _ = absurd (cc never)
+        was-there _ _ _ None _ none own = own none
+    all-near (gets_room earlier later finished _ _ _ calls stage talk begun resumed asked_first link runs _ _ _ room _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ awakes server poller recent here bounded _. told-near poller recent calls awakes talk begun (suc resumed) asked_first link _
+          (λ _ _. there-recently config stage talk.place (room-there config _ finished stage talk room.0) server poller recent here bounded)) (all-near runs)
+    all-near (is_dropped earlier later _ _ _ _ calls after stage _ _ _ _ _ _ runs _ awake _ _ made) =
+        holds-without calls after stage earlier later _ (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (parts_with earlier later _ _ _ _ calls after stage _ _ _ _ _ _ runs _ awake _ _ made) =
+        holds-swap calls after stage earlier later _ _ (moved calls after stage (awake-so config stage awake) made) (λ _ _ _ _ _ _ _. tt) (all-near runs)
+    all-near (wakes_up earlier later _ _ _ _ calls stage talk begun resumed asked_first _ link _ runs _ _ may _ _ _) =
+        holds-swap calls calls stage earlier later _ _ (unmoved calls stage) (λ awakes server poller recent here bounded _. told-near poller recent calls awakes talk begun resumed asked_first link _
+          (λ _ _. there-recently config stage talk.place (wakes-there links _ stage talk.place may) server poller recent here bounded)) (all-near runs)
+    all-near (is_dropped_asleep earlier later _ _ _ _ calls after stage _ _ _ _ _ _ _ runs _ awake _ _ made) =
+        holds-without calls after stage earlier later _ (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (parts_asleep earlier later _ _ _ _ calls after stage _ _ _ _ _ _ _ runs _ awake _ _ made) =
+        holds-swap calls after stage earlier later _ _ (moved calls after stage (awake-so config stage awake) made) (λ _ _ _ _ _ _ _. tt) (all-near runs)
+    all-near (concludes earlier later _ _ _ _ _ calls after stage _ _ _ _ _ _ _ _ runs awake _ _ made) =
+        holds-without calls after stage earlier later _ (moved calls after stage (awake-so config stage awake) made) (all-near runs)
+    all-near (lets_go earlier later _ _ _ _ calls after stage caller _ runs stops _ _ made) =
+        holds-without calls after stage earlier later caller (moved calls after stage (stopping-so config stage stops) made) (all-near runs)
+    all-near (leaves_entrance callers _ _ _ _ _ calls after stage _ _ _ runs may _ made) = holds-same calls after stage callers (moved calls after stage (abandons-so config callers stage may) made) (all-near runs)
+    all-near (is_midway _ _ _ _ _ _ _ _ _ _ _ _) = λ never. absurd (cc never)
+    all-near (is_letting_go _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = λ never. absurd (cc never)
+    all-near (is_leaving_entrance _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = λ never. absurd (cc never)
+
+-- ---- How many there are
+
+fewer : (files : List ℕ) (at : ℕ) → length (without files at) ≤ length files
+fewer [] _ = omega
+fewer (one ∷ rest) at = by (eqb one at) (fewer rest at)
+  where
+    by : (same : Bool) → length (without rest at) ≤ length rest → length (cond same (without rest at) (one ∷ without rest at)) ≤ suc (length rest)
+    by true less = omega less
+    by false less = omega less
+
+shorter : (recent : List ℕ) (at : ℕ) → Is_in recent at → length (without recent at) < length recent
+shorter [] _ never = absurd (cc never)
+shorter (one ∷ rest) at here = by (eqb one at) (shorter rest at) here
+  where
+    by : (same : Bool) → (Is_in rest at → length (without rest at) < length rest) → same || holds_file rest at ≡ true → length (cond same (without rest at) (one ∷ without rest at)) < suc (length rest)
+    by true _ _ = omega (fewer rest at)
+    by false more there = omega (more there)
+
+-- Each request without a connection to the database is among the recent ones.
+abbrev Counted : List ℕ → Caller Place Done → Type 0
+Counted recent caller = has_link caller.turned ≡ 0 → Is_in recent caller.talk.place.accepted_at
+
+one-less : (recent : List ℕ) (at : ℕ) (callers : Waiting_ones) → is_missing at (accepted callers) ≡ true → Each (Counted recent) callers → Each (Counted (without recent at)) callers
+one-less _ _ [] _ _ = tt
+one-less recent at (caller ∷ rest) missing (here, more) = by (eqb caller.talk.place.accepted_at at) refl (λ gone. one-less recent at rest gone more) missing
+  where
+    by : (same : Bool) → eqb caller.talk.place.accepted_at at ≡ same → (is_missing at (accepted rest) ≡ true → Each (Counted (without recent at)) rest) → cond same false (is_missing at (accepted rest)) ≡ true → Each (Counted (without recent at)) (caller ∷ rest)
+    by true _ _ never = absurd (cc never)
+    by false apart others missing = (λ none. without-others recent at caller.talk.place.accepted_at apart ∙ here none, others missing)
+
+at-most : (recent : List ℕ) (callers : Waiting_ones) → AreDistinct (accepted callers) → Each (Counted recent) callers → length callers ≤ length recent + have_links callers
+at-most _ [] _ _ = omega
+at-most recent (caller ∷ rest) (missing, distinct) (here, more) =
+    by (has_link caller.turned) refl (at-most recent rest distinct more)
+      (at-most (without recent caller.talk.place.accepted_at) rest distinct (one-less recent caller.talk.place.accepted_at rest missing more))
+  where
+    by : (links : ℕ) → has_link caller.turned ≡ links → length rest ≤ length recent + have_links rest → length rest ≤ length (without recent caller.talk.place.accepted_at) + have_links rest
+        → suc (length rest) ≤ length recent + (has_link caller.turned + have_links rest)
+    by zero none _ others = omega (others, shorter recent caller.talk.place.accepted_at (here none))
+    by (suc _) some others _ = omega (others, some)
+
+past-at-once : (it : Pause) → is_past 0 it ≡ false → it.awake ≡ None
+past-at-once it = by it.awake
+  where
+    by : (awake : Option ℕ) → elim awake as (λ _. Bool) [ None ↦ false | Some now ↦ eqb (remaining_of 0 it now) 0 ] ≡ false → awake ≡ None
+    by None _ = refl
+    by (Some now) is = absurd (cc (sym is ∙ ap (λ left. eqb left 0) (at-once now)))
+      where
+        at-once : (now : ℕ) → remaining_of 0 it now ≡ 0
+        at-once now = ap (λ quiet. cond quiet 0 ((first_reading it.first now + 0 * 10 ^ 9 - now + 999999) / 1000000)) (silent (first_reading it.first now))
+          where
+            silent : (since : ℕ) → is_silent 0 since now ≡ true
+            silent since = grind
+
+mod _ {Kept : Type 0} (config : Config) (acts : Dealings Kept) (address : Bytes) {before calls : List Exchange} {first last : Kept} {callers : Waiting_ones} {finished : Finished_ones} where
+  -- A server never holds more connections to clients than it has places.
+  pub places-bounded : {server : Server} → Runs config acts (opening address) before first callers finished last calls (serving server) → length server.peers ≡ config.places
+  places-bounded (_, _, _, runs) = let (_, _, bounded, _, _) = all-near config runs in bounded.sized
+
+  -- Whenever the server waits, the requests that it has begun and not done with are no more than this. It makes no call of its own, and so doesn't wait, while a handler has
+  -- an answer that it hasn't gone on with (`calls_own`), which is `NoneTold`.
+  pub waits-bounded : {server : Server} {seen : Views} → (runs : Runs config acts (opening address) before first callers finished last calls (serving server))
+      → HasTended config (acts.links_of first) calls seen (serving server) callers (HasRoom config callers finished (serving server)) runs.0 runs.1 → NoneTold callers
+      → length callers ≤ config.places + most_accepts + length (acts.links_of first)
+  waits-bounded {server} (free, trials, _, runs) (_, present, _, held, _, _, none_up) none =
+      let (poller, recent, bounded, _, near) = all-near config runs in
+      omega (at-most recent callers (all-distinct {first = (acts.journal_of first, acts.links_of first)} runs) (count poller recent bounded callers near present held none_up none), all-counted runs, bounded.few, bounded.tried)
+    where
+      count : (poller : ℕ) (recent : List ℕ) → Bounded config poller recent server → (some : Waiting_ones) → Each (Near poller recent calls false) some → IsLinePresent (serving server) some
+          → AllHeld (HasRoom config callers finished (serving server)) (serving server) some → NoneUp server.poller calls some → NoneTold some → Each (Counted recent) some
+      count _ _ _ [] _ _ _ _ _ = tt
+      count poller recent bounded (caller ∷ rest) (near, more) (line, line_rest) (holds, holds_rest) (up, up_rest) (untold, none) =
+          (by caller.turned near line holds up untold, count poller recent bounded rest more line_rest holds_rest up_rest none)
+        where
+          connected : HasConnection (serving server) caller.talk.place → Is_in recent caller.talk.place.accepted_at
+          connected (file, peer, here, same, _) = there-recently config (serving server) caller.talk.place (file, peer, here, same) server poller recent refl bounded
+
+          by : (turned : Turned) → Near poller recent calls false (record caller { turned = turned })
+              → elim turned as (λ _. Type 0) [ in_line _ ↦ HasConnection (serving server) caller.talk.place | sleeps _ _ ↦ HasConnection (serving server) caller.talk.place | _ ↦ ⊤ ]
+              → elim turned as (λ _. Type 0) [
+                  has_given link ↦ HasConnection (serving server) caller.talk.place × KeepsAmid link × (HasRoom config callers finished (serving server) caller.talk → caller.resumed ≡ most_resumed)
+                | sleeps _ link ↦ HoldsWorking link
+                | _ ↦ ⊤
+                ]
+              → elim turned as (λ _. Type 0) [
+                  asks_on _ _ ↦ is_up_at server.poller calls (deadline_of caller) ≡ false
+                | puts_off asked_at _ ↦ is_over_after 0 server.poller asked_at calls ≡ false
+                | sleeps asked_at _ ↦ woken_after server.poller calls (milliseconds_of caller.talk.question) asked_at (deadline_of caller) ≡ None
+                | _ ↦ ⊤
+                ]
+              → is_answered turned ≡ false → has_link turned ≡ 0 → Is_in recent caller.talk.place.accepted_at
+          by (in_line _) _ here _ _ _ _ = connected here
+          by (asks_on _ _) _ _ _ _ _ never = absurd (cc never)
+          by (has_given _) _ _ (here, _, _) _ _ _ = connected here
+          by (puts_off _ None) (_, _, inl (never, _)) _ _ _ _ _ = absurd (cc never)
+          by (puts_off asked_at None) (_, _, inr recently) _ _ early _ _ =
+              recently (past-at-once (Pause_at poller asked_at calls)
+                (subst (λ poller. is_past 0 (Pause_at poller asked_at calls) ≡ false) bounded.polls (sym (over-is 0 server.poller asked_at calls) ∙ early)))
+          by (puts_off _ (Some _)) _ _ _ _ _ never = absurd (cc never)
+          by (is_told _ _) _ _ _ _ never _ = absurd (cc never)
+          by (sleeps _ _) _ here _ _ _ _ = connected here

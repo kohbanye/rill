@@ -1,0 +1,103 @@
+-- @req REQ-HTTP-010, REQ-HTTP-005
+-- The content of a body, given in pieces as its bytes arrive. Nothing that was given is kept, only how much it was. `joined-pieces` in the lemmas `Feeding` says
+-- that however the bytes are cut, the pieces make up what `read_body` reads at once.
+from Prim.Native.Nat use suc
+from Rattle.rill_http.specs.BodyFraming use Framing, chunked, with_length, without_body
+from Rattle.rill_http.specs.Connection use BodyLimits, BodyRead, body_read, body_refused, body_waits
+from Rattle.rill_http.specs.Refusing use oversized_body, unreadable_body
+from Rattle.rill_http.specs.Dechunking use ChunkError, ChunkState, Dechunked, bad_chunks, chunk_fits, chunk_step, chunks_too_large, dechunked, fail, finish, keep, malformed_chunks, more_chunks, move, size_start
+from Rattle.rill_spec.specs.Bytes use Bytes
+from RattleGenerated.Prelude use List, [], cond, leb, length, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌<◌, ◌^◌
+
+pub data Way : Type 0 where
+  in_chunks_at : (limit wire_limit : ℕ) → ChunkState → Way
+  of_length : (left : ℕ) → Way
+
+-- Where a body stands between two arrivals: `given` bytes of content were given, and the body took `used` bytes.
+pub record Pieces : Type 0 where
+  pub way : Way
+  pub given : ℕ
+  pub used : ℕ
+
+abbrev pub pieces : Way → (given used : ℕ) → Pieces
+pieces way given used = record { way = way; given = given; used = used }
+
+abbrev pub in_chunks : (limit wire_limit : ℕ) → Pieces
+in_chunks limit wire_limit = pieces (in_chunks_at limit wire_limit size_start) 0 0
+
+abbrev pub sized : ℕ → Pieces
+sized size = pieces (of_length size) 0 0
+
+-- What one arrival comes to: a piece, where all of it was part of the body and the body goes on; the last piece, and how many bytes of the arrival it took; or why
+-- the body is refused. Content that came before the fault in the same arrival isn't given.
+pub data Fed : Type 0 where
+  goes_on : Pieces → (piece : Bytes) → Fed
+  ends : (piece : Bytes) → (taken : ℕ) → Fed
+  faulty : ChunkError → Fed
+
+-- `given` and `used` are those before this arrival, of which `taken` bytes were read and gave `piece`.
+abbrev pub feed_chunks : (limit wire_limit given used : ℕ) → ChunkState → (piece : Bytes) → (taken : ℕ) → Bytes → Fed
+feed_chunks limit wire_limit given used state piece taken [] = goes_on (pieces (in_chunks_at limit wire_limit state) (given + length piece) (used + taken)) piece
+feed_chunks limit wire_limit given used state piece taken (byte ∷ rest) =
+  cond (leb wire_limit (used + taken)) (faulty chunks_too_large)
+    (elim (chunk_step limit (given + length piece) state byte) [
+      move next ↦ feed_chunks limit wire_limit given used next piece (suc taken) rest
+    | keep next ↦ feed_chunks limit wire_limit given used next (piece ++ [ byte ]) (suc taken) rest
+    | finish ↦ ends piece (suc taken)
+    | fail error ↦ faulty error
+    ])
+
+abbrev pub feed_way : Way → (given used : ℕ) → Bytes → Fed
+feed_way (in_chunks_at limit wire_limit state) given used input = feed_chunks limit wire_limit given used state [] 0 input
+feed_way (of_length left) given used input =
+  cond (leb left (length input)) (ends (take left input) left)
+    (goes_on (pieces (of_length (left - length input)) (given + length input) (used + length input)) input)
+
+abbrev pub feed : Pieces → Bytes → Fed
+feed it input = feed_way it.way it.given it.used input
+
+-- What holds between two arrivals. The content never goes beyond the limit, nor the bytes that the body took beyond theirs.
+abbrev pub CanBeFed : Pieces → Type 0
+CanBeFed it = elim it.way as (λ _. Type 0) [
+    in_chunks_at limit wire_limit state ↦ (limit < 2 ^ 59) × (wire_limit < 2 ^ 64) × (it.used ≤ wire_limit) × (chunk_fits limit it.given state ≡ true)
+  | of_length left ↦ (it.given ≡ it.used) × (it.used + left < 2 ^ 64)
+  ]
+
+-- What feeding one arrival after the other comes to: if the body is whole, the content that was given, joined, after `before`; or the fault. What was given before a
+-- fault isn't told here.
+abbrev pub fed : Pieces → (before : Bytes) → (arrivals : List Bytes) → Dechunked
+fed _ _ [] = more_chunks
+fed it before (arrived ∷ rest) = elim (feed it arrived) [
+    goes_on next piece ↦ fed next (before ++ piece) rest
+  | ends piece taken ↦ dechunked (before ++ piece) (it.used + taken)
+  | faulty error ↦ bad_chunks error
+  ]
+
+-- The content that was given while the body went on, and how the body stands then. None if it ended or failed.
+pub data GaveSoFar : Pieces → (arrivals : List Bytes) → (content : Bytes) → Pieces → Type 0 where
+  gives_none : (it : Pieces) → GaveSoFar it [] [] it
+  gives_more : (it next last : Pieces) (arrived piece content : Bytes) (rest : List Bytes) → feed it arrived ≡ goes_on next piece → GaveSoFar next rest content last
+    → GaveSoFar it (arrived ∷ rest) (piece ++ content) last
+
+-- How a body with this framing is fed.
+abbrev pub pieces_for : BodyLimits → Framing → Pieces
+pieces_for _ without_body = sized 0
+pieces_for _ (with_length size) = sized size
+pieces_for limits chunked = in_chunks limits.max_body limits.max_chunked
+
+-- `read_body` refuses a longer stated length from the head alone, so nothing of such a body is fed.
+abbrev pub IsWithin : BodyLimits → Framing → Type 0
+IsWithin limits (with_length size) = size ≤ limits.max_body
+IsWithin _ _ = ⊤
+
+-- How many bytes a body may take.
+abbrev pub longest : BodyLimits → Framing → ℕ
+longest _ without_body = 0
+longest _ (with_length size) = size
+longest limits chunked = limits.max_chunked
+
+abbrev pub read_as : Dechunked → BodyRead
+read_as (dechunked body used) = body_read body used
+read_as more_chunks = body_waits
+read_as (bad_chunks malformed_chunks) = body_refused unreadable_body
+read_as (bad_chunks chunks_too_large) = body_refused oversized_body

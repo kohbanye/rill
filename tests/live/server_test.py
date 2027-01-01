@@ -161,6 +161,12 @@ class ByDefault(ServerTest):
             with self.subTest(value=value):
                 self.assert_answers(CHUNKED.replace(b"chunked", value) + b"0\r\n\r\n", answers=[refused(status)])
 
+    def test_refuses_a_trace_with_content(self):
+        for stated in (b"Content-Length: 5", b"Transfer-Encoding: chunked", b"Content-Length: 5\r\nExpect: 100-continue"):
+            with self.subTest(stated=stated):
+                trace = GET.replace(b"GET", b"TRACE").replace(b"\r\n\r\n", b"\r\n" + stated + b"\r\n\r\n")
+                self.assert_answers(trace + b"0\r\n\r\n" + GET, answers=[refused(400)])
+
     def test_reads_the_largest_body(self):
         largest = bytes(range(256)) * 8192
         self.assert_answers(post(largest) + GET, answers=[posted(largest), GREETING])

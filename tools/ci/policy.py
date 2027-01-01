@@ -30,13 +30,16 @@ PLAIN_ITEM = re.compile(r" *- \w[\w./-]*")
 PLAIN_VALUE = re.compile(r"[^\s\[\"'|>&*!{?%@`].*|\"[^\"\\]*\"|'[^']*'|\[(?:[\w.*/, -]|\"[\w.*/ -]*\")*\]|")
 PINNED_RUNNER = re.compile(r"ubuntu-\d\d\.\d\d")
 NOT_CODE = re.compile(r"""//[^\n]*|(?<=\s)--(?=\s)[^\n]*|\{-(?=\s)|/\*|\b[bc]?r(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'""", re.S)
+MACRO = re.compile(r"\bmacro_rules\s*!\s*(?:r#)?\w+\s*(?=[{(\[])")
+ARROW = re.compile(r"=>\s*[{(\[]")
+VISIBILITY = re.compile(r"\$\s*(\w+)\s*:\s*vis\b")
 PUBLIC_FUNCTION = re.compile(r"\bpub\s+(?:(?:const|unsafe|safe|async|asm|extern(?:\s+\$<\w+>)?)\s+)*fn\s+(?:r#)?(\$?\w+)")
 TRAIT_FUNCTION = re.compile(r"\bfn\s+(?:r#)?(\$?\w+)")
-OWNER = re.compile(r"(?:^|(?<=[\]{};]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b((?:[^{;\[]|\[(?:[^\[\]]|\[[^\]]*\])*\])*)\{", re.M)
+OWNER = re.compile(r"(?:^|(?<=[][{};()*+?]))[ \t]*(pub\s+)?(?:unsafe\s+)?(trait|impl)\b((?:[^{;\[]|\[(?:[^\[\]]|\[[^\]]*\])*\])*)\{", re.M)
 CLAUSE = re.compile(r"(?<![\w#':])(?:(ensures|always|spec(?!\s+defaults\b))|spec|requires|canceled|panics_only_if|total_if|ghost)\b\s*(?:\*\s*)?(?:(?:r#)?\w+\*?)?\s*:?\s*\Z|\bfor\s+(?:\$<\w+>)?\s*\Z")
 GENERIC_IMPL = re.compile(r"\bimpl\s*(?=<)")
 OF_QUERY = re.compile(r"\s*((?:::\s*)?(?:(?:r#)?\w+\s*::\s*)*)(?:r#)?Query\b\s*(?:(?:::\s*)?<\s*>\s*)?for\b")
-BRACKETS = {"{": "}", "[": "]"}
+BRACKETS = {"{": "}", "[": "]", "(": ")"}
 COMMENTS = {"/*": re.compile(r"/\*|\*/"), "{-": re.compile(r"\{-|-\}")}
 RATTLE_RULES = "@rattle//bazel:rules.bzl"
 CHECKED_RULES = {"rattle_library", "rattle_binary", "rattle_test"}
@@ -413,6 +416,24 @@ def type_named_in(header):
     return re.search(r"\w+(?:::\w+)*", header.split(" for ")[-1])[0]
 
 
+def with_visibility(code):
+    """The same lines, with `pub` in what a rule of a macro expands to wherever it has a `$name` that the rule takes as `$name:vis`."""
+    kept, place = [], 0
+    for macro in MACRO.finditer(code):
+        if macro.start() < place:
+            continue
+        rule, end = macro.end() + 1, after_bracket(code, macro.end()) - 1
+        for arrow in ARROW.finditer(code, rule, end):
+            taken = code[rule : arrow.start()]
+            if arrow.start() < rule or any(taken.count(opening) != taken.count(closing) for opening, closing in BRACKETS.items()):
+                continue
+            kept.append(code[place : arrow.end()])
+            rule = place = after_bracket(code, arrow.end() - 1)
+            given = re.compile(r"\$\s*(?:{})\b(?!\s*:(?!:))".format("|".join(VISIBILITY.findall(taken)) or "(?!)"))
+            kept.append(given.sub(lambda name: "pub" + "\n" * name[0].count("\n"), with_visibility(code[arrow.end() : place])))
+    return "".join(kept) + code[place:]
+
+
 def public_functions(code):
     """The name, with that of its type or trait, and the place of each public function."""
     owners = [(owner, after_bracket(code, owner.end() - 1)) for owner in OWNER.finditer(code)]
@@ -435,7 +456,7 @@ def contract_problems(packages=None):
     if packages is not None:
         excepted = {entry for entry in excepted if ROOT / entry.split(", ")[0] in sources}
     for source in sources:
-        code = code_of(source)
+        code = with_visibility(code_of(source))
         path = source.relative_to(ROOT)
         if code.count("{") != code.count("}"):
             yield "{}: its braces can't be told apart from those in comments and texts (REQ-VER-001)".format(path)
@@ -470,7 +491,7 @@ def precondition_problems():
             listed[function] = entry["requires"]
     left = set(listed)
     for source in chosen(lambda p: p.suffix in SOURCES and p.relative_to(ROOT).parts[2:3] == ("src",), ["packages"]):
-        code, path = code_of(source, in_figures), source.relative_to(ROOT)
+        code, path = with_visibility(code_of(source, in_figures)), source.relative_to(ROOT)
         for name, place in public_functions(code):
             required = " ".join(text for word, text in clauses_of(code, place) if word in ("requires", "spec"))
             function = "{}, {}".format(path, name)
