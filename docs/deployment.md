@@ -6,6 +6,7 @@ Rill is not ready for production; see [README.md](../README.md). This page says 
 |---|---|
 | Address | 127.0.0.1 only. Others reach it through a proxy in the same network namespace: on the same machine, or for a container, in one that shares its network. Publishing a container's port is not enough. |
 | Settings | Environment variables such as `RILL_PORT` and `RILL_MAX_BODY`, listed at `Settings` in [`packages/server/src/settings.rt`](../packages/server/src/settings.rt). An unknown name that starts with `RILL_` is an error, unless it starts with `RILL_DB_`. |
+| Settings of the database | `RILL_DB_ADDRESS`, `RILL_DB_PASSWORD` and the others, listed at `Settings` in [`packages/db/src/settings.rt`](../packages/db/src/settings.rt). `RILL_DB_ISOLATION=serializable` asks PostgreSQL to run single statements at SERIALIZABLE too; see [below](#single-statements-at-serializable). It is off if it is left out, and no other value is accepted. |
 | Database | `RILL_DB_CONNECTIONS` says how many connections the server may have, 8 if it is left out. With more than one, PostgreSQL may refuse transactions that get in each other's way, and `examples/notes` then answers 503. See [handlers.md](handlers.md#8-several-connections-to-the-database) for how often, and for when one connection is better. While all are in use, a request waits in line, for `RILL_LINE_SECONDS` at most, 30 by default. Then the client gets what the handler answers, which is 503 in the examples. While a query runs or waits for a lock, PostgreSQL doesn't look whether its connection was closed, unless `client_connection_check_interval` is set. Set it, or a `statement_timeout`: otherwise a transaction whose connection the server closed can hold its locks for as long as the query takes. |
 | Exit status | 0 if it was told to stop, and did. 1 if it can't listen on its port, or can't go on. 2 if a setting is wrong, with a line on standard error. 3 if it could not ask for the signals because the program had started a thread. No Rill example starts one. |
 | Signals | SIGTERM and SIGINT stop it in order; see [below](#stopping). |
@@ -162,6 +163,44 @@ When a time limit is up while the database works on a question (that of a `Timed
 - PostgreSQL goes on with the statement until it ends, or until it notices that the connection is closed, which without `client_connection_check_interval` is only when it writes the answer. What a statement outside of a transaction block changes may stay, so a client that got the limit's status may find it done. The same goes for a `COMMIT`: if the time was up while it was under way, nobody can tell from the reply whether the transaction was kept.
 
 Set `statement_timeout` for the role that Rill uses, a little longer than the longest limit, so that such statements don't pile up: `ALTER ROLE app SET statement_timeout = '10s'`. `client_connection_check_interval` lets PostgreSQL look for a closed connection while a statement runs. It is off by default, and needs a system that can tell, such as Linux.
+
+## Single statements at SERIALIZABLE
+
+A statement that a handler asks outside of a transaction runs at the default level of the session, which PostgreSQL ships as READ COMMITTED. Two requests that each send one `INSERT … SELECT count(*) …` at the same time can then both commit, although neither would have if they had run one after the other. With `RILL_DB_ISOLATION=serializable`, Rill sends `default_transaction_isolation=serializable` when it opens a connection (REQ-DB-006). That counts more than a default set for the role or the database. Each single SELECT, INSERT, UPDATE or DELETE then takes its place in one order with the SERIALIZABLE transactions. Transactions that name their level, as those of `rill-db` do, keep it.
+
+**Some things have to be so that Rill doesn't check.** If one of them isn't, nothing fails, and the promise is gone:
+
+- **Every program that writes to these tables does so at SERIALIZABLE,** also migrations, scheduled jobs and `psql`. PostgreSQL doesn't look for conflicts with a transaction at a lower level. `ALTER ROLE other SET default_transaction_isolation = 'serializable'` helps for a program that sets no level itself. `TRUNCATE`, `REPACK (CONCURRENTLY)` and an `ALTER TABLE` that writes the table anew aren't safe beside running requests at any level (PostgreSQL 19, §13.6): stop the server for them.
+- **A statement reads and writes only through its own transaction, in tables of this one database server.** PostgreSQL finds no order for what goes through another connection, as with `postgres_fdw` or `dblink`, even if that leads back to the same database.
+- **No pooler in between drops or mixes up the setting.** Rill has a pool of its own, so it can do without one. Behind PgBouncer, don't rely on what Rill sends:
+
+| PgBouncer | What happens |
+|---|---|
+| As it is shipped | It refuses the connection with `unsupported startup parameter`, so you notice |
+| `default_transaction_isolation` in `track_extra_parameters` | It means to set the level for each client. Up to 1.26.2, the newest version when this was written, clients of one pool that ask for different levels can get each other's in transaction pooling, without an error ([issue 1634](https://github.com/pgbouncer/pgbouncer/issues/1634)) |
+| `default_transaction_isolation` in `ignore_startup_parameters` | It drops the setting without a word, and statements run at whatever level the pooler's own connection has |
+
+So give the level to the role that PgBouncer logs in as, and let only programs that never change it use that role:
+
+1. `ALTER ROLE app IN DATABASE shop SET default_transaction_isolation = 'serializable'`. Without `IN DATABASE`, an older setting for the role in that database would win.
+2. Take the parameter out of `track_extra_parameters`, put it into `ignore_startup_parameters`, and restart PgBouncer. This applies to all that it serves, so other programs that ask for a level by this parameter lose it too. If there are any, give Rill a PgBouncer of its own.
+
+Nothing else may change the setting either: no event trigger at the login, no `SET`, and no function that calls `set_config`.
+
+**What it costs:**
+
+- **40001 on single statements.** PostgreSQL may refuse any of them, a SELECT included, with SQLSTATE 40001 (`serialization_failure`). The handler then asks again, or answers 503. Rill doesn't repeat a statement by itself.
+- **Repeating is safe after 40001, and not after a lost answer.** After 40001 the statement was rolled back, with all that it wrote to tables of this server. If a function that it calls also writes through a connection of its own, as with `dblink`, that may stay, and repeating isn't safe. A number taken from a sequence is used up. If no answer came, because the connection broke or a time limit was up, or if the error is 40003 or 08007, the statement may have been carried out, and repeating it may do it twice.
+- **Throughput.** Measured with PostgreSQL 19.0 and `pgbench -n -M prepared -T 6 -c 8 -j 2` at scale 10 over a Unix socket on one machine, in two short rounds each: single SELECTs by key (`-S`) fell by 19%, from about 302,000 to 243,000 a second. Transactions of an UPDATE, a SELECT and an INSERT (`-N`) fell by 2%, from about 46,500 to 45,500 a second, with 2 refused in each round. This is PostgreSQL alone, without Rill, and no guarantee. Requests that write what others read are refused more often.
+- **Not on a hot standby.** Every statement fails there with `cannot use serializable mode in a hot standby`. Leave the setting out for a server that reads from a standby.
+
+**What it doesn't cover:**
+
+- Transactions that name a lower level. They have no place in the order, and nothing is proved of any requests among which there is one.
+- Two single statements as one step. Each is a transaction of its own, and those of other requests can stand between them. What belongs together goes into one transaction.
+- The order of time. A request may be shown a state from before a change that was already confirmed to another client.
+
+HikariCP (`transactionIsolation`) and SQLAlchemy (`isolation_level` of an engine) have such a setting for a whole pool, and pgx and sqlx let a program set the same parameter for each connection.
 
 ## A slow client in a transaction
 
