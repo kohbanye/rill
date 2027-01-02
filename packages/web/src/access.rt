@@ -1,6 +1,7 @@
 use core::marker::{Model, PhantomData};
 use rill_http::{Field, Reply, Request, RequestHead, ResponseHead, StatusCode};
 
+use crate::calls::Calls;
 use crate::describe::Description;
 use crate::reply::{no_store, IntoReply, Status};
 use crate::router::{owned, same, split_captures, Handle};
@@ -59,6 +60,9 @@ pub trait Protected<J>: Drop {
     ghost tells: { specs.Telling } = { specs.tells_nothing };
     ghost acts: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → Acts J };
 
+    /// As for `Handle`: what `note_and_handle` adds to the router's list, by default one call of this handler.
+    ghost noted: { Self → Self-Access → Self-Access-Principal → List (List ℕ) → specs.Notes specs.Reply } = { λ _ _ _. specs.one_call };
+
     fn reads() -> usize
         ensures { result ≡ specs.taken_count Self-Protected.reads };
 
@@ -91,6 +95,33 @@ pub trait Protected<J>: Drop {
         ensures { tells out.old out.new }
         ensures writable { specs.IsWritable out.old → specs.IsWritable out.new }
     {}
+
+    /// As `Handle::note_and_handle`.
+    /// @req REQ-WEB-003, REQ-WEB-005, REQ-WEB-011
+    fn note_and_handle(
+        &self,
+        journal: &mut J,
+        calls: &mut Calls,
+        control: &Self::Access,
+        who: &<Self::Access as Access>::Principal,
+        captures: &[Vec<u8>],
+        request: &Request,
+    ) -> Reply
+        requires relied { Self-Protected.relies self.now control.now }
+        requires authenticated { Self-Access-Access.authenticated control.now request.now.head ≡ Some who.now }
+        requires permitted {
+            Self-Access-Access.permits control.now who.now (Self-Protected.operation self.now) captures.now request.now
+              ≡ true
+        }
+        requires captures { length captures.now ≡ Self-Protected.reads }
+        ensures { Self-Protected.acts self.now control.now who.now captures.now journal.old request.now result journal.new }
+        ensures framed { specs.answers result ≡ true }
+        ensures uncached { specs.uncached result.head.fields ≡ true }
+        ensures noted { noted self.now control.now who.now captures.now request.now result calls.old calls.new }
+    {
+        calls.note(captures, request);
+        self.handle(journal, control, who, captures, request)
+    }
 }
 
 /// A protected handler behind its access control: 401 with the challenge if no principal is authenticated, 403 if
@@ -124,6 +155,12 @@ impl<J, H: Protected<J>> Model for Guard<J, H> {
 impl<J, H: Protected<J>> Handle<J> for Guard<J, H> {
     ghost reads = { H-Protected.reads };
     ghost tells = { H-Protected.tells };
+    ghost noted = {
+        λ guard captures request.
+          specs.guarded_call (H-Access-Access.authenticated guard.0 request.head)
+            (λ who. H-Access-Access.permits guard.0 who (H-Protected.operation guard.1) captures request)
+            (λ who. H-Protected.noted guard.1 guard.0 who captures) request
+    };
     ghost acts = {
         λ guard captures before request.
           specs.guarded_keeping (H-Access-Access.authenticated guard.0 request.head)
@@ -137,7 +174,11 @@ impl<J, H: Protected<J>> Handle<J> for Guard<J, H> {
     }
 
     fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
-        guarded(&self.handler, journal, &self.access, captures, request)
+        self.note_and_handle(journal, &mut Calls::none(), captures, request)
+    }
+
+    fn note_and_handle(&self, journal: &mut J, calls: &mut Calls, captures: &[Vec<u8>], request: &Request) -> Reply {
+        guarded(&self.handler, journal, calls, &self.access, captures, request)
     }
 
     fn describe(out: &mut Description) {
@@ -146,7 +187,7 @@ impl<J, H: Protected<J>> Handle<J> for Guard<J, H> {
 }
 
 pub(crate) fn guarded<J, H: Protected<J>>(
-    handler: &H, journal: &mut J, control: &H::Access, captures: &[Vec<u8>], request: &Request,
+    handler: &H, journal: &mut J, calls: &mut Calls, control: &H::Access, captures: &[Vec<u8>], request: &Request,
 ) -> Reply
     requires relied { H-Protected.relies handler.now control.now }
     requires captures { length captures.now ≡ H-Protected.reads }
@@ -158,12 +199,18 @@ pub(crate) fn guarded<J, H: Protected<J>>(
           journal.old result journal.new
     }
     ensures framed { specs.answers result ≡ true }
+    ensures noted {
+        specs.guarded_call (H-Access-Access.authenticated control.now request.now.head)
+          (λ who. H-Access-Access.permits control.now who (H-Protected.operation handler.now) captures.now request.now)
+          (λ who. H-Protected.noted handler.now control.now who captures.now) request.now result
+          calls.old calls.new
+    }
 {
     match control.authenticate(&request.head) {
         None => unauthorized(control.challenge(&request.head)),
         Some(who) => {
             if control.permits(&who, &handler.operation(), captures, request) {
-                handler.handle(journal, control, &who, captures, request)
+                handler.note_and_handle(journal, calls, control, &who, captures, request)
             } else {
                 forbidden(control.denial(&who, request))
             }
