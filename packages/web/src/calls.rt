@@ -1,0 +1,181 @@
+use core::marker::Model;
+use rill_http::{Reply, Request, Step};
+use rill_spec::Mark;
+
+use crate::asking::{self, Turn};
+use crate::extract::Track;
+use crate::router::{Handle, Segment};
+use crate::running::Startable;
+use crate::talk::{Policy, Start};
+
+ghost { from Rattle.rill_http.types use Asks };
+
+/// The calls of handlers that are noted in this list. It exists only in proofs. Code outside this crate never owns one. It adds to the one it is
+/// lent only with `call`, `call_typed`, `begin`, `begin_typed` and `start`, each of which calls a handler once, or by a handler's own noting method. An entry names
+/// the route that the router is at, whichever handler it was. A call leaves no entry here if it is made by the handler's own `handle` or `begin`, or
+/// with another list, as `Calls::none` makes one in this crate.
+/// @req REQ-WEB-003, REQ-WEB-005
+#[derive(Drop)]
+pub struct Calls {
+    mark: Mark,
+}
+
+impl Model for Calls {
+    ghost Value = { specs.Calls };
+    ghost Calls = { λ mark. specs.calls_in mark };
+}
+
+/// The calls that were noted for a request, up to its reply or its first question. Nothing can be added to it.
+#[derive(Drop)]
+pub struct Made {
+    calls: Calls,
+}
+
+impl Model for Made {
+    ghost Value = { specs.Calls };
+    ghost Made = { λ calls. calls };
+}
+
+impl Calls {
+    pub(crate) fn into_made(self) -> Made
+        ensures { result ≡ self }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Made { calls: self }
+    }
+
+    pub(crate) fn none() -> Calls
+        ensures { result ≡ specs.no_calls }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Calls { mark: Mark::new() }
+    }
+
+    /// Calls the handler once, and notes that. A handler that wraps another and passes on its `noted` uses the other's `note_and_handle` instead.
+    pub fn call<J, H: Handle<J>>(&mut self, handler: &H, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply
+        requires captures { length captures.now ≡ H-Handle.reads }
+        ensures { H-Handle.acts handler.now captures.now journal.old request.now result journal.new }
+        ensures framed { specs.answers result ≡ true }
+        ensures noted { specs.one_call captures.now request.now result self.old self.new }
+    {
+        self.note(captures, request);
+        handler.handle(journal, captures, request)
+    }
+
+    /// Calls a handler with typed arguments once, and notes that with the captures that `input` was read from. Nothing here says that it was.
+    pub fn call_typed<J, H: Track<J>>(
+        &mut self, handler: &H, journal: &mut J, input: H::Input, captures: &[Vec<u8>], request: &Request,
+    ) -> H::Output
+        ensures { H-Track.outputs handler.now input request.now journal.old result journal.new }
+        ensures ready { H-Output-IntoReply.ready }
+        ensures noted { specs.one_call captures.now request.now result self.old self.new }
+    {
+        self.note(captures, request);
+        handler.answer(journal, input, request)
+    }
+
+    /// Begins a handler that may ask, and notes that. Going on with an answer is no new call, so `resume` is given no list.
+    pub fn begin<J, Question, Told, H: asking::Handle<J, Question, Told>>(
+        &mut self, handler: &H, journal: &mut J, captures: &[Vec<u8>], request: &Request,
+    ) -> Step<Question, H::Waiting>
+        requires captures { length captures.now ≡ H-Handle.reads }
+        ensures {
+            specs.Steps_on (H-Handle.moves handler.now captures.now) (H-Handle.waits handler.now captures.now) request.now [] result journal.old journal.new
+        }
+        ensures began {
+            (question : Question) (waiting : H-Waiting) → result ≡ Asks question waiting
+              → (origin : H-Handle.Origin) × H-Handle.came_about handler.now captures.now request.now origin waiting
+        }
+        ensures noted { specs.one_call captures.now request.now result self.old self.new }
+    {
+        self.note(captures, request);
+        handler.begin(journal, captures, request)
+    }
+
+    /// Begins a handler with typed arguments that may ask, and notes that with the captures that `input` was read from. Nothing here says that it
+    /// was. The note is of this handler, whatever its `begin` does: `Async` starts its `async fn` there, and `Timed` and `Sharing` begin the one inside.
+    pub fn begin_typed<J, Question, Told, H: asking::Ask<J, Question, Told>>(
+        &mut self, handler: &H, journal: &mut J, input: H::Input, captures: &[Vec<u8>], request: &Request,
+    ) -> Turn<Question, H::Waiting, H::Output>
+        ensures {
+            specs.Turns_on (H-Ask.poses handler.now input request.now) (H-Ask.outputs handler.now input request.now) (H-Ask.waits handler.now input)
+              request.now [] result journal.old journal.new
+        }
+        ensures began {
+            (question : Question) (waiting : H-Waiting) → result ≡ types.Poses question waiting
+              → (origin : H-Ask.Origin) × H-Ask.came_about handler.now input origin waiting
+        }
+        ensures ready { H-Output-IntoReply.ready }
+        ensures noted { specs.one_call captures.now request.now result self.old self.new }
+    {
+        self.note(captures, request);
+        handler.begin(journal, input, request)
+    }
+
+    /// Starts an `async fn` once, and notes that with the captures that its input was read from. Nothing here says that it was.
+    pub fn start<P: Policy, S: Startable<P>>(&mut self, handler: &S, start: Start<P>, captures: &[Vec<u8>], request: &Request) -> S::Running
+        ensures { S-Startable.starts handler.now start result }
+        ensures noted { specs.one_call captures.now request.now result self.old self.new }
+    {
+        self.note(captures, request);
+        handler.start(start)
+    }
+
+    /// Notes a call and makes none, so only what makes it in the next line may use this: the functions above, and the default methods of the
+    /// `Handle` and `Protected` traits, which Rattle doesn't let call a function with their own `Self`.
+    pub(crate) fn note(&mut self, captures: &[Vec<u8>], request: &Request)
+        ensures {
+            self.new ≡ record self.old { made = self.old.made ++ [ record { route = self.old.at; captures = captures.now; request = request.now } ] }
+        }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        *self = self.with(captures, request);
+    }
+
+    /// Names the route whose handler is called next, for a table of routes of one's own. It adds no call. A table that puts others under a
+    /// prefix of its own can name them only without it.
+    pub fn turn_to(&mut self, method: &[u8], pattern: &[Segment])
+        ensures { self.new ≡ specs.turned_to (record { method = method.now; pattern = pattern.now }) self.old }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        *self = self.at(method, pattern);
+    }
+
+    pub(crate) fn take_under(&mut self, name: &[u8], calls: &Calls)
+        ensures { self.new ≡ record self.old { made = self.old.made ++ specs.calls_under name.now calls.now.made } }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        *self = self.and_under(name, calls);
+    }
+
+    fn with(&self, captures: &[Vec<u8>], request: &Request) -> Calls
+        ensures {
+            result ≡ record self.now { made = self.now.made ++ [ record { route = self.now.at; captures = captures.now; request = request.now } ] }
+        }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Calls { mark: Mark::new() }
+    }
+
+    fn at(&self, method: &[u8], pattern: &[Segment]) -> Calls
+        ensures { result ≡ specs.turned_to (record { method = method.now; pattern = pattern.now }) self.now }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Calls { mark: Mark::new() }
+    }
+
+    fn and_under(&self, name: &[u8], calls: &Calls) -> Calls
+        ensures { result ≡ record self.now { made = self.now.made ++ specs.calls_under name.now calls.now.made } }
+        total_if { ⊤ }
+        panics_only_if { ⊥ }
+    {
+        Calls { mark: Mark::new() }
+    }
+}

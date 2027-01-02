@@ -2,6 +2,7 @@ use core::marker::{Model, PhantomData};
 use rill_http::{MayOpen, Request, Step};
 
 use crate::access::Access;
+use crate::calls::Calls;
 use crate::asking::{guarded, here, later, Place, Protected, Routes};
 use crate::describe::Description;
 use crate::openapi::Endpoint;
@@ -9,13 +10,20 @@ use crate::router::{capture_into, copy_pattern, matches, owned, pattern, same, s
 
 ghost { from Rattle.rill_http.specs.Dialogue use Awaits, Moves };
 ghost { from Rattle.rill_http.types use Asks, Replies };
+ghost { from std.Path use ap, refl };
+ghost { from Rattle.rill_web.specs.Lemmas.Calling use same_asking_behind, same_both };
 
 /// The routes of a group whose handlers are all `asking::Protected`, as `rill_web::SecuredRoutes`.
-/// @req REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
+/// @req REQ-WEB-003, REQ-WEB-005, REQ-WEB-008, REQ-WEB-010, REQ-WEB-011
 pub trait SecuredRoutes<level l, J, Question: MayOpen, Told, A: Access>: Drop {
     type Waiting: Drop;
 
     ghost entries: { Self → A → List (specs.SecuredEntry A-Principal A-Operation (Moves J Question Told)) };
+
+    /// The calls of handlers that `entries` stand for, with the same routes and operations.
+    ghost notes: { Self → A → List (specs.SecuredEntry A-Principal A-Operation (specs.Notes (Option specs.Reply))) };
+    ghost same_entries: { (self : Self) (control : A) → specs.outlines (notes self control) ≡ specs.outlines (entries self control) };
+
     ghost relies: { Self → A → Type 0 };
     ghost tells: { Self → A → List specs.Telling };
     ghost waits: { Self → A → (method : List ℕ) → (path : List (List ℕ)) → Awaits Question Told Self-Waiting };
@@ -26,7 +34,7 @@ pub trait SecuredRoutes<level l, J, Question: MayOpen, Told, A: Access>: Drop {
     ghost leaves: { Self → Self-Waiting → Told → specs.Reply → Type l } = { λ _ _ _ _. Unit {l} };
 
     fn begin(
-        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+        &self, journal: &mut J, calls: &mut Calls, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
     ) -> Option<Step<Question, Self::Waiting>>
         requires relied { Self-SecuredRoutes.relies self.now control.now }
         requires accepted {
@@ -52,6 +60,10 @@ pub trait SecuredRoutes<level l, J, Question: MayOpen, Told, A: Access>: Drop {
         ensures began {
             (question : Question) (waiting : Self-Waiting) → result ≡ Some (Asks question waiting)
               → (origin : Self-SecuredRoutes.Origin) × Self-SecuredRoutes.came_about self.now control.now method.now path.now request.now origin waiting
+        }
+        ensures noted {
+            specs.Notes_found (specs.notes_behind (A-Access.authenticated control.now) (A-Access.permits control.now) (Self-SecuredRoutes.notes self.now control.now))
+              method.now path.now request.now (specs.replies_in result) calls.old calls.new
         };
 
     fn resume(&self, journal: &mut J, control: &A, waiting: Self::Waiting, told: Told) -> Step<Question, Self::Waiting>
@@ -112,13 +124,15 @@ impl<J, Question: MayOpen, Told, A: Access> SecuredRoutes<J, Question, Told, A> 
     type Waiting = ();
 
     ghost entries = { λ _ _. [] };
+    ghost notes = { λ _ _. [] };
+    ghost same_entries = { λ _ _. refl };
     ghost relies = { λ _ _. ⊤ };
     ghost tells = { λ _ _. [] };
     ghost waits = { λ _ _ _ _ _ _ _ _. ⊥ };
     ghost Origin = { ⊥ };
 
     fn begin(
-        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+        &self, journal: &mut J, calls: &mut Calls, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
     ) -> Option<Step<Question, ()>> {
         None
     }
@@ -262,6 +276,19 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
             handled = H-Protected.moves route.2 control
           } ∷ Next-SecuredRoutes.entries route.3 control
     };
+    ghost notes = {
+        λ route control.
+          record {
+            route = record { method = route.0; pattern = route.1 };
+            reads = H-Protected.reads;
+            operation = H-Protected.operation route.2;
+            handled = H-Protected.noted route.2 control
+          } ∷ Next-SecuredRoutes.notes route.3 control
+    };
+    ghost same_entries = {
+        λ route control.
+          ap (λ more. (record { method = route.0; pattern = route.1 }, H-Protected.reads, H-Protected.operation route.2) ∷ more) (Next-SecuredRoutes.same_entries route.3 control)
+    };
     ghost relies = { λ route control. H-Protected.relies route.2 control × Next-SecuredRoutes.relies route.3 control };
     ghost tells = { λ route access. H-Protected.tells ∷ Next-SecuredRoutes.tells route.3 access };
     ghost waits = {
@@ -282,7 +309,7 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
     ghost leaves = { λ route. specs.placed_leaves (H-Protected.leaves route.2) (Next-SecuredRoutes.leaves route.3) };
 
     fn begin(
-        &self, journal: &mut J, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
+        &self, journal: &mut J, calls: &mut Calls, control: &A, method: &[u8], path: &[Vec<u8>], request: &Request,
     ) -> Option<Step<Question, Self::Waiting>>
         total_if {
             H-Protected.reads-total_if this-call
@@ -291,10 +318,10 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
             × ((control : _) (who : _) (operation : _) (captures : _) (request : _) → A-Access.permits-total_if this-call control who operation captures request)
             × ((control : _) (who : _) (request : _) → A-Access.denial-total_if this-call control who request)
             × ((handler : _) → H-Protected.operation-total_if this-call handler)
-            × ((handler : _) (journal : _) (control : _) (who : _) (captures : _) (request : _) → H-Protected.begin-total_if this-call handler journal control who captures request)
+            × ((handler : _) (journal : _) (calls : _) (control : _) (who : _) (captures : _) (request : _) → H-Protected.note_and_begin-total_if this-call handler journal calls control who captures request)
             × ((who : _) → A-Principal-Drop.drop-total_if this-call who)
             × ((operation : _) → A-Operation-Drop.drop-total_if this-call operation)
-            × ((next : _) (journal : _) (control : _) (method : _) (path : _) (request : _) → Next-SecuredRoutes.begin-total_if this-call next journal control method path request)
+            × ((next : _) (journal : _) (calls : _) (control : _) (method : _) (path : _) (request : _) → Next-SecuredRoutes.begin-total_if this-call next journal calls control method path request)
         }
         panics_only_if {
             H-Protected.reads-allows this-call panic
@@ -303,15 +330,15 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
             ⊎ ((control : _) × (who : _) × (operation : _) × (captures : _) × (request : _) × A-Access.permits-allows this-call control who operation captures request panic)
             ⊎ ((control : _) × (who : _) × (request : _) × A-Access.denial-allows this-call control who request panic)
             ⊎ ((handler : _) × H-Protected.operation-allows this-call handler panic)
-            ⊎ ((handler : _) × (journal : _) × (control : _) × (who : _) × (captures : _) × (request : _) × H-Protected.begin-allows this-call handler journal control who captures request panic)
+            ⊎ ((handler : _) × (journal : _) × (calls : _) × (control : _) × (who : _) × (captures : _) × (request : _) × H-Protected.note_and_begin-allows this-call handler journal calls control who captures request panic)
             ⊎ ((who : _) × A-Principal-Drop.drop-allows this-call who panic)
             ⊎ ((operation : _) × A-Operation-Drop.drop-allows this-call operation panic)
-            ⊎ ((next : _) × (journal : _) × (control : _) × (method : _) × (path : _) × (request : _) × Next-SecuredRoutes.begin-allows this-call next journal control method path request panic)
+            ⊎ ((next : _) × (journal : _) × (calls : _) × (control : _) × (method : _) × (path : _) × (request : _) × Next-SecuredRoutes.begin-allows this-call next journal calls control method path request panic)
         }
         spec defaults {
             record {
-              ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.0).1.1.0, (bounds.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.0).1.1.1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.1.0, (bounds.1.1.1.0).0, (bounds.1.1.1.1.0).0, (bounds.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0).0);
-              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl it))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, it.2)))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, it.2)))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, it.5)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inl it)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6))))))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inl (inl it)))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inl (inl it))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6)))))))))))))))))))))) ] ] ] ] ] ] ] ] ];
+              ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.0).1.1.0, (bounds.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.0).1.1.1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.0, (bounds.1.1.1.1.1.1.1.1.1.1.0).1.1.1.1.0, (bounds.1.1.1.0).0, (bounds.1.1.1.1.0).0, (bounds.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0).0);
+              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl it))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, it.2)))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inr (inl (it.0, (it.1, it.2)))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, it.5)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inl it)))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inr (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, (it.6, it.7)))))))))))))))))))))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inl (inl it)))) | inr rest ↦ elim rest [ inl it ↦ inr (inr (inr (inr (inl (inl it))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, (it.6, it.7))))))))))))))))))))))) ] ] ] ] ] ] ] ] ];
             }
         }
     {
@@ -319,9 +346,10 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
             let mut captures = Vec::new();
             capture_into(self.pattern.as_slice(), path, &mut captures);
             let (read, _) = split_captures(captures.as_slice(), H::reads());
-            return Some(here(guarded(&self.handler, journal, control, read, request)));
+            calls.turn_to(self.method.as_slice(), self.pattern.as_slice());
+            return Some(here(guarded(&self.handler, journal, calls, control, read, request)));
         }
-        match self.next.begin(journal, control, method, path, request) {
+        match self.next.begin(journal, calls, control, method, path, request) {
             None => None,
             Some(step) => Some(later(step)),
         }
@@ -375,8 +403,8 @@ impl<J, Question: MayOpen, Told, A: Access, H: Protected<J, Question, Told, Acce
         }
         spec defaults {
             record {
-              ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.1.1.0).1.1.1.1.0, (bounds.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0).1.1.1.0);
-              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inr (inl it))))))))))))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3)))))))))))))))))))))) ];
+              ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.1.1.0).1.1.1.1.1.0, (bounds.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.0).1.1.1.0);
+              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inr (inr (inl it)))))))))))))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inr (inr (inr (inl (it.0, (it.1, (it.2, it.3)))))))))))))))))))))) ];
             }
         }
     {
@@ -460,6 +488,20 @@ impl<J, Question: MayOpen, Told, A: Access, G: SecuredRoutes<J, Question, Told, 
             ++ Next-Routes.table it.2
     };
     ghost tells = { λ table. G-SecuredRoutes.tells table.1 table.0 ++ Next-Routes.tells table.2 };
+    ghost notes = {
+        λ it. specs.notes_behind (A-Access.authenticated it.0) (A-Access.permits it.0) (G-SecuredRoutes.notes it.1 it.0) ++ Next-Routes.notes it.2
+    };
+    ghost same_routes = {
+        λ it.
+          let notes = G-SecuredRoutes.notes it.1 it.0 in
+          let entries = G-SecuredRoutes.entries it.1 it.0 in
+          same_both (specs.notes_behind (A-Access.authenticated it.0) (A-Access.permits it.0) notes) (Next-Routes.notes it.2)
+            (specs.asking_behind_by Question-MayOpen.opening (A-Access.authenticated it.0) (A-Access.permits it.0) (A-Access.challenge it.0) (A-Access.denial it.0) entries)
+            (Next-Routes.table it.2)
+            (same_asking_behind Question-MayOpen.opening (A-Access.authenticated it.0) (A-Access.permits it.0) (A-Access.challenge it.0) (A-Access.denial it.0) notes entries
+              (G-SecuredRoutes.same_entries it.1 it.0))
+            (Next-Routes.same_routes it.2)
+    };
     ghost waits = {
         λ it method path.
           specs.placed
@@ -482,26 +524,26 @@ impl<J, Question: MayOpen, Told, A: Access, G: SecuredRoutes<J, Question, Told, 
     ghost leaves = { λ it. specs.placed_leaves (G-SecuredRoutes.leaves it.1) (Next-Routes.leaves it.2) };
 
     fn begin(
-        &self, journal: &mut J, method: &[u8], path: &[Vec<u8>], request: &Request,
+        &self, journal: &mut J, calls: &mut Calls, method: &[u8], path: &[Vec<u8>], request: &Request,
     ) -> Option<Step<Question, Self::Waiting>>
         total_if {
-            ((group : _) (journal : _) (control : _) (method : _) (path : _) (request : _) → G-SecuredRoutes.begin-total_if this-call group journal control method path request)
-            × ((next : _) (journal : _) (method : _) (path : _) (request : _) → Next-Routes.begin-total_if this-call next journal method path request)
+            ((group : _) (journal : _) (calls : _) (control : _) (method : _) (path : _) (request : _) → G-SecuredRoutes.begin-total_if this-call group journal calls control method path request)
+            × ((next : _) (journal : _) (calls : _) (method : _) (path : _) (request : _) → Next-Routes.begin-total_if this-call next journal calls method path request)
         }
         panics_only_if {
-            ((group : _) × (journal : _) × (control : _) × (method : _) × (path : _) × (request : _) × G-SecuredRoutes.begin-allows this-call group journal control method path request panic)
-            ⊎ ((next : _) × (journal : _) × (method : _) × (path : _) × (request : _) × Next-Routes.begin-allows this-call next journal method path request panic)
+            ((group : _) × (journal : _) × (calls : _) × (control : _) × (method : _) × (path : _) × (request : _) × G-SecuredRoutes.begin-allows this-call group journal calls control method path request panic)
+            ⊎ ((next : _) × (journal : _) × (calls : _) × (method : _) × (path : _) × (request : _) × Next-Routes.begin-allows this-call next journal calls method path request panic)
         }
         spec defaults {
             record {
               ends = λ bounds. ((bounds.1.1.1.1.1.1.1.1.1.1.0).0, (bounds.1.1.1.1.1.1.1.1.1.1.1.1.1.0).0);
-              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6))))))))))))))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, it.5))))))))))))))))))) ];
+              panics = λ cause. elim cause [ inl it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, (it.6, it.7)))))))))))))))))) | inr it ↦ inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (inl (it.0, (it.1, (it.2, (it.3, (it.4, (it.5, it.6)))))))))))))))))))) ];
             }
         }
     {
-        match self.group.begin(journal, &self.access, method, path, request) {
+        match self.group.begin(journal, calls, &self.access, method, path, request) {
             Some(step) => Some(here(step)),
-            None => match self.next.begin(journal, method, path, request) {
+            None => match self.next.begin(journal, calls, method, path, request) {
                 None => None,
                 Some(step) => Some(later(step)),
             },

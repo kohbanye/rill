@@ -1,0 +1,172 @@
+-- @req REQ-WEB-003, REQ-WEB-005
+-- Which calls of handlers are noted for a request. A call leaves no trace of its own, so the router keeps a list that exists only in proofs. A call
+-- that is made without the list isn't in it.
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, take, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.types use Asks, Replies, dialogue-Step as Step
+from Rattle.rill_http.specs.Head use Field
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_spec.specs.Marks use Tree, left_of, marked, number, number_of, numbers, pair, right_of
+from Rattle.rill_web.specs.Asking use asked_path
+from Rattle.rill_web.specs.Dispatch use captured, find_exact, find_route
+from Rattle.rill_web.specs.Extract use client_error, taken_count
+from Rattle.rill_web.specs.Nesting use below, route_under
+from Rattle.rill_web.specs.Routes use Path, Pattern, Route, Segment, capture, literal, rest
+
+-- The route whose handler was called, the captures that the handler was given or, if it has typed arguments, those that they were read from,
+-- and the request. What was read of them is not here.
+pub record HandlerCall : Type 0 where
+  pub route : Route
+  pub captures : List Bytes
+  pub request : Request
+
+-- The calls so far, and the route that the router is at.
+pub record Calls : Type 0 where
+  pub at : Route
+  pub made : List HandlerCall
+
+-- What a request adds to the calls, if this is given for it: a reply or, of a handler that may ask, the reply that its first step gives, if any.
+abbrev pub Notes : Type 0 → Type 1
+Notes Given = Request → Given → (before after : Calls) → Type 0
+
+abbrev pub NotesTable : Type 0 → Type 1
+NotesTable Given = List (Route × (List Bytes → Notes Given))
+
+abbrev pub reply_in : {Question Waiting : Type 0} → Step Question Waiting Reply → Option Reply
+reply_in (Asks _ _) = None
+reply_in (Replies reply) = Some reply
+
+abbrev pub replies_in : {Question Waiting : Type 0} → Option (Step Question Waiting Reply) → Option (Option Reply)
+replies_in None = None
+replies_in (Some step) = Some (reply_in step)
+
+abbrev pub one_call : {Given : Type 0} → List Bytes → Notes Given
+one_call captures request _ before after =
+  after ≡ record before { made = before.made ++ [ record { route = before.at; captures = captures; request = request } ] }
+
+-- A handler with typed arguments is called once if they can be read, and not at all if the reply is what `gives` makes of the 4xx that says why not.
+abbrev pub typed_call_on : {Given Input : Type 0} → (gives : Reply → Given) → (extracts : List Bytes → Request → Result Input Reply → Type 0) → List Bytes → Notes Given
+typed_call_on {Given} {Input} gives extracts captures request given before after =
+  (read : Result Input Reply) × extracts captures request read
+    × elim read [ Ok _ ↦ one_call captures request given before after | Err rejection ↦ (given ≡ gives rejection) × (client_error rejection ≡ true) × (after ≡ before) ]
+
+abbrev pub typed_call_giving : {Given Input : Type 0} → (gives : Reply → Given) → (taken : ℕ) → (extracts : List Bytes → Request → Result Input Reply → Type 0)
+  → List Bytes → Notes Given
+typed_call_giving gives taken extracts captures = typed_call_on gives extracts (take (taken_count taken) captures)
+
+abbrev pub typed_call : {Input : Type 0} → (taken : ℕ) → (extracts : List Bytes → Request → Result Input Reply → Type 0) → List Bytes → Notes Reply
+typed_call = typed_call_giving (λ reply. reply)
+
+-- A protected handler is called, as its `noted` says, only for a principal who is permitted.
+abbrev pub guarded_call : {Given Principal : Type 0} → Option Principal → (permits : Principal → Bool) → (noted : Principal → Notes Given) → Notes Given
+guarded_call who permits noted request given before after =
+  elim who [ None ↦ after ≡ before | Some principal ↦ cond (permits principal) (noted principal request given before after) (after ≡ before) ]
+
+abbrev pub turned_to : Route → Calls → Calls
+turned_to route calls = record calls { at = route }
+
+abbrev pub Notes_found : {Given : Type 0} → NotesTable Given → (method : Bytes) → Path → Request → Option Given → (before after : Calls) → Type 0
+Notes_found {Given} table method path request result before after =
+  elim (find_exact table method path) [
+    None ↦ (result ≡ None) × (after ≡ before)
+  | Some entry ↦ (given : Given) × (result ≡ Some given) × entry.1 (captured entry.0.pattern path) request given before after
+  ]
+
+abbrev pub notes_path : {Given : Type 0} → NotesTable Given → Path → Notes Given
+notes_path table path request reply before after =
+  elim (find_route table request.head.method path) [ None ↦ after ≡ before | Some entry ↦ entry.1 (captured entry.0.pattern path) request reply before after ]
+
+-- The calls noted for one request: those of the one route that its method and path match, and none if the router answers by itself.
+abbrev pub notes_for : {Given : Type 0} → NotesTable Given → Notes Given
+notes_for table request reply before after =
+  elim (asked_path request) [ Err _ ↦ after ≡ before | Ok path ↦ notes_path table path request reply before after ]
+
+abbrev pub no_calls : Calls
+no_calls = record { at = record { method = []; pattern = [] }; made = [] }
+
+abbrev pub calls_under : (name : Bytes) → List HandlerCall → List HandlerCall
+calls_under _ [] = []
+calls_under name (one ∷ more) = record one { route = route_under name one.route } ∷ calls_under name more
+
+-- The calls of the routes of a table under `/name`. They are made with a list of their own first.
+abbrev pub notes_under : {Given : Type 0} → (name : Bytes) → NotesTable Given → NotesTable Given
+notes_under _ [] = []
+notes_under name (entry ∷ more) =
+  (entry.0, λ captures request reply before after.
+      (inner : Calls) × entry.1 captures request reply no_calls inner × (after ≡ record before { made = before.made ++ calls_under name inner.made }))
+    ∷ notes_under name more
+
+---- How a mark tells them
+
+abbrev pub marked_fields : List Field → Tree
+marked_fields [] = number 0
+marked_fields (one ∷ more) = pair (pair (marked one.name) (marked one.value)) (marked_fields more)
+
+abbrev pub fields_in : Tree → List Field
+fields_in (number _) = []
+fields_in (pair one more) = record { name = numbers (left_of one); value = numbers (right_of one) } ∷ fields_in more
+
+abbrev pub marked_request : Request → Tree
+marked_request it =
+  pair (pair (marked it.head.method) (marked it.head.target))
+    (pair (pair (number it.head.major) (number it.head.minor)) (pair (marked_fields it.head.fields) (marked it.body)))
+
+abbrev pub request_in : Tree → Request
+request_in tree = record {
+  head = record {
+    method = numbers (left_of (left_of tree));
+    target = numbers (right_of (left_of tree));
+    major = number_of (left_of (left_of (right_of tree)));
+    minor = number_of (right_of (left_of (right_of tree)));
+    fields = fields_in (left_of (right_of (right_of tree)));
+  };
+  body = numbers (right_of (right_of (right_of tree)));
+}
+
+abbrev pub marked_captures : List Bytes → Tree
+marked_captures [] = number 0
+marked_captures (one ∷ more) = pair (marked one) (marked_captures more)
+
+abbrev pub captures_from : Tree → List Bytes
+captures_from (number _) = []
+captures_from (pair one more) = numbers one ∷ captures_from more
+
+abbrev pub marked_segment : Segment → Tree
+marked_segment capture = number 0
+marked_segment rest = number 1
+marked_segment (literal text) = pair (number 0) (marked text)
+
+abbrev pub segment_from : Tree → Segment
+segment_from (number zero) = capture
+segment_from (number (suc _)) = rest
+segment_from (pair _ text) = literal (numbers text)
+
+abbrev pub marked_pattern : Pattern → Tree
+marked_pattern [] = number 0
+marked_pattern (one ∷ more) = pair (marked_segment one) (marked_pattern more)
+
+abbrev pub pattern_from : Tree → Pattern
+pattern_from (number _) = []
+pattern_from (pair one more) = segment_from one ∷ pattern_from more
+
+abbrev pub marked_route : Route → Tree
+marked_route it = pair (marked it.method) (marked_pattern it.pattern)
+
+abbrev pub route_from : Tree → Route
+route_from tree = record { method = numbers (left_of tree); pattern = pattern_from (right_of tree) }
+
+abbrev pub marked_made : List HandlerCall → Tree
+marked_made [] = number 0
+marked_made (one ∷ more) = pair (pair (marked_route one.route) (pair (marked_captures one.captures) (marked_request one.request))) (marked_made more)
+
+abbrev pub made_in : Tree → List HandlerCall
+made_in (number _) = []
+made_in (pair one more) =
+  record { route = route_from (left_of one); captures = captures_from (left_of (right_of one)); request = request_in (right_of (right_of one)) } ∷ made_in more
+
+abbrev pub marked_calls : Calls → Tree
+marked_calls it = pair (marked_route it.at) (marked_made it.made)
+
+abbrev pub calls_in : Tree → Calls
+calls_in tree = record { at = route_from (left_of tree); made = made_in (right_of tree) }

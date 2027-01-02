@@ -1,0 +1,140 @@
+//! Layers around handlers that ask, in a program whose every function ends. That a request ends needs no proof by hand here, also if a handler can
+//! fail, or if its description isn't said to end.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_http::{Reply, Request, RequestHead, Source, Step, consult};
+use rill_web::asking::{Ask, Asking, Handle, Route, Router, Turn};
+use rill_web::{Cors, CorsPolicy, Description, End, EntityTag, Failure, Metered, Metrics, Number, Revalidated, Status, Versioned};
+
+#[derive(Drop)]
+pub struct Missing;
+
+impl Failure for Missing {
+    ghost status_of = { λ _. 404 };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        Status::not_found()
+    }
+}
+
+#[derive(Drop)]
+pub struct Fetched;
+
+impl<J> Ask<J, u64, u64> for Fetched {
+    type Input = Number;
+    type Output = Result<Versioned<Vec<u8>>, Missing>;
+    type Waiting = ();
+
+    ghost poses = { λ _ _ _ _ _ _ _. ⊤ };
+    ghost outputs = { λ _ _ _ _ _ _ _. ⊤ };
+    ghost waits = { λ _ _ _ _ _ _. ⊤ };
+
+    fn begin(&self, journal: &mut J, input: Number, request: &Request) -> Turn<u64, (), Result<Versioned<Vec<u8>>, Missing>> {
+        Turn::Poses(input.0, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> Turn<u64, (), Result<Versioned<Vec<u8>>, Missing>> {
+        if told == 0 {
+            return Turn::Gives(Err(Missing));
+        }
+        Turn::Gives(match EntityTag::strong(b"v1".to_vec()) {
+            None => Err(Missing),
+            Some(tag) => Ok(Versioned::new(tag, Vec::new())),
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct Doubling;
+
+impl Source<u64, u64> for Doubling {
+    ghost tells = { λ _ _ _ _. ⊤ };
+
+    fn tell(&mut self, question: u64) -> u64 {
+        question.wrapping_mul(2)
+    }
+}
+
+pub fn plain(request: &Request) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/page/{n}", Asking(Fetched), End));
+    consult(&router, &mut (), request, &mut Doubling, 1)
+}
+
+pub fn revalidated(request: &Request) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/page/{n}", Asking(Fetched), End));
+    consult(&Revalidated(router), &mut (), request, &mut Doubling, 1)
+}
+
+pub fn cross_origin(request: &Request, policy: CorsPolicy) -> Option<Reply>
+    requires { specs.is_cors_policy policy ≡ true }
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/page/{n}", Asking(Fetched), End));
+    consult(&Cors::new(policy, Revalidated(router)), &mut (), request, &mut Doubling, 1)
+}
+
+pub fn metered(request: &Request) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    let router = Router::new(Route::get(b"/page/{n}", Asking(Fetched), End));
+    let mut metrics = Metrics::new(());
+    consult(&Metered(Revalidated(router)), &mut metrics, request, &mut Doubling, 1)
+}
+
+#[derive(Drop)]
+pub struct Undescribed;
+
+impl<J> Handle<J, u64, u64> for Undescribed {
+    type Waiting = ();
+
+    ghost reads = { 0 };
+    ghost moves = { λ _ _ _ _ _ _ _. ⊤ };
+    ghost waits = { λ _ _ _ _ _ _. ⊤ };
+
+    fn reads() -> usize {
+        0
+    }
+
+    fn begin(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Step<u64, ()> {
+        Step::Asks(1, ())
+    }
+
+    fn resume(&self, journal: &mut J, waiting: (), told: u64) -> Step<u64, ()> {
+        Step::Asks(1, ())
+    }
+
+    #[partial]
+    fn describe(out: &mut Description) {}
+}
+
+pub fn undescribed(request: &Request) -> Option<Reply>
+    panics_only_if { ⊤ }
+{
+    consult(&Router::new(Route::get(b"/page", Undescribed, End)), &mut (), request, &mut Doubling, 1)
+}
+
+#[cfg(test)]
+fn asking_for(target: &[u8]) -> Request
+    requires { specs.is_served_head (specs.request_head [ 71, 69, 84 ] target.now 1 1 []) ≡ true }
+{
+    Request { head: RequestHead::of(b"GET".to_vec(), target.to_vec(), Vec::new()), body: Vec::new() }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-013
+#[test]
+fn layers_give_what_the_handler_gives()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(plain(&asking_for(b"/page/1")), Some(reply) if reply.head.status.as_u16() == 200));
+    assert!(matches!(plain(&asking_for(b"/page/0")), Some(reply) if reply.head.status.as_u16() == 404));
+    assert!(matches!(metered(&asking_for(b"/page/1")), Some(reply) if reply.head.status.as_u16() == 200));
+    assert!(matches!(metered(&asking_for(b"/page/0")), Some(reply) if reply.head.status.as_u16() == 404));
+}

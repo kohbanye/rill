@@ -2,6 +2,7 @@ use core::marker::Model;
 use rill_codec::{any_schema, FromForm, FromText};
 use rill_http::{count_named, Reply, Request, RequestHead};
 
+use crate::calls::Calls;
 use crate::describe::Description;
 use crate::reply::{IntoReply, Status};
 use crate::router::{bad_request, empty_reply, owned, same, split_captures, Handle};
@@ -427,6 +428,7 @@ impl<H> Model for With<H> {
 impl<J, I: Extract, H: Answer<Input = I>> Handle<J> for With<H> {
     ghost reads = { I-Extract.taken };
     ghost tells = { I-Extract.tells 0 };
+    ghost noted = { λ _. specs.typed_call I-Extract.taken I-Extract.extracts };
     ghost acts = {
         λ handler. specs.answering I-Extract.taken I-Extract.extracts H-Output-IntoReply.exists H-Output-IntoReply.reply_of (H-Answer.outputs handler)
     };
@@ -436,11 +438,11 @@ impl<J, I: Extract, H: Answer<Input = I>> Handle<J> for With<H> {
     }
 
     fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
-        let (own, _) = split_captures(captures, I::taken());
-        match I::extract(own, request) {
-            Err(rejection) => rejection,
-            Ok(input) => self.0.answer(input, request).into_reply(),
-        }
+        self.note_and_handle(journal, &mut Calls::none(), captures, request)
+    }
+
+    fn note_and_handle(&self, journal: &mut J, calls: &mut Calls, captures: &[Vec<u8>], request: &Request) -> Reply {
+        answer_noting(&Plain { handler: &self.0 }, journal, calls, captures, request)
     }
 
     fn describe(out: &mut Description) {
@@ -474,6 +476,7 @@ impl<H> Model for Tracking<H> {
 impl<J, I: Extract, H: Track<J, Input = I>> Handle<J> for Tracking<H> {
     ghost reads = { I-Extract.taken };
     ghost tells = { I-Extract.tells 0 };
+    ghost noted = { λ _. specs.typed_call I-Extract.taken I-Extract.extracts };
     ghost acts = {
         λ handler. specs.answering_keeping I-Extract.taken I-Extract.extracts H-Output-IntoReply.exists H-Output-IntoReply.reply_of (H-Track.outputs handler)
     };
@@ -483,15 +486,53 @@ impl<J, I: Extract, H: Track<J, Input = I>> Handle<J> for Tracking<H> {
     }
 
     fn handle(&self, journal: &mut J, captures: &[Vec<u8>], request: &Request) -> Reply {
-        let (own, _) = split_captures(captures, I::taken());
-        match I::extract(own, request) {
-            Err(rejection) => rejection,
-            Ok(input) => self.0.answer(journal, input, request).into_reply(),
-        }
+        self.note_and_handle(journal, &mut Calls::none(), captures, request)
+    }
+
+    fn note_and_handle(&self, journal: &mut J, calls: &mut Calls, captures: &[Vec<u8>], request: &Request) -> Reply {
+        answer_noting(&self.0, journal, calls, captures, request)
     }
 
     fn describe(out: &mut Description) {
         I::describe(0, out);
+    }
+}
+
+/// An `Answer` that leaves the journal. It gets its input once, and can't read it again.
+#[derive_where(Drop)]
+struct Plain<'a, H> {
+    handler: &'a H,
+}
+
+impl<'a, J, H: Answer> Track<J> for Plain<'a, H> {
+    type Input = H::Input;
+    type Output = H::Output;
+
+    ghost outputs = { λ it input request before output after. H-Answer.outputs it.handler.now input request output × (after ≡ before) };
+
+    fn answer(&self, journal: &mut J, input: H::Input, request: &Request) -> H::Output {
+        self.handler.answer(input, request)
+    }
+}
+
+/// @req REQ-WEB-004, REQ-WEB-005, REQ-WEB-007
+fn answer_noting<J, I: Extract, H: Track<J, Input = I>>(
+    handler: &H, journal: &mut J, calls: &mut Calls, captures: &[Vec<u8>], request: &Request,
+) -> Reply
+    requires captures { length captures.now ≡ I-Extract.taken }
+    ensures {
+        specs.answering_keeping I-Extract.taken I-Extract.extracts H-Output-IntoReply.exists H-Output-IntoReply.reply_of (H-Track.outputs handler.now)
+          captures.now journal.old request.now result journal.new
+    }
+    ensures framed { specs.answers result ≡ true }
+    ensures noted {
+        specs.typed_call I-Extract.taken I-Extract.extracts captures.now request.now result calls.old calls.new
+    }
+{
+    let (own, _) = split_captures(captures, I::taken());
+    match I::extract(own, request) {
+        Err(rejection) => rejection,
+        Ok(input) => calls.call_typed(handler, journal, input, own, request).into_reply(),
     }
 }
 
