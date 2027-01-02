@@ -1,0 +1,81 @@
+//! Counts the bytes of an upload, which it takes in pieces and of which it keeps nothing. `POST /uploads`, with a body of 1 GiB at most, is answered with
+//! `{"bytes": ...}`. It answers 413 if there is more, 400 if the body is malformed, and 408 if the client is too slow. The port, which is 8080
+//! by default, and the limits come from the environment, as `rill_server::Settings` says. If a setting is wrong, it says so on standard error and ends with
+//! status 2.
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_server::{serve_reading_until_stopped, Ask, Feedback, Question, Settings, Streaming, Told};
+use rill_web::{Body, End, InPieces, Json, NoPiece, ReadsOn, piece_in};
+use rill_web::asking::{Asking, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+use std::io;
+
+ghost { from Rattle.rill_server.specs use Own, all_calls, settings_in };
+
+const PORT: u16 = 8080;
+const MOST: u64 = 1073741824;
+const UPLOADS: &[u8] = b"/uploads";
+const STANDARD_ERROR: u32 = 2;
+
+#[derive(Drop, rill_codec::ToJson)]
+struct Received {
+    bytes: u64,
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-004, REQ-WEB-008
+#[derive(Drop)]
+struct Upload;
+
+impl Policy for Upload {
+    type Input = Body;
+    type Question = Ask;
+    type Told = Feedback;
+    type Output = Result<Json<Received>, NoPiece>;
+
+    ghost asks = { specs.reads };
+    ghost gives = { specs.has_counted };
+}
+
+impl ReadsOn<Question, Told> for Upload {
+    ghost reads_on = { specs.reads_on };
+}
+
+#[never_panics]
+async fn upload(start: Start<Upload>) -> Replied<Upload> {
+    let (Body(whole), mut talk) = start.begin();
+    let mut bytes = whole.len() as u64;
+    loop {
+        if MOST < bytes {
+            return talk.reply(Err(NoPiece::Cut(rill_http::BodyCut::TooLarge)));
+        }
+        match piece_in(talk.ask(Ask::Read).await) {
+            Ok(Some(piece)) => bytes += piece.len() as u64,
+            Ok(None) => return talk.reply(Ok(Json(Received { bytes }))),
+            Err(why) => return talk.reply(Err(why)),
+        }
+    }
+}
+
+/// @req REQ-APP-001, REQ-APP-002, REQ-APP-003, REQ-APP-004, REQ-HTTP-010, REQ-NFR-007, REQ-RT-013
+#[partial]
+#[never_panics]
+fn main() -> u8
+    ensures io { specs.Ends (settings_in this-call.inputs.environment 8080) result (all_calls io.log) }
+    always io { Own (specs.Runs (settings_in this-call.inputs.environment 8080)) io.log }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(fault) => {
+            let _ = io::write_all(STANDARD_ERROR, &fault.message());
+            return 2;
+        }
+    };
+    let reader = InPieces::none().with(b"POST", UPLOADS, MOST);
+    let router = Router::new(Route::post(UPLOADS, Asking(Async::new(|start| upload(start))), End));
+    let mut no_links = Vec::new();
+    let status = serve_reading_until_stopped(&config, stop_time, &Streaming::new(&router), &reader, &mut (), &mut no_links, port);
+    no_links.destroy_empty();
+    status
+}

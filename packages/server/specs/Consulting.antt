@@ -19,7 +19,7 @@ from Rattle.rill_http.specs.Dialogue use Asks_after, Awaits, Move, Moves, asks, 
 from Rattle.rill_http.specs.Interleaving use Talk, told_with
 from Rattle.rill_db.types use Idle, Over, replies-Status as Status
 from Rattle.rill_http.specs.Pieces use Opening
-from Rattle.rill_server.specs.Streaming use Ask, Conclusion, Fits_ask, Fits_next, Feedback, Story, broken_off, cut_short, from_database, heard_of, of_database, room, to_break, to_give, to_open, to_sleep, with_head, with_reply
+from Rattle.rill_server.specs.Streaming use Ask, Conclusion, Fits_ask, Fits_next, Feedback, Story, broken_off, cut_short, from_database, heard_of, of_database, room, to_break, to_give, to_open, to_read, to_sleep, is_to_read, with_head, with_reply
 from Rattle.rill_server.specs.Waiting use Waited
 from Rattle.rill_server.specs.Underway use
   CutsEntrance, Entrance, Entry, HearsEntrance, IsStartingToEnter, ListensOnce, Poses, SendsOnce, StartsEntering, TellsEntrance,
@@ -43,8 +43,9 @@ pub data Turned : Type 0 where
   in_line : (joined_at : ℕ) → Turned
   -- `asked_at` is how many calls had been made when the question was posed.
   asks_on : (asked_at : ℕ) (open_one : OpenQuestion) → Turned
-  -- The server has taken the head or a piece of the reply, and the handler goes on once there is room for more. `given_at` is how many calls had been made then.
-  has_given : (given_at : ℕ) (link : Option Link) → Turned
+  -- The handler waits for its client. Either the server has taken the head or a piece of the reply, and the handler goes on once there is room for more; or the handler asked for
+  -- a piece of the request's body, and goes on once it has come. `given_at` is how many calls had been made when it gave that, or asked.
+  at_client : (given_at : ℕ) (link : Option Link) → Turned
   -- The handler asked the database something whose time was up already. That isn't sent, and the handler is told once the server has waited.
   puts_off : (asked_at : ℕ) (link : Option Link) → Turned
   is_told : (link : Option Link) (answer : Feedback) → Turned
@@ -59,7 +60,7 @@ pub record Caller (Place Done : Type 0) : Type 0 where
   pub begun : Option Done
   -- How often the handler went on since the server last waited, because there was room.
   pub resumed : ℕ
-  -- How many calls had been made at the question or sleep from which on a limit counts (`first_asked`). `None` if the handler had neither.
+  -- How many calls had been made at the question or sleep from which on a limit counts (`first_asked`). `None` if the handler had neither since it last asked for a piece of the body.
   pub asked_first : Option ℕ
 
 -- A request that is done with. `begun` is as for a `Caller`, and `place` what is noted of the end.
@@ -152,7 +153,7 @@ is_in_line (in_line _) = true
 is_in_line _ = false
 
 abbrev pub is_giving : Turned → Bool
-is_giving (has_given _ _) = true
+is_giving (at_client _ _) = true
 is_giving (puts_off _ _) = true
 is_giving _ = false
 
@@ -173,7 +174,7 @@ is_due_back link = can_answer link && not (has_unread link)
 -- transaction, or that another request may get as soon as it is back (`parts_with`). Or its handler sleeps and has one that works.
 abbrev pub is_asking : {Place Done : Type 0} → List (Caller Place Done) → Bool
 is_asking [] = false
-is_asking (caller ∷ rest) = elim caller.turned [ asks_on _ _ ↦ true | has_given _ (Some link) ↦ is_amid link || is_due_back link || is_asking rest | puts_off _ (Some link) ↦ can_answer link || is_asking rest | sleeps _ (Some link) ↦ can_answer link || is_asking rest | _ ↦ is_asking rest ]
+is_asking (caller ∷ rest) = elim caller.turned [ asks_on _ _ ↦ true | at_client _ (Some link) ↦ is_amid link || is_due_back link || is_asking rest | puts_off _ (Some link) ↦ can_answer link || is_asking rest | sleeps _ (Some link) ↦ can_answer link || is_asking rest | _ ↦ is_asking rest ]
 
 -- @req REQ-HTTP-025, REQ-DB-004
 -- A request that waits for room keeps its connection only for a transaction, which may have failed.
@@ -202,10 +203,12 @@ tried_by callers others made opened_at (Entered link) trials =
   | None ↦ record trials { failed_at = elim trials.failed_at [ None ↦ None | Some failed ↦ cond (leb failed opened_at) None (Some failed) ] }
   ]
 
-abbrev pub has_slept_in : Story → Bool
-has_slept_in [] = false
-has_slept_in ((to_sleep _ _, _) ∷ _) = true
-has_slept_in (_ ∷ rest) = has_slept_in rest
+-- The handler slept, or asked for a piece of the body, which its client may take long to send.
+abbrev pub has_paused_in : Story → Bool
+has_paused_in [] = false
+has_paused_in ((to_read, _) ∷ _) = true
+has_paused_in ((to_sleep _ _, _) ∷ _) = true
+has_paused_in (_ ∷ rest) = has_paused_in rest
 
 -- The connection of a request that has its reply is free for another, once it is cleared. Without a database there is none.
 abbrev pub freed : (since : Option ℕ) → Option Link → List Spare
@@ -213,9 +216,9 @@ freed _ None = []
 freed since (Some link) = [ rests since true link ]
 
 -- @req REQ-HTTP-025
--- The database may have closed a connection that a handler kept while its client was slow to take the reply, or while it slept. So it is looked at first.
+-- The database may have closed a connection that a handler kept while its client was slow to send the body or to take the reply, or while it slept. So it is looked at first.
 abbrev pub rested_at : {Done : Type 0} → (begun : Option Done) → Story → (made : ℕ) → Option ℕ
-rested_at None told made = cond (has_slept_in told) None (Some made)
+rested_at None told made = cond (has_paused_in told) None (Some made)
 rested_at (Some _) _ _ = None
 
 abbrev pub talks_of : {Place Done : Type 0} → List (Caller Place Done) → List (Talk Place Ask Feedback)
@@ -229,8 +232,9 @@ pub data Footing : Type 0 where
   fails_with : (why : AskFailure) → Footing
 
 -- How many calls had been made at the question or sleep from which on a limit counts. That is the request's first one, and once its reply has begun each one itself: the time
--- that the client took for the pieces before doesn't count.
+-- that the client took for the pieces before doesn't count. Nor does the time that it took for the body, if the handler asks for that: after such a question the next one is the first.
 abbrev pub first_asked : {Done : Type 0} → (begun : Option Done) → Ask → (earlier : Option ℕ) → (made : ℕ) → Option ℕ
+first_asked None to_read _ _ = None
 first_asked None _ (Some since) _ = Some since
 first_asked None (of_database _) None made = Some made
 first_asked None (to_sleep _ _) None made = Some made
@@ -315,8 +319,9 @@ PosesIn is_up (Some link) _ calls question turned =
 -- What becomes of the request once the handler has asked this. If it breaks off, the request is done with instead.
 abbrev pub TakesUp : (is_up : Bool) → Option Link → Story → (calls : List Exchange) → Ask → Turned → Type 0
 TakesUp is_up link story calls (of_database question) turned = PosesIn is_up link story calls question turned
-TakesUp _ link _ calls (to_open _) turned = turned ≡ has_given (length calls) link
-TakesUp _ link _ calls (to_give _) turned = turned ≡ has_given (length calls) link
+TakesUp _ link _ calls (to_open _) turned = turned ≡ at_client (length calls) link
+TakesUp _ link _ calls (to_give _) turned = turned ≡ at_client (length calls) link
+TakesUp _ link _ calls to_read turned = turned ≡ at_client (length calls) link
 TakesUp _ _ _ _ to_break _ = ⊥
 -- A sleep whose limit is up already goes on until the server has waited, and then the handler is told so.
 TakesUp _ link _ calls (to_sleep _ _) turned = turned ≡ sleeps (length calls) link
@@ -337,7 +342,7 @@ is_answered _ = false
 -- Nothing is asked of the database, and all of these only wait for room or sleep.
 abbrev pub OnlyGive : {Place Done : Type 0} → List (Caller Place Done) → Type 0
 OnlyGive [] = ⊤
-OnlyGive (caller ∷ rest) = elim caller.turned as (λ _. Type 0) [ has_given _ None ↦ ⊤ | sleeps _ None ↦ ⊤ | _ ↦ ⊥ ] × OnlyGive rest
+OnlyGive (caller ∷ rest) = elim caller.turned as (λ _. Type 0) [ at_client _ None ↦ ⊤ | sleeps _ None ↦ ⊤ | _ ↦ ⊥ ] × OnlyGive rest
 
 abbrev pub any_asleep : {Place Done : Type 0} → List (Caller Place Done) → Bool
 any_asleep [] = false
@@ -372,8 +377,8 @@ leaves_link call link = (session : Session) → link.session ≡ Some session �
 abbrev pub leaves_turned : Exchange → Turned → Type 0
 leaves_turned _ (in_line _) = ⊤
 leaves_turned call (asks_on _ open_one) = touches open_one.inquiry.session.file call ≡ false
-leaves_turned _ (has_given _ None) = ⊤
-leaves_turned call (has_given _ (Some link)) = leaves_link call link
+leaves_turned _ (at_client _ None) = ⊤
+leaves_turned call (at_client _ (Some link)) = leaves_link call link
 leaves_turned _ (puts_off _ None) = ⊤
 leaves_turned call (puts_off _ (Some link)) = leaves_link call link
 leaves_turned _ (is_told None _) = ⊤
@@ -404,7 +409,7 @@ left_link (Some link) = Some (left_behind link)
 abbrev pub LetsGo : Turned → (cleared : Option Link) → (before after : List Exchange) → Type 0
 LetsGo (in_line _) cleared before after = (cleared ≡ None) × (before ≡ after)
 LetsGo (asks_on _ open_one) cleared before after = ClearsIn (Some (given_up open_one)) cleared before after
-LetsGo (has_given _ link) cleared before after = ClearsIn (left_link link) cleared before after
+LetsGo (at_client _ link) cleared before after = ClearsIn (left_link link) cleared before after
 LetsGo (puts_off _ link) cleared before after = ClearsIn (left_link link) cleared before after
 LetsGo (is_told _ _) _ _ _ = ⊥
 LetsGo (sleeps _ link) cleared before after = ClearsIn (left_link link) cleared before after
@@ -412,7 +417,7 @@ LetsGo (sleeps _ link) cleared before after = ClearsIn (left_link link) cleared 
 -- The same, at any moment on the way.
 abbrev pub IsLettingGo : Turned → (before calls : List Exchange) → Type 0
 IsLettingGo (asks_on _ open_one) before calls = IsClearing (given_up open_one) before calls
-IsLettingGo (has_given _ (Some link)) before calls = IsClearing (left_behind link) before calls
+IsLettingGo (at_client _ (Some link)) before calls = IsClearing (left_behind link) before calls
 IsLettingGo (puts_off _ (Some link)) before calls = IsClearing (left_behind link) before calls
 IsLettingGo (sleeps _ (Some link)) before calls = IsClearing (left_behind link) before calls
 IsLettingGo _ _ _ = ⊥
@@ -436,8 +441,8 @@ pub record Rules (Place Done Stage : Type 0) : Type 1 where
   pub MayBegin : List (Caller Place Done) → List (Concluded Done) → Stage → Place → Request → Type 0
   -- The application may go on, and the server may turn to the database.
   pub MayAct : Stage → Type 0
-  -- What is noted of a request, instead of its place alone, when it gets its reply.
-  pub done_at : Stage → Place → Done
+  -- What is noted of a request, instead of its place alone, when it gets its reply, by what its handler was told until then.
+  pub done_at : Stage → Place → Request → Story → Done
   pub MayListen : (calls : List Exchange) → Stage → (is_up : Bool) → (asked_at : ℕ) → OpenQuestion → Type 0
   pub MaySend : (calls : List Exchange) → Stage → (is_up : Bool) → (asked_at : ℕ) → OpenQuestion → Type 0
   pub MayGiveUp : (calls : List Exchange) → Stage → (asked_at : ℕ) → OpenQuestion → Reason → Type 0
@@ -464,8 +469,13 @@ pub record Rules (Place Done Stage : Type 0) : Type 1 where
   -- @req REQ-HTTP-026
   -- So little of the request's reply is unsent that the handler may give more.
   pub HasRoom : List (Caller Place Done) → List (Concluded Done) → Stage → Talk Place Ask Feedback → Type 0
+  -- The same where the account leaves open what of the reply there is.
+  pub IsSureOfRoom : List (Caller Place Done) → List (Concluded Done) → Stage → Talk Place Ask Feedback → Type 0
+  -- @req REQ-HTTP-010
+  -- What a handler is told that asked for a piece of the body after so many calls, with this link.
+  pub Brings : (calls : List Exchange) → Stage → Talk Place Ask Feedback → (asked_at : ℕ) → Option Link → Feedback → Type 0
   -- @req REQ-HTTP-028
-  -- A handler that gave a part of its reply after `given_at` calls has waited for room as long as it may in a transaction.
+  -- A handler that gave a part of its reply, or asked for a piece of the body, after `given_at` calls has waited for its client as long as it may in a transaction.
   pub is_room_overdue : (calls : List Exchange) → Stage → (given_at : ℕ) → Bool
   -- The server has written to the client of the request since it last waited, or tried to, and that was all that it has for it.
   pub HasTriedRoom : List (Caller Place Done) → List (Concluded Done) → Stage → Talk Place Ask Feedback → Type 0
@@ -512,8 +522,8 @@ is_up_for rules calls stage (Some deadline) = rules.is_up calls stage deadline
 abbrev pub IsHeldTooLong : {Place Done Stage : Type 0} → Rules Place Done Stage → List (Caller Place Done) → List (Concluded Done) → (calls : List Exchange) → Stage
   → Talk Place Ask Feedback → (resumed given_at : ℕ) → Link → Type 0
 IsHeldTooLong rules callers finished calls stage talk resumed given_at link =
-  (is_amid link ≡ true) × (rules.is_room_overdue calls stage given_at ≡ true) × rules.HasTriedRoom callers finished stage talk
-    × (rules.HasRoom callers finished stage talk → resumed ≡ most_resumed)
+  (is_to_read talk.question ≡ false) × (is_amid link ≡ true) × (rules.is_room_overdue calls stage given_at ≡ true) × rules.HasTriedRoom callers finished stage talk
+    × (rules.IsSureOfRoom callers finished stage talk → resumed ≡ most_resumed)
 
 -- @req REQ-HTTP-010
 -- With this step the request is done with. For a HEAD request the handler is let go once it has opened the reply, so nothing that it would do after that happens.
@@ -562,17 +572,17 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Ask Fee
       → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = asks_on asked_at open_one } ∷ later) last free trials calls after
     drops_some : (earlier later : List (Caller Place Done)) (last : Journal) (free : List Spare) (trials : Trials) (calls after : List Exchange)
       (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Link)
-      → NoneTold (earlier ++ later) → rules.HasLeft stage talk.place → IsClearing link calls after
-      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) last free trials calls after
+      → NoneTold (earlier ++ later) → is_to_read talk.question ≡ false → rules.HasLeft stage talk.place → IsClearing link calls after
+      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) last free trials calls after
     parts_some : (earlier later : List (Caller Place Done)) (last : Journal) (free : List Spare) (trials : Trials) (calls after : List Exchange)
       (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Link)
       → NoneTold (earlier ++ later) → is_amid link ≡ false → IsClearing link calls after
-      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) last free trials calls after
+      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) last free trials calls after
     -- @req REQ-HTTP-028
     cuts_some : (earlier later : List (Caller Place Done)) (last : Journal) (free : List Spare) (trials : Trials) (calls after : List Exchange)
       (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Link)
-      → NoneTold (earlier ++ later) → IsHeldTooLong rules (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) finished calls stage talk resumed given_at link → IsClearing link calls after
-      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) last free trials calls after
+      → NoneTold (earlier ++ later) → IsHeldTooLong rules (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) finished calls stage talk resumed given_at link → IsClearing link calls after
+      → Midway stage finished (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) last free trials calls after
     -- @req REQ-RT-006
     drops_asleep : (earlier later : List (Caller Place Done)) (last : Journal) (free : List Spare) (trials : Trials) (calls after : List Exchange)
       (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (asked_at : ℕ) (link : Link)
@@ -606,7 +616,7 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Ask Fee
       → Consults first before start callers finished between free trials calls stage → NoneTold callers → rules.MayAct stage
       → rules.MayBegin callers finished stage place request
       → Ends_so moves waits request [] ending between last
-      → Consults first before start callers (finished ++ [ record { place = rules.done_at stage place; begun = None; request = request; told = []; ending = ending } ]) last free trials calls
+      → Consults first before start callers (finished ++ [ record { place = rules.done_at stage place request []; begun = None; request = request; told = []; ending = ending } ]) last free trials calls
           stage
     begins_asking : (callers : List (Caller Place Done)) (finished : List (Concluded Done)) (between last : Journal) (free : List Spare) (trials : Trials)
       (calls : List Exchange) (stage : Stage) (place : Place) (request : Request) (ask : Ask) (turned : Turned)
@@ -615,7 +625,7 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Ask Fee
       → Asks_so moves waits request [] ask between last → TakesUp false None [] calls ask turned
       → Consults first before start
           (back_among [] (record {
-            talk = record { place = place; request = request; told = []; question = ask }; turned = turned; begun = begun_by ask (rules.done_at stage place) None; resumed = 0;
+            talk = record { place = place; request = request; told = []; question = ask }; turned = turned; begun = begun_by ask (rules.done_at stage place request []) None; resumed = 0;
             asked_first = first_asked {Done = Done} None ask None (length calls)
           }) callers) finished last
           free trials calls stage
@@ -759,43 +769,53 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Ask Fee
       → TakesUp (is_too_late (has_any links) link (is_up_for rules calls stage (deadline_by ask (first_asked begun ask asked_first (length calls))))) link (told_with talk answer) calls ask turned
       → Consults first before start
           (back_among earlier (record {
-            talk = record talk { told = told_with talk answer; question = ask }; turned = turned; begun = begun_by ask (rules.done_at stage talk.place) begun; resumed = resumed;
+            talk = record talk { told = told_with talk answer; question = ask }; turned = turned; begun = begun_by ask (rules.done_at stage talk.place talk.request (told_with talk answer)) begun; resumed = resumed;
             asked_first = first_asked begun ask asked_first (length calls)
           }) later) finished last free trials
           calls stage
     -- @req REQ-HTTP-010, REQ-HTTP-026
     gets_room : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)
       (calls : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Option Link)
-      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at link } ∷ later) finished last free trials calls stage
-      → NoneTold (earlier ++ later) → rules.MayAct stage → resumed < most_resumed
-      → rules.HasRoom (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at link } ∷ later) finished stage talk → KeepsAmid link
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at link } ∷ later) finished last free trials calls stage
+      → NoneTold (earlier ++ later) → is_to_read talk.question ≡ false → rules.MayAct stage → resumed < most_resumed
+      → rules.HasRoom (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at link } ∷ later) finished stage talk → KeepsAmid link
       → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = suc resumed; asked_first = asked_first; turned = is_told link room } ∷ later) finished last free trials calls stage
+    -- @req REQ-HTTP-010, REQ-HTTP-023
+    -- The handler asked for more of the body, and has an answer: a piece, that the body is whole, or why no more of it comes. It is told also that its client has gone, so that it can
+    -- clear up what it began. Outside of a transaction it has given its connection back by then (`parts_with`).
+    -- This needs no bound between two waits, as `gets_room` does: the server reads from a client once after each wait, so a handler gets at most two pieces, what had come and what that read brings, and after the end or a cut it doesn't ask again.
+    gets_piece : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)
+      (calls : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (asked_at : ℕ) (link : Option Link) (answer : Feedback)
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client asked_at link } ∷ later) finished last free trials calls stage
+      → NoneTold (earlier ++ later) → is_to_read talk.question ≡ true → rules.MayAct stage
+      → rules.Brings calls stage talk asked_at link answer → Fits_ask talk.question answer → KeepsAmid link
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = is_told link answer } ∷ later) finished last free trials calls stage
     -- @req REQ-HTTP-010
     -- Nobody is there for the rest of the reply. The handler doesn't go on, and nothing that it has not done yet happens. A transaction that it left open is rolled back.
     is_dropped : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)
       (calls after : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link cleared : Option Link)
-      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at link } ∷ later) finished last free trials calls stage
-      → NoneTold (earlier ++ later) → rules.MayAct stage → rules.HasLeft stage talk.place → ClearsIn link cleared calls after → rules.Confined calls after
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at link } ∷ later) finished last free trials calls stage
+      → NoneTold (earlier ++ later) → is_to_read talk.question ≡ false → rules.MayAct stage → rules.HasLeft stage talk.place → ClearsIn link cleared calls after → rules.Confined calls after
       → Consults first before start (earlier ++ later) finished last (free ++ freed (rested_at begun talk.told (length after)) cleared) trials after stage
     -- @req REQ-HTTP-010, REQ-HTTP-025
-    -- The request gave a part of its reply, and no transaction is open on its connection, or the connection failed. The first is free for other requests now, and the other is
-    -- closed, so that the database rolls back what was left open. Before that the handler doesn't go on (`gets_room`), and the server neither waits nor opens another
+    -- The request gave a part of its reply, or asked for a piece of its body, and no transaction is open on its connection, or the connection failed. The first is free for other requests now, and the other is
+    -- closed, so that the database rolls back what was left open. Before that the handler doesn't go on (`gets_room`, `gets_piece`), and the server neither waits nor opens another
     -- connection (`AllHeld`, `NoneHeldIdly`). It may first give a free connection to a request in line, which delays this by no wait.
     parts_with : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)
       (calls after : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Link) (cleared : Option Link)
-      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) finished last free trials calls stage
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) finished last free trials calls stage
       → NoneTold (earlier ++ later) → rules.MayAct stage → is_amid link ≡ false → ClearsIn (Some link) cleared calls after → rules.Confined calls after
-      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at None } ∷ later) finished last (free ++ freed (rested_at begun talk.told (length after)) cleared) trials after stage
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at None } ∷ later) finished last (free ++ freed None cleared) trials after stage
     -- @req REQ-HTTP-028
     -- The handler waits for room in a transaction, and its client has made none in time, not even for what the server wrote once the time was up. So the server breaks the
     -- reply off: what the handler gave is still sent, the handler doesn't go on and isn't told, and the transaction is rolled back.
     holds_too_long : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)
       (calls after : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (given_at : ℕ) (link : Link) (cleared : Option Link)
-      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) finished last free trials calls stage
-      → NoneTold (earlier ++ later) → rules.MayAct stage → IsHeldTooLong rules (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = has_given given_at (Some link) } ∷ later) finished calls stage talk resumed given_at link
+      → Consults first before start (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) finished last free trials calls stage
+      → NoneTold (earlier ++ later) → rules.MayAct stage → IsHeldTooLong rules (earlier ++ record { talk = talk; begun = begun; resumed = resumed; asked_first = asked_first; turned = at_client given_at (Some link) } ∷ later) finished calls stage talk resumed given_at link
       → ClearsIn (Some link) cleared calls after → rules.Confined calls after
       → Consults first before start (earlier ++ later)
-          (finished ++ [ record { place = rules.done_at stage talk.place; begun = begun; request = talk.request; told = talk.told; ending = cut_short talk.question } ]) last
+          (finished ++ [ record { place = rules.done_at stage talk.place talk.request talk.told; begun = begun; request = talk.request; told = talk.told; ending = cut_short talk.question } ]) last
           (free ++ freed (rested_at begun talk.told (length after)) cleared) trials after stage
     concludes : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (between last : Journal) (free : List Spare) (trials : Trials)
       (calls after : List Exchange) (stage : Stage) (talk : Talk Place Ask Feedback) (begun : Option Done) (resumed : ℕ) (asked_first : Option ℕ) (link cleared : Option Link) (answer : Feedback) (ending : Conclusion)
@@ -804,7 +824,7 @@ mod _ {Place Done Journal Waiting Stage : Type 0} (moves : Moves Journal Ask Fee
       → ClearsIn link cleared calls after → rules.Confined calls after
       → Consults first before start (earlier ++ later)
           (finished ++ [ record {
-            place = rules.done_at stage talk.place; begun = begun; request = talk.request; told = told_with talk answer; ending = ending
+            place = rules.done_at stage talk.place talk.request (told_with talk answer); begun = begun; request = talk.request; told = told_with talk answer; ending = ending
           } ]) last
           (free ++ freed (rested_at begun (told_with talk answer) (length after)) cleared) trials after stage
     lets_go : (earlier later : List (Caller Place Done)) (finished : List (Concluded Done)) (last : Journal) (free : List Spare) (trials : Trials)

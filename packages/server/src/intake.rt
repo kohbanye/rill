@@ -1,0 +1,121 @@
+use rill_http::{BodyCut, ChunkError, Fed, Pieces};
+use std::marker::Model;
+use std::mem::replace;
+
+use crate::link::Feedback;
+
+/// Where the body of a request stands that its handler takes in pieces.
+#[derive(Drop)]
+pub enum Arrival {
+    Arriving(Pieces),
+    Whole,
+    Faulty(ChunkError),
+}
+
+impl Model for Arrival {
+    ghost Value = { specs.Arrival };
+    ghost Arriving = { λ pieces. specs.arriving pieces };
+    ghost Whole = { specs.all_there };
+    ghost Faulty = { λ error. specs.faulty_at error };
+}
+
+/// What has come of that body and its handler has not got. `is_told` says that the handler knows that no more comes.
+/// @req REQ-HTTP-010
+#[derive(Drop)]
+pub struct Intake {
+    pub(crate) arrival: Arrival,
+    pub(crate) ready: Vec<u8>,
+    pub(crate) is_told: bool,
+}
+
+impl Model for Intake {
+    ghost Value = { specs.Intake };
+    ghost Intake = { λ arrival ready is_told. record { arrival = arrival; ready = ready; is_told = is_told } };
+}
+
+fn joined(first: Vec<u8>, next: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ first ++ next }
+{
+    if first.len() == 0 {
+        return next;
+    }
+    let mut both = first;
+    both.extend_from_slice(next.as_slice());
+    both
+}
+
+impl Intake {
+    pub(crate) fn begun(pieces: Pieces) -> Intake
+        ensures { result ≡ specs.begun_intake pieces }
+    {
+        Intake { arrival: Arrival::Arriving(pieces), ready: Vec::new(), is_told: false }
+    }
+
+    /// Takes what has newly come. Returns what comes after the body, if that ends here.
+    /// @req REQ-HTTP-010, REQ-HTTP-005
+    pub(crate) fn feed(self, input: &[u8]) -> (Intake, Vec<u8>)
+        ensures { result ≡ (specs.fed_intake self input.now, specs.buffer_after self input.now) }
+    {
+        let Intake { arrival, ready, is_told } = self;
+        let mut left = Vec::new();
+        let (arrival, ready) = match arrival {
+            Arrival::Arriving(pieces) => match pieces.feed(input) {
+                Fed::More(next, piece) => (Arrival::Arriving(next), joined(ready, piece)),
+                Fed::End(piece, taken) => {
+                    left.extend_from_slice(input.split_at(taken).1);
+                    (Arrival::Whole, joined(ready, piece))
+                }
+                Fed::Invalid(error) => (Arrival::Faulty(error), ready),
+            },
+            done => {
+                left.extend_from_slice(input);
+                (done, ready)
+            }
+        };
+        (Intake { arrival, ready, is_told }, left)
+    }
+
+    pub(crate) fn is_arriving(&self) -> bool
+        ensures { result ≡ specs.is_arriving self.now }
+    {
+        matches!(&self.arrival, Arrival::Arriving(_))
+    }
+
+    /// Nothing can be told of it before more comes.
+    pub(crate) fn is_short(&self) -> bool
+        ensures { result ≡ specs.is_short_of_more self.now }
+    {
+        self.is_arriving() && self.ready.len() == 0
+    }
+
+    /// The handler knows that it has all of the body, so the next request can follow.
+    pub(crate) fn is_read(&self) -> bool
+        ensures { result ≡ specs.is_read_whole self.now }
+    {
+        self.is_told && matches!(&self.arrival, Arrival::Whole)
+    }
+    /// What the handler is told that asks for the next piece. If nothing has come and more may come, the client is late.
+    /// @req REQ-HTTP-010
+    pub(crate) fn tell(&mut self) -> Feedback
+        ensures { result ≡ specs.told_of self.old }
+        ensures told { self.new ≡ specs.once_told self.old }
+    {
+        let why = match &self.arrival {
+            Arrival::Faulty(ChunkError::Malformed) => Some(BodyCut::Malformed),
+            Arrival::Faulty(ChunkError::TooLarge) => Some(BodyCut::TooLarge),
+            Arrival::Arriving(_) => Some(BodyCut::Late),
+            Arrival::Whole => None,
+        };
+        let is_faulty = matches!(&self.arrival, Arrival::Faulty(_));
+        if !is_faulty && self.ready.len() > 0 {
+            let is_last = matches!(&self.arrival, Arrival::Whole);
+            return Feedback::Piece { content: replace(&mut self.ready, Vec::new()), is_last };
+        }
+        self.ready = Vec::new();
+        self.is_told = true;
+        match why {
+            Some(why) => Feedback::Cut(why),
+            None => Feedback::End,
+        }
+    }
+}

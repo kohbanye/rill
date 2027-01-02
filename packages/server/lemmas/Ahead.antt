@@ -1,0 +1,140 @@
+-- @req REQ-HTTP-010, REQ-HTTP-019
+-- What the server knows of a request once it has the head, if the handler takes the body in pieces.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some, cond
+from native.List use drop, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use [], List, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.rill_http.specs.Awaiting use awaits_piece, is_incomplete
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Connection use Bodies, BodyLimits, BodyRead, body_read, body_refused, body_waits, comes_in_pieces, interim, read_body, reads_body
+from Rattle.rill_http.specs.Feeding use Fed, ends, faulty, feed, goes_on, pieces_for, read_as
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Hearing use Accepts
+from Rattle.rill_http.specs.Lemmas.Awaiting use parsed-is
+from Rattle.rill_http.specs.Lemmas.Feeding use after_first, ends-read, faulty-read, feeds-on, goes_on-read, within-reads
+from Rattle.rill_http.specs.Parsing use HeadParse, Limits, complete, incomplete, invalid
+from Rattle.rill_http.specs.Dechunking use ChunkError, bad_chunks, chunks_too_large, malformed_chunks
+from Rattle.rill_http.specs.Requests use accept
+from Rattle.rill_server.specs.Arriving use Arrival, Intake, all_there, arriving, begun_intake, buffer_after, faulty_at, fed_intake, is_arriving, is_read_whole
+from Rattle.rill_server.specs.Conversations use Config, bodies_of
+from Rattle.rill_server.specs.Holding use IsDecoding
+from Rattle.rill_server.specs.Loop use HasInterim
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+mod _ (limits : BodyLimits) (framing : Framing) (rest : Bytes) where
+  abbrev pub first_intake : Intake
+  first_intake = fed_intake (begun_intake (pieces_for limits framing)) rest
+
+  abbrev intake_of : Fed → Intake
+  intake_of found = elim found [
+      goes_on next piece ↦ record (begun_intake (pieces_for limits framing)) { arrival = arriving next; ready = piece }
+    | ends piece _ ↦ record (begun_intake (pieces_for limits framing)) { arrival = all_there; ready = piece }
+    | faulty error ↦ record (begun_intake (pieces_for limits framing)) { arrival = faulty_at error }
+    ]
+
+  abbrev buffer_of : Fed → Bytes
+  buffer_of found = elim found [ goes_on _ _ ↦ [] | ends _ taken ↦ drop taken rest | faulty _ ↦ [] ]
+
+  -- What has come after the head is decoded, and the handler was told nothing of it.
+  pub decoding-begins : IsDecoding limits framing rest [] (buffer_after (begun_intake (pieces_for limits framing)) rest) first_intake
+  decoding-begins = by (feed (pieces_for limits framing) rest) refl
+    where
+      by : (found : Fed) → feed (pieces_for limits framing) rest ≡ found → IsDecoding limits framing rest [] (buffer_of found) (intake_of found)
+      by (goes_on _ _) is = (is, refl)
+      by (ends _ taken) is = (taken, is, refl)
+      by (faulty _) is = (is, refl)
+
+  pub untold-begins : (first_intake.is_told ≡ false) × (is_read_whole first_intake ≡ false)
+  untold-begins = by (feed (pieces_for limits framing) rest)
+    where
+      by : (found : Fed) → ((intake_of found).is_told ≡ false) × (is_read_whole (intake_of found) ≡ false)
+      by (goes_on _ _) = (refl, refl)
+      by (ends _ _) = (refl, refl)
+      by (faulty _) = (refl, refl)
+
+  pub arriving-waits : reads_body limits framing ≡ true → is_arriving first_intake ≡ true → read_body limits framing rest ≡ body_waits
+  arriving-waits reads = by (feed (pieces_for limits framing) rest) refl
+    where
+      by : (found : Fed) → feed (pieces_for limits framing) rest ≡ found → is_arriving (intake_of found) ≡ true → read_body limits framing rest ≡ body_waits
+      by (goes_on next piece) is _ = goes_on-read limits framing (within-reads limits framing reads) rest piece next is
+      by (ends _ _) _ never = absurd (cc never)
+      by (faulty _) _ never = absurd (cc never)
+
+-- More of a body has come, of which the handler was given `given`.
+mod _ (limits : BodyLimits) (framing : Framing) (after given received : Bytes) where
+  dropped-both : (after more : Bytes) (taken : ℕ) → drop (length after + taken) (after ++ more) ≡ drop taken more
+  dropped-both [] more taken = ap (λ count. drop count more) omega
+  dropped-both (byte ∷ rest) more taken =
+      let counted : length (byte ∷ rest) + taken ≡ suc (length rest + taken) = omega in
+      ap (λ count. drop count (byte ∷ rest ++ more)) counted ∙ dropped-both rest more taken
+
+  pub decodes-on : (buffer : Bytes) (it : Intake) → IsDecoding limits framing after given buffer it → is_arriving it ≡ true
+      → IsDecoding limits framing (after ++ received) given (buffer_after it received) (fed_intake it received)
+  decodes-on buffer it = by it.arrival
+    where
+      by : (arrival : Arrival) → IsDecoding limits framing after given buffer (record it { arrival = arrival }) → is_arriving (record it { arrival = arrival }) ≡ true
+          → IsDecoding limits framing (after ++ received) given (buffer_after (record it { arrival = arrival }) received) (fed_intake (record it { arrival = arrival }) received)
+      by (arriving pieces) (so_far, _) _ = piece (feed pieces received) refl
+        where
+          all : feed (pieces_for limits framing) (after ++ received) ≡ after_first (given ++ it.ready) (length after) (feed pieces received)
+          all = feeds-on (pieces_for limits framing) pieces after (given ++ it.ready) received so_far
+
+          piece : (found : Fed) → feed pieces received ≡ found → IsDecoding limits framing (after ++ received) given
+              (elim found [ goes_on _ _ ↦ [] | ends _ taken ↦ drop taken received | faulty _ ↦ [] ])
+              (elim found [
+                goes_on next more ↦ record it { arrival = arriving next; ready = it.ready ++ more }
+              | ends more _ ↦ record it { arrival = all_there; ready = it.ready ++ more }
+              | faulty error ↦ record it { arrival = faulty_at error }
+              ])
+          piece (goes_on next more) is = (all ∙ ap (after_first (given ++ it.ready) (length after)) is ∙ ap (goes_on next) (append_assoc given it.ready more), refl)
+          piece (ends more taken) is =
+              ( length after + taken, all ∙ ap (after_first (given ++ it.ready) (length after)) is ∙ ap (λ content. ends content (length after + taken)) (append_assoc given it.ready more),
+                sym (dropped-both after received taken) )
+          piece (faulty error) is = (all ∙ ap (after_first (given ++ it.ready) (length after)) is, refl)
+      by all_there _ never = absurd (cc never)
+      by (faulty_at _) _ never = absurd (cc never)
+
+-- The body is there or at fault just when nothing more of it may arrive.
+pub arriving-reads : (limits : BodyLimits) (framing : Framing) → reads_body limits framing ≡ true → {after given buffer : Bytes} (it : Intake) → IsDecoding limits framing after given buffer it
+    → (is_arriving it ≡ true → read_body limits framing after ≡ body_waits) × (is_arriving it ≡ false → read_body limits framing after ≡ body_waits → ⊥)
+arriving-reads limits framing reads {after} {given} {buffer} it = by it.arrival
+  where
+    by : (arrival : Arrival) → IsDecoding limits framing after given buffer (record it { arrival = arrival })
+        → (is_arriving (record it { arrival = arrival }) ≡ true → read_body limits framing after ≡ body_waits)
+          × (is_arriving (record it { arrival = arrival }) ≡ false → read_body limits framing after ≡ body_waits → ⊥)
+    by (arriving pieces) (so_far, _) = ((λ _. goes_on-read limits framing (within-reads limits framing reads) after (given ++ it.ready) pieces so_far), (λ never _. cc never))
+    by all_there (used, whole, _) =
+        ((λ never. absurd (cc never)), (λ _ waits. cc (sym (ends-read limits framing (within-reads limits framing reads) after (given ++ it.ready) used whole), waits)))
+    by (faulty_at error) (fault, _) =
+        ((λ never. absurd (cc never)), (λ _ waits. refused error (sym (faulty-read limits framing (within-reads limits framing reads) after error fault) ∙ waits)))
+      where
+        refused : (error : ChunkError) → read_as (bad_chunks error) ≡ body_waits → ⊥
+        refused malformed_chunks never = cc never
+        refused chunks_too_large never = cc never
+
+mod _ (limits : Limits) (bodies : Bodies) {input : Bytes} {head : RequestHead} {size : ℕ} {framing : Framing} (accepts : Accepts limits input head size framing) where
+  pub waits-incomplete : read_body (bodies.limits_of head) framing (drop size input) ≡ body_waits → is_incomplete limits bodies input ≡ true
+  waits-incomplete waits = rw (accepts.0, accepts.1, waits) refl
+
+  pub incomplete-waits : is_incomplete limits bodies input ≡ true → read_body (bodies.limits_of head) framing (drop size input) ≡ body_waits
+  incomplete-waits lacks = by (read_body (bodies.limits_of head) framing (drop size input)) (rw (accepts.0, accepts.1) at lacks)
+    where
+      by : (read : BodyRead) → elim read [ body_read _ _ ↦ false | body_waits ↦ true | body_refused _ ↦ false ] ≡ true → read ≡ body_waits
+      by (body_read _ _) never = absurd (cc never)
+      by body_waits _ = refl
+      by (body_refused _) never = absurd (cc never)
+
+  pub waits-piece : comes_in_pieces bodies head framing ≡ true → is_incomplete limits bodies input ≡ true → awaits_piece limits bodies input ≡ true
+  waits-piece comes waits =
+      ap (λ parse. elim parse [ complete head _ ↦ elim (accept head) [ Ok framing ↦ comes_in_pieces bodies head framing && is_incomplete limits bodies input | Err _ ↦ false ] | incomplete ↦ false | invalid _ ↦ false ]) accepts.0
+        ∙ ap (λ accepting. elim accepting [ Ok framing ↦ comes_in_pieces bodies head framing && is_incomplete limits bodies input | Err _ ↦ false ]) accepts.1 ∙ (λ i. comes i && waits i)
+
+pub interim-so : {config : Config} {input : Bytes} {start : ℕ} {head : RequestHead} {size : ℕ} {framing : Framing} → Accepts config.limits (drop start input) head size framing → {before written : Bytes}
+    → written ≡ before ++ interim ((bodies_of config).limits_of head) head framing → HasInterim config input start before written
+interim-so {config} {input} {start} {head} {framing = framing} accepts {before} is other sized framed parses accepted _ =
+    let same = sym accepts.0 ∙ parsed-is config.limits (drop start input) other sized parses in
+    let head_is : head ≡ other = ap (λ (it : HeadParse). elim it [ complete found _ ↦ found | incomplete ↦ head | invalid _ ↦ head ]) same in
+    let framing_is : framing ≡ framed = cc (sym accepts.1, ap accept head_is, accepted) in
+    is ∙ (λ i. before ++ interim ((bodies_of config).limits_of (head_is i)) (head_is i) (framing_is i))

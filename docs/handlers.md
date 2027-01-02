@@ -326,6 +326,33 @@ A `Timed` around a handler that gives pieces isn't `OrderlyProtected` yet. So be
 - **Between two steps** other requests are answered. A handler can't assume that memory which it shares with them is as it was before, neither after a question nor after a piece.
 - **No database:** if the server has none, a question is told `AskFailure::NoDatabase` at once. Reply then, if the reply isn't open yet, or else finish it without the database or give `Break`. A handler that only asks again is [refused at once](#9-a-time-limit) each time, and keeps the whole server from going on.
 
+### The body of a request in pieces
+
+The server gives a handler the whole body, and answers 413 if that is larger than its limit. A handler for large uploads can take the body piece by piece instead, and then the server holds only a part of it at a time. `examples/upload` counts the bytes of an upload and keeps none of them.
+
+1. **The policy** has `type Question = Ask` and `type Told = Feedback` of `rill_server`, and `ReadsOn`. Its one member says that the handler doesn't ask for a piece after it was told that no more comes. With `specs.Reads_on before ask` in `asks` it is `λ _ _ _ allowed. allowed`.
+2. **The handler** asks for `Ask::Read` until the body is whole: `piece_in(talk.ask(Ask::Read).await)` is `Ok(Some(piece))`, `Ok(None)` at the end, or `Err(why)`. In `gives`, `content_so_far body before` is the content that it has.
+3. **The program** says which requests come in pieces, and how large they may be: `InPieces::none().with(b"POST", b"/uploads", MOST)`. It starts the server with `serve_reading_until_stopped(config, stop_time, &Streaming::new(&router), &reader, …)`.
+
+`NoPiece`, the `Err` above, is a reply too:
+
+| What happened | `BodyCut` | The client gets |
+|---|---|---|
+| The body is malformed, such as a bad chunk | `Malformed` | 400 |
+| There is more than the reader allows | `TooLarge` | 413 |
+| The client was too slow | `Late` | 408 |
+| The client has gone | `Gone` | nothing |
+
+- **The route is named twice,** in the table and in the reader, by the same method and pattern. Nothing checks that they agree, so make the path one constant for both, as `UPLOADS` is in the example. Under `nest` the reader needs the whole path. A HEAD request that goes to a GET route comes whole, unless the reader names HEAD too.
+- **If the reader lacks the route,** the body comes whole with the request, within the server's usual limit, and a larger one is answered with 413. The handler is told at once that the body has ended. So begin with the `Body` argument, as the example does, and the handler is right in both cases.
+- **After the client has left:** until the server has closed the connection, the handler may still get what came before. After that it is told that the body is whole if it has read all of it, and otherwise that the client has gone, also if the rest had come.
+- **What you did before the end** stays done. A handler that stores pieces has to undo it if the body isn't whole, such as by a transaction that it commits only after the last piece.
+- **When the client is too slow:** if the handler has waited for the body for `RILL_BODY_SECONDS` in all, if nothing came for `RILL_MAX_WAIT_SECONDS`, or if one wait took `RILL_ROOM_SECONDS` while the handler keeps a connection to the database. The time in which the handler does something else doesn't count.
+- **A `Timed`** begins anew with each answer about the body, and doesn't cut off the wait for a piece.
+- **A `Limited`** measures only content that comes with the request. So it refuses no body in pieces, and the limit in the reader is the one that holds.
+- **A reply before the end** is sent, and the connection closes after it. Once the handler has opened a reply, it can't read on.
+- **Behind an access control** it is `Guard::new(access, AsyncProtected::reading(operation, |start| f(start)))`, where the policy's `Input` is `Admitted<A::Principal, X>`. A request that isn't admitted gets its 401 or 403 at once, without waiting for the body.
+
 ## 11. Where to go on
 
 | For | See |
@@ -336,7 +363,7 @@ A `Timed` around a handler that gives pieces isn't `OrderlyProtected` yet. So be
 | An argument that checks two values of the query against each other, and a promise that needs an invariant | `tests/windows`, and rill-web in [architecture.md](architecture.md#rill-web) |
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Rows of a database that only one principal may see | `tests/letters` |
-| An `async fn` handler behind an access control | `tests/letters_server` |
+| An `async fn` handler behind an access control | `tests/letters_server`, and with the body in pieces `tests/uploads_server` |
 | A request that a client may send again, with `Idempotency-Key` | `tests/orders_server` |
 | A reply in pieces | `tests/pieces_server` |
 | Settings from the environment | `examples/configured` |

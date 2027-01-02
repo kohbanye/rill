@@ -1,0 +1,181 @@
+//! For tests: handlers that take bodies in pieces. All but those of `/naps` and `/guarded` count the bytes, 1000 at most, and reply 413 as soon as there are more.
+//!
+//! | Request | How its body comes |
+//! |---|---|
+//! | `POST /uploads` | in pieces, with a limit of 1000000 bytes |
+//! | `POST /small` | in pieces, with a limit of 500 bytes, which is less than the handler takes |
+//! | `POST /naps` | in pieces, as that of `/uploads`, to a handler with a limit of 3 seconds: it sleeps for 1.8 seconds, reads a piece, sleeps again, and sleeps once more if that piece begins with `b` |
+//! | `POST /guarded` | in pieces, as that of `/uploads`, behind an access control that admits `Bearer key`: it replies with the size of the first piece |
+//! | `POST /forgotten` | whole, since the reader doesn't name it |
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_http::{BodyCut, Request, RequestHead};
+use rill_server::{serve_reading_until_stopped, Ask, Feedback, Question, Settings, Streaming, Told};
+use rill_web::{Access, Bearer, Body, End, InPieces, Json, Named, NoPiece, ReadsOn, Status, Timed, piece_in};
+use rill_web::asking::{Asking, Guard, Route, Router};
+use rill_web::asynchronous::{Admitted, Async, AsyncProtected, Policy, Replied, Start};
+
+const PORT: u16 = 8080;
+const MOST: u64 = 1000;
+const FEWER: u64 = 500;
+const UPLOADS: &[u8] = b"/uploads";
+const SMALL: &[u8] = b"/small";
+const NAPS: &[u8] = b"/naps";
+const GUARDED: &[u8] = b"/guarded";
+const NAP: u32 = 1800;
+
+#[derive(Drop)]
+struct Counting;
+
+impl Policy for Counting {
+    type Input = Body;
+    type Question = Ask;
+    type Told = Feedback;
+    type Output = Result<Json<u64>, NoPiece>;
+
+    ghost asks = { λ _ before ask. specs.Reads_on before ask };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+impl ReadsOn<Question, Told> for Counting {
+    ghost reads_on = { λ _ _ _ allowed. allowed };
+}
+
+#[partial]
+#[never_panics]
+async fn counts(start: Start<Counting>) -> Replied<Counting> {
+    let (Body(whole), mut talk) = start.begin();
+    let mut bytes = whole.len() as u64;
+    loop {
+        if MOST < bytes {
+            return talk.reply(Err(NoPiece::Cut(BodyCut::TooLarge)));
+        }
+        match piece_in(talk.ask(Ask::Read).await) {
+            Ok(Some(piece)) => bytes += piece.len() as u64,
+            Ok(None) => return talk.reply(Ok(Json(bytes))),
+            Err(why) => return talk.reply(Err(why)),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Napping;
+
+impl Policy for Napping {
+    type Input = ();
+    type Question = Ask;
+    type Told = Feedback;
+    type Output = Vec<u8>;
+
+    ghost asks = { λ _ before ask. specs.Reads_on before ask };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+impl ReadsOn<Question, Told> for Napping {
+    ghost reads_on = { λ _ _ _ allowed. allowed };
+}
+
+#[never_panics]
+async fn naps(start: Start<Napping>) -> Replied<Napping> {
+    let ((), mut talk) = start.begin();
+    if !matches!(talk.ask(Ask::Sleep(NAP, 0)).await, Feedback::Slept) {
+        return talk.reply(b"woken".to_vec());
+    }
+    let piece = piece_in(talk.ask(Ask::Read).await);
+    let _ = talk.ask(Ask::Sleep(NAP, 0)).await;
+    if matches!(&piece, Ok(Some(piece)) if piece.len() > 0 && piece[0] == b'b') {
+        let _ = talk.ask(Ask::Sleep(NAP, 0)).await;
+    }
+    talk.reply(b"rested".to_vec())
+}
+
+fn owned(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now }
+{
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(text);
+    bytes
+}
+
+#[derive(Drop)]
+struct Keys;
+
+impl Access for Keys {
+    type Principal = u64;
+    type Operation = ();
+
+    ghost authenticated = { λ _ head. specs.signed_in head };
+    ghost permits = { λ _ _ _ _ _. true };
+    ghost challenge = { λ _ _. specs.key_wanted };
+    ghost denial = { λ _ _ _. None };
+
+    fn authenticate(&self, head: &RequestHead) -> Option<u64> {
+        let Bearer(token) = Bearer::of(head)?;
+        let is_key = token.as_slice() == b"key";
+        if is_key { Some(1) } else { None }
+    }
+
+    fn permits(&self, who: &u64, operation: &(), captures: &[Vec<u8>], request: &Request) -> bool {
+        true
+    }
+
+    fn challenge(&self, head: &RequestHead) -> Vec<u8> {
+        owned(b"Bearer realm=\"uploads\"")
+    }
+
+    fn denial(&self, who: &u64, request: &Request) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[derive(Drop)]
+struct Measuring;
+
+impl Policy for Measuring {
+    type Input = Admitted<u64, ()>;
+    type Question = Ask;
+    type Told = Feedback;
+    type Output = Result<Json<u64>, NoPiece>;
+
+    ghost asks = { λ _ before ask. specs.Reads_on before ask };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+impl ReadsOn<Question, Told> for Measuring {
+    ghost reads_on = { λ _ _ _ allowed. allowed };
+}
+
+#[partial]
+#[never_panics]
+async fn measures(start: Start<Measuring>) -> Replied<Measuring> {
+    let (_, mut talk) = start.begin();
+    match piece_in(talk.ask(Ask::Read).await) {
+        Ok(Some(piece)) => talk.reply(Ok(Json(piece.len() as u64))),
+        Ok(None) => talk.reply(Ok(Json(0))),
+        Err(why) => talk.reply(Err(why)),
+    }
+}
+
+#[partial]
+#[never_panics]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    let reader = InPieces::none().with(b"POST", UPLOADS, 1000000).with(b"POST", SMALL, FEWER).with(b"POST", NAPS, 1000000).with(b"POST", GUARDED, 1000000);
+    let routes = Route::post(UPLOADS, Asking(Async::new(|start| counts(start))), End);
+    let routes = Route::post(SMALL, Asking(Async::new(|start| counts(start))), routes);
+    let routes = Route::post(NAPS, Timed::new(Asking(Async::new(|start| naps(start))), 3, Status::service_unavailable()), routes);
+    let routes = Route::post(GUARDED, Guard::new(Keys, Named(AsyncProtected::reading((), |start| measures(start)))), routes);
+    let routes = Route::post(b"/forgotten", Asking(Async::new(|start| counts(start))), routes);
+    let router = Router::new(routes);
+    let mut no_links = Vec::new();
+    let status = serve_reading_until_stopped(&config, stop_time, &Streaming::new(&router), &reader, &mut (), &mut no_links, port);
+    no_links.destroy_empty();
+    status
+}

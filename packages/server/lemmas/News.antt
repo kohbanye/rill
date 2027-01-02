@@ -1,0 +1,507 @@
+-- @req REQ-HTTP-010, REQ-HTTP-023, REQ-HTTP-028
+-- A handler that asks for the body can be told something just when the account has something to tell it, and it is told that.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Err, None, Ok, Option, Some, cond
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
+from native.List use drop, get_or, length, length-append
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use [], List, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.rill_http.specs.Awaiting use awaits, awaits_piece
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Connection use BodyLimits, Request, comes_ahead, comes_in_pieces
+from Rattle.rill_http.specs.Feeding use Fed, faulty, feed, pieces_for, ends as ends_with, goes_on as needs_more
+from Rattle.rill_http.specs.Lemmas.Awaiting use parsed-is
+from Rattle.rill_http.specs.Dechunking use ChunkError, chunks_too_large, malformed_chunks
+from Rattle.rill_http.specs.Parsing use Parses, complete
+from Rattle.rill_http.specs.Requests use accept
+from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
+from Rattle.rill_http.specs.Machine use parse_head
+from Rattle.rill_http.specs.Response use joined
+from Rattle.rill_server.specs.Accounts use Brings, Brings_of, HasLeft, Done, Finished_ones, IsCutLate, Place, Served, Waiting_ones, is_room_overdue, reads_among, served_of, waiting_at, why_cut
+from Rattle.rill_server.specs.Arriving use Arrival, Intake, all_there, arriving, cut_at_fault, faulty_at, is_arriving, told_of
+from Rattle.rill_server.specs.Consulting use Caller, KeepsAmid, Turned, at_client
+from Rattle.rill_server.specs.Conversations use Config, bodies_of, is_empty
+from Rattle.rill_server.specs.Desk use IsSeated, has_news, news_for
+from Rattle.rill_server.specs.Holding use
+  answers, answers_first, both_parting, both_taken, ends, gives_up, sends_ahead, sends_before, sends_part, waiting_for, AllInTime, Connection, IsDecoding, IsTakenIn, Paired, Relates, Says, Table, has_news_of, heard_by,
+  is_late_with_body, is_waiting, lacks_piece, lacks_rest, news_of, nowhere
+from Rattle.rill_server.specs.Lemmas.Distinct use AreDistinct, accepted, distinct-one, is_missing, missing-none
+from Rattle.rill_server.specs.Link use is_amid
+from Rattle.rill_server.specs.Loop use Peer, Server, is_late, peer_at, reads_piece, serving, was_over
+from Rattle.rill_server.specs.Streaming use Ask, Feedback, Fits_ask, gone, is_given_whole, has_all, has_read, is_cut, is_to_read, late, read_in, to_read
+from Rattle.rill_server.types use link-Link as Link
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.std.specs.System.Io use Exchange
+
+both-of : {one other : Bool} → one && other ≡ true → (one ≡ true) × (other ≡ true)
+both-of {one = true} {other = true} _ = (refl, refl)
+both-of {one = true} {other = false} never = absurd (cc never)
+both-of {one = false} never = absurd (cc never)
+
+either-of : {one other : Bool} → one || other ≡ true → (one ≡ true) ⊎ (other ≡ true)
+either-of {one = true} _ = inl refl
+either-of {one = false} is = inr is
+
+or-right : (one : Bool) {other : Bool} → other ≡ true → one || other ≡ true
+or-right true _ = refl
+or-right false is = is
+
+or-left : {one : Bool} (other : Bool) → one ≡ true → one || other ≡ true
+or-left other is = ap (◌|| other) is
+
+neither : (one other : Bool) → not (one || other) ≡ true → (one ≡ false) × (other ≡ false)
+neither false false _ = (refl, refl)
+neither false true never = absurd (cc never)
+neither true _ never = absurd (cc never)
+
+-- ---- One connection whose request has its body taken in pieces
+
+mod _ {config : Config} {callers : Waiting_ones} {served : List Served} {peer : Peer} {connection : Connection} (related : Relates config callers served peer connection)
+    (caller : Caller Place Done) {start : ℕ} (it : Intake) (taken_in : connection.intake ≡ Some it) (taken : IsTakenIn config peer.input start caller connection it)
+    (plain : heard_by caller ≡ caller.talk.told) (poller : ℕ) (calls : List Exchange) (asked_at : ℕ) (link : Option Link) (overdue : Bool)
+    (overdue_is : (linked : Link) → link ≡ Some linked → is_room_overdue config poller calls asked_at ≡ overdue) where
+  abbrev limits : BodyLimits
+  limits = (bodies_of config).limits_of caller.talk.request.head
+
+  abbrev after : Bytes
+  after = drop taken.0 (drop start peer.input)
+
+  abbrev given : Bytes
+  given = joined (read_in caller.talk.told)
+
+  abbrev IsLate : Type 0
+  IsLate = IsCutLate config poller calls peer asked_at link
+
+  abbrev Brung : Fed → Feedback → Type 0
+  Brung found answer = elim found as (λ _. Type 0) [
+      needs_more _ content ↦
+        ((piece : Bytes) × (content ≡ given ++ piece) × (answer ≡ has_read piece false))
+          ⊎ ((content ≡ given) × (((peer.is_spent ≡ true) × (answer ≡ is_cut gone)) ⊎ (IsLate × (answer ≡ is_cut late))))
+    | ends_with content _ ↦ ((piece : Bytes) × (content ≡ given ++ piece) × (answer ≡ has_read piece true)) ⊎ ((content ≡ given) × (answer ≡ has_all))
+    | faulty error ↦ answer ≡ is_cut (why_cut error)
+    ]
+
+  abbrev News : Intake → Bool
+  News it = not (is_arriving it) || not (is_empty it.ready) || (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+      || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited)
+
+  news-is : has_news_of connection config.body_time overdue ≡ News it
+  news-is = ap (λ intake. elim intake [ None ↦ true | Some it ↦ News it ]) taken_in
+
+  decoding : IsDecoding limits taken.1 after given connection.buffer it
+  decoding = subst (λ told. IsDecoding limits taken.1 after (joined (read_in told)) connection.buffer it) plain taken.6
+
+  late-is : is_late peer ≡ connection.is_still || connection.is_over || connection.is_slow
+  late-is = λ i. (related.5 i) || (related.6 i) || (related.18 i)
+
+  rest-is : lacks_rest connection ≡ is_arriving it
+  rest-is = ap (λ intake. elim intake [ None ↦ false | Some it ↦ is_arriving it ]) taken_in
+
+  cut-news : IsLate → is_arriving it ≡ true
+      → (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+        || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true
+  cut-news (_, inl (read_now, is_late)) _ =
+      let tried : connection.has_tried ≡ true = sym related.7 ∙ or-left peer.has_written read_now in
+      or-left _ ((λ i. tried i && ((sym late-is ∙ is_late) i || overdue)))
+  cut-news (_, inr (inl was)) arrives =
+      let (counted, going) = both-of was in
+      let (reads, long) = both-of counted in
+      let (quiet, awaited) = both-of reads in
+      let (talks, listens) = neither peer.is_parting peer.writes quiet in
+      let lacks : lacks_piece connection ≡ true = λ i. not (related.16 i || (sym related.2 ∙ listens) i) && (rest-is ∙ arrives) i in
+      let enough : leb (config.body_time * 10 ^ 9) connection.waited ≡ true =
+            elim (related.23 awaited) [
+            | inl same ↦ subst (λ waited. leb (config.body_time * 10 ^ 9) waited ≡ true) same long
+            | inr (past, _) ↦ (leb-eq-true_iff (config.body_time * 10 ^ 9) connection.waited).1 past
+            ] in
+      let still : not connection.is_over ≡ true = ap not (sym related.6) ∙ going in
+      or-right (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue)) (λ i. lacks i && still i && enough i)
+  cut-news (_, inr (inr (_, was_tried, linked, some, _, up))) _ =
+      let tried : connection.has_tried ≡ true = sym related.7 ∙ was_tried in
+      or-left _ ((λ i. tried i && ((connection.is_still || connection.is_over || connection.is_slow) || (sym (overdue_is linked some) ∙ up) i))
+        ∙ or-right (connection.is_still || connection.is_over || connection.is_slow) refl)
+
+  late-cut : connection.is_still || connection.is_over || connection.is_slow ≡ true → (connection.is_still || connection.is_over || connection.is_slow) && not (is_late_with_body connection) ≡ false
+      → connection.has_tried ≡ true → peer.has_read ≡ true
+  late-cut is_late excused tried = by (is_late_with_body connection) refl
+    where
+      wrote-none : (tried written rest : Bool) → tried && not written && rest ≡ true → written ≡ false
+      wrote-none true false _ _ = refl
+      wrote-none true true _ never = absurd (cc never)
+      wrote-none false _ _ never = absurd (cc never)
+
+      read-it : (read written : Bool) → read || written ≡ true → written ≡ false → read ≡ true
+      read-it true _ _ _ = refl
+      read-it false _ is not_so = absurd (cc (sym is, not_so))
+
+      by : (with_body : Bool) → is_late_with_body connection ≡ with_body → peer.has_read ≡ true
+      by false is = absurd (cc (sym excused ∙ (λ i. is_late i && not (is i))))
+      by true is =
+          read-it peer.has_read peer.has_written (related.7 ∙ tried) (related.10 ∙ wrote-none connection.has_tried connection.has_written (lacks_piece connection) is)
+
+  news-cut : KeepsAmid link → (link ≡ None → overdue ≡ false) → (connection.is_still || connection.is_over || connection.is_slow) && not (is_late_with_body connection) ≡ false → is_arriving it ≡ true
+      → (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+        || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true
+      → IsLate
+  news-cut keeps linkless excused arrives news =
+      ( related.1, elim (either-of {one = connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue)} news) [
+      | inl timed ↦ timed-out (both-of {one = connection.has_tried} timed)
+      | inr waited ↦ inr (inl (waited-out waited))
+      ] )
+    where
+      up-in : (link_now : Option Link) → link ≡ link_now → overdue ≡ true → connection.is_still || connection.is_over || connection.is_slow ≡ false → connection.has_tried ≡ true
+          → ((peer.has_read ≡ true) × (is_late peer ≡ true)) ⊎ (was_over config peer ≡ true)
+            ⊎ ((is_late peer ≡ false) × (peer.has_read || peer.has_written ≡ true) × (one : Link) × (link ≡ Some one) × (is_amid one ≡ true) × (is_room_overdue config poller calls asked_at ≡ true))
+      up-in None none up _ _ = absurd (cc (sym (linkless none), up))
+      up-in (Some linked) some up early tried =
+          inr (inr (late-is ∙ early, related.7 ∙ tried, linked, some, subst KeepsAmid some keeps, overdue_is linked some ∙ up))
+
+      timed-out : (connection.has_tried ≡ true) × (connection.is_still || connection.is_over || connection.is_slow || overdue ≡ true)
+          → ((peer.has_read ≡ true) × (is_late peer ≡ true)) ⊎ (was_over config peer ≡ true)
+            ⊎ ((is_late peer ≡ false) × (peer.has_read || peer.has_written ≡ true) × (one : Link) × (link ≡ Some one) × (is_amid one ≡ true) × (is_room_overdue config poller calls asked_at ≡ true))
+      timed-out (tried, up) = by (connection.is_still || connection.is_over || connection.is_slow) refl up
+        where
+          by : (is_late_now : Bool) → connection.is_still || connection.is_over || connection.is_slow ≡ is_late_now → is_late_now || overdue ≡ true
+              → ((peer.has_read ≡ true) × (is_late peer ≡ true)) ⊎ (was_over config peer ≡ true)
+                ⊎ ((is_late peer ≡ false) × (peer.has_read || peer.has_written ≡ true) × (one : Link) × (link ≡ Some one) × (is_amid one ≡ true) × (is_room_overdue config poller calls asked_at ≡ true))
+          by true is _ = inl (late-cut is excused tried, late-is ∙ is)
+          by false is up = up-in link refl up is tried
+
+      waited-out : lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited ≡ true → was_over config peer ≡ true
+      waited-out waited =
+          let (counted, long) = both-of {one = lacks_piece connection && not connection.is_over} waited in
+          let (lacks, going) = both-of {one = lacks_piece connection} counted in
+          let (quiet, _) = both-of {one = not (connection.is_parting || connection.writes)} lacks in
+          let (_, listens) = neither connection.is_parting connection.writes quiet in
+          let awaited = related.22 it taken_in arrives in
+          let reads : reads_piece config peer ≡ true = λ i. not (related.15 i || (related.2 ∙ listens) i) && awaited i in
+          let past : config.body_time * 10 ^ 9 ≤ connection.waited = (leb-eq-true_iff (config.body_time * 10 ^ 9) connection.waited).0 long in
+          let enough : leb (config.body_time * 10 ^ 9) peer.waited ≡ true =
+                elim (related.23 awaited) [
+                | inl same ↦ subst (λ waited. leb (config.body_time * 10 ^ 9) waited ≡ true) (sym same) long
+                | inr (_, more) ↦ (leb-eq-true_iff (config.body_time * 10 ^ 9) peer.waited).1 (omega (past, more))
+                ] in
+          λ i. reads i && enough i && (ap not related.6 ∙ going) i
+
+  brings-news-of : (answer : Feedback) → Brings_of limits taken.1 (peer.is_spent ≡ true) IsLate after given answer → Fits_ask to_read answer → has_news_of connection config.body_time overdue ≡ true
+  brings-news-of answer brings fits = news-is ∙ by it.arrival decoding cut-news
+    where
+      nothing-in : (piece : Bytes) → given ++ [] ≡ given ++ piece → piece ≡ []
+      nothing-in [] _ = refl
+      nothing-in (byte ∷ rest) same = absurd (omega (ap length same, length-append given [], length-append given (byte ∷ rest)))
+
+      by : (arrival : Arrival) → IsDecoding limits taken.1 after given connection.buffer (record it { arrival = arrival })
+          → (IsLate → is_arriving (record it { arrival = arrival }) ≡ true
+              → (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+                || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true)
+          → News (record it { arrival = arrival }) ≡ true
+      by all_there _ _ = refl
+      by (faulty_at _) _ _ = refl
+      by (arriving _) (so_far, _) cut = ready it.ready so_far
+        where
+          ready : (ready : Bytes) {pieces : _} → feed (pieces_for limits taken.1) after ≡ needs_more pieces (given ++ ready)
+              → not (is_empty ready) || (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+                || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true
+          ready (_ ∷ _) _ = refl
+          ready [] found =
+              elim (subst (λ found. Brung found answer) found brings) [
+              | inl (piece, same, is) ↦ absurd (subst (Fits_ask to_read) is fits (nothing-in piece same))
+              | inr (_, inl (gone_now, _)) ↦ absurd (cc (sym related.1, gone_now))
+              | inr (_, inr (is_late, _)) ↦ cut is_late refl
+              ]
+
+  abbrev Given : Feedback → Type 0
+  Given answer = Brings_of limits taken.1 (peer.is_spent ≡ true) IsLate after given answer × Fits_ask to_read answer
+
+  news-brings-of : KeepsAmid link → (link ≡ None → overdue ≡ false) → (connection.is_still || connection.is_over || connection.is_slow) && not (is_late_with_body connection) ≡ false
+      → has_news_of connection config.body_time overdue ≡ true → Brings_of limits taken.1 (peer.is_spent ≡ true) IsLate after given (told_of it) × Fits_ask to_read (told_of it)
+  news-brings-of keeps linkless excused news = by it.arrival decoding (news-cut keeps linkless excused) (sym news-is ∙ news)
+    where
+      by : (arrival : Arrival) → IsDecoding limits taken.1 after given connection.buffer (record it { arrival = arrival })
+          → (is_arriving (record it { arrival = arrival }) ≡ true
+              → (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+                || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true → IsLate)
+          → News (record it { arrival = arrival }) ≡ true → Given (told_of (record it { arrival = arrival }))
+      by all_there (used, whole, _) _ _ = ready it.ready whole
+        where
+          ready : (ready : Bytes) → feed (pieces_for limits taken.1) after ≡ ends_with (given ++ ready) used → Given (elim ready [ [] ↦ has_all | byte ∷ rest ↦ has_read (byte ∷ rest) true ])
+          ready [] found = (subst (λ found. Brung found has_all) (sym found) (inr (append-nil given, refl)), tt)
+          ready (byte ∷ rest) found = (subst (λ found. Brung found (has_read (byte ∷ rest) true)) (sym found) (inl (byte ∷ rest, refl, refl)), λ never. cc never)
+      by (faulty_at error) (found, _) _ _ = (subst (λ found. Brung found (is_cut (cut_at_fault error))) (sym found) (same-fault error), tt)
+        where
+          same-fault : (error : ChunkError) → ◌≡◌ {A = Feedback} (is_cut (cut_at_fault error)) (is_cut (why_cut error))
+          same-fault malformed_chunks = refl
+          same-fault chunks_too_large = refl
+      by (arriving _) (so_far, _) cut news = ready it.ready so_far news
+        where
+          ready : (ready : Bytes) {pieces : _} → feed (pieces_for limits taken.1) after ≡ needs_more pieces (given ++ ready)
+              → not (is_empty ready) || (connection.has_tried && (connection.is_still || connection.is_over || connection.is_slow || overdue))
+                || (lacks_piece connection && not connection.is_over && leb (config.body_time * 10 ^ 9) connection.waited) ≡ true
+              → Given (elim ready [ [] ↦ is_cut late | byte ∷ rest ↦ has_read (byte ∷ rest) false ])
+          ready [] found news = (subst (λ found. Brung found (is_cut late)) (sym found) (inr (append-nil given, inr (cut refl news, refl))), tt)
+          ready (byte ∷ rest) found _ = (subst (λ found. Brung found (has_read (byte ∷ rest) false)) (sym found) (inl (byte ∷ rest, refl, refl)), λ never. cc never)
+
+-- ---- Which connection that is
+
+tails : {first second : Caller Place Done} {one other : Waiting_ones} → first ∷ one ≡ second ∷ other → one ≡ other
+tails is = cc is
+
+mod _ (at : ℕ) where
+  passed-over : (found : Bool) {missing : Bool} → cond found false missing ≡ true → missing ≡ true
+  passed-over true never = absurd (cc never)
+  passed-over false is = is
+
+  not-among : (who : Caller Place Done) (before after : Waiting_ones) → who.talk.place.accepted_at ≡ at → is_missing at (accepted (before ++ who ∷ after)) ≡ true → ⊥
+  not-among who [] after here missing = cc (sym (ap (λ found. cond found false (is_missing at (accepted after))) ((eqb-eq-true_iff who.talk.place.accepted_at at).1 here)) ∙ missing)
+  not-among who (first ∷ rest) after here missing = not-among who rest after here (passed-over (eqb first.talk.place.accepted_at at) missing)
+
+  not-here : (later : Waiting_ones) (who : Caller Place Done) (before after : Waiting_ones) → later ≡ before ++ who ∷ after → who.talk.place.accepted_at ≡ at
+      → is_missing at (accepted later) ≡ true → ⊥
+  not-here later who before after is here missing = not-among who before after here (subst (λ all. is_missing at (accepted all) ≡ true) is missing)
+
+  pub same-caller : (earlier later before after : Waiting_ones) (one other : Caller Place Done) → earlier ++ one ∷ later ≡ before ++ other ∷ after → AreDistinct (accepted (earlier ++ one ∷ later))
+      → one.talk.place.accepted_at ≡ at → other.talk.place.accepted_at ≡ at → one ≡ other
+  same-caller [] _ [] _ _ _ is _ _ _ = cc is
+  same-caller [] later (_ ∷ before) after one other is (missing, _) here there =
+      absurd (not-here later other before after (tails is) there (subst (λ at. is_missing at (accepted later) ≡ true) here missing))
+  same-caller (first ∷ earlier) later [] after one other is (missing, _) here there =
+      let same : first ≡ other = cc is in
+      absurd (not-here (earlier ++ one ∷ later) one earlier later refl here
+        (subst (λ at. is_missing at (accepted (earlier ++ one ∷ later)) ≡ true) (ap (λ (it : Caller Place Done). it.talk.place.accepted_at) same ∙ there) missing))
+  same-caller (_ ∷ earlier) later (_ ∷ before) after one other is (_, distinct) here there = same-caller earlier later before after one other (tails is) distinct here there
+
+mod _ (caller : Caller Place Done) where
+  abbrev accepted_here : ℕ
+  accepted_here = caller.talk.place.accepted_at
+
+  self : eqb accepted_here accepted_here ≡ true
+  self = (eqb-eq-true_iff accepted_here accepted_here).1 refl
+
+  pub reads-here : (earlier later : Waiting_ones) → is_missing accepted_here (accepted (earlier ++ later)) ≡ true
+      → reads_among (earlier ++ caller ∷ later) accepted_here ≡ elim caller.turned [ at_client _ _ ↦ is_to_read caller.talk.question | _ ↦ false ]
+  reads-here [] later _ = ap (λ found. cond found (elim caller.turned [ at_client _ _ ↦ is_to_read caller.talk.question | _ ↦ false ]) (reads_among later accepted_here)) self
+  reads-here (first ∷ earlier) later missing = by (reads-here earlier later) (eqb first.talk.place.accepted_at accepted_here) missing
+    where
+      by : (is_missing accepted_here (accepted (earlier ++ later)) ≡ true → reads_among (earlier ++ caller ∷ later) accepted_here ≡ elim caller.turned [ at_client _ _ ↦ is_to_read caller.talk.question | _ ↦ false ])
+          → (found : Bool) → cond found false (is_missing accepted_here (accepted (earlier ++ later))) ≡ true
+          → cond found (elim first.turned [ at_client _ _ ↦ is_to_read first.talk.question | _ ↦ false ]) (reads_among (earlier ++ caller ∷ later) accepted_here)
+            ≡ elim caller.turned [ at_client _ _ ↦ is_to_read caller.talk.question | _ ↦ false ]
+      by _ true never = absurd (cc never)
+      by others false more = others more
+
+  pub waits-at : (earlier later : Waiting_ones) → is_missing accepted_here (accepted (earlier ++ later)) ≡ true → waiting_at (earlier ++ caller ∷ later) accepted_here ≡ Some caller.talk.place.start
+  waits-at [] later _ = ap (λ found. cond found (Some caller.talk.place.start) (waiting_at later accepted_here)) self
+  waits-at (first ∷ earlier) later missing = by (waits-at earlier later) (eqb first.talk.place.accepted_at accepted_here) missing
+    where
+      by : (is_missing accepted_here (accepted (earlier ++ later)) ≡ true → waiting_at (earlier ++ caller ∷ later) accepted_here ≡ Some caller.talk.place.start)
+          → (found : Bool) → cond found false (is_missing accepted_here (accepted (earlier ++ later))) ≡ true
+          → cond found (Some first.talk.place.start) (waiting_at (earlier ++ caller ∷ later) accepted_here) ≡ Some caller.talk.place.start
+      by _ true never = absurd (cc never)
+      by others false more = others more
+
+  pub waits-for : (earlier later : Waiting_ones) → is_missing accepted_here (accepted (earlier ++ later)) ≡ true → caller.begun ≡ None
+      → waiting_for (earlier ++ caller ∷ later) accepted_here ≡ Some (caller.talk.place.start, caller.talk.request)
+  waits-for [] later _ unbegun =
+      λ i. cond (self i) (elim (unbegun i) as (λ _. Option (ℕ × Request)) [ None ↦ Some (caller.talk.place.start, caller.talk.request) | Some _ ↦ None ]) (waiting_for later accepted_here)
+  waits-for (first ∷ earlier) later missing unbegun = by (λ more. waits-for earlier later more unbegun) (eqb first.talk.place.accepted_at accepted_here) missing
+    where
+      by : (is_missing accepted_here (accepted (earlier ++ later)) ≡ true → waiting_for (earlier ++ caller ∷ later) accepted_here ≡ Some (caller.talk.place.start, caller.talk.request))
+          → (found : Bool) → cond found false (is_missing accepted_here (accepted (earlier ++ later))) ≡ true
+          → cond found (elim first.begun as (λ _. Option (ℕ × Request)) [ None ↦ Some (first.talk.place.start, first.talk.request) | Some _ ↦ None ]) (waiting_for (earlier ++ caller ∷ later) accepted_here)
+            ≡ Some (caller.talk.place.start, caller.talk.request)
+      by _ true never = absurd (cc never)
+      by others false more = others more
+
+-- How the program holds the request of a handler that has not begun its reply: whole, or in pieces.
+abbrev pub Held_whole : Config → Caller Place Done → Connection → Type 0
+Held_whole config caller connection =
+  (connection.intake ≡ None) × ((framing : Framing) → accept caller.talk.request.head ≡ Ok framing → comes_in_pieces (bodies_of config) caller.talk.request.head framing ≡ false)
+
+abbrev pub Held_in_pieces : Config → Peer → Caller Place Done → Connection → Type 0
+Held_in_pieces config peer caller connection = (it : Intake) × (connection.intake ≡ Some it) × IsTakenIn config peer.input caller.talk.place.start caller connection it
+
+pub held-so : {config : Config} {served : List Served} {peer : Peer} {connection : Connection} (earlier later : Waiting_ones) (caller : Caller Place Done)
+    → Relates config (earlier ++ caller ∷ later) served peer connection → AreDistinct (accepted (earlier ++ caller ∷ later)) → caller.talk.place.accepted_at ≡ peer.accepted_at
+    → caller.begun ≡ None → connection.reads ≡ true → Held_whole config caller connection ⊎ Held_in_pieces config peer caller connection
+held-so {config} {served} {peer} {connection} earlier later caller related distinct same unbegun reads = by related.8
+  where
+    missing : is_missing caller.talk.place.accepted_at (accepted (earlier ++ later)) ≡ true
+    missing = distinct-one earlier later caller distinct
+
+    waits : waiting_at (earlier ++ caller ∷ later) peer.accepted_at ≡ Some caller.talk.place.start
+    waits = subst (λ at. waiting_at (earlier ++ caller ∷ later) at ≡ Some caller.talk.place.start) same (waits-at caller earlier later missing)
+
+    there : waiting_for (earlier ++ caller ∷ later) peer.accepted_at ≡ Some (caller.talk.place.start, caller.talk.request)
+    there = subst (λ at. waiting_for (earlier ++ caller ∷ later) at ≡ Some (caller.talk.place.start, caller.talk.request)) same (waits-for caller earlier later missing unbegun)
+
+    idle : connection.waits ≡ None → ⊥
+    idle none = absurd (cc (sym (related.13 none) ∙ waits))
+
+    by : Says config (earlier ++ caller ∷ later) served peer connection → Held_whole config caller connection ⊎ Held_in_pieces config peer caller connection
+    by (answers none _ _ _ _ _ _ _) = absurd (idle none)
+    by (answers_first none _ _ _ _ _ _ _) = absurd (idle none)
+    by (ends none _ _ _) = absurd (idle none)
+    by (gives_up none _ _) = absurd (idle none)
+    by (sends_before size start request _ whole _ _ _ _ found _ held _ _ _ _) =
+        let both : (start, request) ≡ (caller.talk.place.start, caller.talk.request) = cc (sym found ∙ there) in
+        let request_is : request ≡ caller.talk.request = ap (λ (it : ℕ × Request). it.1) both in
+        let (_, framing, _, accepts, unpieced, _, _, _) = held in
+        inl (whole, λ other other_accepts.
+          let framed : framing ≡ other = cc (accepts.1, ap (λ (request : Request). accept request.head) request_is ∙ other_accepts) in
+          subst (λ (it : Request × Framing). comes_in_pieces (bodies_of config) it.0.head it.1 ≡ false) (λ i. (request_is i, framed i)) unpieced)
+    by (sends_ahead start other before after _ it taken_in _ _ _ among place _ _ taken _ _ _) =
+        let one : caller ≡ other = same-caller peer.accepted_at earlier later before after caller other among distinct same (ap (λ (place : Place). place.accepted_at) place) in
+        let start_is : start ≡ caller.talk.place.start = sym (ap (λ (place : Place). place.start) place) ∙ ap (λ (it : Caller Place Done). it.talk.place.start) (sym one) in
+        inr (it, taken_in, subst (λ (now : ℕ × Caller Place Done). IsTakenIn config peer.input now.0 now.1 connection it) (λ i. (start_is i, sym one i)) taken)
+    by (sends_part _ _ unread _ _ _ _ _ _ _ _ _ _ _) = absurd (cc (sym reads, unread))
+
+mod _ {config : Config} {finished : Finished_ones} {server : Server} {places : List (Option Connection)} {made : ℕ} {calls : List Exchange} (earlier later : Waiting_ones) (caller : Caller Place Done)
+    (table : Table config (earlier ++ caller ∷ later) (served_of finished) server places nowhere made) (distinct : AreDistinct (accepted (earlier ++ caller ∷ later)))
+    {asked_at : ℕ} {link : Option Link} (turned : caller.turned ≡ at_client asked_at link)
+    (asks : caller.talk.question ≡ to_read) (unbegun : caller.begun ≡ None) where
+  -- As `Brings`, where the body comes in pieces.
+  abbrev Said_in_pieces : (asked_at : ℕ) → Option Link → Feedback → Framing → Type 0
+  Said_in_pieces asked_at link answer framing =
+    (HasLeft (serving server) caller.talk.place × (answer ≡ cond (is_given_whole caller.talk.told) has_all (is_cut gone)))
+      ⊎ ((file : ℕ) × (peer : Peer) × (peer_at server file ≡ Some peer) × (peer.accepted_at ≡ caller.talk.place.accepted_at) × (peer.is_parting ≡ false)
+        × (size : ℕ) × Parses config.limits (drop caller.talk.place.start peer.input) (complete caller.talk.request.head size)
+        × Brings_of ((bodies_of config).limits_of caller.talk.request.head) framing (peer.is_spent ≡ true) (IsCutLate config server.poller calls peer asked_at link)
+            (drop size (drop caller.talk.place.start peer.input)) (joined (read_in caller.talk.told)) answer)
+
+  missing : is_missing caller.talk.place.accepted_at (accepted (earlier ++ later)) ≡ true
+  missing = distinct-one earlier later caller distinct
+
+  plain : heard_by caller ≡ caller.talk.told
+  plain = ap (λ turned. heard_by (record caller { turned = turned })) turned
+
+  reads-it : {peer : Peer} {connection : Connection} → Relates config (earlier ++ caller ∷ later) (served_of finished) peer connection → peer.accepted_at ≡ caller.talk.place.accepted_at → connection.reads ≡ true
+  reads-it related same =
+      related.21 ∙ ap (reads_among (earlier ++ caller ∷ later)) same ∙ reads-here caller earlier later missing
+        ∙ ap (λ turned. elim turned [ at_client _ _ ↦ is_to_read caller.talk.question | _ ↦ false ]) turned ∙ ap is_to_read asks
+
+  waits-it : {peer : Peer} {connection : Connection} → Relates config (earlier ++ caller ∷ later) (served_of finished) peer connection → peer.accepted_at ≡ caller.talk.place.accepted_at → is_waiting connection ≡ true
+  waits-it {connection = connection} related same = by connection.waits refl
+    where
+      by : (waits : Option ℕ) → connection.waits ≡ waits → is_waiting connection ≡ true
+      by None none = absurd (cc (sym (subst (λ at. waiting_at (earlier ++ caller ∷ later) at ≡ None) same (related.13 none)) ∙ waits-at caller earlier later missing))
+      by (Some _) is = rw is refl
+
+  mod _ (file : ℕ) (there : IsSeated server (Some file) caller.talk.place.accepted_at) where
+    -- What stands at its place.
+    abbrev There : Type 0
+    There = (peer : Peer) × (connection : Connection) × (peer_at server file ≡ Some peer) × (peer.is_parting ≡ false) × (peer.accepted_at ≡ caller.talk.place.accepted_at)
+      × (get_or places file None ≡ Some connection) × Relates config (earlier ++ caller ∷ later) (served_of finished) peer connection
+
+    found-there : There
+    found-there =
+        let (peer, at, same) = there.1 file refl in
+        by peer at.0 at.1 same (get_or places file None) refl (subst (λ peer. Paired config (earlier ++ caller ∷ later) (served_of finished) peer (get_or places file None)) at.0 (table.paired file refl))
+      where
+        by : (peer : Peer) → peer_at server file ≡ Some peer → peer.is_parting ≡ false → peer.accepted_at ≡ caller.talk.place.accepted_at → (place : Option Connection) → get_or places file None ≡ place
+            → Paired config (earlier ++ caller ∷ later) (served_of finished) (Some peer) place → There
+        by _ _ unparting _ _ _ (both_parting _ _ lingers) = absurd (cc (sym unparting ∙ lingers.0))
+        by peer at unparting same _ is (both_taken _ connection related) = (peer, connection, at, unparting, same, is, related)
+
+    news-there : (overdue : Bool) {connection : Connection} → get_or places file None ≡ Some connection → is_waiting connection ≡ true
+        → has_news config.body_time overdue places (Some file) ≡ has_news_of connection config.body_time overdue
+    news-there overdue {connection} is waits =
+        ap (λ place. elim (elim place as (λ _. Option Connection) [ None ↦ None | Some connection ↦ cond (is_waiting connection) (Some connection) None ])
+            [ None ↦ true | Some connection ↦ has_news_of connection config.body_time overdue ]) is
+          ∙ ap (λ waits. elim (cond {A = Option Connection} waits (Some connection) None) [ None ↦ true | Some connection ↦ has_news_of connection config.body_time overdue ]) waits
+
+    words-there : (lacks : Bool) {connection : Connection} → get_or places file None ≡ Some connection → is_waiting connection ≡ true → news_for lacks places (Some file) ≡ news_of connection
+    words-there lacks {connection} is waits =
+        ap (λ place. elim (elim place as (λ _. Option Connection) [ None ↦ None | Some connection ↦ cond (is_waiting connection) (Some connection) None ])
+            [ None ↦ cond lacks (is_cut gone) has_all | Some connection ↦ news_of connection ]) is
+          ∙ ap (λ waits. elim (cond {A = Option Connection} waits (Some connection) None) [ None ↦ cond lacks (is_cut gone) has_all | Some connection ↦ news_of connection ]) waits
+
+    -- The account has something to tell it only if the program does.
+    pub brings-news : (overdue : Bool) → ((linked : Link) → link ≡ Some linked → is_room_overdue config server.poller calls asked_at ≡ overdue) → (answer : Feedback)
+        → Brings config calls (serving server) caller.talk asked_at link answer → Fits_ask to_read answer → has_news config.body_time overdue places (Some file) ≡ true
+    brings-news overdue overdue_is answer (framing, accepted, brings) fits =
+        let (peer, connection, at, unparting, same, is, related) = found-there in
+        news-there overdue is (waits-it related same)
+          ∙ elim (held-so earlier later caller related distinct (sym same) unbegun (reads-it related same)) [
+            | inl (whole, _) ↦ ap (λ intake. has_news_of (record connection { intake = intake }) config.body_time overdue) whole
+            | inr (it, taken_in, taken) ↦ pieced peer connection at unparting same related it taken_in taken brings
+            ]
+      where
+        pieced : (peer : Peer) (connection : Connection) → peer_at server file ≡ Some peer → peer.is_parting ≡ false → peer.accepted_at ≡ caller.talk.place.accepted_at
+            → (related : Relates config (earlier ++ caller ∷ later) (served_of finished) peer connection) (it : Intake) → connection.intake ≡ Some it
+            → IsTakenIn config peer.input caller.talk.place.start caller connection it
+            → ((comes_in_pieces (bodies_of config) caller.talk.request.head framing ≡ false) × (answer ≡ has_all))
+                ⊎ ((comes_in_pieces (bodies_of config) caller.talk.request.head framing ≡ true) × Said_in_pieces asked_at link answer framing)
+            → has_news_of connection config.body_time overdue ≡ true
+        pieced peer connection at unparting same related it taken_in taken (inl (unpieced, _)) =
+            let framed : taken.1 ≡ framing = cc (taken.2.1, accepted) in
+            absurd (cc (sym taken.3 ∙ ap (comes_in_pieces (bodies_of config) caller.talk.request.head) framed ∙ unpieced))
+        pieced peer _ at unparting same _ _ _ _ (inr (_, inl (left, _))) = absurd (left (file, peer, at, same, unparting))
+        pieced peer connection at unparting same related it taken_in taken (inr (_, inr (other, other_peer, here, also, _, size, parses, brought))) =
+            let files : other ≡ file = table.apart other file other_peer peer here at (also ∙ sym same) in
+            let peers : other_peer ≡ peer = cc (sym here ∙ ap (peer_at server) files ∙ at) in
+            let framed : framing ≡ taken.1 = cc (taken.2.1, accepted) in
+            let sizes : size ≡ taken.0 =
+                  cc (sym (parsed-is config.limits (drop caller.talk.place.start peer.input) caller.talk.request.head size
+                      (subst (λ (peer : Peer). Parses config.limits (drop caller.talk.place.start peer.input) (complete caller.talk.request.head size)) peers parses)) ∙ taken.2.0) in
+            brings-news-of related caller it taken_in taken plain server.poller calls asked_at link overdue overdue_is answer
+              (subst (λ (now : Peer × Framing × ℕ). Brings_of ((bodies_of config).limits_of caller.talk.request.head) now.1 (now.0.is_spent ≡ true) (IsCutLate config server.poller calls now.0 asked_at link)
+                  (drop now.2 (drop caller.talk.place.start now.0.input)) (joined (read_in caller.talk.told)) answer) (λ i. (peers i, framed i, sizes i)) brought)
+              fits
+
+  abbrev lacks_some : Bool
+  lacks_some = comes_ahead (bodies_of config) caller.talk.request.head && not (is_given_whole caller.talk.told)
+
+  abbrev nobody_there : Feedback
+  nobody_there = cond lacks_some (is_cut gone) has_all
+
+  -- What the program tells it is what the account has for it.
+  pub news-brings : (framing : Framing) → accept caller.talk.request.head ≡ Ok framing → KeepsAmid link → (overdue : Bool) → ((linked : Link) → link ≡ Some linked → is_room_overdue config server.poller calls asked_at ≡ overdue)
+      → (link ≡ None → overdue ≡ false) → {leaves : Bool} → AllInTime leaves places → (file : Option ℕ) → IsSeated server file caller.talk.place.accepted_at → has_news config.body_time overdue places file ≡ true
+      → Brings config calls (serving server) caller.talk asked_at link (news_for lacks_some places file) × Fits_ask to_read (news_for lacks_some places file)
+  news-brings framing accepted _ _ _ _ _ None nowhere_at _ = by (comes_in_pieces (bodies_of config) caller.talk.request.head framing) refl (is_given_whole caller.talk.told) refl
+    where
+      ahead : comes_ahead (bodies_of config) caller.talk.request.head ≡ comes_in_pieces (bodies_of config) caller.talk.request.head framing
+      ahead = ap (λ accepting. elim accepting [ Ok framing ↦ comes_in_pieces (bodies_of config) caller.talk.request.head framing | Err _ ↦ false ]) accepted
+
+      left : HasLeft (serving server) caller.talk.place
+      left (file, peer, at, same, talks) = absurd (cc (nowhere_at.0 file peer (at, talks) same))
+
+      by : (comes : Bool) → comes_in_pieces (bodies_of config) caller.talk.request.head framing ≡ comes → (whole : Bool) → is_given_whole caller.talk.told ≡ whole
+          → Brings config calls (serving server) caller.talk asked_at link nobody_there × Fits_ask to_read nobody_there
+      by false unpieced _ _ =
+          let is : nobody_there ≡ has_all = ap (λ comes. cond (comes && not (is_given_whole caller.talk.told)) (is_cut gone) has_all) (ahead ∙ unpieced) in
+          ((framing, accepted, inl (unpieced, is)), subst (Fits_ask to_read) (sym is) tt)
+      by true pieced true whole =
+          let is : nobody_there ≡ has_all = (λ i. cond ((ahead ∙ pieced) i && not (whole i)) (is_cut gone) has_all) in
+          ((framing, accepted, inr (pieced, inl (left, is ∙ sym (ap (λ whole. cond whole has_all (is_cut gone)) whole)))), subst (Fits_ask to_read) (sym is) tt)
+      by true pieced false whole =
+          let is : nobody_there ≡ is_cut gone = (λ i. cond ((ahead ∙ pieced) i && not (whole i)) (is_cut gone) has_all) in
+          ((framing, accepted, inr (pieced, inl (left, is ∙ sym (ap (λ whole. cond whole has_all (is_cut gone)) whole)))), subst (Fits_ask to_read) (sym is) tt)
+  news-brings framing accepted keeps overdue overdue_is linkless {leaves} in_time (Some file) there news =
+      let (peer, connection, at, unparting, same, is, related) = found-there file there in
+      let waits = waits-it related same in
+      let told : news_for lacks_some places (Some file) ≡ news_of connection = words-there file there lacks_some is waits in
+      subst (λ answer. Brings config calls (serving server) caller.talk asked_at link answer × Fits_ask to_read answer) (sym told)
+        (elim (held-so earlier later caller related distinct (sym same) unbegun (reads-it related same)) [
+        | inl (whole, unpieced) ↦
+            let all : news_of connection ≡ has_all = ap (λ intake. news_of (record connection { intake = intake })) whole in
+            ((framing, accepted, inl (unpieced framing accepted, all)), subst (Fits_ask to_read) (sym all) tt)
+        | inr (it, taken_in, taken) ↦
+            let framed : framing ≡ taken.1 = cc (taken.2.1, accepted) in
+            let (brought, fits) =
+                  news-brings-of related caller it taken_in taken plain server.poller calls asked_at link overdue overdue_is keeps linkless
+                    (first-false (in_time file connection is)) (sym (news-there file there overdue is waits) ∙ news) in
+            let said : news_of connection ≡ told_of it = ap (λ intake. news_of (record connection { intake = intake })) taken_in in
+            ( ( taken.1, taken.2.1, inr (taken.3, inr (file, peer, at, same, unparting, taken.0, parses-so taken.2.0, subst (Brings_of ((bodies_of config).limits_of caller.talk.request.head) taken.1 (peer.is_spent ≡ true)
+                  (IsCutLate config server.poller calls peer asked_at link) (drop taken.0 (drop caller.talk.place.start peer.input)) (joined (read_in caller.talk.told))) (sym said) brought)) ),
+              subst (Fits_ask to_read) (sym said) fits )
+        ])
+    where
+      first-false : {one two three : Bool} → one || two || three ≡ false → one ≡ false
+      first-false {one = false} _ = refl
+      first-false {one = true} never = absurd (cc never)
+
+      parses-so : {input : Bytes} {size : ℕ} → parse_head config.limits input ≡ complete caller.talk.request.head size → Parses config.limits input (complete caller.talk.request.head size)
+      parses-so {input} is = subst (Parses config.limits input) is (parse_head_parses config.limits input)

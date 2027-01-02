@@ -1,0 +1,258 @@
+-- @req REQ-HTTP-010, REQ-WEB-003, REQ-WEB-008
+-- A handler that only reads on and then gives its whole reply keeps to the order of a reply, and which requests come in pieces.
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, length, not, true, ℕ, ⊤, ◌<◌, ◌&&◌, ◌++◌, ◌∷◌, ◌||◌, ◌≡◌
+from Rattle.rill_http.specs.Connection use Reply, Request
+from Rattle.rill_http.specs.Dialogue use Move, Moves, asks, replies
+from Rattle.rill_http.specs.Pieces use Opening
+from Rattle.rill_http.specs.Response use joined
+from Rattle.rill_http.specs.Streaming use ends_body, has_read_all, read_in, Ask, Feedback, Fits_next, In_order, Is_sendable, IsWhole, Keeps_order, Story, from_database, has_all, has_overslept, has_read, has_slept, is_cut, room, is_read_up, opened_by, of_database, opening_in, to_break, to_give, to_open, to_read, to_sleep
+from Rattle.rill_spec.specs.Bytes use Bytes
+from Rattle.rill_web.specs.Asking use Opens_well, asking_moves, misses, once_read, typed_moves
+from Rattle.rill_web.specs.Asynchronous use async_moves, is_given
+from Rattle.rill_web.specs.AsynchronousAccess use async_protected_moves, read_by
+from Rattle.rill_web.specs.Replies use result_exists, result_reply
+from Rattle.rill_web.specs.Reading use No_piece, Piecewise, Reads_on, failed_piece, no_piece_in, content_so_far, most_at, piece_told, takes
+from Rattle.rill_web.specs.Routes use Path, Route
+from std.List use append-nil, append_assoc
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+-- ---- The order
+
+abbrev pub Only_reads_on : {Journal Question Told : Type 0} → Moves Journal (Ask Question) (Feedback Told) → Type 0
+Only_reads_on {Journal} {Question} {Told} moves =
+  (first : Journal) (request : Request) (before : Story Question Told) (ask : Ask Question) (last : Journal) → moves first request before (asks ask) last → Reads_on before ask
+
+mod _ {Journal Question Told : Type 0} (moves : Moves Journal (Ask Question) (Feedback Told)) (reads_on : Only_reads_on moves) where
+  never_opened : (request : Request) (done rest : Story Question Told) → In_order moves request (done ++ rest) → opening_in rest ≡ None
+  never_opened _ _ [] _ = refl
+  never_opened request done ((ask, told) ∷ rest) in_order =
+    let ((first, last, moved), _, _) = in_order done rest ask told refl in
+    by ask (reads_on first request done ask last moved)
+      (never_opened request (done ++ [ (ask, told) ]) rest (subst (In_order moves request) (sym (append_assoc done [ (ask, told) ] rest)) in_order))
+    where
+      by : (ask : Ask Question) → Reads_on done ask → opening_in rest ≡ None → opening_in ((ask, told) ∷ rest) ≡ None
+      by (of_database _) _ none = none
+      by (to_sleep _ _) _ none = none
+      by to_read _ none = none
+      by (to_open _) never _ = absurd never
+      by (to_give _) never _ = absurd never
+      by to_break never _ = absurd never
+
+  pub reading_keeps_order : Keeps_order moves
+  reading_keeps_order first request before (asks ask) last moved in_order _ = by ask (reads_on first request before ask last moved)
+    where
+      by : (ask : Ask Question) → Reads_on before ask → Fits_next before (asks ask)
+      by (of_database _) _ = tt
+      by (to_sleep _ _) short = short
+      by to_read going = rw (going, never_opened request [] before in_order) refl
+      by (to_open _) never = absurd never
+      by (to_give _) never = absurd never
+      by to_break never = absurd never
+  reading_keeps_order _ request before (replies _) _ _ in_order whole = rw (never_opened request [] before in_order) whole
+
+  pub reading_opens_nothing : Opens_well moves
+  reading_opens_nothing first request before opening last moved _ = absurd (reads_on first request before (to_open opening) last moved)
+
+-- A handler with typed arguments asks what its policy allows, and nothing if they can't be read.
+mod _ {Input Question Told : Type 0} {asks_by : Input → List (Ask Question × Feedback Told) → Ask Question → Type 0}
+    (reads_on : (input : Input) (before : List (Ask Question × Feedback Told)) (ask : Ask Question) → asks_by input before ask → Reads_on before ask) where
+  by_policy : {Journal Output : Type 0} {exists : Output → Type 0} {reply_of : Output → Reply} {outputs : Input → List (Ask Question × Feedback Told) → Journal → Output → Journal → Type 0}
+    → (read : Result Input Reply) (before : Story Question Told) (ask : Ask Question) {first last : Journal}
+    → once_read read (λ input. typed_moves exists reply_of (λ first asked last. (last ≡ first) × asks_by input before asked) (outputs input before)) before first (asks ask) last
+    → Reads_on before ask
+  by_policy (Ok input) before ask (_, allowed) = reads_on input before ask allowed
+  by_policy (Err _) _ _ (_, never, _, _) = absurd (cc never)
+
+  pub asking_reads_on : {Journal Output : Type 0} {taken : ℕ} {extracts : List Bytes → Request → Result Input Reply → Type 0} {exists : Output → Type 0} {reply_of : Output → Reply}
+    {outputs : Input → Request → List (Ask Question × Feedback Told) → Journal → Output → Journal → Type 0} {captures : List Bytes}
+    → Only_reads_on (asking_moves taken extracts exists reply_of (λ input _ turns first asked last. (last ≡ first) × asks_by input turns asked) outputs captures)
+  asking_reads_on {outputs = outputs} first request before ask last (read, _, moved) = by_policy {outputs = λ input. outputs input request} read before ask moved
+
+-- What `async_moves` says of a handler whose policy reads on.
+mod _ {Input Output Journal Question Told : Type 0} (taken : ℕ) (extracts : List Bytes → Request → Result Input Reply → Type 0) (exists : Output → Type 0) (reply_of : Output → Reply)
+    (asks_by : Input → List (Ask Question × Feedback Told) → Ask Question → Type 0) (gives : Input → List (Ask Question × Feedback Told) → Output → Type 0)
+    (reads_on : (input : Input) (before : List (Ask Question × Feedback Told)) (ask : Ask Question) → asks_by input before ask → Reads_on before ask) (captures : List Bytes) where
+  only_reads : Only_reads_on {Journal = Journal} (async_moves taken extracts exists reply_of asks_by gives captures)
+  only_reads =
+    asking_reads_on reads_on {taken = taken} {extracts = extracts} {exists = result_exists exists (λ _. ⊤) (λ _. 500)} {reply_of = result_reply reply_of (λ _. 500)}
+      {outputs = λ input _ turns before output after. (after ≡ before) × is_given (gives input turns) output} {captures = captures}
+
+  pub taking_keeps_order : Keeps_order {Journal = Journal} (async_moves taken extracts exists reply_of asks_by gives captures)
+  taking_keeps_order = reading_keeps_order (async_moves taken extracts exists reply_of asks_by gives captures) only_reads
+
+  pub taking_opens_nothing : Opens_well {Journal = Journal} (async_moves taken extracts exists reply_of asks_by gives captures)
+  taking_opens_nothing = reading_opens_nothing (async_moves taken extracts exists reply_of asks_by gives captures) only_reads
+
+-- @req REQ-WEB-011, REQ-WEB-027
+-- The same behind an access control.
+mod _ {Principal Read Output Journal Question Told : Type 0} (extracts : List Bytes → Request → Result Read Reply → Type 0) (exists : Output → Type 0) (reply_of : Output → Reply)
+    (asks_by : Principal × Read → List (Ask Question × Feedback Told) → Ask Question → Type 0) (gives : Principal × Read → List (Ask Question × Feedback Told) → Output → Type 0)
+    (reads_on : (input : Principal × Read) (before : List (Ask Question × Feedback Told)) (ask : Ask Question) → asks_by input before ask → Reads_on before ask)
+    (who : Principal) (captures : List Bytes) where
+  admitted_reads : Only_reads_on {Journal = Journal} (async_protected_moves extracts exists reply_of asks_by gives who captures)
+  admitted_reads first request before ask last (read, _, (_, moved)) =
+    by_policy reads_on {exists = result_exists exists (λ _. ⊤) (λ _. 500)} {reply_of = result_reply reply_of (λ _. 500)}
+      {outputs = λ input turns before output after. (after ≡ before) × is_given (gives input turns) output} (read_by who read) before ask moved
+
+  pub admitted_keeps_order : Keeps_order {Journal = Journal} (async_protected_moves extracts exists reply_of asks_by gives who captures)
+  admitted_keeps_order = reading_keeps_order (async_protected_moves extracts exists reply_of asks_by gives who captures) admitted_reads
+
+  pub admitted_opens_nothing : Opens_well {Journal = Journal} (async_protected_moves extracts exists reply_of asks_by gives who captures)
+  admitted_opens_nothing = reading_opens_nothing (async_protected_moves extracts exists reply_of asks_by gives who captures) admitted_reads
+
+pub never_opening : {Input Question Told : Type 0} {asks_by : Input → List (Ask Question × Feedback Told) → Ask Question → Type 0}
+  → ((input : Input) (before : List (Ask Question × Feedback Told)) (ask : Ask Question) → asks_by input before ask → Reads_on before ask)
+  → (input : Input) (before : List (Ask Question × Feedback Told)) (ask : Ask Question) → asks_by input before ask → opened_by ask ≡ None
+never_opening reads_on input before ask allowed = by ask (reads_on input before ask allowed)
+  where
+    by : (ask : Ask _) → Reads_on before ask → opened_by ask ≡ None
+    by (of_database _) _ = refl
+    by (to_sleep _ _) _ = refl
+    by to_read _ = refl
+    by (to_open _) never = absurd never
+    by (to_give _) never = absurd never
+    by to_break never = absurd never
+
+-- ---- Which requests
+
+-- @req REQ-WEB-003
+-- It takes a request exactly if a route with its method and pattern, alone in a table, has it.
+pub as-the-route-has-it : {Handled : Type 1} (entry : Piecewise) (handled : Handled) (method : Bytes) (path : Path)
+  → takes entry method path ≡ not (misses ((record { method = entry.method; pattern = entry.pattern }, handled) ∷ []) method path)
+as-the-route-has-it entry handled method path = by (takes entry method path) refl
+  where
+    by : (hit : Bool) → takes entry method path ≡ hit → hit ≡ not (misses ((record { method = entry.method; pattern = entry.pattern }, handled) ∷ []) method path)
+    by true is = rw is refl
+    by false is = rw is refl
+
+-- @req REQ-HTTP-010
+pub comes-in-pieces-if-listed : (before after : List Piecewise) (entry : Piecewise) (method : Bytes) (path : Path) → takes entry method path ≡ true
+  → (most : ℕ) × (most_at (before ++ entry ∷ after) method path ≡ Some most)
+comes-in-pieces-if-listed [] after entry method path hit = (entry.most, rw hit refl)
+comes-in-pieces-if-listed (other ∷ before) after entry method path hit = by (takes other method path) refl (comes-in-pieces-if-listed before after entry method path hit)
+  where
+    by : (first : Bool) → takes other method path ≡ first → (most : ℕ) × (most_at (before ++ entry ∷ after) method path ≡ Some most)
+      → (most : ℕ) × (most_at (other ∷ before ++ entry ∷ after) method path ≡ Some most)
+    by true is _ = (other.most, rw is refl)
+    by false is (most, later) = (most, rw is later)
+
+-- @req REQ-HTTP-010
+pub listed-if-in-pieces : (entries : List Piecewise) (method : Bytes) (path : Path) (most : ℕ) → most_at entries method path ≡ Some most
+  → (before after : List Piecewise) × (entry : Piecewise) × (entries ≡ before ++ entry ∷ after) × (takes entry method path ≡ true) × (entry.most ≡ most)
+listed-if-in-pieces [] _ _ _ never = absurd (cc never)
+listed-if-in-pieces (entry ∷ more) method path most says = by (takes entry method path) refl (listed-if-in-pieces more method path most)
+  where
+    Listed : List Piecewise → Type 0
+    Listed entries = (before after : List Piecewise) × (found : Piecewise) × (entries ≡ before ++ found ∷ after) × (takes found method path ≡ true) × (found.most ≡ most)
+    by : (hit : Bool) → takes entry method path ≡ hit → (most_at more method path ≡ Some most → Listed more) → Listed (entry ∷ more)
+    by true is _ = ([], more, entry, refl, is, cc (rw is at says))
+    by false is later =
+      let (before, after, found, split, hit, much) = later (rw is at says) in
+      (entry ∷ before, after, found, ap (λ rest. entry ∷ rest) split, hit, much)
+
+-- ---- What the handler has
+
+mod _ {Question Told : Type 0} where
+  -- @req REQ-HTTP-010
+  -- A route that `main` forgot: the body came with the request, and the handler has all of it.
+  pub a-whole-body-counts : (body : Bytes) → content_so_far {Question = Question} {Told = Told} body [ (to_read, has_all) ] ≡ body
+  a-whole-body-counts body = append-nil body
+
+  -- So a handler that counts what it gets, and stops above a limit, comes to an end.
+  pub a-piece-has-something : (told : Feedback Told) (piece : Bytes) → piece_told told ≡ Ok (Some piece) → 0 < length piece
+  a-piece-has-something (has_read [] _) _ never = absurd (cc never)
+  a-piece-has-something (has_read (first ∷ more) _) _ is = grind (is)
+  a-piece-has-something has_all _ never = absurd (cc never)
+  a-piece-has-something (is_cut _) _ never = absurd (cc never)
+  a-piece-has-something (from_database _) _ never = absurd (cc never)
+  a-piece-has-something room _ never = absurd (cc never)
+  a-piece-has-something has_slept _ never = absurd (cc never)
+  a-piece-has-something (has_overslept _) _ never = absurd (cc never)
+
+  pub pieces-count-in-their-order : content_so_far {Question = Question} {Told = Told} [] ((to_read, has_read [ 1, 2 ] false) ∷ (to_read, has_read [ 3 ] true) ∷ (to_read, has_all) ∷ []) ≡ [ 1, 2, 3 ]
+  pieces-count-in-their-order = refl
+
+  pub refuses-to-read-past-the-end : Reads_on {Question = Question} {Told = Told} [ (to_read, has_all) ] to_read → ⊥
+  refuses-to-read-past-the-end never = cc never
+
+-- ---- One answer more, for the loop of a handler
+
+mod _ {Question Told : Type 0} where
+  abbrev with_answer : Story Question Told → Feedback Told → Story Question Told
+  with_answer before told = before ++ [ (to_read, told) ]
+
+  read_up_later : (before : Story Question Told) (told : Feedback Told) → is_read_up before ≡ false → is_read_up (with_answer before told) ≡ ends_body told
+  read_up_later [] told _ = by (ends_body told)
+    where
+      by : (ends : Bool) → ends || false ≡ ends
+      by true = refl
+      by false = refl
+  read_up_later ((_, heard) ∷ rest) told going = by (ends_body heard) going (read_up_later rest told)
+    where
+      by : (ends : Bool) → ends || is_read_up rest ≡ false → (is_read_up rest ≡ false → is_read_up (with_answer rest told) ≡ ends_body told) → ends || is_read_up (with_answer rest told) ≡ ends_body told
+      by true never _ = absurd (cc never)
+      by false is later = later is
+
+  given_later : (before : Story Question Told) (told : Feedback Told) → joined (read_in (with_answer before told)) ≡ joined (read_in before) ++ joined (read_in {Question = Question} [ (to_read, told) ])
+  given_later [] told = refl
+  given_later ((_, has_read piece _) ∷ rest) told = ap (λ more. piece ++ more) (given_later rest told) ∙ sym (append_assoc piece (joined (read_in rest)) _)
+  given_later ((_, from_database _) ∷ rest) told = given_later rest told
+  given_later ((_, room) ∷ rest) told = given_later rest told
+  given_later ((_, has_slept) ∷ rest) told = given_later rest told
+  given_later ((_, has_overslept _) ∷ rest) told = given_later rest told
+  given_later ((_, has_all) ∷ rest) told = given_later rest told
+  given_later ((_, is_cut _) ∷ rest) told = given_later rest told
+
+  missing_later : (before : Story Question Told) (told : Feedback Told) → no_piece_in before ≡ None → no_piece_in (with_answer before told) ≡ no_piece_in {Question = Question} [ (to_read, told) ]
+  missing_later [] _ _ = refl
+  missing_later ((ask, heard) ∷ rest) told none = by (failed_piece ask heard) none (missing_later rest told)
+    where
+      by : (failed : Option No_piece) → elim failed [ Some why ↦ Some why | None ↦ no_piece_in rest ] ≡ None
+        → (no_piece_in rest ≡ None → no_piece_in (with_answer rest told) ≡ no_piece_in {Question = Question} [ (to_read, told) ])
+        → elim failed [ Some why ↦ Some why | None ↦ no_piece_in (with_answer rest told) ] ≡ no_piece_in {Question = Question} [ (to_read, told) ]
+      by (Some _) never _ = absurd (cc never)
+      by None is later = later is
+
+  whole_later : (before : Story Question Told) → has_read_all (with_answer before has_all) ≡ true
+  whole_later [] = refl
+  whole_later ((_, has_all) ∷ rest) = refl
+  whole_later ((_, has_read _ _) ∷ rest) = whole_later rest
+  whole_later ((_, from_database _) ∷ rest) = whole_later rest
+  whole_later ((_, room) ∷ rest) = whole_later rest
+  whole_later ((_, has_slept) ∷ rest) = whole_later rest
+  whole_later ((_, has_overslept _) ∷ rest) = whole_later rest
+  whole_later ((_, is_cut _) ∷ rest) = whole_later rest
+
+  -- A handler that got a piece has its bytes after those before, and may ask on.
+  pub got-a-piece : (body : Bytes) (before : Story Question Told) (told : Feedback Told) (piece : Bytes) → is_read_up before ≡ false → no_piece_in before ≡ None
+    → piece_told told ≡ Ok (Some piece)
+    → (is_read_up (before ++ [ (to_read, told) ]) ≡ false) × (no_piece_in (before ++ [ (to_read, told) ]) ≡ None)
+        × (content_so_far body (before ++ [ (to_read, told) ]) ≡ content_so_far body before ++ piece)
+  got-a-piece body before (has_read (first ∷ more) is_last) piece going none is =
+    let same : first ∷ more ≡ piece = cc is in
+    ( read_up_later before (has_read (first ∷ more) is_last) going, missing_later before (has_read (first ∷ more) is_last) none,
+      ap (λ more. body ++ more) (given_later before (has_read (first ∷ more) is_last) ∙ ap (λ last. joined (read_in before) ++ last) (append-nil (first ∷ more) ∙ same))
+        ∙ sym (append_assoc body (joined (read_in before)) piece) )
+  got-a-piece _ _ (has_read [] _) _ _ _ never = absurd (cc never)
+  got-a-piece _ _ has_all _ _ _ never = absurd (cc never)
+  got-a-piece _ _ (is_cut _) _ _ _ never = absurd (cc never)
+  got-a-piece _ _ (from_database _) _ _ _ never = absurd (cc never)
+  got-a-piece _ _ room _ _ _ never = absurd (cc never)
+  got-a-piece _ _ has_slept _ _ _ never = absurd (cc never)
+  got-a-piece _ _ (has_overslept _) _ _ _ never = absurd (cc never)
+
+  -- One that was told of the end has the whole content, which is what it had before.
+  pub got-the-end : (body : Bytes) (before : Story Question Told) (told : Feedback Told) → piece_told told ≡ Ok None
+    → (has_read_all (before ++ [ (to_read, told) ]) ≡ true) × (content_so_far body (before ++ [ (to_read, told) ]) ≡ content_so_far body before)
+  got-the-end body before has_all _ = (whole_later before, ap (λ more. body ++ more) (given_later before has_all ∙ append-nil (joined (read_in before))))
+  got-the-end _ _ (has_read [] _) never = absurd (cc never)
+  got-the-end _ _ (has_read (_ ∷ _) _) never = absurd (cc never)
+  got-the-end _ _ (is_cut _) never = absurd (cc never)
+  got-the-end _ _ (from_database _) never = absurd (cc never)
+  got-the-end _ _ room never = absurd (cc never)
+  got-the-end _ _ has_slept never = absurd (cc never)
+  got-the-end _ _ (has_overslept _) never = absurd (cc never)
+
+  pub got-none : (before : Story Question Told) (told : Feedback Told) (why : No_piece) → no_piece_in before ≡ None → piece_told told ≡ Err why
+    → no_piece_in (before ++ [ (to_read, told) ]) ≡ Some why
+  got-none before told why none is = missing_later before told none ∙ rw is refl
