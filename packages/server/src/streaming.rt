@@ -1,4 +1,4 @@
-use rill_http::{Awaited, Consult, KeepsOrder, Reply, Request, Step};
+use rill_http::{Awaited, Consult, KeepsOrder, ReadsBodies, Reply, Request, RequestHead, Step};
 use std::marker::PhantomData;
 
 use crate::answering::note_bytes;
@@ -140,5 +140,72 @@ impl<J, H: KeepsOrder<J, Question, Told>> Stream<J> for Streaming<'_, J, H> {
 
     fn resume(&self, journal: &mut J, waiting: H::Waiting, told: Feedback) -> Step<Ask, H::Waiting> {
         noted(self.handler.resume(journal, waiting, told))
+    }
+}
+
+/// A handler, and what says which bodies it takes in pieces.
+#[derive(Drop)]
+pub(crate) struct Beside<'a, H, R> {
+    pub(crate) handler: &'a H,
+    pub(crate) reader: &'a R,
+}
+
+/// What a handler keeps while it waits, and whether it was given all of the body.
+#[derive(Drop)]
+pub(crate) struct Recalled<W> {
+    waiting: W,
+    has_whole: bool,
+}
+
+/// A handler of which the server still knows, once the client has left, whether it was given all of the body.
+/// @req REQ-HTTP-010
+pub(crate) trait Recalls<J>: Stream<J> {
+    fn has_whole_body(&self, waiting: &Self::Waiting) -> bool
+        ensures {
+            (request : Request) (before : specs.Story) (ask : specs.Ask) → Self-Stream.waits self.now waiting.now request before ask → result ≡ specs.is_given_whole before
+        };
+}
+
+fn recalled<W: Drop>(step: Step<Ask, W>, has_whole: bool) -> Step<Ask, Recalled<W>>
+    ensures {
+        result ≡ elim step [ Asks ask waiting ↦ Asks ask (record { waiting = waiting; has_whole = has_whole }) | Replies reply ↦ Replies reply ]
+    }
+{
+    match step {
+        Step::Asks(ask, waiting) => Step::Asks(ask, Recalled { waiting, has_whole }),
+        Step::Replies(reply) => Step::Replies(reply),
+    }
+}
+
+impl<J, H: Stream<J>, R> Stream<J> for Beside<'_, H, R> {
+    type Waiting = Recalled<H::Waiting>;
+
+    ghost moves = { λ self. H-Stream.moves self.handler.now };
+    ghost waits = {
+        λ self kept request before ask. H-Stream.waits self.handler.now kept.waiting request before ask × (kept.has_whole ≡ specs.is_given_whole before)
+    };
+
+    fn begin(&self, journal: &mut J, request: &Request) -> Step<Ask, Recalled<H::Waiting>> {
+        recalled(self.handler.begin(journal, request), false)
+    }
+
+    fn resume(&self, journal: &mut J, waiting: Recalled<H::Waiting>, told: Feedback) -> Step<Ask, Recalled<H::Waiting>> {
+        let Recalled { waiting, has_whole } = waiting;
+        let has_whole = has_whole || matches!(&told, Feedback::Piece { content: _, is_last: true });
+        recalled(self.handler.resume(journal, waiting, told), has_whole)
+    }
+}
+
+impl<J, H: Stream<J>, R> Recalls<J> for Beside<'_, H, R> {
+    fn has_whole_body(&self, waiting: &Recalled<H::Waiting>) -> bool {
+        waiting.has_whole
+    }
+}
+
+impl<H, R: ReadsBodies> ReadsBodies for Beside<'_, H, R> {
+    ghost pieces = { λ self. R-ReadsBodies.pieces self.reader.now };
+
+    fn reads_in_pieces(&self, head: &RequestHead) -> Option<u64> {
+        self.reader.reads_in_pieces(head)
     }
 }

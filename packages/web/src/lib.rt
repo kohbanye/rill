@@ -28,6 +28,7 @@ mod openapi;
 mod orderly;
 mod precondition;
 mod probes;
+mod reading;
 mod redirect;
 mod reply;
 mod router;
@@ -55,6 +56,7 @@ pub use merged::{Merged, Nested};
 pub use metrics::{Metered, Metrics, Tally};
 pub use middleware::{Cors, CorsPolicy, Limited};
 pub use openapi::Endpoint;
+pub use reading::{InPieces, NoPiece, ReadsOn, piece_in};
 pub use describe::Description;
 pub use explained::{Content, Explained, Explains, Problems};
 pub use extract::{Answer, Body, Extract, FromHead, Number, Path, Query, Text, Track, Tracking, With};
@@ -81,7 +83,7 @@ use core::marker::Model;
 #[cfg(test)]
 use std::{rc::Rc, sync::Arc};
 #[cfg(test)]
-use rill_http::{consult, Field, Reply, Request, RequestHead, Respond, ResponseHead, StatusCode, Source};
+use rill_http::{consult, BodyCut, Feedback, Field, ReadsBodies, Reply, Request, RequestHead, Respond, ResponseHead, StatusCode, Source};
 
 ghost { from Rattle.rill_http.specs use leaving_journal };
 ghost { from Rattle.rill_http.specs.Dialogue use asks, limit_in, never_opens, replies, sooner };
@@ -251,6 +253,55 @@ fn request(method: &[u8], target: &[u8]) -> Request
 {
     let head = RequestHead::of(router::owned(method), router::owned(target), Vec::new());
     Request { head, body: Vec::new() }
+}
+
+#[cfg(test)]
+fn most_in(reader: &InPieces, method: &[u8], target: &[u8]) -> Option<u64>
+    requires { specs.is_served_head (specs.request_head method.now target.now 1 1 []) ≡ true }
+{
+    reader.reads_in_pieces(&request(method, target).head)
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-003
+#[test]
+fn takes_bodies_in_pieces_by_method_and_path()
+    panics_only_if { ⊤ }
+{
+    let reader = InPieces::none().with(b"POST", b"/files/{name}", 7).with(b"PUT", b"/files/{*path}", 8).with(b"PUT", b"/files/a", 9);
+    assert!(most_in(&reader, b"POST", b"/files/a?b=c") == Some(7));
+    assert!(most_in(&reader, b"PUT", b"/files/a/b") == Some(8));
+    assert!(most_in(&reader, b"PUT", b"/files/a") == Some(8));
+    assert!(most_in(&reader, b"GET", b"/files/a") == None);
+    assert!(most_in(&reader, b"POST", b"/files/a/b") == None);
+    assert!(most_in(&reader, b"POST", b"/") == None);
+    assert!(most_in(&reader, b"OPTIONS", b"*") == None);
+    assert!(most_in(&InPieces::none(), b"POST", b"/files/a") == None);
+}
+
+#[cfg(test)]
+fn piece_or_status(feedback: Feedback<()>) -> Result<Option<Vec<u8>>, u16>
+    panics_only_if { ⊤ }
+{
+    match piece_in(feedback) {
+        Ok(piece) => Ok(piece),
+        Err(why) => Err(why.status().into_reply().head.status.as_u16()),
+    }
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-007
+#[test]
+fn tells_a_piece_from_the_end_and_from_a_failure()
+    panics_only_if { ⊤ }
+{
+    assert!(piece_or_status(Feedback::Piece { content: vec![1, 2], is_last: false }).unwrap().unwrap() == [1, 2]);
+    assert!(piece_or_status(Feedback::Piece { content: vec![3], is_last: true }).unwrap().unwrap() == [3]);
+    assert!(piece_or_status(Feedback::End).unwrap().is_none());
+    assert!(matches!(piece_or_status(Feedback::Cut(BodyCut::Late)), Err(408)));
+    assert!(matches!(piece_or_status(Feedback::Cut(BodyCut::TooLarge)), Err(413)));
+    assert!(matches!(piece_or_status(Feedback::Cut(BodyCut::Malformed)), Err(400)));
+    assert!(matches!(piece_or_status(Feedback::Cut(BodyCut::Gone)), Err(400)));
+    assert!(matches!(piece_or_status(Feedback::Piece { content: Vec::new(), is_last: false }), Err(500)));
+    assert!(matches!(piece_or_status(Feedback::Room), Err(500)));
 }
 
 /// @req REQ-WEB-001, REQ-WEB-003, REQ-WEB-017
@@ -446,8 +497,12 @@ fn failures_answer_with_their_status_alone()
         None => {}
     }
     match Status::new(408) {
-        Some(_) => assert!(false),
-        None => {}
+        Some(status) => {
+            let reply = status.into_reply();
+            assert!(reply.head.status.as_u16() == 408);
+            assert!(reply.head.reason == b"Request Timeout");
+        }
+        None => assert!(false),
     }
     match Status::new(207) {
         Some(_) => assert!(false),

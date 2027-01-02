@@ -1,0 +1,188 @@
+//! For tests: handlers that take bodies in pieces, of 1000000 bytes at most, and ask the database or reply at length. Its PostgreSQL database has
+//! the table that `CREATE TABLE imports (what text NOT NULL)` makes.
+//!
+//! | Request | What it does |
+//! |---|---|
+//! | `POST /imports` | begins a transaction, reads a piece, inserts `began`, and reads on. If the body ends there, it inserts `whole`, and if the client has gone, `gone`; then it commits. Else it gives up |
+//! | `POST /early` | reads a piece and replies with 8000000 bytes |
+
+#![targets("x86_64-linux")]
+#![total]
+
+use rill_db::{query, Status};
+use rill_db::query::Answer;
+use rill_db::session::socket_address;
+use rill_db::settings::Settings as Database;
+use rill_db::transaction::{begin, commit, Isolation};
+use rill_http::BodyCut;
+use rill_server::{serve_reading_until_stopped, Ask, Config, Feedback, Link, Question, Settings, Streaming, Told};
+use rill_web::{End, InPieces, NoPiece, ReadsOn, piece_in};
+use rill_web::asking::{Asking, Route, Router};
+use rill_web::asynchronous::{Async, Policy, Replied, Start};
+
+ghost { from Rattle.rill_server.specs use places_for };
+
+const PORT: u16 = 8080;
+const OTHER_PLACES: usize = 7;
+const MOST: u64 = 1000000;
+const LENGTH: usize = 8000000;
+const IMPORTS: &[u8] = b"/imports";
+const EARLY: &[u8] = b"/early";
+
+struct Began;
+
+impl rill_db::Query for Began {
+    type Arguments = ();
+
+    ghost text = { specs.began_text };
+    ghost sound = { refl };
+
+    #[total]
+    fn text() -> &'static str {
+        "INSERT INTO imports VALUES ('began')"
+    }
+}
+
+struct Whole;
+
+impl rill_db::Query for Whole {
+    type Arguments = ();
+
+    ghost text = { specs.whole_text };
+    ghost sound = { refl };
+
+    #[total]
+    fn text() -> &'static str {
+        "INSERT INTO imports VALUES ('whole')"
+    }
+}
+
+struct Gone;
+
+impl rill_db::Query for Gone {
+    type Arguments = ();
+
+    ghost text = { specs.gone_text };
+    ghost sound = { refl };
+
+    #[total]
+    fn text() -> &'static str {
+        "INSERT INTO imports VALUES ('gone')"
+    }
+}
+
+#[derive(Drop)]
+struct Reading;
+
+impl Policy for Reading {
+    type Input = ();
+    type Question = Ask;
+    type Told = Feedback;
+    type Output = Result<Vec<u8>, NoPiece>;
+
+    ghost asks = { λ _ before ask. specs.Reads_on before ask };
+    ghost gives = { λ _ _ _. ⊤ };
+}
+
+impl ReadsOn<Question, Told> for Reading {
+    ghost reads_on = { λ _ _ _ allowed. allowed };
+}
+
+#[never_panics]
+async fn imports(start: Start<Reading>) -> Replied<Reading> {
+    let ((), mut talk) = start.begin();
+    let begun = talk.ask(Ask::Database(plain(begin(Isolation::ReadCommitted)))).await;
+    if !is_done(&begun) {
+        return talk.reply(Ok(b"failed".to_vec()));
+    }
+    match piece_in(talk.ask(Ask::Read).await) {
+        Ok(Some(_)) => {}
+        Ok(None) => return talk.reply(Ok(b"nothing".to_vec())),
+        Err(why) => return talk.reply(Err(why)),
+    }
+    let began = talk.ask(Ask::Database(plain(query::<Began>(())))).await;
+    if !is_done(&began) {
+        return talk.reply(Ok(b"failed".to_vec()));
+    }
+    let more = piece_in(talk.ask(Ask::Read).await);
+    let noted = match more {
+        Ok(None) => talk.ask(Ask::Database(plain(query::<Whole>(())))).await,
+        Err(NoPiece::Cut(BodyCut::Gone)) => talk.ask(Ask::Database(plain(query::<Gone>(())))).await,
+        Ok(Some(_)) => return talk.reply(Ok(b"more".to_vec())),
+        Err(why) => return talk.reply(Err(why)),
+    };
+    let committed = talk.ask(Ask::Database(plain(commit()))).await;
+    let is_done = is_done(&noted) && is_over(&committed);
+    talk.reply(Ok(if is_done { b"done".to_vec() } else { b"failed".to_vec() }))
+}
+
+#[never_panics]
+async fn replies_early(start: Start<Reading>) -> Replied<Reading> {
+    let ((), mut talk) = start.begin();
+    let _ = talk.ask(Ask::Read).await;
+    talk.reply(Ok(vec![b'a'; LENGTH]))
+}
+
+#[never_panics]
+fn plain(statement: rill_db::Statement) -> Question {
+    Question { statement, limit: 0, seconds: 0 }
+}
+
+#[never_panics]
+fn is_done(told: &Feedback) -> bool
+    ensures { result ≡ specs.is_done told.now }
+{
+    matches!(told, Feedback::Database(Ok((Answer::Table(_), Status::Open))))
+}
+
+#[never_panics]
+fn is_over(told: &Feedback) -> bool
+    ensures { result ≡ specs.is_over told.now }
+{
+    matches!(told, Feedback::Database(Ok((Answer::Table(_), Status::Idle))))
+}
+
+#[partial]
+#[never_panics]
+fn serve(config: &Config, stop_time: u32, port: u16, links: &mut Vec<Link>) -> u8
+    requires {
+        (specs.is_config (specs.stopping_on 0 stop_time config.now) ≡ true) × (length links.old + 7 + places_for config.now.level ≤ config.now.places)
+          × specs.AreConfigured links.old config.now.database × specs.AreAlike links.old × specs.AllUnopened links.old
+    }
+    always io { ⊤ }
+{
+    let reader = InPieces::none().with(b"POST", IMPORTS, MOST).with(b"POST", EARLY, MOST);
+    let routes = Route::post(IMPORTS, Asking(Async::new(|start| imports(start))), End);
+    let routes = Route::post(EARLY, Asking(Async::new(|start| replies_early(start))), routes);
+    let router = Router::new(routes);
+    serve_reading_until_stopped(config, stop_time, &Streaming::new(&router), &reader, &mut (), links, port)
+}
+
+#[partial]
+#[never_panics]
+fn serve_with(mut config: Config, stop_time: u32, port: u16, database: &Database) -> u8
+    requires { (specs.is_config (specs.stopping_on 0 stop_time config) ≡ true) × (0 < database.now.server.wait) × (database.now.connections + 7 + places_for config.level ≤ config.places) }
+    always io { ⊤ }
+{
+    config.database = Some(socket_address(&database.server));
+    let mut links = Link::several(database);
+    let code = serve(&config, stop_time, port, &mut links);
+    Link::close_all(links);
+    code
+}
+
+#[partial]
+#[never_panics]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let Settings { config, port, stop_time } = match Settings::from_environment(PORT) {
+        Ok(settings) => settings,
+        Err(_) => return 2,
+    };
+    let other_places = OTHER_PLACES + config.log.places() as usize;
+    match Database::from_environment() {
+        Ok(database) if database.connections + other_places <= config.places as usize => serve_with(config, stop_time, port, &database),
+        _ => 2,
+    }
+}

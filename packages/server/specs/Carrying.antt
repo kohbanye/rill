@@ -1,10 +1,15 @@
 -- What the program makes of the requests that a connection has sent, whether it has just read them or left them for later.
 from Rattle.rill_server.specs.Streaming use Ask, Feedback, of_database
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use None, Option, Some
+from RattleGenerated.Prelude use None, Option, Some, cond
 from Rattle.rill_http.specs.Awaiting use has_head, is_unfinished
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Feeding use pieces_for
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Hearing use Accepts
+from Rattle.rill_server.specs.Arriving use Intake, begun_intake, fed_intake, buffer_after
 from Rattle.rill_http.specs.Connection use
-  Bodies, Sending, Answered, BodyLimits, CaughtUp, PlacedReplies, Reply, Request, Resumes, Settles, Times, closed, continues_first, sent_before, stays_open
+  comes_ahead, comes_in_pieces, reads_body, interim, Sending, Answered, Bodies, CaughtUp, PlacedReplies, Reply, Request, Resumes, Settles, Times, closed, continues_first, sent_before, stays_open
 from Rattle.rill_http.specs.Date use Time
 from Rattle.rill_http.specs.Dechunking use Decoder, fresh as fresh_decoder
 from Rattle.rill_http.specs.Parsing use Limits
@@ -12,17 +17,17 @@ from Rattle.rill_http.specs.Turns use Begins, Takes_so, Turn, dated_turns, from_
 from Rattle.rill_http.specs.Dialogue use Awaits, Moves, asks
 from Rattle.rill_server.specs.Accounts use most_before
 from Rattle.rill_server.specs.Answering use HasStarted, answers_now
-from Rattle.rill_server.types use AsksFirst, OpensFirst, SleepsFirst, WaitsFirst, answering-Begun as Begun
-from Rattle.rill_server.specs.Conversations use bodies_of, Config, is_empty
+from Rattle.rill_server.types use AsksFirst, OpensFirst, ReadsFirst, SleepsFirst, WaitsFirst, answering-Begun as Begun, answering-First as First
+from Rattle.rill_server.specs.Conversations use Config, bodies_of, is_empty
 from Rattle.rill_server.specs.Desk use opened_on
 from Rattle.rill_server.specs.Holding use Connection, IsHeld
 from Rattle.rill_server.specs.Link use Told
-from Rattle.rill_server.specs.Stopping use Stop, asked, paused, settled
+from Rattle.rill_server.specs.Stopping use Stop, asked, asked_ahead, paused, settled
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange
 from native.Bool use eqb
 from native.List use drop, length
-from std.Bool use Bool, beq, false, true, ◌&&◌
+from std.Bool use Bool, beq, false, not, true, ◌&&◌, ◌||◌
 from std.List use [], List, ◌++◌
 from std.Logic use ◌⊎◌
 from std.Path use ◌≡◌
@@ -41,18 +46,30 @@ pub record Leaves (limits : Limits) (bodies : Bodies) (input : Bytes) (in_body :
     → kept ≡ continues_first limits bodies (drop consumed input)
   pub pauses : (consumed : ℕ) → stop ≡ paused consumed → (0 < consumed) × (consumed ≤ length input) × (decoder ≡ fresh_decoder)
   pub asks : (consumed size : ℕ) (owes : Bool) → stop ≡ asked consumed size owes → (0 < size) × (consumed + size ≤ length input) × (decoder ≡ fresh_decoder)
+  pub asks_ahead : (consumed size : ℕ) (framing : Framing) (invited : Bool) → stop ≡ asked_ahead consumed size framing invited → (0 < size) × (consumed + size ≤ length input) × (decoder ≡ fresh_decoder)
+
+-- @req REQ-HTTP-006, REQ-HTTP-010
+-- As `from_turns`, where a reply that was given before the body of its request was read is the last one as well.
+abbrev pub replied_by : Bodies → (are_last : Bool) → List Turn → PlacedReplies
+replied_by bodies are_last turns start request sending is_last = from_turns false turns start request sending false × (is_last ≡ are_last || comes_ahead bodies request.head)
 
 -- @req REQ-WEB-008, REQ-HTTP-026
 -- For each of the turns, so few bytes were written before it, of which `sent` were written earlier.
 abbrev pub AskedInTime : Limits → Bodies → (are_last : Bool) → (sent : ℕ) → (input : Bytes) → List Turn → Type 0
 AskedInTime limits bodies are_last sent input turns =
-  (start : ℕ) (request : Request) (sending : Sending) → from_turns are_last turns start request sending are_last
-    → (written : Bytes) × Answered limits bodies (from_turns are_last turns) input start written × Begins limits bodies input start request
+  (start : ℕ) (request : Request) (sending : Sending) → from_turns false turns start request sending false
+    → (written : Bytes) × Answered limits bodies (replied_by bodies are_last turns) input start written × Begins limits bodies input start request
       × (length written < sent + most_before)
 
 -- The `100 Continue` that was sent is for the request that starts at `consumed`.
 abbrev pub still_sent : (continued : Bool) → (consumed : ℕ) → Bool
 still_sent continued consumed = continued && eqb consumed 0
+
+-- @req REQ-HTTP-010
+-- The first `size` bytes of `input` are the head of `request`, whose handler takes the body in pieces. The body is not in the request.
+abbrev pub IsAhead : Limits → Bodies → (input : Bytes) → (size : ℕ) → Framing → Request → Type 0
+IsAhead limits bodies input size framing request =
+  Accepts limits input request.head size framing × (comes_in_pieces bodies request.head framing ≡ true) × (reads_body (bodies.limits_of request.head) framing ≡ true) × (request.body ≡ [])
 
 -- @req REQ-HTTP-025, REQ-HTTP-026
 -- `written` answers all of `input` if the server settled, and the requests before `consumed` if it stopped there. If `continued`, it begins with
@@ -68,11 +85,27 @@ Answers_until limits bodies replies _ continued bound input written request (ask
     × (length answered < length (sent_before continued) + most_before) × (written ≡ answered ++ sent_before (still_sent continued consumed))
     × ((one : Request) × (request ≡ Some one) × IsHeld limits bodies (drop consumed input) size one (still_sent continued consumed) owes)
 
+-- @req REQ-HTTP-010, REQ-HTTP-019
+-- The `100 Continue` goes out at once, unless the handler opened its reply without asking for the body.
+Answers_until limits bodies replies _ continued bound input written request (asked_ahead consumed size framing is_invited) =
+  (bound ≤ consumed) × (answered : Bytes) × Answered limits bodies replies input consumed answered
+    × (length answered < length (sent_before continued) + most_before)
+    × ((one : Request) × (request ≡ Some one) × IsAhead limits bodies (drop consumed input) size framing one
+      × (written ≡ answered ++ cond is_invited (interim (bodies.limits_of one.head) one.head framing) []))
+
+abbrev pub is_opening_first : First → Bool
+is_opening_first (OpensFirst _ _ _) = true
+is_opening_first (AsksFirst _) = false
+is_opening_first (SleepsFirst _ _ _) = false
+is_opening_first (ReadsFirst _) = false
+
 -- The request of `asking` waits for what its handler did first; or there is none.
 abbrev pub Suspends : {Journal Waiting : Type 0} → (is_alone : Bool) → Moves Journal Ask Feedback → Awaits Ask Feedback Waiting → Time
   → Option (Begun Waiting) → Stop → (first last : Journal) → Type 0
 Suspends is_alone moves waits time asking (asked _ _ _) first last =
-  (one : Begun _) × (asking ≡ Some one) × HasStarted is_alone moves waits time one.request first (WaitsFirst one.first one.waiting) last
+  (one : Begun _) × (asking ≡ Some one) × HasStarted is_alone moves waits time one.request first (WaitsFirst one.first one.waiting) last × (one.is_ahead ≡ false)
+Suspends is_alone moves waits time asking (asked_ahead _ _ _ is_invited) first last =
+  (one : Begun _) × (asking ≡ Some one) × HasStarted is_alone moves waits time one.request first (WaitsFirst one.first one.waiting) last × (one.is_ahead ≡ true) × (is_invited ≡ not (is_opening_first one.first))
 Suspends _ _ _ _ asking _ first last = (asking ≡ None) × (last ≡ first)
 
 abbrev pub request_of : {Waiting : Type 0} → Option (Begun Waiting) → Option Request
@@ -87,24 +120,32 @@ pub record Conversed {Journal Waiting : Type 0} (limits : Limits) (bodies : Bodi
   pub bound : ℕ
   pub between : Journal
   pub takes : Takes_so (answers_now is_alone moves waits) first turns bound between
-  pub reaches : Answers_until limits bodies (from_turns are_last (dated_turns time turns)) (λ then. then ≡ time) continued bound input (sent_before continued ++ written)
+  pub reaches : Answers_until limits bodies (replied_by bodies are_last (dated_turns time turns)) (λ then. then ≡ time) continued bound input (sent_before continued ++ written)
     (request_of asking) stop
   pub in_time : AskedInTime limits bodies are_last (length (sent_before continued)) input (dated_turns time turns)
   pub suspends : Suspends is_alone moves waits time asking stop between last
 
 -- What the program made of that.
-pub data Outcome (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 where
+pub data Outcome {Waiting : Type 0} (bodies : Bodies) (asking : Option (Begun Waiting)) (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 where
   closes : stop ≡ settled closed
     → new ≡ record old {
         buffer = []; decoder = new.decoder; out = new.out; is_ending = true; is_behind = false; since = None; is_over = false
       }
-    → Outcome old new in_body stop
+    → Outcome bodies asking old new in_body stop
   is_held : (consumed size : ℕ) (owes : Bool) → stop ≡ asked consumed size owes
     → new ≡ record old {
         buffer = drop consumed old.buffer; continued = still_sent old.continued consumed; owes_continue = owes; decoder = new.decoder; in_body = false; out = new.out; is_behind = false;
         since = None; is_over = false; waits = Some size
       }
-    → Outcome old new in_body stop
+    → Outcome bodies asking old new in_body stop
+  -- What has come after the head is decoded at once.
+  is_ahead : (consumed size : ℕ) (framing : Framing) (invited : Bool) (one : Begun Waiting) (it : Intake) → stop ≡ asked_ahead consumed size framing invited → asking ≡ Some one
+    → it ≡ begun_intake (pieces_for (bodies.limits_of one.request.head) framing)
+    → new ≡ record old {
+        buffer = buffer_after it (drop (consumed + size) old.buffer); intake = Some (fed_intake it (drop (consumed + size) old.buffer)); continued = false; owes_continue = false; decoder = new.decoder; in_body = false;
+        out = new.out; is_behind = false; since = None; is_over = false; waited = 0; waits = Some 0
+      }
+    → Outcome bodies asking old new in_body stop
   stays : (consumed : ℕ) (kept : Bool) (since : Option ℕ) (is_over : Bool) → stop ≡ settled (stays_open consumed kept)
     → (((0 < consumed) ⊎ (beq in_body old.in_body ≡ false)) × (since ≡ None) × (is_over ≡ false))
       ⊎ ((consumed ≤ 0) × (beq in_body old.in_body ≡ true) × (since ≡ old.since) × (is_over ≡ old.is_over))
@@ -112,23 +153,34 @@ pub data Outcome (old new : Connection) (in_body : Bool) (stop : Stop) : Type 0 
         buffer = drop consumed old.buffer; continued = kept; decoder = new.decoder; in_body = in_body; out = new.out; is_behind = false;
         since = since; is_over = is_over
       }
-    → Outcome old new in_body stop
+    → Outcome bodies asking old new in_body stop
   pauses : (consumed : ℕ) → stop ≡ paused consumed → is_empty new.out ≡ false
     → new ≡ record old {
         buffer = drop consumed old.buffer; continued = false; decoder = new.decoder; in_body = false; out = new.out; is_behind = true;
         since = None; is_over = false
       }
-    → Outcome old new in_body stop
+    → Outcome bodies asking old new in_body stop
+
+abbrev pub is_reading_first : First → Bool
+is_reading_first (ReadsFirst _) = true
+is_reading_first (OpensFirst _ _ _) = false
+is_reading_first (AsksFirst _) = false
+is_reading_first (SleepsFirst _ _ _) = false
+
+-- The handler of the request that waits now asks for the body.
+abbrev pub reads_first : {Waiting : Type 0} → Option (Begun Waiting) → Bool
+reads_first None = false
+reads_first (Some one) = is_reading_first one.first
 
 -- The connection once the head of a reply that begins is to be written.
 abbrev pub first_on : {Waiting : Type 0} → (is_last : Bool) → Option (Begun Waiting) → Connection → Connection
 first_on _ None connection = connection
 first_on is_last (Some one) connection =
-  elim one.first [ AsksFirst _ ↦ connection | SleepsFirst _ _ _ ↦ connection | OpensFirst head length _ ↦ opened_on is_last connection one.request (record { head = head; length = length }) ]
+  elim one.first [ AsksFirst _ ↦ connection | SleepsFirst _ _ _ ↦ connection | ReadsFirst _ ↦ connection | OpensFirst head length _ ↦ opened_on (is_last || one.is_ahead) connection one.request (record { head = head; length = length }) ]
 
 -- The program has answered what it could of the requests in `old.buffer`, and put the responses in `new.out`.
 abbrev pub HasAnswered : {Journal Waiting : Type 0} → Config → Moves Journal Ask Feedback → Awaits Ask Feedback Waiting
   → Time → (are_last is_alone : Bool) → (first last : Journal) → (old new : Connection) → Option (Begun Waiting) → Type 0
 HasAnswered config moves waits time are_last is_alone first last old new asking =
-  (in_body : Bool) × (stop : Stop) × (heard : Connection) × Leaves config.limits (bodies_of config) old.buffer in_body heard.decoder stop × Outcome old heard in_body stop
-    × Conversed config.limits (bodies_of config) moves waits first last time are_last is_alone old.buffer old.continued heard.out asking stop × (new ≡ first_on are_last asking heard)
+  (in_body : Bool) × (stop : Stop) × (heard : Connection) × Leaves config.limits (bodies_of config) old.buffer in_body heard.decoder stop × Outcome (bodies_of config) asking old heard in_body stop
+    × Conversed config.limits (bodies_of config) moves waits first last time are_last is_alone old.buffer old.continued heard.out asking stop × (new ≡ first_on are_last asking (record heard { reads = reads_first asking }))

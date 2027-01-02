@@ -2,16 +2,17 @@
 -- A body that is given in pieces is the one that is read at once, however its bytes were cut: `joined-pieces`, `given-begins` and `given-within` at the end.
 from Prim.Native.Nat use suc, zero
 from Rattle.rill_http.specs.BodyFraming use Framing, chunked, with_length, without_body
-from Rattle.rill_http.specs.Connection use BodyLimits, BodyRead, body_read, body_refused, body_waits, default_body_limits, read_body
+from Rattle.rill_http.specs.Connection use BodyLimits, BodyRead, body_read, body_refused, body_waits, default_body_limits, read_body, reads_body
 from Rattle.rill_http.specs.Dechunking use
-  ChunkState, ChunkStep, Dechunked, after_quote, bad_chunks, chunk_data, chunk_fits, chunk_step, chunks_too_large, data_cr, data_lf, dechunk_from, dechunked, escaped, extension_name, extension_space, extension_start,
+  ChunkError, ChunkState, ChunkStep, Dechunked, after_quote, bad_chunks, chunk_data, chunk_fits, chunk_step, chunks_too_large, data_cr, data_lf, dechunk_from, dechunked, escaped, extension_name, extension_space, extension_start,
   extension_token, fail, final_lf, finish, keep, malformed_chunks, more_chunks, move, name_space, quoted, size, size_lf, size_start, trailer_lf, trailer_name, trailer_start, trailer_value, value_start
 from Rattle.rill_http.specs.Feeding use
-  Fed, GaveSoFar, IsWithin, Pieces, ends, faulty, fed, feed, feed_chunks, gives_more, gives_none, goes_on, in_chunks, in_chunks_at, longest, of_length, pieces, pieces_for, read_as, sized
+  Fed, GaveSoFar, IsWithin, Pieces, Way, ends, faulty, fed, feed, feed_chunks, feed_way, gives_more, gives_none, goes_on, in_chunks, in_chunks_at, longest, of_length, pieces, pieces_for, read_as, sized
 from Rattle.rill_http.specs.Lemmas.Decoding use keep_fits, move_fits
 from Rattle.rill_http.specs.Lemmas.Grows use length_append
 from Rattle.rill_http.specs.Response use joined
 from Rattle.rill_spec.specs.Bytes use Bytes
+from native.Bool use leb-eq-true_iff
 from RattleGenerated.Prelude use Bool, List, [], cond, false, leb, length, take, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌∷◌, ◌≤◌, ◌<◌, ◌^◌
 from std.List use append-nil, append_assoc
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -364,6 +365,34 @@ joined-pieces limits chunked _ first rest =
 
 -- @req REQ-HTTP-010
 -- While a body goes on, what was given of it is the beginning of every whole body whose input begins with these arrivals.
+pub within-reads : (limits : BodyLimits) (framing : Framing) → reads_body limits framing ≡ true → IsWithin limits framing
+within-reads _ without_body _ = tt
+within-reads limits (with_length stated) reads = grind reads
+within-reads _ chunked _ = tt
+
+fed-once : (limits : BodyLimits) (framing : Framing) → IsWithin limits framing → (input : Bytes) → read_as (fed (pieces_for limits framing) [] [ input ]) ≡ read_body limits framing input
+fed-once limits framing within input = joined-pieces limits framing within input [] ∙ ap (read_body limits framing) (append-nil input)
+
+read_once : Pieces → Fed → BodyRead
+read_once it found = read_as (elim found as (λ _. Dechunked) [ goes_on next piece ↦ fed next piece [] | ends piece taken ↦ dechunked piece (it.used + taken) | faulty error ↦ bad_chunks error ])
+
+-- All of the body is there at once.
+pub ends-read : (limits : BodyLimits) (framing : Framing) → IsWithin limits framing → (input content : Bytes) (used : ℕ) → feed (pieces_for limits framing) input ≡ ends content used
+    → read_body limits framing input ≡ body_read content used
+unfolding read_once
+ends-read limits framing within input content used is =
+    sym (fed-once limits framing within input) ∙ ap (read_once (pieces_for limits framing)) is ∙ ap (body_read content) (let none = unused framing in omega (none))
+  where
+    unused : (framing : Framing) → (pieces_for limits framing).used ≡ 0
+    unused without_body = refl
+    unused (with_length _) = refl
+    unused chunked = refl
+
+pub goes_on-read : (limits : BodyLimits) (framing : Framing) → IsWithin limits framing → (input content : Bytes) (next : Pieces) → feed (pieces_for limits framing) input ≡ goes_on next content
+    → read_body limits framing input ≡ body_waits
+unfolding read_once
+goes_on-read limits framing within input _ _ is = sym (fed-once limits framing within input) ∙ ap (read_once (pieces_for limits framing)) is
+
 pub given-begins : (limits : BodyLimits) (framing : Framing) → IsWithin limits framing → (arrivals : List Bytes) (content : Bytes) (last : Pieces)
     → GaveSoFar (pieces_for limits framing) arrivals content last → (more body : Bytes) (used : ℕ) → read_body limits framing (joined arrivals ++ more) ≡ body_read body used
     → (left : Bytes) × (body ≡ content ++ left)
@@ -395,6 +424,127 @@ given-begins limits chunked _ arrivals content last gave more body used found =
     by more_chunks never = absurd (cc never)
     by (bad_chunks malformed_chunks) never = absurd (cc never)
     by (bad_chunks chunks_too_large) never = absurd (cc never)
+
+-- What one arrival after another comes to, if the body went on after the first, which had `taken` bytes and gave `piece`.
+abbrev pub after_first : (piece : Bytes) → (taken : ℕ) → Fed → Fed
+after_first piece _ (goes_on next more) = goes_on next (piece ++ more)
+after_first piece taken (ends more used) = ends (piece ++ more) (taken + used)
+after_first _ _ (faulty error) = faulty error
+
+mod _ (limit wire_limit used : ℕ) where
+  chunks-shift : (given : ℕ) (before : Bytes) (counted : ℕ) (state : ChunkState) (piece : Bytes) (taken : ℕ) (input : Bytes)
+      → feed_chunks limit wire_limit given used state (before ++ piece) (counted + taken) input
+        ≡ after_first before counted (feed_chunks limit wire_limit (given + length before) (used + counted) state piece taken input)
+  chunks-shift given before counted state piece taken [] =
+      let longer = length_append before piece in
+      let gave : given + length (before ++ piece) ≡ given + length before + length piece = omega (longer) in
+      let took : used + (counted + taken) ≡ used + counted + taken = omega in
+      (λ i. goes_on (pieces (in_chunks_at limit wire_limit state) (gave i) (took i)) (before ++ piece))
+  chunks-shift given before counted state piece taken (byte ∷ rest) =
+      by (λ next kept. chunks-shift given before counted next kept (suc taken) rest) (leb wire_limit (used + (counted + taken))) refl (chunk_step limit (given + length (before ++ piece)) state byte) refl
+    where
+      took : used + (counted + taken) ≡ used + counted + taken
+      took = omega
+
+      gave : given + length (before ++ piece) ≡ given + length before + length piece
+      gave = let longer = length_append before piece in omega (longer)
+
+      more : counted + suc taken ≡ suc (counted + taken)
+      more = omega
+
+      by : ((next : ChunkState) (kept : Bytes) → feed_chunks limit wire_limit given used next (before ++ kept) (counted + suc taken) rest
+              ≡ after_first before counted (feed_chunks limit wire_limit (given + length before) (used + counted) next kept (suc taken) rest))
+        → (over : Bool) → leb wire_limit (used + (counted + taken)) ≡ over → (step : ChunkStep) → chunk_step limit (given + length (before ++ piece)) state byte ≡ step
+        → feed_chunks limit wire_limit given used state (before ++ piece) (counted + taken) (byte ∷ rest)
+          ≡ after_first before counted (feed_chunks limit wire_limit (given + length before) (used + counted) state piece taken (byte ∷ rest))
+      by _ true over _ _ = rw (over, ap (leb wire_limit) (sym took) ∙ over) refl
+      by later false fresh (move next) stepped =
+          rw (fresh, ap (leb wire_limit) (sym took) ∙ fresh, stepped, ap (λ read. chunk_step limit read state byte) (sym gave) ∙ stepped)
+            (ap (λ count. feed_chunks limit wire_limit given used next (before ++ piece) count rest) (sym more) ∙ later next piece)
+      by later false fresh (keep next) stepped =
+          rw (fresh, ap (leb wire_limit) (sym took) ∙ fresh, stepped, ap (λ read. chunk_step limit read state byte) (sym gave) ∙ stepped)
+            (ap (λ kept. feed_chunks limit wire_limit given used next kept (suc (counted + taken)) rest) (append_assoc before piece [ byte ])
+              ∙ ap (λ count. feed_chunks limit wire_limit given used next (before ++ (piece ++ [ byte ])) count rest) (sym more) ∙ later next (piece ++ [ byte ]))
+      by _ false fresh finish stepped =
+          rw (fresh, ap (leb wire_limit) (sym took) ∙ fresh, stepped, ap (λ read. chunk_step limit read state byte) (sym gave) ∙ stepped) (ap (ends (before ++ piece)) (sym more))
+      by _ false fresh (fail error) stepped =
+          rw (fresh, ap (leb wire_limit) (sym took) ∙ fresh, stepped, ap (λ read. chunk_step limit read state byte) (sym gave) ∙ stepped) refl
+
+  chunks-after : (given : ℕ) (state : ChunkState) (piece : Bytes) (taken : ℕ) (input more : Bytes) (next : Pieces) (got : Bytes)
+      → feed_chunks limit wire_limit given used state piece taken input ≡ goes_on next got
+      → feed_chunks limit wire_limit given used state piece taken (input ++ more) ≡ after_first got (taken + length input) (feed next more)
+  chunks-after given state piece taken [] more next got is =
+      ap (λ (kept : Bytes × ℕ). feed_chunks limit wire_limit given used state kept.0 kept.1 more) (λ i. (sym (append-nil piece) i, plus-none taken i))
+        ∙ chunks-shift given piece taken state [] 0 more
+        ∙ ap (λ (found : Fed). elim found as (λ _. Fed) [ goes_on next got ↦ after_first got taken (feed next more) | ends _ _ ↦ found | faulty _ ↦ found ]) is
+        ∙ ap (λ count. after_first got count (feed next more)) (plus-none taken)
+  chunks-after given state piece taken (byte ∷ rest) more next got is =
+      by (λ state piece. chunks-after given state piece (suc taken) rest more next got) (leb wire_limit (used + taken)) refl (chunk_step limit (given + length piece) state byte) refl
+    where
+      by : ((state : ChunkState) (piece : Bytes) → feed_chunks limit wire_limit given used state piece (suc taken) rest ≡ goes_on next got
+              → feed_chunks limit wire_limit given used state piece (suc taken) (rest ++ more) ≡ after_first got (suc taken + length rest) (feed next more))
+        → (over : Bool) → leb wire_limit (used + taken) ≡ over → (step : ChunkStep) → chunk_step limit (given + length piece) state byte ≡ step
+        → feed_chunks limit wire_limit given used state piece taken (byte ∷ rest ++ more) ≡ after_first got (taken + suc (length rest)) (feed next more)
+      by _ true over _ _ = absurd (cc (rw over at is))
+      by later false fresh (move moved) stepped =
+          rw (fresh, stepped) (later moved piece (rw (fresh, stepped) at is) ∙ ap (λ count. after_first got count (feed next more)) omega)
+      by later false fresh (keep kept) stepped =
+          rw (fresh, stepped) (later kept (piece ++ [ byte ]) (rw (fresh, stepped) at is) ∙ ap (λ count. after_first got count (feed next more)) omega)
+      by _ false fresh finish stepped = absurd (cc (rw (fresh, stepped) at is))
+      by _ false fresh (fail _) stepped = absurd (cc (rw (fresh, stepped) at is))
+
+-- @req REQ-HTTP-010
+-- A body that is fed in two arrivals is the same as one that is fed at once.
+pub feeds-on : (it next : Pieces) (arrived got more : Bytes) → feed it arrived ≡ goes_on next got → feed it (arrived ++ more) ≡ after_first got (length arrived) (feed next more)
+feeds-on it next arrived got more is = by it.way refl
+  where
+    by : (way : Way) → it.way ≡ way → feed it (arrived ++ more) ≡ after_first got (length arrived) (feed next more)
+    by (in_chunks_at limit wire_limit state) way =
+        ap (λ way. feed_way way it.given it.used (arrived ++ more)) way
+          ∙ chunks-after limit wire_limit it.used it.given state [] 0 arrived more next got (sym (ap (λ way. feed_way way it.given it.used arrived) way) ∙ is)
+          ∙ ap (λ count. after_first got count (feed next more)) omega
+    by (of_length left) way = ap (λ way. feed_way way it.given it.used (arrived ++ more)) way ∙ sized (leb left (length arrived)) refl
+      where
+        was : feed_way (of_length left) it.given it.used arrived ≡ goes_on next got
+        was = sym (ap (λ way. feed_way way it.given it.used arrived) way) ∙ is
+
+        longer : length (arrived ++ more) ≡ length arrived + length more
+        longer = length_append arrived more
+
+        sized : (enough : Bool) → leb left (length arrived) ≡ enough → feed_way (of_length left) it.given it.used (arrived ++ more) ≡ after_first got (length arrived) (feed next more)
+        sized true enough = absurd (cc (rw enough at was))
+        sized false short = then (leb (left - length arrived) (length more)) refl ∙ moved
+          where
+            fits : length arrived ≤ left
+            fits = grind (short)
+
+            after : goes_on (pieces (of_length (left - length arrived)) (it.given + length arrived) (it.used + length arrived)) arrived ≡ goes_on next got
+            after = rw short at was
+
+            moved : after_first arrived (length arrived) (feed (pieces (of_length (left - length arrived)) (it.given + length arrived) (it.used + length arrived)) more) ≡ after_first got (length arrived) (feed next more)
+            moved =
+                let cut_is : (pieces (of_length (left - length arrived)) (it.given + length arrived) (it.used + length arrived)) ≡ next = cc after in
+                let got_is : arrived ≡ got = cc after in
+                (λ i. after_first (got_is i) (length arrived) (feed (cut_is i) more))
+
+            then : (enough : Bool) → leb (left - length arrived) (length more) ≡ enough → feed_way (of_length left) it.given it.used (arrived ++ more) ≡ after_first arrived (length arrived) (feed (pieces (of_length (left - length arrived)) (it.given + length arrived) (it.used + length arrived)) more)
+            then true enough =
+                let whole : leb left (length (arrived ++ more)) ≡ true = grind (enough, short, longer) in
+                let used : left ≡ length arrived + (left - length arrived) = omega (fits) in
+                let body : take left (arrived ++ more) ≡ arrived ++ take (left - length arrived) more = taken-across left arrived more fits in
+                rw (whole, enough) (λ i. ends (body i) (used i))
+            then false less =
+                let whole : leb left (length (arrived ++ more)) ≡ false = grind (less, short, longer) in
+                let fewer : left - length (arrived ++ more) ≡ left - length arrived - length more = omega (longer) in
+                let gave : it.given + length (arrived ++ more) ≡ it.given + length arrived + length more = omega (longer) in
+                let took : it.used + length (arrived ++ more) ≡ it.used + length arrived + length more = omega (longer) in
+                rw (whole, less) (λ i. goes_on (pieces (of_length (fewer i)) (gave i) (took i)) (arrived ++ more))
+
+-- @req REQ-HTTP-010
+pub faulty-read : (limits : BodyLimits) (framing : Framing) → IsWithin limits framing → (input : Bytes) (error : ChunkError) → feed (pieces_for limits framing) input ≡ faulty error
+    → read_body limits framing input ≡ read_as (bad_chunks error)
+unfolding read_once
+faulty-read limits framing within input error is = sym (fed-once limits framing within input) ∙ ap (read_once (pieces_for limits framing)) is
 
 -- @req REQ-HTTP-005
 -- Nothing beyond the limits is given or taken of a body that goes on, also if it never ends. What is counted is what was given and what has arrived.
@@ -448,3 +598,48 @@ limit-within-an-arrival = refl
 
 no-content-ends-at-once : feed (sized 0) [] ≡ ends [] 0
 no-content-ends-at-once = refl
+
+abbrev Takes_within : (most : ℕ) → Fed → Type 0
+Takes_within most fed = (piece : Bytes) (taken : ℕ) → fed ≡ ends piece taken → taken ≤ most
+
+-- No more bytes are taken than have come.
+chunks-within : (limit wire_limit given used : ℕ) (state : ChunkState) (piece : Bytes) (taken : ℕ) (input : Bytes)
+    → Takes_within (taken + length input) (feed_chunks limit wire_limit given used state piece taken input)
+chunks-within _ _ _ _ _ _ _ [] = λ _ _ never. absurd (cc never)
+chunks-within limit wire_limit given used state piece taken (byte ∷ rest) =
+    by (λ next kept. chunks-within limit wire_limit given used next kept (suc taken) rest) (leb wire_limit (used + taken)) refl
+  where
+    so-far : (most : ℕ) (fed : Fed) → most ≡ taken + suc (length rest) → Takes_within most fed → Takes_within (taken + length (byte ∷ rest)) fed
+    so-far most fed same within one count is = let few = within one count is in omega (few, same)
+
+    stepped : ((next : ChunkState) (kept : Bytes) → Takes_within (suc taken + length rest) (feed_chunks limit wire_limit given used next kept (suc taken) rest))
+        → (step : ChunkStep) → Takes_within (taken + length (byte ∷ rest)) (elim step [
+        move next ↦ feed_chunks limit wire_limit given used next piece (suc taken) rest
+      | keep next ↦ feed_chunks limit wire_limit given used next (piece ++ [ byte ]) (suc taken) rest
+      | finish ↦ ends piece (suc taken)
+      | fail error ↦ faulty error
+      ])
+    stepped more (move next) = so-far (suc taken + length rest) _ omega (more next piece)
+    stepped more (keep next) = so-far (suc taken + length rest) _ omega (more next (piece ++ [ byte ]))
+    stepped _ finish = λ _ count is. let same : suc taken ≡ count = cc is in omega (same)
+    stepped _ (fail _) = λ _ _ never. absurd (cc never)
+
+    by : ((next : ChunkState) (kept : Bytes) → Takes_within (suc taken + length rest) (feed_chunks limit wire_limit given used next kept (suc taken) rest))
+        → (full : Bool) → leb wire_limit (used + taken) ≡ full → Takes_within (taken + length (byte ∷ rest)) (feed_chunks limit wire_limit given used state piece taken (byte ∷ rest))
+    by _ true is = rw is (λ _ _ never. absurd (cc never))
+    by more false is = rw is (stepped more (chunk_step limit (given + length piece) state byte))
+
+pub taken-within : (it : Pieces) (input : Bytes) {piece : Bytes} {taken : ℕ} → feed it input ≡ ends piece taken → taken ≤ length input
+taken-within it input {piece} {taken} is = by it.way refl
+  where
+    by : (way : Way) → it.way ≡ way → taken ≤ length input
+    by (in_chunks_at limit wire_limit state) way =
+        let few = chunks-within limit wire_limit it.given it.used state [] 0 input piece taken (sym (ap (λ way. feed_way way it.given it.used input) way) ∙ is) in omega (few)
+    by (of_length left) way = enough (leb left (length input)) refl
+      where
+        is_now : feed_way (of_length left) it.given it.used input ≡ ends piece taken
+        is_now = sym (ap (λ way. feed_way way it.given it.used input) way) ∙ is
+
+        enough : (all : Bool) → leb left (length input) ≡ all → taken ≤ length input
+        enough true all = let same : left ≡ taken = cc (rw all at is_now) in let fits = (leb-eq-true_iff left (length input)).0 all in omega (same, fits)
+        enough false all = absurd (cc (rw all at is_now))

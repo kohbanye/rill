@@ -11,15 +11,16 @@ from std.List use List, [], ◌∷◌
 from std.Path use ◌≡◌
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from Rattle.rill_spec.specs.Bytes use Bytes
-from Rattle.rill_http.specs.Awaiting use awaits, is_unfinished
+from Rattle.rill_http.specs.Awaiting use awaits, is_incomplete
 pub from Rattle.rill_http.specs.Awaiting use begins
 from Rattle.rill_http.specs.Parsing use Limits
 pub from Rattle.std.specs.System.Time use answer as clock_answer
 from Rattle.std.specs.System.Fs.Control use clock
 from Rattle.std.specs.System.Linux use Appends
 from Rattle.rill_http.specs.Connection use
-  Bodies, BodyLimits, only_whole, PlacedOpenings, PlacedReplies, Replies, Reply, Request, in_one, dated_reply, default_body_limits, default_limits, is_framed, refuse
+  Bodies, BodyLimits, bodies_by, PlacedOpenings, PlacedReplies, Replies, Reply, Request, in_one, dated_reply, default_body_limits, default_limits, is_framed, refuse
 from Rattle.rill_http.specs.Date use Time, date_bound, is_among
+from Rattle.rill_http.specs.Head use RequestHead
 from Rattle.rill_http.specs.Refusing use timed_out
 from Rattle.rill_http.specs.Turns use Spans
 
@@ -113,6 +114,9 @@ pub record Config : Type 0 where
   pub lines : Option ℕ
   pub limits : Limits
   pub body_limits : BodyLimits
+  -- @req REQ-HTTP-010
+  -- How much content the application takes of a request with this head if it asks for it in pieces. `None` if it gets the body whole, within `body_limits`.
+  pub pieces : RequestHead → Option ℕ
   pub max_wait : ℕ
   pub head_time : ℕ
   pub body_time : ℕ
@@ -133,6 +137,19 @@ pub record Config : Type 0 where
   pub half_close : Bool
   pub database : Option Bytes
 
+-- @req REQ-HTTP-010
+-- The same with an application that takes these bodies in pieces.
+abbrev pub reading : Config → (RequestHead → Option ℕ) → Config
+reading config pieces = record config { pieces = pieces }
+
+-- How many bytes an application takes in pieces, by the head of the request.
+abbrev pub Pieces_taken : Type 0
+Pieces_taken = RequestHead → Option ℕ
+
+-- @req REQ-HTTP-010
+abbrev pub bodies_of : Config → Bodies
+bodies_of config = bodies_by config.body_limits config.pieces
+
 -- @req REQ-HTTP-025
 -- How many seconds that is if nothing else is set.
 abbrev pub usual_line_time : ℕ
@@ -149,7 +166,7 @@ usual_rate = record { bytes = 240; grace = 5 }
 abbrev pub config : Limits → BodyLimits → (max_wait head_time body_time linger_time places : ℕ) → (reuse_port : Bool) → (database : Option Bytes) → Config
 config limits body_limits max_wait head_time body_time linger_time places reuse_port database =
   record {
-    limits = limits; body_limits = body_limits; max_wait = max_wait; head_time = head_time; body_time = body_time; linger_time = linger_time;
+    limits = limits; body_limits = body_limits; pieces = λ _. None; max_wait = max_wait; head_time = head_time; body_time = body_time; linger_time = linger_time;
     min_rate = Some usual_rate; places = places; reuse_port = reuse_port; half_close = true;
     database = database;
     line_time = usual_line_time; room_time = usual_room_time;
@@ -158,9 +175,6 @@ config limits body_limits max_wait head_time body_time linger_time places reuse_
 
 abbrev pub default_config : Config
 default_config = config default_limits default_body_limits 60 60 300 5 1000 false None
-
-abbrev pub bodies_of : Config → Bodies
-bodies_of config = only_whole config.body_limits
 
 -- @req REQ-RT-013
 -- How many seconds a server has to stop if nothing else is set.
@@ -233,13 +247,13 @@ deadline config input since = since + time_for config input * 10 ^ 9
 abbrev pub is_between : Config → Bytes → (since now : ℕ) → Bool
 is_between config input since now = leb since now && ltb now (deadline config input since)
 
--- After `after`, the server waits for the same head or body as after `before`: it has nothing to answer or refuse.
+-- After `after`, more has to come of the same head or body as after `before`.
 abbrev pub waits_for_same : Config → (before after : Bytes) → Bool
 waits_for_same config before after =
   let earlier = awaits config.limits (bodies_of config) before in
   let later = awaits config.limits (bodies_of config) after in
   eqb earlier.start later.start && cond earlier.in_body later.in_body (not later.in_body)
-    && is_unfinished config.limits (bodies_of config) (drop later.start after)
+    && is_incomplete config.limits (bodies_of config) (drop later.start after)
 
 abbrev pub first_reading : Option ℕ → ℕ → ℕ
 first_reading (Some since) _ = since
@@ -259,6 +273,9 @@ pub record Tasks : Type 0 where
   pub waits_at : (connection : ℕ) → Option ℕ
   -- The response to that request has begun, and the server waits for more of it.
   pub has_begun : (connection : ℕ) → Bool
+  -- @req REQ-HTTP-010
+  -- The handler of that request asks for more of its body.
+  pub reads_at : (connection : ℕ) → Bool
   -- A question is open on the socket with this descriptor, and epoll is yet to be told to watch it, for room to write as well if `sends`, by
   -- the call that adds it if `adds`, or else by the one that changes what is there.
   pub may_arm_at : (file : ℕ) → (adds sends : Bool) → Bool
@@ -268,7 +285,7 @@ pub record Tasks : Type 0 where
   pub lacks_room : Bool
 
 abbrev pub no_tasks : Tasks
-no_tasks = record { waits_at = λ _. None; has_begun = λ _. false; may_arm_at = λ _ _ _. false; question_left = λ _. longest_wait; lacks_room = false }
+no_tasks = record { waits_at = λ _. None; has_begun = λ _. false; reads_at = λ _. false; may_arm_at = λ _ _ _. false; question_left = λ _. longest_wait; lacks_room = false }
 
 -- What a server does: it takes requests up to the limits of `config`, and answers each request of the connection opened
 -- at call `connection` with a reply that `replies` allows. `asks` says whether the application may use the database of `config`

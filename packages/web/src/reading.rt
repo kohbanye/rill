@@ -1,0 +1,212 @@
+//! The body of a request in pieces: which requests come so, and the handlers that take them.
+
+use crate::access::Access;
+use crate::asking::Asking;
+use crate::asynchronous::{Admitted, Async, AsyncProtected, Policy, Startable};
+use crate::extract::Extract;
+use crate::named::Named;
+use crate::NamesStatuses;
+use crate::orderly::{Orderly, OrderlyProtected};
+use crate::reply::{Failure, IntoReply, NamesReplies, Status};
+use crate::router::{Segment, matches, owned, pattern, same};
+use rill_http::{Ask, BodyCut, Feedback, Place, ReadsBodies, RequestHead};
+use std::clone::ExactClone;
+use std::marker::Model;
+
+ghost { from Rattle.rill_http.specs.Streaming use Ask, Feedback };
+ghost { from Rattle.rill_web.specs.Lemmas.Reading_on use admitted_keeps_order, admitted_opens_nothing, taking_keeps_order, taking_opens_nothing };
+
+#[derive(Drop)]
+struct Entry {
+    method: Vec<u8>,
+    pattern: Vec<Segment>,
+    most: u64,
+}
+
+impl Model for Entry {
+    ghost Value = { specs.Piecewise };
+    ghost Entry = { λ method pattern most. record { method = method; pattern = pattern; most = most } };
+}
+
+/// The requests whose bodies the server takes in pieces, by method and path pattern. A pattern matches the path here as that of a route does. A route under a
+/// prefix is named with the whole path. The first entry that matches says how many bytes of content the request may have.
+///
+/// A route that isn't named here gets its body whole, within the server's usual limit, and a larger one is answered with 413. Nothing checks that an entry has
+/// its route. The method is that of the request: a HEAD request that a router gives to a GET route comes whole, unless HEAD is named here too.
+///
+/// A `Limited` around the router sees no content of such a request, so the limit here is the one that holds.
+/// @req REQ-HTTP-010, REQ-WEB-003
+#[derive(Drop)]
+pub struct InPieces {
+    entries: Vec<Entry>,
+    ghost within: { specs.are_within (2 ^ 59) entries ≡ true },
+}
+
+impl Model for InPieces {
+    ghost Value = { List specs.Piecewise };
+    ghost InPieces = { λ entries. entries };
+}
+
+impl InPieces {
+    pub fn none() -> InPieces
+        ensures { result ≡ [] }
+    {
+        InPieces { entries: Vec::new() }
+    }
+
+    /// @req REQ-HTTP-010, REQ-WEB-003
+    pub fn with(self, method: &[u8], path: &[u8], most: u64) -> InPieces
+        requires path { specs.is_pattern_text path.now ≡ true }
+        requires most { most < 2 ^ 59 }
+        ensures { result ≡ self ++ [ record { method = method.now; pattern = specs.pattern_in path.now; most = most } ] }
+    {
+        let mut entries = self.entries;
+        entries.push(Entry { method: owned(method), pattern: pattern(path), most });
+        InPieces { entries }
+    }
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-003
+impl ReadsBodies for InPieces {
+    ghost pieces = { specs.most_in_pieces };
+
+    fn reads_in_pieces(&self, head: &RequestHead) -> Option<u64> {
+        let Place::Resource(path) = head.place() else {
+            return None;
+        };
+        for entry in &self.entries {
+            if same(&entry.method, head.method.as_slice()) && matches(&entry.pattern, &path) {
+                return Some(entry.most);
+            }
+        }
+        None
+    }
+}
+
+/// The policy of a handler that takes the body in pieces and then gives its whole reply: it asks for no piece after it was told that no more comes.
+/// An `async fn` handler with such a policy is `Orderly`, or `OrderlyProtected` if `AsyncProtected::reading` takes it, and nothing is left to prove for its route.
+/// @req REQ-HTTP-010, REQ-WEB-008
+pub trait ReadsOn<Question, Told>: Policy<Question = Ask<Question>, Told = Feedback<Told>> {
+    ghost reads_on: {
+        (input : Self-Input) (before : List (Ask Question × Feedback Told)) (ask : Ask Question)
+          → Self-Policy.asks input before ask → specs.Reads_on before ask
+    };
+}
+
+impl<J, Question, Told, P: ReadsOn<Question, Told>, S: Startable<P>> Orderly<J, Question, Told> for Asking<Async<P, S>>
+where
+    P::Input: Extract,
+    P::Output: IntoReply,
+{
+    ghost keeps_order = {
+        λ _ captures.
+          taking_keeps_order P-Input-Extract.taken P-Input-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on captures
+    };
+    ghost opens_well = {
+        λ _ captures.
+          taking_opens_nothing P-Input-Extract.taken P-Input-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on captures
+    };
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-008, REQ-WEB-011
+impl<J, Question, Told, A: Access, X: Extract, P, S: Startable<P>> OrderlyProtected<J, Question, Told> for AsyncProtected<A, X, P, S>
+where
+    P: Policy<Input = Admitted<A::Principal, X>, Question = Ask<Question>, Told = Feedback<Told>> + ReadsOn<Question, Told>,
+    A::Principal: Clone + ExactClone,
+    A::Operation: Clone + ExactClone,
+    P::Output: IntoReply,
+{
+    ghost keeps_order = {
+        λ _ _ who captures. admitted_keeps_order X-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on who captures
+    };
+    ghost opens_well = {
+        λ _ _ who captures. admitted_opens_nothing X-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on who captures
+    };
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-008, REQ-WEB-029
+impl<J, Question, Told, P: ReadsOn<Question, Told>, S: Startable<P>> Orderly<J, Question, Told> for Named<Asking<Async<P, S>>>
+where
+    P::Input: Extract,
+    P::Output: NamesReplies,
+{
+    ghost keeps_order = {
+        λ _ captures.
+          taking_keeps_order P-Input-Extract.taken P-Input-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on captures
+    };
+    ghost opens_well = {
+        λ _ captures.
+          taking_opens_nothing P-Input-Extract.taken P-Input-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on captures
+    };
+}
+
+/// @req REQ-HTTP-010, REQ-WEB-008, REQ-WEB-011, REQ-WEB-029
+impl<J, Question, Told, A: Access, X: Extract, P, S: Startable<P>> OrderlyProtected<J, Question, Told> for Named<AsyncProtected<A, X, P, S>>
+where
+    P: Policy<Input = Admitted<A::Principal, X>, Question = Ask<Question>, Told = Feedback<Told>> + ReadsOn<Question, Told>,
+    A::Principal: Clone + ExactClone,
+    A::Operation: Clone + ExactClone,
+    P::Output: NamesReplies,
+{
+    ghost keeps_order = {
+        λ _ _ who captures. admitted_keeps_order X-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on who captures
+    };
+    ghost opens_well = {
+        λ _ _ who captures. admitted_opens_nothing X-Extract.extracts P-Output-IntoReply.exists P-Output-IntoReply.reply_of P-Policy.asks P-Policy.gives P-ReadsOn.reads_on who captures
+    };
+}
+
+/// Why there is no next piece of the body. As a reply it is 408 if the time for the body was up, 413 if it is too large, and 400 if it is malformed or the client
+/// is gone, whom no reply reaches.
+/// @req REQ-HTTP-010, REQ-WEB-007
+#[derive(Clone, Copy, Drop)]
+pub enum NoPiece {
+    Cut(BodyCut),
+    /// What the handler was told is no answer to `Ask::Read`. The server never does that. As a reply it is 500.
+    Astray,
+}
+
+impl Model for NoPiece {
+    ghost Value = { specs.No_piece };
+    ghost Cut = { λ why. specs.broken_off why };
+    ghost Astray = { specs.astray };
+}
+
+/// What the answer to `Ask::Read` is: the next piece, which is never empty, or `None` after the last one. A handler that asks until `None` can leave `is_last` of a piece
+/// alone. If the client has left and the server has closed the connection, a handler that has read all of the body still gets `None`, and one that hasn't gets
+/// `BodyCut::Gone`, also if the rest had come.
+/// @req REQ-HTTP-010
+pub fn piece_in<Told: Drop>(told: Feedback<Told>) -> Result<Option<Vec<u8>>, NoPiece>
+    ensures { result ≡ specs.piece_told told }
+{
+    match told {
+        Feedback::Piece { content, .. } if !content.is_empty() => Ok(Some(content)),
+        Feedback::End => Ok(None),
+        Feedback::Cut(why) => Err(NoPiece::Cut(why)),
+        _ => Err(NoPiece::Astray),
+    }
+}
+
+impl Failure for NoPiece {
+    ghost status_of = { specs.no_piece_status };
+    ghost exists = { λ _. ⊤ };
+
+    #[partial]
+    fn status(&self) -> Status {
+        match self {
+            NoPiece::Cut(BodyCut::Late) => Status::request_timeout(),
+            NoPiece::Cut(BodyCut::TooLarge) => Status::content_too_large(),
+            NoPiece::Cut(BodyCut::Gone | BodyCut::Malformed) => Status::bad_request(),
+            NoPiece::Astray => Status::internal_server_error(),
+        }
+    }
+}
+
+impl NamesStatuses for NoPiece {
+    ghost statuses = { [ 400, 408, 413, 500 ] };
+
+    #[partial]
+    fn statuses() -> Vec<u16> {
+        vec![400, 408, 413, 500]
+    }
+}

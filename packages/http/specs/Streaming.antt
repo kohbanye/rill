@@ -1,7 +1,7 @@
 -- @req REQ-HTTP-010, REQ-WEB-004, REQ-WEB-008
--- What a handler may do that gives its reply in pieces.
+-- What a handler may do that gives its reply in pieces, or asks for the body of its request in pieces.
 from Prim.Native.Nat use ℕ
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ◌&&◌, ◌++◌, ◌∷◌, ◌≡◌, ⊤
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], false, true, ◌&&◌, ◌||◌, ◌++◌, ◌∷◌, ◌≡◌, ⊤
 from Rattle.rill_http.specs.Connection use Reply, Request, are_bytes, is_framed
 from Rattle.rill_http.specs.Dialogue use Awaits, Move, Moves, asks, replies
 from Rattle.rill_http.specs.Pieces use Opening, fits_whole, is_opening, is_short
@@ -21,6 +21,18 @@ pub data Ask (Question : Type 0) : Type 0 where
   -- @req REQ-RT-006
   -- `seconds` is a limit, as that of a question.
   to_sleep : (milliseconds seconds : ℕ) → Ask Question
+  -- The next piece of the request's body.
+  to_read : Ask Question
+
+-- Why no more of the body comes.
+pub data BodyCut : Type 0 where
+  -- The client has ended its input before the end of the body, or a call on its connection has failed.
+  gone : BodyCut
+  -- Its time was up.
+  late : BodyCut
+  malformed : BodyCut
+  -- There is more content than the service allows, or the chunks take too much.
+  too_large : BodyCut
 
 pub data Feedback (Told : Type 0) : Type 0 where
   from_database : (told : Told) → Feedback Told
@@ -29,6 +41,11 @@ pub data Feedback (Told : Type 0) : Type 0 where
   has_slept : Feedback Told
   -- The limit of the sleep was up, whether the sleep was over or not. So many whole seconds have passed since that of the request's questions and sleeps from which the limit counts.
   has_overslept : (passed : ℕ) → Feedback Told
+  -- `is_last` says that the server knew by then that the body ends with this piece. If it doesn't, more content need not follow.
+  has_read : (piece : Bytes) → (is_last : Bool) → Feedback Told
+  -- The body is whole: it is all that the handler has read, or it came with the request.
+  has_all : Feedback Told
+  is_cut : (why : BodyCut) → Feedback Told
 
 -- @req REQ-RT-006
 abbrev pub heard_of : {Told : Type 0} → Waited Told → Feedback Told
@@ -43,6 +60,9 @@ Fits_ask (to_open _) room = ⊤
 Fits_ask (to_give _) room = ⊤
 Fits_ask (to_sleep _ _) has_slept = ⊤
 Fits_ask (to_sleep _ _) (has_overslept _) = ⊤
+Fits_ask to_read (has_read piece _) = piece ≡ [] → ⊥
+Fits_ask to_read has_all = ⊤
+Fits_ask to_read (is_cut _) = ⊤
 Fits_ask _ _ = ⊥
 
 abbrev pub Story : (Question Told : Type 0) → Type 0
@@ -54,6 +74,7 @@ opened_by (to_open opening) = Some opening
 opened_by (to_give _) = None
 opened_by to_break = None
 opened_by (to_sleep _ _) = None
+opened_by to_read = None
 
 abbrev pub headed_ask : {Question : Type 0} → (head : ResponseHead) → Ask Question → Ask Question
 headed_ask _ (of_database question) = of_database question
@@ -61,6 +82,7 @@ headed_ask head (to_open opening) = to_open (record { head = head; length = open
 headed_ask _ (to_give piece) = to_give piece
 headed_ask _ to_break = to_break
 headed_ask _ (to_sleep milliseconds seconds) = to_sleep milliseconds seconds
+headed_ask _ to_read = to_read
 
 abbrev pub opening_in : {Question Told : Type 0} → Story Question Told → Option Opening
 opening_in [] = None
@@ -71,6 +93,39 @@ abbrev pub pieces_in : {Question Told : Type 0} → Story Question Told → List
 pieces_in [] = []
 pieces_in ((to_give piece, _) ∷ rest) = piece ∷ pieces_in rest
 pieces_in (_ ∷ rest) = pieces_in rest
+
+-- What the handler was given of the body, piece by piece.
+abbrev pub read_in : {Question Told : Type 0} → Story Question Told → List Bytes
+read_in [] = []
+read_in ((_, has_read piece _) ∷ rest) = piece ∷ read_in rest
+read_in (_ ∷ rest) = read_in rest
+
+abbrev pub ends_body : {Told : Type 0} → Feedback Told → Bool
+ends_body has_all = true
+ends_body (is_cut _) = true
+ends_body _ = false
+
+-- The handler was told that no more of the body comes.
+abbrev pub is_read_up : {Question Told : Type 0} → Story Question Told → Bool
+is_read_up [] = false
+is_read_up ((_, answer) ∷ rest) = ends_body answer || is_read_up rest
+
+-- The handler was told that it has the whole body.
+abbrev pub has_read_all : {Question Told : Type 0} → Story Question Told → Bool
+has_read_all [] = false
+has_read_all ((_, has_all) ∷ _) = true
+has_read_all (_ ∷ rest) = has_read_all rest
+
+-- The handler was given all of the body, whether it was told so yet or not.
+abbrev pub is_given_whole : {Question Told : Type 0} → Story Question Told → Bool
+is_given_whole [] = false
+is_given_whole ((_, has_read _ is_last) ∷ rest) = is_last || is_given_whole rest
+is_given_whole (_ ∷ rest) = is_given_whole rest
+
+abbrev pub has_asked_to_read : {Question Told : Type 0} → Story Question Told → Bool
+has_asked_to_read [] = false
+has_asked_to_read ((to_read, _) ∷ _) = true
+has_asked_to_read (_ ∷ rest) = has_asked_to_read rest
 
 abbrev pub is_fresh_opening : Option Opening → Opening → Bool
 is_fresh_opening None opening = is_opening opening && is_short opening.length []
@@ -91,12 +146,14 @@ IsWhole reply = (is_framed reply ≡ true) × (all (between 0 255) reply.body �
 -- What a handler may do next: open the reply once, and give pieces and break off only after that. The last piece comes with the reply, whose head is the one that was opened, and
 -- then all the content is there. If its length was stated, its last byte comes with the reply too: once the client has that, it has a whole response, so the connection may have to
 -- close or go on to the next request, and it is too late to break off. So content that is known to be empty isn't opened, but goes in one.
+-- It asks for the body only until it is told that no more comes, and not once it has opened the reply: many clients read no response before they have sent their request.
 abbrev pub Fits_next : {Question Told : Type 0} → Story Question Told → Move (Ask Question) → Type 0
 Fits_next _ (asks (of_database _)) = ⊤
 Fits_next before (asks (to_open opening)) = is_fresh_opening (opening_in before) opening ≡ true
 Fits_next before (asks (to_give piece)) = fits_opening (opening_in before) (pieces_in before ++ [ piece ]) ≡ true
 Fits_next before (asks to_break) = is_begun_in before ≡ true
 Fits_next _ (asks (to_sleep milliseconds seconds)) = is_sleep milliseconds seconds ≡ true
+Fits_next before (asks to_read) = is_read_up before || is_begun_in before ≡ false
 Fits_next before (replies reply) =
   elim (opening_in before) as (λ _. Type 0) [
     None ↦ IsWhole reply
@@ -119,6 +176,7 @@ Is_sendable (asks (to_open opening)) = is_response_head opening.head ≡ true
 Is_sendable (asks (to_give piece)) = all (between 0 255) piece ≡ true
 Is_sendable (asks to_break) = ⊤
 Is_sendable (asks (to_sleep milliseconds seconds)) = is_sleep milliseconds seconds ≡ true
+Is_sendable (asks to_read) = ⊤
 Is_sendable (replies reply) = IsWhole reply
 
 -- The handler may have come to ask all of this for the request, each question fitted what came before it, and each was told what answers it.

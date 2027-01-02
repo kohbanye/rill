@@ -1,10 +1,11 @@
 use std::marker::Model;
 
 use rill_http::{
-    BodyLimits, Consult, Decoder, Heard, Length, Limits, Moment, OnlyWhole, Progress, Reply, Request, Respond, ResponseHead, Step, closes_after, dated, dated_reply, hear, is_head_request, write_answer, write_opening,
+    BodyLimits, Consult, Decoder, Framing, Heard, Length, Limits, Moment, Progress, ReadsBodies, Reply, Request, Respond, ResponseHead, Step, closes_after, dated, dated_reply, expects_continue, hear, is_head_request,
+    write_answer, write_opening,
 };
 
-ghost { from Rattle.rill_http.specs.Connection use Reply, Request, Resumes, continues_first, only_whole };
+ghost { from Rattle.rill_http.specs.Connection use Reply, Request, Resumes, bodies_by, continues_first };
 ghost { from Rattle.rill_http.specs.Dialogue use replies };
 ghost { from Rattle.rill_spec.specs.Bytes use all, between };
 
@@ -13,6 +14,7 @@ use rill_db::session::OpenFailure;
 use crate::link::{Ask, AskFailure, Feedback, Question, Told};
 use crate::streaming::Stream;
 
+pub(crate) const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 const MOST_BEFORE: usize = 65536 - 25;
 
 /// A handler that has no questions, and replies at once.
@@ -111,6 +113,9 @@ pub enum Stop {
     /// It answered those in the first bytes, `consumed` of them, and the handler of the next request, which takes `size`, waits. If
     /// `owes_continue`, the `100 Continue` for that is due, but the client, which has sent all of it, need not wait for that.
     Asked { consumed: usize, size: usize, owes_continue: bool },
+    /// It answered those in the first `consumed` bytes, and the handler of the next request waits, whose head takes `size` bytes and whose body it takes in pieces. The
+    /// `100 Continue` that is due for that is among the answers if it `is_invited`, which is so unless the handler opened its reply.
+    AskedAhead { consumed: usize, size: usize, framing: Framing, is_invited: bool },
 }
 
 impl Model for Stop {
@@ -118,6 +123,7 @@ impl Model for Stop {
     ghost Settled = { specs.settled };
     ghost Paused = { specs.paused };
     ghost Asked = { λ consumed size owes_continue. specs.asked consumed size owes_continue };
+    ghost AskedAhead = { λ consumed size framing is_invited. specs.asked_ahead consumed size framing is_invited };
 }
 
 /// What a request waits for whose handler has just begun.
@@ -129,6 +135,8 @@ pub enum First {
     OpensFirst(ResponseHead, Length, Option<AskFailure>),
     /// So many milliseconds, with a limit in seconds, and with what the questions of the handler get, as above.
     SleepsFirst(u32, u32, Option<AskFailure>),
+    /// A piece of the body, with what the questions of the handler get, as above.
+    ReadsFirst(Option<AskFailure>),
 }
 
 #[derive(Drop)]
@@ -136,6 +144,8 @@ pub struct Begun<W> {
     pub request: Request,
     pub waiting: W,
     pub first: First,
+    /// The handler takes the body in pieces, so the connection closes after the reply unless it has read all of that.
+    pub is_ahead: bool,
 }
 
 #[derive(Drop)]
@@ -172,6 +182,7 @@ fn start<J, H: Stream<J>>(handler: &H, journal: &mut J, moment: &Moment, request
             Step::Asks(Ask::Sleep(milliseconds, seconds), waiting) => {
                 return Start::WaitsFirst(First::SleepsFirst(milliseconds, seconds, refusal), waiting);
             }
+            Step::Asks(Ask::Read, waiting) => return Start::WaitsFirst(First::ReadsFirst(refusal), waiting),
             Step::Asks(Ask::Give(_) | Ask::Break, _) => unreachable!(),
         }
     }
@@ -185,19 +196,19 @@ fn start<J, H: Stream<J>>(handler: &H, journal: &mut J, moment: &Moment, request
 /// the request that is not whole yet is. The answers have the date of `moment`. If `is_last`, the first of them ends the conversation.
 /// @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-020, REQ-HTTP-025
 /// @req REQ-HTTP-026, REQ-WEB-004, REQ-WEB-008
-pub fn converse<J, H: Stream<J>>(
+pub fn converse<J, H: Stream<J> + ReadsBodies>(
     limits: &Limits, body_limits: &BodyLimits, handler: &H, journal: &mut J, moment: &Moment, is_last: bool, is_alone: bool, input: &[u8],
     continued: bool, decoder: &mut Decoder, in_body: &mut bool, out: &mut Vec<u8>, asking: &mut Option<Begun<H::Waiting>>,
 ) -> Stop
     requires { body_limits.now.max_body < 2 ^ 59 }
     requires nothing_out { out.old ≡ [] }
     requires nobody { asking.old ≡ None }
-    requires resumes { Resumes limits.now (only_whole body_limits.now) input.now decoder.old }
-    requires sent { continued ≡ true → continues_first limits.now (only_whole body_limits.now) input.now ≡ true }
-    ensures leaves { specs.Leaves limits.now (only_whole body_limits.now) input.now in_body.new decoder.new result }
+    requires resumes { Resumes limits.now (bodies_by body_limits.now (H-ReadsBodies.pieces handler.now)) input.now decoder.old }
+    requires sent { continued ≡ true → continues_first limits.now (bodies_by body_limits.now (H-ReadsBodies.pieces handler.now)) input.now ≡ true }
+    ensures leaves { specs.Leaves limits.now (bodies_by body_limits.now (H-ReadsBodies.pieces handler.now)) input.now in_body.new decoder.new result }
     ensures much { (consumed : ℕ) → result ≡ specs.paused consumed → specs.most_before ≤ length out.new }
     ensures {
-        specs.Conversed limits.now (only_whole body_limits.now) (H-Stream.moves handler.now) (H-Stream.waits handler.now) journal.old journal.new
+        specs.Conversed limits.now (bodies_by body_limits.now (H-ReadsBodies.pieces handler.now)) (H-Stream.moves handler.now) (H-Stream.waits handler.now) journal.old journal.new
           moment.now is_last is_alone input.now continued out.new asking.new result
     }
 {
@@ -205,13 +216,31 @@ pub fn converse<J, H: Stream<J>>(
     let mut skip = continued;
     loop {
         let before = out.len();
-        match hear(limits, body_limits, &OnlyWhole, moment, &input[offset..], skip, decoder, out) {
+        match hear(limits, body_limits, handler, moment, &input[offset..], skip, decoder, out) {
             Heard::Waits { in_body: waits_for_body, continued: still } => {
                 *in_body = waits_for_body;
                 return Stop::Settled(Progress::Open { consumed: offset, continued: still });
             }
             Heard::Refused => return Stop::Settled(Progress::Closed),
-            Heard::AsksAhead(_, _, _) => unreachable!(),
+            Heard::AsksAhead(head, size, framing) => {
+                let request = Request { head, body: Vec::new() };
+                match start(handler, journal, moment, &request, is_alone) {
+                    Start::RepliesFirst(reply) => {
+                        write_answer(&request, &dated_reply(moment, reply), true, out);
+                    }
+                    Start::HeadFirst(head, length) => write_opening(&request.head, &dated(moment, head), length, true, out),
+                    Start::WaitsFirst(first, waiting) => {
+                        let is_invited = !matches!(&first, First::OpensFirst(..));
+                        if is_invited && expects_continue(&request.head) {
+                            out.extend_from_slice(CONTINUE);
+                        }
+                        *asking = Some(Begun { request, waiting, first, is_ahead: true });
+                        *decoder = Decoder::fresh();
+                        return Stop::AskedAhead { consumed: offset, size, framing, is_invited };
+                    }
+                }
+                return Stop::Settled(Progress::Closed);
+            }
             Heard::Asks(request, size) => {
                 let closes = match start(handler, journal, moment, &request, is_alone) {
                     Start::RepliesFirst(reply) => write_answer(&request, &dated_reply(moment, reply), is_last, out),
@@ -221,7 +250,7 @@ pub fn converse<J, H: Stream<J>>(
                         closes
                     }
                     Start::WaitsFirst(first, waiting) => {
-                        *asking = Some(Begun { request, waiting, first });
+                        *asking = Some(Begun { request, waiting, first, is_ahead: false });
                         *decoder = Decoder::fresh();
                         let owes_continue = out.len() > before;
                         out.truncate(before);

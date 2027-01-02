@@ -10,16 +10,20 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.String use String
 from RattleGenerated.Prelude use Err, None, Ok, Option, Some, ⊤
 from RattleGuarantees.Calls use is_named
-from Rattle.rill_http.specs.Connection use Answered, Converses, Gives_on, PlacedReplies, Request, Times, continue_response
+from Rattle.rill_http.specs.Connection use Answered, Converses, Gives_on, PlacedReplies, Request, Times, comes_in_pieces, continue_response, interim
 from Rattle.rill_http.specs.Date use Time, is_among
 from Rattle.rill_http.specs.Pieces use Opening
 from Rattle.rill_http.specs.Turns use Begins
 from Rattle.rill_server.specs.Asides use HasOutside, IsAside, makes
 from Rattle.rill_server.specs.Conversations use
-  bodies_of, Config, Reading, Service, Tasks, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, one_if, reads_clock, same, same_parts,
+  Config, Reading, Service, Tasks, bodies_of, no_tasks, begins, clock_answer, deadline, first, first_reading, gave, longest_wait, is_between, is_empty, long, on, one_if, reads_clock, same, same_parts,
   reads_wall_clock, timeout_answer, times_with, wall_time, waits_for_same
 from Rattle.rill_server.specs.Pacing use Pace, after_offer, is_behind, paced_at, slow_from, unhurried
-from Rattle.rill_http.specs.Awaiting use awaits
+from Rattle.rill_http.specs.Awaiting use awaits, awaits_piece
+from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Head use RequestHead
+from Rattle.rill_http.specs.Parsing use Parses, complete
+from Rattle.rill_http.specs.Requests use accept
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, bytes_read
 from RattleIntegers.Integer use ℤ, negsuc, pos
@@ -42,6 +46,9 @@ pub record Peer : Type 0 where
   pub since : Option ℕ
   -- The first reading since bytes last moved.
   pub still_since : Option ℕ
+  -- @req REQ-HTTP-010, REQ-HTTP-023
+  -- For so many nanoseconds the server has waited before `since` for pieces of the body that comes now. The time in which the handler did something else is not in it.
+  pub waited : ℕ
   -- epoll watches the connection: for room to write if `writes`, and for input if not.
   pub is_watched : Bool
   pub writes : Bool
@@ -75,7 +82,7 @@ pub record Peer : Type 0 where
 abbrev pub fresh : (accepted_at : ℕ) → Time → Peer
 fresh accepted_at time =
   record {
-    accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; is_watched = false;
+    accepted_at = accepted_at; input = []; output = []; since = None; still_since = None; waited = 0; is_watched = false;
     writes = false; is_unwatched = false; is_muted = false; is_spent = false; has_read = false; has_written = false; is_still = false;
     is_over = false; is_slow = false; pace = unhurried; farewell = None; readings = [ record { time = time; seen = 0 } ]; unsent = []; is_parting = false
   }
@@ -176,6 +183,22 @@ too_still config peer now =
 abbrev pub parts_at : Config → (since : ℕ) → ℕ
 parts_at config since = since + config.linger_time * 10 ^ 9
 
+-- @req REQ-HTTP-010
+-- What the server waits for, or would if the handler asked, is a piece of a body.
+abbrev pub reads_piece : Config → Peer → Bool
+reads_piece config peer =
+  not (peer.is_parting || peer.writes) && awaits_piece config.limits (bodies_of config) (drop (awaits config.limits (bodies_of config) peer.input).start peer.input)
+
+-- So long the server has waited at `now` for the pieces so far.
+abbrev pub waited_by : Peer → (now : ℕ) → ℕ
+waited_by peer now = peer.waited + (now - first_reading peer.since now)
+
+-- @req REQ-HTTP-010, REQ-HTTP-023
+-- The total time for a body in pieces was up before the handler did something else, and the read after that left the body incomplete. So it stays incomplete (RFC 9112 §6.3), and the
+-- server doesn't read more of it.
+abbrev pub was_over : Config → Peer → Bool
+was_over config peer = reads_piece config peer && leb (config.body_time * 10 ^ 9) peer.waited && not peer.is_over
+
 -- @req REQ-HTTP-021, REQ-HTTP-023
 -- At `now`, the time for the head or body that the server waits for is over, or that for the client to end its side. While the server waits for
 -- room to write, only the time without any bytes counts.
@@ -183,7 +206,8 @@ abbrev pub too_long : Config → Peer → (now : ℕ) → Bool
 too_long config peer now =
   let since = first_reading peer.since now in
   cond peer.is_parting (not (leb since now && ltb now (parts_at config since)))
-    (not peer.writes && not (is_between config peer.input since now))
+    (cond (reads_piece config peer) (not (leb since now && ltb (waited_by peer now) (config.body_time * 10 ^ 9)))
+      (not peer.writes && not (is_between config peer.input since now)))
 
 -- @req REQ-HTTP-022
 -- The kernel has not taken all that there was to write.
@@ -211,7 +235,7 @@ abbrev pub patience : Config → Peer → (now : ℕ) → ℕ
 patience config peer now =
   let still = first_reading peer.still_since now + config.max_wait * 10 ^ 9 in
   let since = first_reading peer.since now in
-  let latest = cond peer.is_parting (parts_at config since) (cond peer.writes still (min still (deadline config peer.input since))) in
+  let latest = cond peer.is_parting (parts_at config since) (cond peer.writes still (min still (cond (reads_piece config peer) (since + (config.body_time * 10 ^ 9 - peer.waited)) (deadline config peer.input since)))) in
   cond peer.is_muted longest_wait
     (cond (has_unoffered peer || too_still config peer now || too_long config peer now || too_slow config peer now) 0 ((slow_at config peer now latest - now + 999999) / 1000000))
 
@@ -238,8 +262,8 @@ woken config now (Some peer) =
   Some (cond peer.is_muted
     (record peer { since = None; still_since = None; has_read = false; has_written = false; is_still = false; is_over = false; is_slow = false; pace = paced config peer now })
     (record peer {
-      since = Some (first_reading peer.since now); still_since = Some (first_reading peer.still_since now);
-      has_read = false; has_written = false; is_still = too_still config peer now; is_over = too_long config peer now; is_slow = too_slow config peer now;
+      since = Some (cond (reads_piece config peer) now (first_reading peer.since now)); still_since = Some (first_reading peer.still_since now);
+      waited = cond (reads_piece config peer) (waited_by peer now) peer.waited; has_read = false; has_written = false; is_still = too_still config peer now; is_over = too_long config peer now; is_slow = too_slow config peer now;
       pace = paced config peer now
     }))
 
@@ -292,7 +316,7 @@ after_read config peer received is_spent =
   let is_same = waits_for_same config peer.input input in
   record peer {
     input = input; is_spent = is_spent; has_read = true;
-    since = cond is_same peer.since None; is_over = is_same && peer.is_over;
+    since = cond (is_same && (is_empty received || not (reads_piece config peer))) peer.since None; waited = cond is_same peer.waited 0; is_over = is_same && peer.is_over;
     still_since = cond (is_empty received) peer.still_since None; is_still = is_empty received && peer.is_still;
     readings = having_seen (length input) peer.readings
   }
@@ -332,19 +356,24 @@ after_write peer offered sent is_spent =
 abbrev pub is_late : Peer → Bool
 is_late peer = peer.is_still || peer.is_over || peer.is_slow
 
+-- The client is late with a piece of a body.
+abbrev pub lags_with_piece : Config → Peer → Bool
+lags_with_piece config peer = reads_piece config peer && is_late peer
+
 -- @req REQ-HTTP-022, REQ-HTTP-023
 -- The client's time is up, and the server has tried since to read what may have come from it, or to write. A signal that
--- interrupts this counts as well, so that the server does not try for ever.
-abbrev pub is_out : Peer → Bool
-is_out peer = is_late peer && (peer.has_read || peer.has_written)
+-- interrupts this counts as well, so that the server does not try for ever. If the handler asks for the body, it is told (`IsCutLate`), and the server does nothing about it itself.
+abbrev pub is_out : Config → Peer → Bool
+is_out config peer = is_late peer && (peer.has_read || peer.has_written) && not (reads_piece config peer)
 
--- Once the client's time is up, the server writes nothing but a 408, which gets time of its own.
-abbrev pub in_farewell : Time → Peer → Peer
-in_farewell time peer =
+-- Once the client's time is up, the server writes nothing but a 408, which gets time of its own. What a handler replies to a client that was late with the body gets such time too.
+abbrev pub in_farewell : Config → Time → Peer → Peer
+in_farewell config time peer =
   elim peer.farewell [
     Some _ ↦ peer
-  | None ↦ cond (is_out peer)
-      (record peer { farewell = Some (timeout_answer time); since = None; still_since = None; is_still = false; is_over = false; is_slow = false }) peer
+  | None ↦ cond (is_out config peer)
+      (record peer { farewell = Some (timeout_answer time); since = None; still_since = None; is_still = false; is_over = false; is_slow = false })
+      (cond (lags_with_piece config peer) (record peer { since = None; still_since = None; is_still = false; is_over = false; is_slow = false }) peer)
   ]
 
 -- An `epoll_event` for `events` on `file`, whose data is the descriptor.
@@ -462,7 +491,7 @@ peer_next config time poller file is_reported peer call =
     (Some (Some (cond peer.is_parting (after_discard peer (is_zero call || fails call)) (after_read config peer (bytes_in file [ call ]) (is_zero call || fails call)))))
     (cond (not peer.is_parting && parts file call) (Some (Some (after_parting peer (is_zero call))))
     (cond (not peer.is_parting && writes_some call)
-      (Some (Some (after_write (in_farewell time peer) (offered call) (bytes_out file [ call ]) (is_zero call || fails call))))
+      (Some (Some (after_write (in_farewell config time peer) (offered call) (bytes_out file [ call ]) (is_zero call || fails call))))
       (cond (not peer.is_watched && watches "epoll_ctl_add" 1 poller file false call) (Some (Some (watching peer false (is_zero call))))
         (cond (peer.is_watched && (peer.is_unwatched || not peer.writes) && watches "epoll_ctl_mod" 3 poller file true call) (Some (Some (watching peer true (is_zero call))))
           (cond (peer.is_watched && (peer.is_unwatched || peer.writes) && watches "epoll_ctl_mod" 3 poller file false call) (Some (Some (watching peer false (is_zero call))))
@@ -492,20 +521,54 @@ Continues service peer written =
   (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start)
     × Gives_on service.config.limits (bodies_of service.config) (replies_to service peer) (service.openings peer.accepted_at) peer.input start written
 
+-- @req REQ-HTTP-010, REQ-HTTP-019
+-- If the body of the request at `start` comes in pieces, `written` is `before` and the `100 Continue` that its client may expect.
+abbrev pub HasInterim : Config → (input : Bytes) → (start : ℕ) → (before written : Bytes) → Type 0
+HasInterim config input start before written =
+  (head : RequestHead) (size : ℕ) (framing : Framing) → Parses config.limits (drop start input) (complete head size) → accept head ≡ Ok framing
+    → comes_in_pieces (bodies_of config) head framing ≡ true → written ≡ before ++ interim ((bodies_of config).limits_of head) head framing
+
+-- @req REQ-HTTP-010, REQ-HTTP-019
+-- A request waits whose body comes in pieces, and `written` is all that there is for the client until its handler replies: the responses to the requests before, and the
+-- `100 Continue` that it may expect. It gets that before the server waits again, whatever the handler waits for.
+abbrev pub Invites : Service → Peer → (written : Bytes) → Type 0
+Invites service peer written =
+  (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start)
+    × (head : RequestHead) × (size : ℕ) × (framing : Framing) × Parses service.config.limits (drop start peer.input) (complete head size) × (accept head ≡ Ok framing)
+    × (comes_in_pieces (bodies_of service.config) head framing ≡ true)
+    × (before : Bytes) × Answered service.config.limits (bodies_of service.config) (replies_to service peer) peer.input start before
+    × (written ≡ before ++ interim ((bodies_of service.config).limits_of head) head framing)
+
+-- @req REQ-HTTP-010
+-- The handler asks for the body, and the client has all else that is there for it.
+abbrev pub Asks_on : Service → Peer → Type 0
+Asks_on service peer = (service.tasks.reads_at peer.accepted_at ≡ true) × Invites service peer peer.output
+
+-- @req REQ-HTTP-010, REQ-HTTP-023
+-- The body is not whole yet, nothing in it is at fault, and its time is not over. Once it is whole, the server leaves the client's input alone, so it doesn't take the end of it for a client that has gone.
+abbrev pub LacksPiece : Service → Peer → Type 0
+LacksPiece service peer =
+  (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start) × (awaits_piece service.config.limits (bodies_of service.config) (drop start peer.input) ≡ true)
+    × (was_over service.config peer ≡ false)
+
 -- What the server has written, and then `pending`, is right for what it has read, and answers every complete request there, or all of them that it can before
--- a response that has begun is whole.
+-- a response that has begun is whole, or the client is to send the body of one that waits.
 abbrev pub Owes : Service → Peer → (pending : Bytes) → Type 0
 Owes service peer pending =
   ((closes : Bool)
     × Converses service.config.limits (bodies_of service.config) (replies_to service peer) (times_of peer) peer.input (peer.output ++ pending) closes)
     ⊎ Continues service peer (peer.output ++ pending)
+    ⊎ Invites service peer (peer.output ++ pending)
 
--- @req REQ-HTTP-026
--- What the server has written, and then `pending`, answers the first requests that it has read, and nothing of a later one.
+-- @req REQ-HTTP-019, REQ-HTTP-026
+-- What the server has written, and then `pending`, answers the first requests that it has read, and nothing of a later one. That isn't enough while one waits whose body comes in
+-- pieces: then its `100 Continue` goes with them, as `Invites` says.
 abbrev pub Owes_first : Service → Peer → (pending : Bytes) → Type 0
 Owes_first service peer pending =
   (consumed : ℕ)
     × Answered service.config.limits (bodies_of service.config) (replies_to service peer) peer.input consumed (peer.output ++ pending)
+    × ((start : ℕ) → service.tasks.waits_at peer.accepted_at ≡ Some start → service.tasks.has_begun peer.accepted_at ≡ false
+        → HasInterim service.config peer.input start (peer.output ++ pending) (peer.output ++ pending))
 
 -- The client has sent part of the next request.
 abbrev pub is_begun : Config → Peer → Bool
@@ -527,11 +590,11 @@ HasTime (Some leaving) = leaving.is_over ≡ false
 
 -- @req REQ-HTTP-011, REQ-HTTP-023, REQ-HTTP-025, REQ-HTTP-026
 -- The server reads only once it has answered what it read before, so that no client waits for an answer that the server
--- could give. It reads once before it waits again, so that a client that keeps sending does not keep it from the others; and
+-- could give, or when a handler asks for more of a body. It reads once before it waits again, so that a client that keeps sending does not keep it from the others; and
 -- not after it has written, since it writes once as well and could not try to send the answers to what it read.
 -- Once it is told to stop, it reads only for an open request.
 abbrev pub MayRead : Service → Option Leaving → Peer → Type 0
-MayRead service leaving peer = GoesOnFor service leaving peer × (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × Answered_all service peer
+MayRead service leaving peer = GoesOnFor service leaving peer × (peer.is_spent ≡ false) × (peer.has_read ≡ false) × (peer.has_written ≡ false) × (peer.farewell ≡ None) × (Answered_all service peer ⊎ (Asks_on service peer × LacksPiece service peer))
 
 -- @req REQ-HTTP-021
 -- After it has shut down writing, the server throws away what comes, with one read before it waits again.
@@ -543,7 +606,7 @@ MayDiscard leaving peer = HasTime leaving × (peer.is_spent ≡ false) × (peer.
 -- is no reason for one.
 abbrev pub MayGiveUp : Service → Option Leaving → Peer → Type 0
 MayGiveUp service leaving peer =
-  HasTime leaving × (is_out peer ≡ true) × (peer.is_slow ≡ false) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
+  HasTime leaving × (is_out service.config peer ≡ true) × (peer.is_slow ≡ false) × (is_begun service.config peer ≡ true) × (peer.farewell ≡ None) × Answered_all service peer
 
 -- The server writes once before it waits again, but for the start of a 408.
 abbrev pub MayWrite : Service → Option Leaving → Time → Peer → (bytes : Bytes) → Type 0
@@ -551,7 +614,7 @@ MayWrite service leaving time peer bytes =
   (peer.is_spent ≡ false)
     × (((peer.has_written ≡ false) × (peer.farewell ≡ Some bytes))
       ⊎ (MayGiveUp service leaving peer × (bytes ≡ timeout_answer time))
-      ⊎ ((peer.has_written ≡ false) × (is_out peer ≡ false) × (peer.farewell ≡ None) × ((more : Bytes) × (bytes ≡ peer.unsent ++ more))
+      ⊎ ((peer.has_written ≡ false) × (is_out service.config peer ≡ false) × (peer.farewell ≡ None) × ((more : Bytes) × (bytes ≡ peer.unsent ++ more))
         × (Owes service peer bytes ⊎ Owes_first service peer bytes)))
 
 -- Bytes are yet to be written.
@@ -562,10 +625,10 @@ Pending service peer =
 
 -- @req REQ-HTTP-026
 -- epoll watches for what the server waits for. So once it has written what it had, it can't wait again before it has more to
--- write, or has answered all that it has read.
+-- write, or has answered all that it has read, but for a request whose handler asks for more of the body.
 abbrev pub Matches : Service → Option Leaving → Peer → (writes : Bool) → Type 0
 Matches service leaving peer true = HasTime leaving × Pending service peer
-Matches service leaving peer false = GoesOnFor service leaving peer × (peer.farewell ≡ None) × Answered_all service peer
+Matches service leaving peer false = GoesOnFor service leaving peer × (peer.farewell ≡ None) × (Answered_all service peer ⊎ Asks_on service peer)
 
 -- @req REQ-HTTP-022, REQ-HTTP-023, REQ-HTTP-024
 -- The conversation is over: the client ended its input, or a call on the connection failed; the server has said that it
@@ -576,7 +639,7 @@ IsDone service peer =
   (peer.is_spent ≡ true)
     ⊎ ((peer.unsent ≡ []) × Converses service.config.limits (bodies_of service.config) (replies_to service peer) (times_of peer) peer.input peer.output true)
     ⊎ (peer.farewell ≡ Some [])
-    ⊎ ((is_out peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
+    ⊎ ((is_out service.config peer ≡ true) × (Pending service peer ⊎ ((is_begun service.config peer ≡ false) × Answered_all service peer)))
 
 -- @req REQ-HTTP-009, REQ-RT-013
 -- A server that is told to stop is also done with a client that has all its replies and no open request. It doesn't look whether a request has come since it
@@ -597,16 +660,17 @@ MayDrop leaving peer = IsTimeUp leaving × ((peer.has_written ≡ true) ⊎ (pee
 abbrev pub MayPart : Service → Option Leaving → Peer → Type 0
 MayPart service leaving peer = (peer.is_spent ≡ false) × HasTime leaving × (IsDone service peer ⊎ IsDismissed service leaving peer)
 
--- @req REQ-HTTP-025
+-- @req REQ-HTTP-010, REQ-HTTP-019, REQ-HTTP-025
 -- The client has all the responses to the requests before the one that waits, and at most a `100 Continue` for that. If the response to that one has begun, it has all that there is
--- of it too.
+-- of it too. A client whose request is read in pieces has the `100 Continue` that it expects, and isn't left alone while the handler asks for the body.
 abbrev pub HasSentBefore : Service → Peer → Type 0
 HasSentBefore service peer =
   Continues service peer peer.output
-    ⊎ ((service.tasks.has_begun peer.accepted_at ≡ false) × (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start) × (request : Request)
+    ⊎ ((service.tasks.has_begun peer.accepted_at ≡ false) × (service.tasks.reads_at peer.accepted_at ≡ false) × (start : ℕ) × (service.tasks.waits_at peer.accepted_at ≡ Some start) × (request : Request)
     × Begins service.config.limits (bodies_of service.config) peer.input start request × (written : Bytes)
     × Answered service.config.limits (bodies_of service.config) (replies_to service peer) peer.input start written
-    × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response)))
+    × ((peer.output ≡ written) ⊎ (peer.output ≡ written ++ continue_response))
+    × HasInterim service.config peer.input start written peer.output)
 
 -- @req REQ-HTTP-021
 -- What a call needs on a connection on which the server has shut down writing (RFC 9112 §9.6). It is closed once the client has ended its side, a call
@@ -1059,14 +1123,14 @@ AreTasks service tasks calls =
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ true → HasOutside address file calls)
 
 -- @req REQ-HTTP-010
--- Without a database a request waits only while its response is open or its handler sleeps. Then the server doesn't look for anything else to do, or it doesn't wait at all, or no longer
+-- Without a database a request waits only while its response is open, its handler asks for the body, or it sleeps. Then the server doesn't look for anything else to do, or it doesn't wait at all, or no longer
 -- than usual while a handler sleeps.
 abbrev pub AreGiving : Service → Tasks → (calls : List Exchange) → Type 0
 AreGiving service tasks calls =
   (tasks.lacks_room ≡ lacks_room service.config.lines calls)
     × ((file : ℕ) (adds sends : Bool) → tasks.may_arm_at file adds sends ≡ false)
     × ((connection start : ℕ) → tasks.waits_at connection ≡ Some start
-      → service.asleep connection start ⊎ (tasks.has_begun connection ≡ true) × (request : Request) × (says_close : Bool) × (opening : Opening) × (pieces : List Bytes)
+      → service.asleep connection start ⊎ (tasks.reads_at connection ≡ true) ⊎ (tasks.has_begun connection ≡ true) × (request : Request) × (says_close : Bool) × (opening : Opening) × (pieces : List Bytes)
         × service.openings connection start request says_close opening pieces)
     × ((now : ℕ) → (tasks.question_left now ≡ longest_wait) ⊎ ((tasks.question_left now ≡ 0) × IsUnderway tasks)
       ⊎ ((tasks.question_left now ≤ longest_wait) × (connection start : ℕ) × (tasks.waits_at connection ≡ Some start) × service.asleep connection start))
@@ -1076,14 +1140,18 @@ is_stage_leaving (serving server) = is_leaving server
 is_stage_leaving _ = false
 
 -- @req REQ-HTTP-009, REQ-RT-013
--- What a client may be told now: only a server that is told to stop says of its own accord that a reply is the last one. This does not say that every
--- reply which is made then is the last one. `Accounted` does.
+-- What a client may be told now: only a server that is told to stop, or that may not have read the whole body, says of its own accord that a reply is the last one. This does
+-- not say that every such reply is the last one. `Accounted` does.
+abbrev pub may_end_with : Config → Stage → Request → Bool
+may_end_with config stage request =
+  is_stage_leaving stage || elim (accept request.head) [ Ok framing ↦ comes_in_pieces (bodies_of config) request.head framing | Err _ ↦ false ]
+
 abbrev pub as_of : Service → Stage → Service
 as_of service stage = record service {
   replies = λ connection input readings start request reply is_last.
-    (is_last ≡ true → is_stage_leaving stage ≡ true) × service.replies connection input readings start request reply is_last;
+    (is_last ≡ true → may_end_with service.config stage request ≡ true) × service.replies connection input readings start request reply is_last;
   openings = λ connection start request says_close opening pieces.
-    (says_close ≡ true → is_stage_leaving stage ≡ true) × service.openings connection start request says_close opening pieces
+    (says_close ≡ true → may_end_with service.config stage request ≡ true) × service.openings connection start request says_close opening pieces
 }
 
 -- The calls from `before` to the last of `calls` take a server from `start` to `stage`, one at a time as `next` and
