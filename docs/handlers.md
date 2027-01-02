@@ -132,6 +132,26 @@ table = [ (record { method = post; pattern = [ literal prices_path ] }, λ captu
 
 `main` promises that the whole program serves this table on 127.0.0.1:8080 until SIGTERM or SIGINT tells it to stop, writes [its own lines](deployment.md#the-servers-lines) to standard error, and does nothing else, whatever clients send. [deployment.md](deployment.md#stopping) says how it stops. It does not promise that an answer comes, or how fast, and it takes the compiler and the operating system at their word. [trust-model.md](trust-model.md) has the full list.
 
+### Values that belong together
+
+If a handler can only work with two values of the request that fit each other, such as one of the path and one of the query, give it one argument type that reads both and says so in a ghost field. This one is from `tests/books`:
+
+```rattle
+pub struct Reading {
+    pages: u64,
+    read: u64,
+    ghost within: { read ≤ pages },
+}
+```
+
+Its `extract` reads them as `(Path<u64>, Query<Progress>)`, which the library can, and compares them in its last line:
+
+```rattle
+        if read <= pages { Ok(Reading { pages, read }) } else { Err(Status::bad_request().into_reply()) }
+```
+
+So the handler can compute `reading.pages - reading.read` without a check. Without the comparison the build refuses `extract`, and with `pages` and `read` as two arguments it refuses the subtraction, which could panic.
+
 ## 5. The proof that is left
 
 The build proves the rule, the conversions and the handler by itself. Only `main` has two goals: what it has done when it returns, and what it may have done at any time before. Their proofs name the contract of each step that built the router:
@@ -312,7 +332,8 @@ A `Timed` around a handler that gives pieces isn't `OrderlyProtected` yet. So be
 |---|---|
 | Parts of the path, and what `main` sets up, as arguments | `examples/users` |
 | State that requests share | `examples/counter` |
-| An argument that checks two values against each other, and a promise that needs an invariant | `tests/windows`, and rill-web in [architecture.md](architecture.md#rill-web) |
+| An argument that relates a part of the path to one of the query | `tests/books` |
+| An argument that checks two values of the query against each other, and a promise that needs an invariant | `tests/windows`, and rill-web in [architecture.md](architecture.md#rill-web) |
 | A database, `async fn` handlers, and texts in JSON | `examples/notes` |
 | Rows of a database that only one principal may see | `tests/letters` |
 | An `async fn` handler behind an access control | `tests/letters_server` |

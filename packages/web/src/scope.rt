@@ -64,9 +64,9 @@ impl<R: Resumable, S: Resumable> Resumable for Either<R, S> {
     }
 }
 
-/// A part that was started, and hasn't been told anything yet. Dropping it drops its future.
+/// A task that its scope has started, and that hasn't been told anything yet. Dropping it drops its future.
 #[keyed_by(Policy, Record, Resumable)]
-pub struct Task<P: Policy, R: Resumable> {
+pub(crate) struct Begun<P: Policy, R: Resumable> {
     input: Seen<P::Input>,
     turn: Turn<P::Question, Paused<P, R>, Result<P::Output, Stuck>>,
     ghost keeps: {
@@ -74,24 +74,24 @@ pub struct Task<P: Policy, R: Resumable> {
     },
 }
 
-impl<P: Policy, R: Resumable> Drop for Task<P, R> {
+impl<P: Policy, R: Resumable> Drop for Begun<P, R> {
     ghost dropped = {
-        λ task.
-            specs.Allowed P-Question-Record.read P-Told-Record.read P-Policy.asks P-Policy.gives (λ paused. paused.line) task.input.1 specs.silent task.turn
-              × ((question : P-Question) (waiting : _) → task.turn ≡ types.Poses question waiting → R-Drop.dropped waiting.running)
+        λ begun.
+            specs.Allowed P-Question-Record.read P-Told-Record.read P-Policy.asks P-Policy.gives (λ paused. paused.line) begun.input.1 specs.silent begun.turn
+              × ((question : P-Question) (waiting : _) → begun.turn ≡ types.Poses question waiting → R-Drop.dropped waiting.running)
     };
 
     fn drop(&mut self);
 }
 
-impl<P: Policy, R: Resumable> Task<P, R> {
-    pub(crate) fn begun(self) -> Turn<P::Question, Paused<P, R>, Result<P::Output, Stuck>>
+impl<P: Policy, R: Resumable> Begun<P, R> {
+    pub(crate) fn turn(self) -> Turn<P::Question, Paused<P, R>, Result<P::Output, Stuck>>
         ensures { result ≡ self.turn }
         ensures allowed {
             specs.Allowed P-Question-Record.read P-Told-Record.read P-Policy.asks P-Policy.gives (λ paused. paused.line) self.input.1 specs.silent self.turn
         }
     {
-        let Task { input: _, turn } = self;
+        let Begun { input: _, turn } = self;
         turn
     }
 }
@@ -108,22 +108,70 @@ pub fn part<P: Policy, F: Future<Output = Replied<P>> + Drop, H: Fn(Start<P>) ->
     Calling::new(handler)
 }
 
-/// Starts a part, which runs at once until it asks or is over. Only a scope takes it further.
+/// A part and its input. It is like a future of Rust that nobody has polled: nothing of it has run, and nothing will before a scope gets it.
+/// A scope starts its tasks itself, and no task outlives its scope, as in a nursery of Trio. This isn't `tokio::spawn`, whose tasks run on
+/// without one. Keep a task to leave it for later. Dropping it drops the part and the input.
+pub struct Task<H, I> {
+    handler: H,
+    input: I,
+}
+
+impl<H: Drop, I: Drop> Drop for Task<H, I> {
+    ghost dropped = { λ task. H-Drop.dropped task.handler × I-Drop.dropped task.input };
+
+    fn drop(&mut self);
+}
+
+/// Makes a task, which is left for later until a scope gets it. This doesn't call the part.
+/// @req REQ-RT-001, REQ-RT-010
+pub fn task<H: Drop, I: Drop>(handler: H, input: I) -> Task<H, I>
+    ensures { result.handler ≡ handler }
+    ensures input { result.input ≡ input }
+    total_if { ⊤ }
+    panics_only_if { ⊥ }
+{
+    Task { handler, input }
+}
+
+/// What a scope can start, which each `Startable` is: from the start `T` of a part, the running `R`.
 /// @req REQ-RT-001
-pub fn task<P: Policy, S: Startable<P>>(handler: S, input: P::Input) -> Task<P, S::Running>
-    ensures { result.input.1 ≡ input }
-    ensures began {
-        (question : P-Question) (waiting : _) → result.turn ≡ types.Poses question waiting
-          → (first : S-Running) × S-Startable.starts handler input first × S-Running-Resumable.comes_to first waiting.running
+pub trait Starter<level l, T, R>: Drop<l> {
+    ghost starts: { Self → T → R → Type l };
+
+    fn start_with(&self, start: T) -> R
+        ensures { starts self.now start result };
+}
+
+impl<P: Policy, S: Startable<P>> Starter<Start<P>, S::Running> for S {
+    ghost starts = { λ handler input first. S-Startable.starts handler input first };
+
+    fn start_with(&self, start: Start<P>) -> S::Running {
+        self.start(start)
     }
-    ensures over {
-        (first : S-Running) × S-Startable.starts handler input first
-          × specs.Went_over S-Running-Resumable.comes_to S-Running-Resumable.ends S-Running-Drop.dropped first result.turn
+}
+
+pub(crate) fn note_turn<P: Policy, V, O>(turn: &Turn<P::Question, V, O>)
+    ensures { specs.Is_proper P-Question-Record.holds turn.now }
+{
+    if let Turn::Poses(question, _) = turn {
+        let _ = question.record();
+    }
+}
+
+/// Starts a task, which runs until it asks or is over. Only a scope does this.
+/// @req REQ-RT-001, REQ-RT-010
+pub(crate) fn begin<P: Policy, R: Resumable, S: Starter<Start<P>, R>>(task: Task<S, P::Input>) -> Begun<P, R>
+    ensures { result.input.1 ≡ task.input }
+    ensures begins {
+        specs.Begins S-Starter.starts P-Question-Record.holds (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) task.handler task.input result.turn
     }
 {
+    let Task { handler, input } = task;
     let seen = Seen::of(&input);
     let (line, start) = talk(input);
-    Task { input: seen, turn: advance(handler.start(start), line) }
+    let turn = advance(handler.start_with(start), line);
+    note_turn::<P, _, _>(&turn);
+    Begun { input: seen, turn }
 }
 
 fn asks<Q, W, O>(turn: &Turn<Q, W, O>) -> bool
@@ -135,11 +183,54 @@ fn asks<Q, W, O>(turn: &Turn<Q, W, O>) -> bool
 /// Runs two tasks until both are over, and gives what both gave. It is `Stuck` if one of them is.
 ///
 /// If it is dropped before, both tasks are dropped.
+/// If nothing has changed at `talk` by then, the contract leaves open whether the tasks had begun: it says
+/// that the parts and the inputs are dropped, or that the tasks had begun and how they were dropped.
 /// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
 #[partial]
 #[never_panics]
-pub async fn beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, B: Policy<Question = P::Question, Told = P::Told>, R: Resumable, S: Resumable>(
-    talk: &mut Talk<P>, first: Task<A, R>, second: Task<B, S>,
+pub async fn beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, B: Policy<Question = P::Question, Told = P::Told>, R: Resumable, S: Resumable, F: Starter<Start<A>, R>, G: Starter<Start<B>, S>>(
+    talk: &mut Talk<P>, first: Task<F, A::Input>, second: Task<G, B::Input>,
+) -> Result<(A::Output, B::Output), Stuck>
+    requires silent { talk.old.0.1 ≡ None }
+    requires allowed {
+        (left : _) (right : _) → specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) first.handler first.input left
+          → specs.Begins G-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused B S B-Input P-Question P-Told B-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped) second.handler second.input right
+          → specs.Lets_both
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input left second.input right (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
+    }
+    ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
+    ensures over {
+        (left : _) × (right : _) × specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) first.handler first.input left
+          × specs.Begins G-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused B S B-Input P-Question P-Told B-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped) second.handler second.input right
+          × specs.Both_are_over
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input left second.input right (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
+    }
+    canceled input { talk.new.1 ≡ talk.old.1 }
+    canceled dropped {
+        ((talk.new.0 ≡ talk.old.0) × F-Drop.dropped first.handler × A-Input-Drop.dropped first.input × G-Drop.dropped second.handler × B-Input-Drop.dropped second.input)
+          ⊎ ((left : _) × (right : _) × specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) first.handler first.input left
+            × specs.Begins G-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused B S B-Input P-Question P-Told B-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped) second.handler second.input right
+            × specs.Both_are_dropped
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds B-Policy.asks B-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) S-Resumable.comes_to S-Resumable.ends S-Drop.dropped)
+          first.input left second.input right (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1)
+    }
+{
+    let left = begin(first);
+    let right = begin(second);
+    go_on_beside(talk, left, right).await
+}
+
+/// What `beside` does once its tasks have begun.
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
+#[partial]
+#[never_panics]
+async fn go_on_beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, B: Policy<Question = P::Question, Told = P::Told>, R: Resumable, S: Resumable>(
+    talk: &mut Talk<P>, first: Begun<A, R>, second: Begun<B, S>,
 ) -> Result<(A::Output, B::Output), Stuck>
     requires silent { talk.old.0.1 ≡ None }
     requires allowed {
@@ -163,8 +254,8 @@ pub async fn beside<P: Policy, A: Policy<Question = P::Question, Told = P::Told>
           first.input.1 first.turn second.input.1 second.turn (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1
     }
 {
-    let mut left = first.begun();
-    let mut right = second.begun();
+    let mut left = first.turn();
+    let mut right = second.turn();
     let mut left_is_next = true;
     loop {
         if asks(&left) && (left_is_next || !asks(&right)) {
@@ -241,14 +332,67 @@ pub(crate) fn outputs_of<Q: Drop, W: Drop, O: Drop>(turns: Vec<Turn<Q, W, Result
     Ok(outputs)
 }
 
+/// Starts the tasks in their order.
+/// @req REQ-RT-001, REQ-RT-010
+pub(crate) fn begin_all<P: Policy, R: Resumable, F: Starter<Start<P>, R>>(tasks: Vec<Task<F, P::Input>>) -> Vec<Begun<P, R>>
+    ensures {
+        (begun : _) × specs.All_begin (λ task. specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) task.handler task.input) tasks begun
+          × (map (λ it. it.input.1) result ≡ map (λ it. it.0.input) begun) × (map (λ it. it.turn) result ≡ map (λ it. it.1) begun)
+    }
+{
+    let mut all = Vec::new();
+    for task in tasks {
+        all.push(begin(task));
+    }
+    all
+}
+
 /// Runs tasks with one policy until all are over, and gives what each gave, in the order of `tasks`. It is `Stuck` if one of them is.
 ///
-/// If it is dropped before, all tasks are dropped. `Either` makes one type of two kinds of parts.
+/// If it is dropped before, all tasks are dropped.
+/// If nothing has changed at `talk` by then, the contract leaves open whether the tasks had begun: it says
+/// that the parts and the inputs are dropped, or that the tasks had begun and how they were dropped.
+///
+/// `Either` makes one type of two kinds of parts.
 /// The tasks take turns: the one that asked goes to the end of a queue, unless it is over.
 /// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
 #[partial]
 #[never_panics]
-pub async fn all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R: Resumable>(talk: &mut Talk<P>, tasks: Vec<Task<A, R>>) -> Result<Vec<A::Output>, Stuck>
+pub async fn all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R: Resumable, F: Starter<Start<A>, R>>(
+    talk: &mut Talk<P>, tasks: Vec<Task<F, A::Input>>,
+) -> Result<Vec<A::Output>, Stuck>
+    requires silent { talk.old.0.1 ≡ None }
+    requires allowed {
+        (begun : _) → specs.All_begin (λ task. specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) task.handler task.input) tasks begun
+          → specs.Lets_all
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ it. it.0.input) (λ it. it.1) begun (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (P-Policy.asks talk.old.1)
+    }
+    ensures silent { (talk.new.0.1 ≡ None) × (talk.new.1 ≡ talk.old.1) }
+    ensures over {
+        (begun : _) × specs.All_begin (λ task. specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) task.handler task.input) tasks begun
+          × specs.All_are_over
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ it. it.0.input) (λ it. it.1) begun (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) result
+    }
+    canceled input { talk.new.1 ≡ talk.old.1 }
+    canceled dropped {
+        ((talk.new.0 ≡ talk.old.0) × specs.Every (λ task. F-Drop.dropped task.handler × A-Input-Drop.dropped task.input) tasks)
+          ⊎ ((begun : _) × specs.All_begin (λ task. specs.Begins F-Starter.starts P-Question-Record.holds (specs.way (λ (it : types.asynchronous-Paused A R A-Input P-Question P-Told A-Output (λ _ input _ _ _. specs.Tree × input)). it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped) task.handler task.input) tasks begun
+            × specs.All_are_dropped
+          (specs.rules P-Question-Record.read P-Question-Record.holds P-Told-Record.read P-Told-Record.holds A-Policy.asks A-Policy.gives) (specs.way (λ it. it.line) (λ it. it.running) R-Resumable.comes_to R-Resumable.ends R-Drop.dropped)
+          (λ it. it.0.input) (λ it. it.1) begun (specs.turns P-Question-Record.read P-Told-Record.read talk.old.0.0) (specs.turns P-Question-Record.read P-Told-Record.read talk.new.0.0) talk.new.0.1)
+    }
+{
+    let begun = begin_all(tasks);
+    go_on_with_all(talk, begun).await
+}
+
+/// What `all` does once its tasks have begun.
+/// @req REQ-RT-001, REQ-RT-003, REQ-RT-004, REQ-RT-005, REQ-RT-008, REQ-RT-010, REQ-RT-011
+#[partial]
+#[never_panics]
+async fn go_on_with_all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R: Resumable>(talk: &mut Talk<P>, tasks: Vec<Begun<A, R>>) -> Result<Vec<A::Output>, Stuck>
     requires silent { talk.old.0.1 ≡ None }
     requires allowed {
         specs.Lets_all
@@ -273,7 +417,7 @@ pub async fn all<P: Policy, A: Policy<Question = P::Question, Told = P::Told>, R
     let mut line = Vec::new();
     while tasks.len() > 0 {
         let who = turns.len();
-        turns.push(tasks.remove(0).begun());
+        turns.push(tasks.remove(0).turn());
         line_up(&turns, &mut line, Some(who));
     }
     while let Some(who) = next_in_line(&turns, &mut line) {

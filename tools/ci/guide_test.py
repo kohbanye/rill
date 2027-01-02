@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Checks that the code in docs/handlers.md is that of templates/service or tests/replies, and that its wrong version and
-the refusal shown for it are those that wrong_versions.py checks.
+"""Checks that the code in docs/handlers.md is that of templates/service, tests/replies or tests/books, and that its wrong
+version and the refusal shown for it are those that wrong_versions.py checks.
 
 @req REQ-DX-002
 """
@@ -12,7 +12,7 @@ from pathlib import Path
 from wrong_versions import read_refusals
 
 ROOT = Path(__file__).resolve().parents[2]
-PROGRAMS = [ROOT / "templates" / "service", ROOT / "tests" / "replies"]
+PROGRAMS = [ROOT / "templates" / "service", ROOT / "tests" / "replies", ROOT / "tests" / "books"]
 SOURCE = "templates/service/src/main.rt"
 BLOCK = re.compile(r"^```(\w+)\n(.*?)^```$", re.M | re.S)
 FENCE = re.compile(r"^[ \t>]*(?:`{3}|~{3}).*$", re.M)
