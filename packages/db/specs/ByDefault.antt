@@ -1,0 +1,80 @@
+-- @req REQ-DB-006
+-- What `Several` says, for requests that also ask outside of their transactions, where the sessions are `SERIALIZABLE` by default. PostgreSQL runs each statement
+-- outside of a transaction as one of its own (PostgreSQL 19, BEGIN), at the level `default_transaction_isolation` (§19.11.1), and `rill-db` sends each with a Sync of
+-- its own behind it. So a single SELECT, INSERT, UPDATE or DELETE has a place in the order too. Here it is written as a `BEGIN`, the statement and its end, and
+-- then all that `Several` and its lemmas say holds of it.
+--
+-- Two such statements of one request are two transactions. Others can stand between them, and either may be the first in the order.
+from RattleGenerated.Prelude use [], Bool, List, None, Option, Some, cond, false, not, true, ℕ, ◌&&◌, ◌∷◌, ◌≡◌
+from Rattle.rill_db.specs.Beside use ends, with_turn
+from Rattle.rill_db.specs.Several use Item, Serially, is_outside
+from Rattle.rill_db.specs.Tables use statement
+from Rattle.rill_db.specs.Transaction use begin_tag, begin_text, commit_text, is_query
+from Rattle.rill_db.specs.Transitions use Answered, Asked, Meaning, Visit, is_serializable
+from Rattle.rill_db.types use Idle, Open, Rejected, Serializable, Table, replies-Status as Status, session-Server as Server
+from Rattle.rill_spec.specs.Bytes use Bytes
+
+abbrev pub done : (tag : Bytes) → Status → Answered
+done tag status = Some (Table (record { columns = []; rows = []; tag = tag; is_cut = false }), status)
+
+abbrev pub begun_for_it : Asked × Answered
+begun_for_it = ((statement (begin_text Serializable) [], 0), done begin_tag Open)
+
+abbrev pub commits_it : Asked
+commits_it = (statement commit_text [], 0)
+
+-- How a statement ended that was alone. At the Sync the server commits "if no error, or roll back if error" (§54.2.3), and that commit can fail after the last row.
+-- So an error says what it says as the answer to a `COMMIT`, without the tag that came before it. If no answer came that says how it ended, nobody knows.
+--
+-- | The answer, and then the session | The transaction |
+-- |---|---|
+-- | a table, outside of a transaction, also one that was cut at a limit and so has no tag | `Kept` |
+-- | an error, outside of a transaction | `Gone`, or `Unclear` with the codes 08007 and 40003, as `fate_told` has it |
+-- | anything else, or none | `Unclear`, and nothing may follow |
+abbrev pub end_of : Answered → Asked × Answered
+end_of (Some (Table _, Idle)) = (commits_it, done commit_text Idle)
+end_of (Some (Rejected details _, Idle)) = (commits_it, Some (Rejected details None, Idle))
+end_of _ = (commits_it, None)
+
+abbrev pub as_transaction : Asked → Answered → Visit → Visit
+as_transaction asked answered rest = with_turn begun_for_it (with_turn (asked, answered) (with_turn (end_of answered) rest))
+
+-- A visit with each statement outside of its transactions written as one. What is asked within a transaction stays, and so does one that begins at another level:
+-- then `transactions_in` says nothing of the visit, as before.
+abbrev pub with_own_from : (is_within : Bool) → List (Asked × Answered) → Option Asked → Visit
+with_own_from true [] pending = ([], pending)
+with_own_from false [] None = ([], None)
+with_own_from false [] (Some asked) =
+  cond (is_query asked.0.text) (begun_for_it ∷ (asked, None) ∷ [], Some commits_it) ([], Some asked)
+with_own_from true ((asked, answered) ∷ more) pending = with_turn (asked, answered) (with_own_from (not (ends asked answered)) more pending)
+with_own_from false ((asked, answered) ∷ more) pending =
+  cond (is_query asked.0.text) (as_transaction asked answered (with_own_from false more pending))
+    (with_turn (asked, answered) (with_own_from (is_serializable asked && not (is_outside answered)) more pending))
+
+abbrev pub with_own : Visit → Visit
+with_own (turns, pending) = with_own_from false turns pending
+
+abbrev pub each_with_own : {Input : Type 0} → List (Input × Visit) → List (Input × Visit)
+each_with_own [] = []
+each_with_own ((input, visit) ∷ more) = (input, with_own visit) ∷ each_with_own more
+
+-- The premise about the server of the database, for visits on connections to `server`, which `startup` asks for this level if `server.serializable` is true. With all
+-- that `Serially` and `Transitions` say, it assumes:
+--
+-- - Every session that writes to these tables, of this program and of any other, writes at this level: it has the setting, or its transactions name the level. All
+--   that they write is in the list.
+-- - Each single statement of this program runs at this level, also a SELECT. So no event trigger at the login lowers the level, which would count more than what the
+--   startup message asks for, and nothing changes the setting after the login: no `SET`, which `rill-server` refuses by `role_of` and `Session::ask` doesn't, and no SELECT that calls `set_config`,
+--   by itself or in a function. Nothing checks that.
+-- - No pooler between the program and the database drops the setting without a word, as PgBouncer does if its `ignore_startup_parameters` names it, and none gives
+--   the connection to a client that has another.
+-- - All of `State` that a statement reads or writes is in tables of this one server, and it gets there in its own transaction, so that one rollback undoes it. That isn't
+--   so for a sequence, which `nextval` and `setval` change for good (§9.17), nor for what goes through another connection, as with `postgres_fdw` or `dblink`.
+-- - Nothing runs beside these requests that isn't safe for snapshots: no TRUNCATE, no ALTER TABLE that writes a table anew, and no REPACK (CONCURRENTLY) (§13.6). To an older snapshot such a
+--   table looks empty.
+--
+-- If `server.serializable` is false, nothing is assumed, and so nothing follows.
+abbrev pub Serially_by_default : {State Input : Type 0} → Server → Meaning State → (Holds : State → Type 0) → (now : State) → List (Input × Visit)
+  → (order : List (Item Input)) → (last : State) → Type 0
+Serially_by_default server means Holds now visits order last =
+  server.serializable ≡ true → Serially means Holds now (each_with_own visits) order last
