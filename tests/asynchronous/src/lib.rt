@@ -135,6 +135,13 @@ fn poll_once<F: Future + Drop>(future: F) -> Poll<F::Output>
     future.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
+fn drop_unpolled<F: Future + Drop>(future: F)
+    requires { specs.Waits_calmly F-Future F-Drop future }
+    panics_only_if { ⊥ }
+{
+    drop(future);
+}
+
 /// Asks, and doesn't wait for the answer: nothing is open afterwards, or this question.
 /// @req REQ-RT-008
 #[partial]
@@ -465,12 +472,45 @@ pub async fn says_that_it_runs(start: Start<Commits>, is_run: &Cell<bool>) -> Re
     talk.reply(limit)
 }
 
-/// Starts a task and gives it to no scope.
+/// Makes a task and drops it, and says if its handler was called or has run.
 #[partial]
-pub fn starts_a_task() -> bool {
+pub fn drops_a_task() -> (bool, bool) {
+    let is_called = Cell::new(false);
     let is_run = Cell::new(false);
-    let _started = task(part(|start| says_that_it_runs(start, &is_run)), 1);
-    is_run.get()
+    drop(task(
+        part(|start| {
+            is_called.set(true);
+            says_that_it_runs(start, &is_run)
+        }),
+        1,
+    ));
+    (is_called.get(), is_run.get())
+}
+
+/// Drops a scope before its first poll.
+/// @req REQ-RT-010
+#[partial]
+pub async fn drops_a_scope_unpolled(start: Start<Several>, is_called: &Cell<bool>, is_dropped: &Cell<bool>) -> Replied<Several> {
+    let ((), mut talk) = start.begin();
+    let first = task(
+        part(|start| {
+            is_called.set(true);
+            commits_twice(start)
+        }),
+        1,
+    );
+    let second = task(
+        part(|start| {
+            is_called.set(true);
+            commits_twice(start)
+        }),
+        2,
+    );
+    drop_unpolled(beside(&mut talk, first, second));
+    is_dropped.set(true);
+    loop {
+        pending::<()>().await;
+    }
 }
 
 /// Leaves both parts before they are over.
@@ -1943,6 +1983,18 @@ pub fn consult_beside_one_that_closes(database: &mut Database) -> Option<Reply>
     consult(&router, &mut (), &request(), database, 12)
 }
 
+/// Also says whether a part was called, and whether the scope was dropped.
+#[partial]
+pub fn consult_dropping_a_scope_unpolled(database: &mut Database) -> (Option<Reply>, bool, bool)
+    panics_only_if { ⊤ }
+{
+    let is_called = Cell::new(false);
+    let is_dropped = Cell::new(false);
+    let handler = Asking(Async::new(|start| drops_a_scope_unpolled(start, &is_called, &is_dropped)));
+    let reply = consult(&Router::new(Route::get(b"/", handler, End)), &mut (), &request(), database, 5);
+    (reply, is_called.get(), is_dropped.get())
+}
+
 /// Also says of each part whether it was dropped.
 #[partial]
 pub fn consult_leaving_both(database: &mut Database) -> (Option<Reply>, bool, bool)
@@ -2516,13 +2568,26 @@ fn cancels_both_parts_with_their_scope()
     assert!(first_is_left && second_is_left);
 }
 
-/// @req REQ-RT-001
+/// @req REQ-RT-001, REQ-RT-010
 #[test]
 #[partial]
-fn runs_a_task_when_it_is_started()
+fn runs_nothing_of_a_task_without_a_scope()
     panics_only_if { ⊤ }
 {
-    assert!(starts_a_task());
+    assert_eq!(drops_a_task(), (false, false));
+}
+
+/// @req REQ-RT-010
+#[test]
+#[partial]
+fn starts_no_task_before_its_scope_is_polled()
+    panics_only_if { ⊤ }
+{
+    let mut database = Database { begins: true, asked: Vec::new() };
+    let (reply, is_called, is_dropped) = consult_dropping_a_scope_unpolled(&mut database);
+    assert!(matches!(reply, Some(reply) if reply.head.status.as_u16() == 500));
+    assert!(database.asked.is_empty());
+    assert!(is_dropped && !is_called);
 }
 
 /// @req REQ-RT-011
