@@ -1,11 +1,11 @@
 -- @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-019, REQ-WEB-008
--- @req REQ-HTTP-010 for bodies that are read whole.
+-- @req REQ-HTTP-010
 -- What a server does with one request, before the application answers it.
 from RattleGenerated.Prelude use Bool, Err, Ok, [], cond, drop, false, true, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌⊎◌
 from Rattle.rill_spec.specs.Bytes use Bytes
 from Rattle.rill_http.specs.BodyFraming use Framing
 from Rattle.rill_http.specs.Connection use
-  BodyLimits, Request, body_read, body_refused, body_waits, interim, interim_sent, read_body, refuse
+  AwaitsBody, Bodies, BodyLimits, RefusesBody, Request, body_read, comes_in_pieces, interim, interim_sent, read_body, reads_body, refuse
 from Rattle.rill_http.specs.Date use Time
 from Rattle.rill_http.specs.Head use RequestHead
 from Rattle.rill_http.specs.Machine use parse_head
@@ -17,6 +17,8 @@ pub data Heard : Type 0 where
   waits : (in_body continued : Bool) → Heard
   refused : Heard
   asks : Request → (size : ℕ) → Heard
+  -- The application asks for the body of this request piece by piece. Its head takes the first `size` bytes.
+  asks_ahead : RequestHead → (size : ℕ) → Framing → Heard
 
 -- The `100 Continue` for a request, if it is due and `continued` does not say that it is sent.
 abbrev pub interim_left : (continued : Bool) → BodyLimits → RequestHead → Framing → Bytes
@@ -25,29 +27,34 @@ interim_left continued body_limits head framing = cond continued [] (interim bod
 abbrev pub Accepts : Limits → Bytes → RequestHead → (size : ℕ) → Framing → Type 0
 Accepts limits input head size framing = (parse_head limits input ≡ complete head size) × (accept head ≡ Ok framing)
 
-abbrev pub Refuses : Limits → BodyLimits → (input : Bytes) → (continued : Bool) → Time → (written : Bytes) → Type 0
-Refuses limits body_limits input continued time written =
+abbrev pub Refuses : Limits → Bodies → (input : Bytes) → (continued : Bool) → Time → (written : Bytes) → Type 0
+Refuses limits bodies input continued time written =
   ((error : HeadError) × (parse_head limits input ≡ invalid error) × (written ≡ refuse time (unparsable error)))
     ⊎ ((head : RequestHead) × (size : ℕ) × (fault : RequestFault)
         × (parse_head limits input ≡ complete head size) × (accept head ≡ Err fault) × (written ≡ refuse time (unacceptable fault)))
     ⊎ ((head : RequestHead) × (size : ℕ) × (framing : Framing) × (reason : Refusal)
         × Accepts limits input head size framing
-        × (read_body body_limits framing (drop size input) ≡ body_refused reason)
-        × (written ≡ interim_left continued body_limits head framing ++ refuse time reason))
+        × RefusesBody bodies head framing (drop size input) reason
+        × (written ≡ interim_left continued (bodies.limits_of head) head framing ++ refuse time reason))
 
 -- @req REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-009, REQ-HTTP-019, REQ-HTTP-020, REQ-WEB-008
--- `Hears limits body_limits input continued time written heard`: of the first request in `input`, the server has heard
+-- `Hears limits bodies input continued time written heard`: of the first request in `input`, the server has heard
 -- `heard`, and has written `written`, when its clock said `time`. It waits for the rest of the request, has refused it, or asks the application to
--- answer it. The request then takes the first `size` bytes.
-abbrev pub Hears : Limits → BodyLimits → (input : Bytes) → (continued : Bool) → Time → (written : Bytes) → Heard → Type 0
+-- answer it. With `asks`, the request takes the first `size` bytes. With `asks_ahead`, its head does, and the next request begins only after its body, so the caller
+-- reads that to its end or closes the connection after the reply.
+abbrev pub Hears : Limits → Bodies → (input : Bytes) → (continued : Bool) → Time → (written : Bytes) → Heard → Type 0
 Hears limits _ input continued _ written (waits false still) =
   (parse_head limits input ≡ incomplete) × (written ≡ []) × (still ≡ continued)
-Hears limits body_limits input continued _ written (waits true still) =
+Hears limits bodies input continued _ written (waits true still) =
   (head : RequestHead) × (size : ℕ) × (framing : Framing) × Accepts limits input head size framing
-    × (read_body body_limits framing (drop size input) ≡ body_waits)
-    × (written ≡ interim_left continued body_limits head framing) × (still ≡ interim_sent body_limits head framing)
-Hears limits body_limits input continued time written refused = Refuses limits body_limits input continued time written
-Hears limits body_limits input continued _ written (asks request size) =
+    × AwaitsBody bodies head framing (drop size input)
+    × (written ≡ interim_left continued (bodies.limits_of head) head framing) × (still ≡ interim_sent (bodies.limits_of head) head framing)
+Hears limits bodies input continued time written refused = Refuses limits bodies input continued time written
+Hears limits bodies input continued _ written (asks request size) =
   (head_size : ℕ) × (framing : Framing) × (used : ℕ) × Accepts limits input request.head head_size framing
-    × (read_body body_limits framing (drop head_size input) ≡ body_read request.body used) × (size ≡ head_size + used)
-    × (written ≡ interim_left continued body_limits request.head framing)
+    × (comes_in_pieces bodies request.head framing ≡ false)
+    × (read_body (bodies.limits_of request.head) framing (drop head_size input) ≡ body_read request.body used) × (size ≡ head_size + used)
+    × (written ≡ interim_left continued (bodies.limits_of request.head) request.head framing)
+-- The handler may reply at once. So whoever runs it writes the `100 Continue`, if it doesn't.
+Hears limits bodies input _ _ written (asks_ahead head size framing) =
+  Accepts limits input head size framing × (comes_in_pieces bodies head framing ≡ true) × (reads_body (bodies.limits_of head) framing ≡ true) × (written ≡ [])

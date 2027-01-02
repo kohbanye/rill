@@ -1,21 +1,21 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from RattleGenerated.Prelude use Err, Ok, Result, drop, length, take
+from RattleGenerated.Prelude use Err, Ok, Result, cond, drop, leb, length, take
 from native.List use drop-drop, lengths, take-append-drop
-from std.Bool use Bool, false, true
+from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use [], ◌++◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from Rattle.rill_http.specs.Awaiting use awaited, awaits, awaits_from, has_head, is_unfinished
-from Rattle.rill_http.specs.BodyFraming use Framing
+from Rattle.rill_http.specs.Awaiting use awaited, awaits, awaits_from, awaits_piece, has_head, is_incomplete, is_unfinished
+from Rattle.rill_http.specs.BodyFraming use Framing, chunked, with_length, without_body
 from Rattle.rill_http.specs.Head use RequestHead
 from Rattle.rill_http.specs.Connection use
-  Answered, BodyLimits, BodyRead, ConversesFrom, PlacedReplies, Times, Request, answered_next, answered_none, answers_and_goes_on, answers_last, body_read,
+  Answered, Bodies, BodyRead, Handed, RefusesBody, comes_in_pieces, handed_in_pieces, handed_unread, handed_whole, ConversesFrom, PlacedReplies, Times, Request, answered_next, answered_none, answers_and_goes_on, answers_last, body_read,
   body_refused, body_waits, read_body, refuses_body, refuses_head, refuses_request, waits_for_body, waits_for_head
 from Rattle.rill_http.specs.Machine use parse_head
 from Rattle.rill_http.specs.Parsing use HeadError, HeadParse, Limits, Parses, complete, incomplete, invalid
 from Rattle.rill_http.specs.Requests use RequestFault, accept
-from Rattle.rill_http.specs.Turns use Begins
-from Rattle.rill_http.specs.Lemmas.Conversing use body-within, head-within
+from Rattle.rill_http.specs.Refusing use Refusal
+from Rattle.rill_http.specs.Lemmas.Conversing use handed-read, head-within
 from Rattle.rill_http.specs.Lemmas.Parses use parse_head_parses
 from Rattle.rill_spec.specs.Bytes use Bytes
 
@@ -26,20 +26,41 @@ parsed-is limits input head size parses =
     (parse_head_parses limits input).1 head (take size input) (drop size input) parses.0.1 parses.0.2 (sym (take-append-drop size input))
       ∙ ap (complete head) sized
 
-mod _ (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (input : Bytes) where
+pub and-left : {one other : Bool} → one && other ≡ true → one ≡ true
+and-left {one = true} _ = refl
+and-left {one = false} never = absurd (cc never)
+
+-- A body that the server refuses by itself it refuses whatever has come of it.
+pub refused-anyway : (bodies : Bodies) (head : RequestHead) (framing : Framing) (after : Bytes) (reason : Refusal) → RefusesBody bodies head framing after reason
+    → read_body (bodies.limits_of head) framing after ≡ body_refused reason
+refused-anyway bodies head framing after reason = by (comes_in_pieces bodies head framing)
+  where
+    from-head : (framing : Framing) → read_body (bodies.limits_of head) framing [] ≡ body_refused reason → read_body (bodies.limits_of head) framing after ≡ body_refused reason
+    from-head without_body never = absurd (cc never)
+    from-head (with_length size) refused = by_size (leb size (bodies.limits_of head).max_body) refl refused
+      where
+        by_size : (fits : Bool) → leb size (bodies.limits_of head).max_body ≡ fits → read_body (bodies.limits_of head) (with_length size) [] ≡ body_refused reason
+            → read_body (bodies.limits_of head) (with_length size) after ≡ body_refused reason
+        by_size fits is refused = grind (is, refused)
+    from-head chunked never = absurd (cc never)
+    by : (comes : Bool) → read_body (bodies.limits_of head) framing (cond comes [] after) ≡ body_refused reason → read_body (bodies.limits_of head) framing after ≡ body_refused reason
+    by true refused = from-head framing refused
+    by false refused = refused
+
+mod _ (limits : Limits) (bodies : Bodies) (replies : PlacedReplies) (input : Bytes) where
   one_more : (fuel start : ℕ) (rest body : Bytes) (head : RequestHead) (size used : ℕ) (framing : Framing)
       → parse_head limits rest ≡ complete head size → accept head ≡ Ok framing
-      → read_body body_limits framing (drop size rest) ≡ body_read body used
-      → awaits_from (suc fuel) limits body_limits start rest
-        ≡ awaits_from fuel limits body_limits (start + (size + used)) (drop (size + used) rest)
+      → read_body (bodies.limits_of head) framing (drop size rest) ≡ body_read body used
+      → awaits_from (suc fuel) limits bodies start rest
+        ≡ awaits_from fuel limits bodies (start + (size + used)) (drop (size + used) rest)
   one_more fuel start rest body head size used framing parsed accepted read = rw parsed (rw accepted (rw read refl))
 
   -- After the requests that are answered, `awaits` looks at the rest.
-  past : (consumed : ℕ) (written : Bytes) → Answered limits body_limits replies input consumed written
+  past : (consumed : ℕ) (written : Bytes) → Answered limits bodies replies input consumed written
       → (fuel : ℕ) × (suc (length (drop consumed input)) ≤ fuel)
-        × (awaits limits body_limits input ≡ awaits_from fuel limits body_limits consumed (drop consumed input))
+        × (awaits limits bodies input ≡ awaits_from fuel limits bodies consumed (drop consumed input))
   past _ _ (answered_none _) = (suc (length input), omega, refl)
-  past _ _ (answered_next _ consumed written head size framing body used earlier parses accepted read _ _ _) =
+  past _ _ (answered_next _ consumed written head size framing request used sent earlier parses accepted handed _ _ _) =
       further (past consumed written earlier)
     where
       rest : Bytes
@@ -51,63 +72,69 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (in
       moved : drop (size + used) rest ≡ drop (consumed + (size + used)) input
       moved = drop-drop (size + used) consumed input
 
-      further : ((fuel : ℕ) × (suc (length rest) ≤ fuel) × (awaits limits body_limits input ≡ awaits_from fuel limits body_limits consumed rest))
+      further : ((fuel : ℕ) × (suc (length rest) ≤ fuel) × (awaits limits bodies input ≡ awaits_from fuel limits bodies consumed rest))
           → (fuel : ℕ) × (suc (length (drop (consumed + (size + used)) input)) ≤ fuel)
-            × (awaits limits body_limits input ≡ awaits_from fuel limits body_limits (consumed + (size + used)) (drop (consumed + (size + used)) input))
+            × (awaits limits bodies input ≡ awaits_from fuel limits bodies (consumed + (size + used)) (drop (consumed + (size + used)) input))
       further (zero, none, _) = absurd (omega (none))
       further (suc fuel, enough, is) =
-          let sized = head-within limits body_limits replies input rest head size parsed in
+          let content = handed-read handed refl in
+          let sized = head-within limits bodies replies input rest head size parsed in
           let shorter : suc (length (drop (size + used) rest)) ≤ fuel = grind (sized.0, sized.1, enough, lengths) in
           ( fuel, subst (λ l. suc (length l) ≤ fuel) moved shorter,
-            is ∙ one_more fuel consumed rest body head size used framing parsed accepted read
-              ∙ ap (awaits_from fuel limits body_limits (consumed + (size + used))) moved )
+            is ∙ one_more fuel consumed rest content.0 head size used framing parsed accepted content.1
+              ∙ ap (awaits_from fuel limits bodies (consumed + (size + used))) moved )
 
-  stops : (fuel start : ℕ) (rest : Bytes) → is_unfinished limits body_limits rest ≡ true
-      → awaits_from (suc fuel) limits body_limits start rest ≡ awaited start (has_head limits rest)
+  stops : (fuel start : ℕ) (rest : Bytes) → is_incomplete limits bodies rest ≡ true
+      → awaits_from (suc fuel) limits bodies start rest ≡ awaited start (has_head limits rest)
   stops fuel start rest unfinished = by_head (parse_head limits rest) refl
     where
       by_body : (head : RequestHead) (size : ℕ) (framing : Framing) (read : BodyRead)
-          → parse_head limits rest ≡ complete head size → accept head ≡ Ok framing → read_body body_limits framing (drop size rest) ≡ read
-          → awaits_from (suc fuel) limits body_limits start rest ≡ awaited start (has_head limits rest)
+          → parse_head limits rest ≡ complete head size → accept head ≡ Ok framing → read_body (bodies.limits_of head) framing (drop size rest) ≡ read
+          → awaits_from (suc fuel) limits bodies start rest ≡ awaited start (has_head limits rest)
       by_body head size framing (body_read _ _) parsed accepted read =
-          let finished : is_unfinished limits body_limits rest ≡ false = rw parsed (rw accepted (rw read refl)) in
+          let finished : is_incomplete limits bodies rest ≡ false = rw parsed (rw accepted (rw read refl)) in
           absurd (cc (finished, unfinished))
       by_body head size framing body_waits parsed accepted read = rw parsed (rw accepted (rw read refl))
       by_body head size framing (body_refused _) parsed accepted read = rw parsed (rw accepted (rw read refl))
 
       by_accept : (head : RequestHead) (size : ℕ) (accepting : Result Framing RequestFault)
           → parse_head limits rest ≡ complete head size → accept head ≡ accepting
-          → awaits_from (suc fuel) limits body_limits start rest ≡ awaited start (has_head limits rest)
+          → awaits_from (suc fuel) limits bodies start rest ≡ awaited start (has_head limits rest)
       by_accept head size (Ok framing) parsed accepted =
-          by_body head size framing (read_body body_limits framing (drop size rest)) parsed accepted refl
+          by_body head size framing (read_body (bodies.limits_of head) framing (drop size rest)) parsed accepted refl
       by_accept head size (Err _) parsed accepted = rw parsed (rw accepted refl)
 
       by_head : (parse : HeadParse) → parse_head limits rest ≡ parse
-          → awaits_from (suc fuel) limits body_limits start rest ≡ awaited start (has_head limits rest)
+          → awaits_from (suc fuel) limits bodies start rest ≡ awaited start (has_head limits rest)
       by_head (complete head size) parsed = by_accept head size (accept head) parsed refl
       by_head incomplete parsed = rw parsed refl
       by_head (invalid _) parsed = rw parsed refl
 
-  at_rest : (fuel start : ℕ) (rest : Bytes) → suc (length rest) ≤ fuel → is_unfinished limits body_limits rest ≡ true
-      → awaits_from fuel limits body_limits start rest ≡ awaited start (has_head limits rest)
+  at_rest : (fuel start : ℕ) (rest : Bytes) → suc (length rest) ≤ fuel → is_incomplete limits bodies rest ≡ true
+      → awaits_from fuel limits bodies start rest ≡ awaited start (has_head limits rest)
   at_rest zero _ _ enough _ = absurd (omega (enough))
   at_rest (suc fuel) start rest _ unfinished = stops fuel start rest unfinished
 
-  pub awaits-rest : (consumed : ℕ) (written : Bytes) → Answered limits body_limits replies input consumed written
-      → is_unfinished limits body_limits (drop consumed input) ≡ true
-      → awaits limits body_limits input ≡ awaited consumed (has_head limits (drop consumed input))
-  awaits-rest consumed written answered unfinished =
+  pub awaits-incomplete : (consumed : ℕ) (written : Bytes) → Answered limits bodies replies input consumed written
+      → is_incomplete limits bodies (drop consumed input) ≡ true
+      → awaits limits bodies input ≡ awaited consumed (has_head limits (drop consumed input))
+  awaits-incomplete consumed written answered unfinished =
       let (fuel, enough, is) = past consumed written answered in
       is ∙ at_rest fuel consumed (drop consumed input) enough unfinished
 
-  goes-further : (fuel start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits body_limits start rest).start
+  pub awaits-rest : (consumed : ℕ) (written : Bytes) → Answered limits bodies replies input consumed written
+      → is_unfinished limits bodies (drop consumed input) ≡ true
+      → awaits limits bodies input ≡ awaited consumed (has_head limits (drop consumed input))
+  awaits-rest consumed written answered unfinished = awaits-incomplete consumed written answered (and-left {one = is_incomplete limits bodies (drop consumed input)} {other = not (awaits_piece limits bodies (drop consumed input))} unfinished)
+
+  goes-further : (fuel start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits bodies start rest).start
   goes-further zero start _ = omega
   goes-further (suc fuel) start rest = by_head (parse_head limits rest) refl (goes-further fuel)
     where
       by_body : (head : RequestHead) (size : ℕ) (framing : Framing) (read : BodyRead)
-          → parse_head limits rest ≡ complete head size → accept head ≡ Ok framing → read_body body_limits framing (drop size rest) ≡ read
-          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits body_limits start rest).start)
-          → start ≤ (awaits_from (suc fuel) limits body_limits start rest).start
+          → parse_head limits rest ≡ complete head size → accept head ≡ Ok framing → read_body (bodies.limits_of head) framing (drop size rest) ≡ read
+          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits bodies start rest).start)
+          → start ≤ (awaits_from (suc fuel) limits bodies start rest).start
       by_body head size framing (body_read body used) parsed accepted read further =
           rw (one_more fuel start rest body head size used framing parsed accepted read)
             (omega (further (start + (size + used)) (drop (size + used) rest)))
@@ -116,42 +143,48 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (in
 
       by_accept : (head : RequestHead) (size : ℕ) (accepting : Result Framing RequestFault)
           → parse_head limits rest ≡ complete head size → accept head ≡ accepting
-          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits body_limits start rest).start)
-          → start ≤ (awaits_from (suc fuel) limits body_limits start rest).start
+          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits bodies start rest).start)
+          → start ≤ (awaits_from (suc fuel) limits bodies start rest).start
       by_accept head size (Ok framing) parsed accepted further =
-          by_body head size framing (read_body body_limits framing (drop size rest)) parsed accepted refl further
+          by_body head size framing (read_body (bodies.limits_of head) framing (drop size rest)) parsed accepted refl further
       by_accept head size (Err _) parsed accepted _ = rw parsed (rw accepted omega)
 
       by_head : (parse : HeadParse) → parse_head limits rest ≡ parse
-          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits body_limits start rest).start)
-          → start ≤ (awaits_from (suc fuel) limits body_limits start rest).start
+          → ((start : ℕ) (rest : Bytes) → start ≤ (awaits_from fuel limits bodies start rest).start)
+          → start ≤ (awaits_from (suc fuel) limits bodies start rest).start
       by_head (complete head size) parsed further = by_accept head size (accept head) parsed refl further
       by_head incomplete parsed _ = rw parsed omega
       by_head (invalid _) parsed _ = rw parsed omega
 
-  pub awaits-past : (consumed : ℕ) (written : Bytes) → Answered limits body_limits replies input consumed written
-      → consumed ≤ (awaits limits body_limits input).start
+  pub awaits-past : (consumed : ℕ) (written : Bytes) → Answered limits bodies replies input consumed written
+      → consumed ≤ (awaits limits bodies input).start
   awaits-past consumed written answered =
       let (fuel, _, is) = past consumed written answered in
       rw is (goes-further fuel consumed (drop consumed input))
 
+  -- The request that begins there is whole, also if its handler gets the body in pieces.
+  abbrev pub Spans_read : Limits → Bodies → Bytes → (start : ℕ) → Request → Type 0
+  Spans_read limits bodies input start request =
+    (size : ℕ) × (framing : Framing) × (used : ℕ) × (content : Bytes) × Parses limits (drop start input) (complete request.head size) × (accept request.head ≡ Ok framing)
+      × (read_body (bodies.limits_of request.head) framing (drop size (drop start input)) ≡ body_read content used)
+
   -- A complete request after those that are answered is not one that the server waits for.
-  pub awaits-after : (consumed : ℕ) (written : Bytes) (request : Request) → Answered limits body_limits replies input consumed written
-      → Begins limits body_limits input consumed request → consumed < (awaits limits body_limits input).start
-  awaits-after consumed written request answered (size, framing, used, parses, accepted, read) = by (past consumed written answered)
+  pub awaits-after : (consumed : ℕ) (written : Bytes) (request : Request) → Answered limits bodies replies input consumed written
+      → Spans_read limits bodies input consumed request → consumed < (awaits limits bodies input).start
+  awaits-after consumed written request answered (size, framing, used, content, parses, accepted, read) = by (past consumed written answered)
     where
       by : ((fuel : ℕ) × (suc (length (drop consumed input)) ≤ fuel)
-            × (awaits limits body_limits input ≡ awaits_from fuel limits body_limits consumed (drop consumed input)))
-          → consumed < (awaits limits body_limits input).start
+            × (awaits limits bodies input ≡ awaits_from fuel limits bodies consumed (drop consumed input)))
+          → consumed < (awaits limits bodies input).start
       by (zero, none, _) = absurd (omega (none))
       by (suc fuel, _, is) =
           let rest = drop consumed input in
           let parsed = parsed-is limits rest request.head size parses in
-          let sized = head-within limits body_limits replies input rest request.head size parsed in
-          rw (is ∙ one_more fuel consumed rest request.body request.head size used framing parsed accepted read)
+          let sized = head-within limits bodies replies input rest request.head size parsed in
+          rw (is ∙ one_more fuel consumed rest content request.head size used framing parsed accepted read)
             (omega (sized.0, goes-further fuel (consumed + (size + used)) (drop (size + used) rest)))
 
-mod _ (limits : Limits) (body_limits : BodyLimits) (input : Bytes) (unfinished : is_unfinished limits body_limits input ≡ true) where
+mod _ (limits : Limits) (bodies : Bodies) (input : Bytes) (unfinished : is_unfinished limits bodies input ≡ true) where
   not-invalid : (error : HeadError) → Parses limits input (invalid error) → ⊥
   not-invalid error found = by (parse_head limits input) refl (parse_head_parses limits input)
     where
@@ -163,17 +196,42 @@ mod _ (limits : Limits) (body_limits : BodyLimits) (input : Bytes) (unfinished :
           found.0.0 head (input ++ more) encodes (inl (more, refl)) within
       by (invalid _) is _ = cc (rw is at unfinished)
 
+  is-piece : (head : RequestHead) (size : ℕ) (framing : Framing) → parse_head limits input ≡ complete head size → accept head ≡ Ok framing → comes_in_pieces bodies head framing ≡ true
+      → is_incomplete limits bodies input ≡ true → awaits_piece limits bodies input ≡ true
+  is-piece head size framing parsed accepted comes incomplete_ =
+      let found : awaits_piece limits bodies input ≡ comes_in_pieces bodies head framing && is_incomplete limits bodies input =
+          ap (λ parse. elim parse [ complete head _ ↦ elim (accept head) [ Ok framing ↦ comes_in_pieces bodies head framing && is_incomplete limits bodies input | Err _ ↦ false ] | incomplete ↦ false | invalid _ ↦ false ]) parsed
+            ∙ ap (λ accepting. elim accepting [ Ok framing ↦ comes_in_pieces bodies head framing && is_incomplete limits bodies input | Err _ ↦ false ]) accepted in
+      found ∙ (λ i. comes i && incomplete_ i)
+
+  never-read : {A : Type 0} (head : RequestHead) (size : ℕ) (framing : Framing) (read : BodyRead) → parse_head limits input ≡ complete head size → accept head ≡ Ok framing
+      → read_body (bodies.limits_of head) framing (drop size input) ≡ read → (read ≡ body_waits → ⊥) → A
+  never-read head size framing (body_read _ _) parsed accepted read _ = absurd (cc (rw (parsed, accepted, read) at unfinished))
+  never-read head size framing (body_refused _) parsed accepted read _ = absurd (cc (rw (parsed, accepted, read) at unfinished))
+  never-read head size framing body_waits _ _ _ never = absurd (never refl)
+
+  not-handed : {closes : Bool} (head : RequestHead) (size : ℕ) (framing : Framing) {request : Request} {is_read : Bool} {used : ℕ} {sent : Bytes} → Parses limits input (complete head size)
+      → accept head ≡ Ok framing → Handed bodies head framing (drop size input) request is_read used sent → closes ≡ false
+  not-handed head size framing found accepted (handed_whole _ _ _ read) = absurd (cc (rw (parsed-is limits input head size found, accepted, read) at unfinished))
+  not-handed head size framing found accepted (handed_in_pieces _ _ _ read) = absurd (cc (rw (parsed-is limits input head size found, accepted, read) at unfinished))
+  not-handed head size framing found accepted (handed_unread _ comes _ _) =
+      let parsed = parsed-is limits input head size found in
+      let incomplete_ = and-left {one = is_incomplete limits bodies input} {other = not (awaits_piece limits bodies input)} unfinished in
+      let piece : awaits_piece limits bodies input ≡ true = is-piece head size framing parsed accepted comes incomplete_ in
+      absurd (cc (sym unfinished ∙ ap (λ piece. is_incomplete limits bodies input && not piece) piece ∙ ap (◌&& false) incomplete_))
+
   -- While the server waits for the rest of a request, it has not closed the connection.
   pub unfinished-open : {replies : PlacedReplies} {times : Times} {start : ℕ} {written : Bytes} {closes : Bool}
-      → ConversesFrom limits body_limits replies times start input written closes → closes ≡ false
+      → ConversesFrom limits bodies replies times start input written closes → closes ≡ false
   unfinished-open (waits_for_head _ _) = refl
   unfinished-open (waits_for_body _ _ _ _ _ _ _) = refl
   unfinished-open (refuses_head _ error _ _ found) = absurd (not-invalid error found)
   unfinished-open (refuses_request _ head size fault _ _ found refused) =
       absurd (cc (rw (parsed-is limits input head size found, refused) at unfinished))
-  unfinished-open (refuses_body _ head size framing reason _ _ found accepted read) =
-      absurd (cc (rw (parsed-is limits input head size found, accepted, read) at unfinished))
-  unfinished-open (answers_last _ head size framing body used found accepted read _ _ _ _) =
-      absurd (cc (rw (parsed-is limits input head size found, accepted, read) at unfinished))
-  unfinished-open (answers_and_goes_on _ head size framing body used _ _ found accepted read _ _ _ _) =
-      absurd (cc (rw (parsed-is limits input head size found, accepted, read) at unfinished))
+  unfinished-open (refuses_body _ head size framing reason _ _ found accepted refused) =
+      never-read head size framing (read_body (bodies.limits_of head) framing (drop size input)) (parsed-is limits input head size found) accepted refl
+        (λ waits. cc (sym (refused-anyway bodies head framing (drop size input) reason refused) ∙ waits))
+  unfinished-open (answers_last _ head size framing request is_read used _ found accepted handed _ _ _ _ _) =
+      not-handed head size framing found accepted handed
+  unfinished-open (answers_and_goes_on _ head size framing request used _ _ _ found accepted handed _ _ _ _) =
+      not-handed head size framing found accepted handed

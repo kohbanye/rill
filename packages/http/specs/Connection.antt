@@ -1,6 +1,6 @@
 -- @req REQ-HTTP-005, REQ-HTTP-006, REQ-HTTP-007, REQ-HTTP-008, REQ-HTTP-009, REQ-HTTP-019
--- @req REQ-HTTP-010 for requests whose bodies are read whole; reading them in pieces is not stated here.
-from RattleGenerated.Prelude use Bool, Err, List, None, Ok, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌||◌
+-- @req REQ-HTTP-010
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Some, [], cond, drop, eqb, false, leb, length, not, take, true, ℕ, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌∷◌, ◌≡◌, ◌||◌
 from Rattle.rill_spec.specs.Bytes use Bytes, all, between, lower
 from Rattle.rill_spec.specs.ListRule use list_elements, quoted_list_of
 from Rattle.rill_http.specs.Head use Field, RequestHead
@@ -34,6 +34,33 @@ default_limits = record { max_head_bytes = 16384; max_request_line = 8192; max_f
 
 abbrev pub default_body_limits : BodyLimits
 default_body_limits = record { max_body = 2097152; max_chunked = 2 * 2097152 + 65536 }
+
+-- @req REQ-HTTP-010
+-- How a server reads the body that comes after a head: within which limits, and whether the handler asks for it piece by piece instead of getting it with the request.
+pub record Bodies : Type 0 where
+  pub limits_of : RequestHead → BodyLimits
+  pub reads_in_pieces : RequestHead → Bool
+
+-- Every request is given with its whole body.
+abbrev pub only_whole : BodyLimits → Bodies
+only_whole limits = record { limits_of = λ _. limits; reads_in_pieces = λ _. false }
+
+-- @req REQ-HTTP-010, REQ-HTTP-005
+-- `pieces` says for a head how much content the handler takes in pieces, if it asks for them. Chunks may take twice as much and 64 KiB more, as they do with the usual limits.
+abbrev pub bodies_by : BodyLimits → (pieces : RequestHead → Option ℕ) → Bodies
+bodies_by limits pieces = record {
+  limits_of = λ head. elim (pieces head) [ None ↦ limits | Some most ↦ record { max_body = most; max_chunked = 2 * most + 65536 } ];
+  reads_in_pieces = λ head. elim (pieces head) [ None ↦ false | Some _ ↦ true ];
+}
+
+abbrev pub has_content : Framing → Bool
+has_content without_body = false
+has_content (with_length size) = not (eqb size 0)
+has_content chunked = true
+
+-- There is nothing to ask for if the request has no content, so such a request is given whole.
+abbrev pub comes_in_pieces : Bodies → RequestHead → Framing → Bool
+comes_in_pieces bodies head framing = bodies.reads_in_pieces head && has_content framing
 
 pub data BodyRead : Type 0 where
   body_read : (body : Bytes) → (used : ℕ) → BodyRead
@@ -170,6 +197,12 @@ is_true_of (in_one _) _ = true
 is_true_of (in_pieces says_close _ _ _) is_last = not says_close || is_last
 is_true_of (head_alone _) _ = true
 
+-- The head says that the connection closes, if that was known when the head went (RFC 9112 §9.6).
+abbrev pub admits_the_end : Sending → Bool
+admits_the_end (in_one _) = true
+admits_the_end (in_pieces says_close _ _ _) = says_close
+admits_the_end (head_alone _) = true
+
 -- `sending` may go to the request that starts at byte `start`.
 -- @req REQ-HTTP-003, REQ-HTTP-008
 abbrev pub Allowed : PlacedReplies → (start : ℕ) → Request → Sending → (is_last : Bool) → Type 0
@@ -213,56 +246,77 @@ Times = Time → Type 0
 abbrev pub timeless : Times
 timeless time = time ≡ None
 
--- `ConversesFrom limits body_limits replies times start input output closes`: when a client has sent `input` after `start`
+abbrev pub sent_before : Bool → Bytes
+sent_before continued = cond continued continue_response []
+
+-- @req REQ-HTTP-010, REQ-HTTP-019
+-- `Handed bodies head framing after request is_read used sent`: after this head, which `after` follows, the application got `request`. Of `after`, `used` bytes are the body,
+-- and the server wrote `sent` before the response. If the body came in pieces, the request itself has none of it, and `is_read` says whether the handler was told that it is whole.
+pub data Handed (bodies : Bodies) (head : RequestHead) (framing : Framing) (after : Bytes) : Request → (is_read : Bool) → (used : ℕ) → (sent : Bytes) → Type 0 where
+  handed_whole : (body : Bytes) (used : ℕ) → comes_in_pieces bodies head framing ≡ false → read_body (bodies.limits_of head) framing after ≡ body_read body used
+    → Handed bodies head framing after (record { head = head; body = body }) true used (interim (bodies.limits_of head) head framing)
+  handed_in_pieces : (content : Bytes) (used : ℕ) → comes_in_pieces bodies head framing ≡ true → read_body (bodies.limits_of head) framing after ≡ body_read content used
+    → Handed bodies head framing after (record { head = head; body = [] }) true used (interim (bodies.limits_of head) head framing)
+  -- Nobody knows where the next request would begin. The client was told to send the body only if the handler asked for it.
+  handed_unread : (continued : Bool) → comes_in_pieces bodies head framing ≡ true → reads_body (bodies.limits_of head) framing ≡ true
+    → (continued ≡ true → expects_continue head ≡ true)
+    → Handed bodies head framing after (record { head = head; body = [] }) false 0 (sent_before continued)
+
+-- The server waits for the whole body by itself.
+abbrev pub AwaitsBody : Bodies → RequestHead → Framing → (after : Bytes) → Type 0
+AwaitsBody bodies head framing after = (comes_in_pieces bodies head framing ≡ false) × (read_body (bodies.limits_of head) framing after ≡ body_waits)
+
+-- The server refuses the body by itself. If it comes in pieces, that is only for a stated length above the limit, and otherwise the handler is told.
+abbrev pub RefusesBody : Bodies → RequestHead → Framing → (after : Bytes) → Refusal → Type 0
+RefusesBody bodies head framing after reason =
+  read_body (bodies.limits_of head) framing (cond (comes_in_pieces bodies head framing) [] after) ≡ body_refused reason
+
+-- `ConversesFrom limits bodies replies times start input output closes`: when a client has sent `input` after `start`
 -- earlier bytes, and nothing more yet, the server, answering each request with a reply that `replies` allows, has written
 -- `output`, and has closed the connection if `closes`.
 -- Every refusal closes the connection, and has the date of one of the `times`.
-pub data ConversesFrom (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (times : Times) : ℕ → Bytes → Bytes → Bool → Type 0 where
-  waits_for_head : {start : ℕ} (input : Bytes) → Parses limits input incomplete → ConversesFrom limits body_limits replies times start input [] false
+pub data ConversesFrom (limits : Limits) (bodies : Bodies) (replies : PlacedReplies) (times : Times) : ℕ → Bytes → Bytes → Bool → Type 0 where
+  waits_for_head : {start : ℕ} (input : Bytes) → Parses limits input incomplete → ConversesFrom limits bodies replies times start input [] false
   refuses_head : {start : ℕ} (input : Bytes) (error : _) (time : Time) → times time → Parses limits input (invalid error)
-    → ConversesFrom limits body_limits replies times start input (refuse time (unparsable error)) true
+    → ConversesFrom limits bodies replies times start input (refuse time (unparsable error)) true
   refuses_request : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (fault : _) (time : Time) → times time
     → Parses limits input (complete head size)
-    → accept head ≡ Err fault → ConversesFrom limits body_limits replies times start input (refuse time (unacceptable fault)) true
+    → accept head ≡ Err fault → ConversesFrom limits bodies replies times start input (refuse time (unacceptable fault)) true
   waits_for_body : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing)
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_waits
-    → ConversesFrom limits body_limits replies times start input (interim body_limits head framing) false
+    → AwaitsBody bodies head framing (drop size input)
+    → ConversesFrom limits bodies replies times start input (interim (bodies.limits_of head) head framing) false
   refuses_body : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (reason : Refusal)
     (time : Time) → times time
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_refused reason
-    → ConversesFrom limits body_limits replies times start input (interim body_limits head framing ++ refuse time reason) true
-  answers_last : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
+    → RefusesBody bodies head framing (drop size input) reason
+    → ConversesFrom limits bodies replies times start input (interim (bodies.limits_of head) head framing ++ refuse time reason) true
+  answers_last : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (request : Request) (is_read : Bool) (used : ℕ) (sent : Bytes)
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_read body used → (is_last : Bool) → (sending : Sending)
-    → closes_after head || is_last || is_broken_off sending ≡ true → Allowed replies start (record { head = head; body = body }) sending is_last
-    → ConversesFrom limits body_limits replies times start input
-        (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending is_last) true
-  answers_and_goes_on : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (body : Bytes) (used : ℕ)
+    → Handed bodies head framing (drop size input) request is_read used sent → (is_last : Bool) → (sending : Sending)
+    → closes_after head || is_last || is_broken_off sending ≡ true → (is_read ≡ false → (is_last ≡ true) × (admits_the_end sending ≡ true)) → Allowed replies start request sending is_last
+    → ConversesFrom limits bodies replies times start input (sent ++ written_for request sending is_last) true
+  answers_and_goes_on : {start : ℕ} (input : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (request : Request) (used : ℕ) (sent : Bytes)
     (rest : Bytes) (closes : Bool)
     → Parses limits input (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size input) ≡ body_read body used → (sending : Sending)
-    → closes_after head || is_broken_off sending ≡ false → Allowed replies start (record { head = head; body = body }) sending false
-    → ConversesFrom limits body_limits replies times (start + (size + used)) (drop (size + used) input) rest closes
-    → ConversesFrom limits body_limits replies times start input
-        (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending false ++ rest) closes
+    → Handed bodies head framing (drop size input) request true used sent → (sending : Sending)
+    → closes_after head || is_broken_off sending ≡ false → Allowed replies start request sending false
+    → ConversesFrom limits bodies replies times (start + (size + used)) (drop (size + used) input) rest closes
+    → ConversesFrom limits bodies replies times start input (sent ++ written_for request sending false ++ rest) closes
 
-abbrev pub Converses : Limits → BodyLimits → PlacedReplies → Times → Bytes → Bytes → Bool → Type 0
-Converses limits body_limits replies times = ConversesFrom limits body_limits replies times 0
+abbrev pub Converses : Limits → Bodies → PlacedReplies → Times → Bytes → Bytes → Bool → Type 0
+Converses limits bodies replies times = ConversesFrom limits bodies replies times 0
 
 -- The requests in the first `consumed` bytes of `input` are each answered, and keep the connection open: `written`
 -- is what the server wrote for them.
-pub data Answered (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) : Bytes → ℕ → Bytes → Type 0 where
-  answered_none : (input : Bytes) → Answered limits body_limits replies input 0 []
-  answered_next : (input : Bytes) (consumed : ℕ) (written : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing)
-    (body : Bytes) (used : ℕ)
-    → Answered limits body_limits replies input consumed written
+pub data Answered (limits : Limits) (bodies : Bodies) (replies : PlacedReplies) : Bytes → ℕ → Bytes → Type 0 where
+  answered_none : (input : Bytes) → Answered limits bodies replies input 0 []
+  answered_next : (input : Bytes) (consumed : ℕ) (written : Bytes) (head : RequestHead) (size : ℕ) (framing : Framing) (request : Request) (used : ℕ) (sent : Bytes)
+    → Answered limits bodies replies input consumed written
     → Parses limits (drop consumed input) (complete head size) → accept head ≡ Ok framing
-    → read_body body_limits framing (drop size (drop consumed input)) ≡ body_read body used → (sending : Sending)
-    → closes_after head || is_broken_off sending ≡ false → Allowed replies consumed (record { head = head; body = body }) sending false
-    → Answered limits body_limits replies input (consumed + (size + used))
-        (written ++ (interim body_limits head framing ++ written_for (record { head = head; body = body }) sending false))
+    → Handed bodies head framing (drop size (drop consumed input)) request true used sent → (sending : Sending)
+    → closes_after head || is_broken_off sending ≡ false → Allowed replies consumed request sending false
+    → Answered limits bodies replies input (consumed + (size + used)) (written ++ (sent ++ written_for request sending false))
 
 -- Which responses may have begun for the request that starts at some byte, and which pieces of them the application has given.
 abbrev pub PlacedOpenings : Type 1
@@ -271,38 +325,42 @@ PlacedOpenings = (start : ℕ) → Request → (says_close : Bool) → Opening �
 -- @req REQ-HTTP-010
 -- `output` is what there is to write for `input` while the response to the request at byte `start` has begun and has no end yet: the replies before it, its head, and
 -- the pieces so far. Nothing may come after it, whatever the client has sent.
-pub record Gives_on (limits : Limits) (body_limits : BodyLimits) (replies : PlacedReplies) (openings : PlacedOpenings) (input : Bytes) (start : ℕ) (output : Bytes) : Type 0 where
+pub record Gives_on (limits : Limits) (bodies : Bodies) (replies : PlacedReplies) (openings : PlacedOpenings) (input : Bytes) (start : ℕ) (output : Bytes) : Type 0 where
   pub before : Bytes
-  pub answered : Answered limits body_limits replies input start before
+  pub answered : Answered limits bodies replies input start before
   pub head : RequestHead
   pub size : ℕ
   pub framing : Framing
-  pub body : Bytes
+  pub request : Request
+  pub is_read : Bool
   pub used : ℕ
+  pub sent : Bytes
   pub parses : Parses limits (drop start input) (complete head size)
   pub accepted : accept head ≡ Ok framing
-  pub body_is : read_body body_limits framing (drop size (drop start input)) ≡ body_read body used
+  pub handed : Handed bodies head framing (drop size (drop start input)) request is_read used sent
   pub says_close : Bool
+  -- The head has gone, so it is too late to say later that the connection closes.
+  pub says_so : is_read ≡ false → says_close ≡ true
   pub opening : Opening
   pub pieces : List Bytes
-  pub has_begun : openings start (record { head = head; body = body }) says_close opening pieces
-  pub is_open : is_open_for (record { head = head; body = body }) opening pieces ≡ true
-  pub output_is : output ≡ before ++ (interim body_limits head framing ++ written_so_far (closes_after head || says_close) head opening pieces)
+  pub has_begun : openings start request says_close opening pieces
+  pub is_open : is_open_for request opening pieces ≡ true
+  pub output_is : output ≡ before ++ (sent ++ written_so_far (closes_after head || says_close) head opening pieces)
 
 -- Whether the server sends `100 Continue` for the first request of `input`.
-abbrev pub continues_first : Limits → BodyLimits → Bytes → Bool
-continues_first limits body_limits input =
+abbrev pub continues_first : Limits → Bodies → Bytes → Bool
+continues_first limits bodies input =
   elim (parse_head limits input) [
-    complete head _ ↦ elim (accept head) [ Ok framing ↦ interim_sent body_limits head framing | Err _ ↦ false ]
+    complete head _ ↦ elim (accept head) [ Ok framing ↦ not (comes_in_pieces bodies head framing) && interim_sent (bodies.limits_of head) head framing | Err _ ↦ false ]
   | incomplete ↦ false
   | invalid _ ↦ false
   ]
 
 -- If the body of the first request is chunked, `it` has decoded a first part of it, whatever bytes come after `input`.
-abbrev pub Resumes : Limits → BodyLimits → Bytes → Decoder → Type 0
-Resumes limits body_limits input it =
+abbrev pub Resumes : Limits → Bodies → Bytes → Decoder → Type 0
+Resumes limits bodies input it =
   (more : Bytes) (head : RequestHead) (size : ℕ) → parse_head limits (input ++ more) ≡ complete head size
-    → accept head ≡ Ok chunked → Decodes body_limits.max_body body_limits.max_chunked (drop size (input ++ more)) it
+    → accept head ≡ Ok chunked → Decodes (bodies.limits_of head).max_body (bodies.limits_of head).max_chunked (drop size (input ++ more)) it
 
 -- `it` has read every byte of `input` that belongs to the body of a chunked first request.
 abbrev pub CaughtUp : Limits → Bytes → Decoder → Type 0
@@ -310,21 +368,18 @@ CaughtUp limits input it =
   (head : RequestHead) (size : ℕ) → parse_head limits input ≡ complete head size → accept head ≡ Ok chunked
     → it.used ≡ length (drop size input)
 
-abbrev pub sent_before : Bool → Bytes
-sent_before continued = cond continued continue_response []
-
 pub data Progress : Type 0 where
   closed : Progress
   stays_open : (consumed : ℕ) → (continued : Bool) → Progress
 
 -- What `written` says of `input`, when the server stands at `progress`: when the connection stays open, `written`
 -- answers the requests before `consumed`, then holds the `100 Continue` sent for the next one if `continued`.
-abbrev pub Progresses : Limits → BodyLimits → PlacedReplies → Times → (input written : Bytes) → Progress → Type 0
-Progresses limits body_limits replies times input written closed = Converses limits body_limits replies times input written true
-Progresses limits body_limits replies _ input written (stays_open consumed continued) =
-  (answered : Bytes) × Answered limits body_limits replies input consumed answered
+abbrev pub Progresses : Limits → Bodies → PlacedReplies → Times → (input written : Bytes) → Progress → Type 0
+Progresses limits bodies replies times input written closed = Converses limits bodies replies times input written true
+Progresses limits bodies replies _ input written (stays_open consumed continued) =
+  (answered : Bytes) × Answered limits bodies replies input consumed answered
     × (written ≡ answered ++ sent_before continued)
-    × (continued ≡ true → continues_first limits body_limits (drop consumed input) ≡ true)
+    × (continued ≡ true → continues_first limits bodies (drop consumed input) ≡ true)
 
 abbrev pub is_closed : Progress → Bool
 is_closed closed = true
@@ -332,7 +387,7 @@ is_closed (stays_open _ _) = false
 
 -- `Progresses`, and the server owes nothing more for `input`: it has answered every complete request there, sent any
 -- `100 Continue`, and closed the connection if it had to.
-abbrev pub Settles : Limits → BodyLimits → PlacedReplies → Times → (input written : Bytes) → Progress → Type 0
-Settles limits body_limits replies times input written progress =
-  Progresses limits body_limits replies times input written progress
-    × Converses limits body_limits replies times input written (is_closed progress)
+abbrev pub Settles : Limits → Bodies → PlacedReplies → Times → (input written : Bytes) → Progress → Type 0
+Settles limits bodies replies times input written progress =
+  Progresses limits bodies replies times input written progress
+    × Converses limits bodies replies times input written (is_closed progress)
